@@ -479,7 +479,7 @@ async fn attempt(
             let settings = UserSettings::from_config_and_home_dir(config, env::home_dir())
                 .map_err(internal_error)?;
             let editor = TextEditor::from_settings(&settings).map_err(CommandError::from)?;
-            return run_transaction(ui, &client, spec, &editor).await;
+            return run_transaction(ui, &client, workspace, spec, &editor).await;
         }
     };
     ui.request_pager();
@@ -513,9 +513,11 @@ async fn attempt(
 async fn run_transaction(
     ui: &mut Ui,
     client: &Client,
+    workspace: &DaemonWorkspace,
     spec: v1alpha::TransactionSpec,
     editor: &TextEditor,
 ) -> Result<(), AttemptError> {
+    let transaction_id = spec.transaction_id.clone();
     let mut interaction_error = None;
     let result = client
         .execute_transaction(spec, |request| match &request.kind {
@@ -538,32 +540,90 @@ async fn run_transaction(
     if let Some(err) = interaction_error {
         return Err(err.into());
     }
-    let result = result.map_err(|err| {
-            if err.is_retryable() {
-                // The connection dropped: the transaction may or may not
-                // have been applied.
-                user_error(
-                    "Lost the connection to jj-daemon while it ran the command; it may or may not have been applied",
-                )
-                .hinted("Run `jj op log` to see whether it was.")
-            } else {
-                super::client_error(err)
-            }
-        })?;
+    let result = match result {
+        Ok(result) => result,
+        // The connection dropped: never run the transaction again, ask what
+        // became of it (the contract draft, section 8.2).
+        Err(err) if err.is_retryable() => {
+            return recover_transaction(ui, workspace, &transaction_id).await;
+        }
+        Err(err) => return Err(super::client_error(err).into()),
+    };
     if let Some(report) = &result.report {
         ui.stderr()
             .write_all(&report.rendered)
             .map_err(internal_error)?;
     }
-    let transaction = result.transaction.unwrap_or_default();
+    transaction_outcome(result.transaction.unwrap_or_default()).map_err(Into::into)
+}
+
+/// Turns a finished transaction into jj's outcome.
+fn transaction_outcome(transaction: v1alpha::Transaction) -> Result<(), CommandError> {
     match transaction.state() {
         v1alpha::TransactionState::Succeeded => Ok(()),
+        v1alpha::TransactionState::Unresolved => Err(user_error(
+            "jj-daemon stopped while it ran the command; it may or may not have been applied",
+        )
+        .hinted("Run `jj op log` to see whether it was.")),
         _ => {
             let (code, message) = transaction.error.map_or_else(
                 || (tonic::Code::Internal, "The command failed".to_owned()),
                 |status| (tonic::Code::from_i32(status.code), status.message),
             );
-            Err(super::status_error(&tonic::Status::new(code, message)).into())
+            Err(super::status_error(&tonic::Status::new(code, message)))
+        }
+    }
+}
+
+/// After the connection dropped while jj-daemon ran `transaction_id`:
+/// reconnects and asks `GetTransaction` until the outcome is known or the
+/// retry budget runs out. Never runs the transaction again.
+async fn recover_transaction(
+    ui: &Ui,
+    workspace: &DaemonWorkspace,
+    transaction_id: &str,
+) -> Result<(), AttemptError> {
+    let deadline = Instant::now() + RETRY_BUDGET;
+    let mut backoff = FIRST_BACKOFF;
+    loop {
+        let answer = async {
+            let client = Client::connect(&workspace.socket).await?;
+            client.check_compatibility().await?;
+            client
+                .get_transaction(transaction_id, &workspace.workspace)
+                .await
+        }
+        .await;
+        match answer {
+            Ok(transaction) if transaction.state() != v1alpha::TransactionState::Running => {
+                if transaction.state() == v1alpha::TransactionState::Succeeded {
+                    writeln!(
+                        ui.warning_default(),
+                        "The connection to jj-daemon dropped, but the command was applied"
+                    )
+                    .map_err(internal_error)?;
+                }
+                return transaction_outcome(transaction).map_err(Into::into);
+            }
+            Err(err) if err.reason().as_deref() == Some("TRANSACTION_NOT_FOUND") => {
+                return Err(user_error(
+                    "Lost the connection to jj-daemon before it got the command; it wasn't applied",
+                )
+                .hinted("Run the command again.")
+                .into());
+            }
+            // Still running, or jj-daemon is restarting.
+            Ok(_) | Err(_) if Instant::now() + backoff < deadline => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            Ok(_) | Err(_) => {
+                return Err(user_error(
+                    "Lost the connection to jj-daemon while it ran the command; it may or may not have been applied",
+                )
+                .hinted("Run `jj op log` to see whether it was.")
+                .into());
+            }
         }
     }
 }

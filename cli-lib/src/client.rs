@@ -238,6 +238,30 @@ impl Client {
     }
 }
 
+impl Client {
+    /// `GetTransaction`: what became of transaction `transaction_id` in
+    /// `workspace`, e.g. after the connection dropped while it ran.
+    ///
+    /// # Errors
+    ///
+    /// jj-daemon's error; reason `TRANSACTION_NOT_FOUND` means jj-daemon never
+    /// got the transaction, so it wasn't applied.
+    pub async fn get_transaction(
+        &self,
+        transaction_id: &str,
+        workspace: &v1alpha::WorkspaceRef,
+    ) -> Result<v1alpha::Transaction, ClientError> {
+        let request = v1alpha::GetTransactionRequest {
+            name: format!("transactions/{transaction_id}"),
+            workspace: Some(workspace.clone()),
+        };
+        Ok(TransactionServiceClient::new(self.channel.clone())
+            .get_transaction(request)
+            .await?
+            .into_inner())
+    }
+}
+
 /// A `Stream` over a tokio mpsc receiver.
 struct ReceiverStream<T>(tokio::sync::mpsc::Receiver<T>);
 
