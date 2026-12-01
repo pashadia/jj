@@ -1706,6 +1706,8 @@ fn execute(
         }
         (Ok(_), Err(err)) => Some(err),
     };
+    // A failure in publish after the operation was published.
+    let error = error.or_else(|| published.error.clone());
     let (state, error) = match error {
         None => (v1alpha::TransactionState::Succeeded, None),
         Some(err) => (

@@ -52,6 +52,10 @@ pub struct Published {
     pub operation_ids: Vec<Vec<u8>>,
     /// Status lines to print for a merge, if the backend merges.
     pub notices: Vec<String>,
+    /// A failure after the operation was published. The operation stays
+    /// published, so the caller reports SUCCEEDED_WITH_ERRORS with it, never
+    /// a failure: a client that retried would run the command twice.
+    pub error: Option<DaemonError>,
 }
 
 /// Publishes `tx` with `description` in the workspace `workspace`. The
@@ -59,7 +63,8 @@ pub struct Published {
 ///
 /// # Errors
 ///
-/// The operation couldn't be published.
+/// The operation couldn't be published. A failure after it was published
+/// goes in [`Published::error`] instead.
 pub fn publish(
     tx: Transaction,
     description: &str,
@@ -76,25 +81,31 @@ pub fn publish(
         .commit(description)
         .block_on()
         .map_err(DaemonError::internal)?;
+    // From here on the operation is published: nothing below may fail the
+    // call.
     let operation_ids = vec![repo.op_id().as_bytes().to_vec()];
-    let heads = repo
-        .loader()
-        .op_heads_store()
-        .get_op_heads()
-        .block_on()
-        .map_err(DaemonError::internal)?;
     // Another operation published on the same head meanwhile (another
     // client, or a command run with --at-operation) leaves two heads; the
     // next command merges them, as in stock jj.
-    let outcome = if heads.as_slice() == [repo.op_id().clone()] {
-        v1alpha::IntegrationOutcome::Accepted
-    } else {
-        v1alpha::IntegrationOutcome::Merged
+    let (outcome, error) = match repo.loader().op_heads_store().get_op_heads().block_on() {
+        Ok(heads) if heads.as_slice() == [repo.op_id().clone()] => {
+            (v1alpha::IntegrationOutcome::Accepted, None)
+        }
+        Ok(_) => (v1alpha::IntegrationOutcome::Merged, None),
+        // Published, but whether another operation came in meanwhile is
+        // unknown.
+        Err(err) => (
+            v1alpha::IntegrationOutcome::Accepted,
+            Some(DaemonError::internal(format!(
+                "The operation was published, but its integration couldn't be checked: {err}"
+            ))),
+        ),
     };
     Ok(Published {
         repo,
         outcome,
         operation_ids,
         notices: vec![],
+        error,
     })
 }
