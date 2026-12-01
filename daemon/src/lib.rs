@@ -31,6 +31,8 @@ pub mod workspace_add;
 mod engine;
 mod error;
 mod invocation;
+mod ledger;
+mod publish;
 mod query;
 mod service;
 
