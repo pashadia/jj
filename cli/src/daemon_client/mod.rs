@@ -131,7 +131,7 @@ fn client_error(err: ClientError) -> CommandError {
 /// Maps jj-daemon's error to jj's categories: what jj reports as a user error
 /// (exit code 1) comes as INVALID_ARGUMENT, FAILED_PRECONDITION, NOT_FOUND
 /// or UNIMPLEMENTED; anything else is internal (exit code 255).
-fn status_error(status: &tonic::Status) -> CommandError {
+pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
     let message = status.message().to_owned();
     match status.code() {
         tonic::Code::InvalidArgument
