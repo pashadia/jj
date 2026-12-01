@@ -95,8 +95,10 @@ impl State {
 }
 
 impl Ledger {
-    /// A ledger whose records live in `dir`. Records older than the
-    /// retention period are removed.
+    /// A ledger whose records live in `dir`. Records of finished
+    /// transactions older than the retention period are removed. A record
+    /// still marked running is kept whatever its age: it is the only trace
+    /// that the transaction may have been applied.
     pub fn new(dir: PathBuf) -> Self {
         if let Ok(entries) = fs::read_dir(&dir) {
             let now = SystemTime::now();
@@ -107,8 +109,19 @@ impl Ledger {
                     .is_ok_and(|modified| {
                         now.duration_since(modified).unwrap_or_default() > RETENTION
                     });
-                if expired {
-                    fs::remove_file(entry.path()).ok();
+                if !expired {
+                    continue;
+                }
+                let path = entry.path();
+                let removable = if path.extension().is_some_and(|ext| ext == "toml") {
+                    matches!(read(&path), Ok(Lookup::Done(..)))
+                } else {
+                    // A temporary file left by an interrupted write.
+                    path.to_str()
+                        .is_some_and(|path| path.ends_with(".toml.tmp"))
+                };
+                if removable {
+                    fs::remove_file(&path).ok();
                 }
             }
         }
@@ -504,6 +517,40 @@ mod tests {
             );
         });
         assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Running);
+    }
+
+    #[test]
+    fn test_cleanup_keeps_running_records() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone());
+        ledger.begin("old-done", &workspace()).unwrap();
+        ledger.finish("old-done", &workspace(), result()).1.unwrap();
+        ledger.begin("new-done", &workspace()).unwrap();
+        ledger.finish("new-done", &workspace(), result()).1.unwrap();
+        ledger.begin("old-running", &workspace()).unwrap();
+        fs::write(dir.join("old-temp.toml.tmp"), "").unwrap();
+        drop(ledger);
+        let old = SystemTime::now() - RETENTION - Duration::from_secs(60);
+        for name in ["old-done.toml", "old-running.toml", "old-temp.toml.tmp"] {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap();
+            file.set_modified(old).unwrap();
+        }
+
+        let ledger = Ledger::new(dir.clone());
+        assert_eq!(ledger.lookup("old-done").unwrap(), Lookup::Unknown);
+        assert!(!dir.join("old-temp.toml.tmp").exists());
+        assert_eq!(
+            ledger.lookup("new-done").unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
+        );
+        assert_eq!(
+            ledger.lookup("old-running").unwrap(),
+            Lookup::Unresolved(workspace())
+        );
     }
 
     #[test]
