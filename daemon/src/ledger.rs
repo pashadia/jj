@@ -26,6 +26,7 @@
 //! The records live with jj-daemon. If outcomes must outlive the machine,
 //! this module is where they move to the server.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -65,8 +66,28 @@ pub enum Lookup {
 /// The ledger.
 pub struct Ledger {
     dir: PathBuf,
+    state: Mutex<State>,
+}
+
+/// What the ledger holds in memory.
+#[derive(Default)]
+struct State {
     /// Transactions running in this jj-daemon.
-    running: Mutex<HashSet<String>>,
+    running: HashSet<String>,
+    /// Transactions that finished in this jj-daemon but whose record couldn't
+    /// be written: their results, so that this jj-daemon still answers with
+    /// them.
+    unrecorded: HashMap<String, (v1alpha::WorkspaceRef, v1alpha::TransactionResult)>,
+}
+
+impl State {
+    fn get(&self, id: &str) -> Option<Lookup> {
+        if self.running.contains(id) {
+            return Some(Lookup::Running);
+        }
+        let (workspace, result) = self.unrecorded.get(id)?;
+        Some(Lookup::Done(workspace.clone(), Box::new(result.clone())))
+    }
 }
 
 impl Ledger {
@@ -89,7 +110,7 @@ impl Ledger {
         }
         Self {
             dir,
-            running: Mutex::new(HashSet::new()),
+            state: Mutex::new(State::default()),
         }
     }
 
@@ -101,37 +122,57 @@ impl Ledger {
         workspace: &v1alpha::WorkspaceRef,
     ) -> Result<Lookup, DaemonError> {
         let path = self.path(id)?;
-        let mut running = self.running.lock().expect("ledger lock");
-        if running.contains(id) {
-            return Ok(Lookup::Running);
+        let mut state = self.state.lock().expect("ledger lock");
+        if let Some(known) = state.get(id) {
+            return Ok(known);
         }
         let known = read(&path)?;
         if known != Lookup::Unknown {
             return Ok(known);
         }
         write(&path, workspace, None)?;
-        running.insert(id.to_owned());
+        state.running.insert(id.to_owned());
         Ok(Lookup::Unknown)
     }
 
-    /// Records the result of `id`, which [`Self::begin`] started.
+    /// Records the result of `id`, which [`Self::begin`] started, and returns
+    /// the result to report, with the error if the record couldn't be
+    /// written.
+    ///
+    /// A record that can't be written doesn't fail the transaction: the
+    /// result is kept in memory, so that this jj-daemon still answers with
+    /// it, and if the transaction published an operation, it is reported as
+    /// `SUCCEEDED_WITH_ERRORS` with a warning that the record is not durable.
     pub fn finish(
         &self,
         id: &str,
         workspace: &v1alpha::WorkspaceRef,
-        result: &v1alpha::TransactionResult,
-    ) -> Result<(), DaemonError> {
-        let path = self.path(id)?;
-        let written = write(&path, workspace, Some(result));
-        self.running.lock().expect("ledger lock").remove(id);
-        written
+        result: v1alpha::TransactionResult,
+    ) -> (v1alpha::TransactionResult, Result<(), DaemonError>) {
+        let path = match self.path(id) {
+            Ok(path) => path,
+            Err(err) => return (result, Err(err)),
+        };
+        let written = write(&path, workspace, Some(&result));
+        let mut state = self.state.lock().expect("ledger lock");
+        state.running.remove(id);
+        match written {
+            Ok(()) => (result, Ok(())),
+            Err(err) => {
+                let result = not_durable(result, &err);
+                state
+                    .unrecorded
+                    .insert(id.to_owned(), (workspace.clone(), result.clone()));
+                (result, Err(err))
+            }
+        }
     }
 
     /// What the ledger knows about `id`.
     pub fn lookup(&self, id: &str) -> Result<Lookup, DaemonError> {
         let path = self.path(id)?;
-        if self.running.lock().expect("ledger lock").contains(id) {
-            return Ok(Lookup::Running);
+        if let Some(known) = self.state.lock().expect("ledger lock").get(id) {
+            return Ok(known);
         }
         read(&path)
     }
@@ -149,6 +190,37 @@ impl Ledger {
         }
         Ok(self.dir.join(format!("{id}.toml")))
     }
+}
+
+/// `result`, of a transaction whose record couldn't be written because of
+/// `err`. If it published an operation, it succeeded, with errors: its record
+/// is not durable.
+fn not_durable(
+    mut result: v1alpha::TransactionResult,
+    err: &DaemonError,
+) -> v1alpha::TransactionResult {
+    let Some(transaction) = result.transaction.as_mut() else {
+        return result;
+    };
+    if transaction.operation_ids.is_empty() {
+        return result;
+    }
+    let warning = format!(
+        "The operation was published, but jj-daemon could not record the transaction durably: \
+         {err}. If jj-daemon restarts, it can no longer report this transaction's outcome."
+    );
+    transaction.state = v1alpha::TransactionState::SucceededWithErrors.into();
+    match &mut transaction.error {
+        Some(status) => status.message = format!("{}\n{warning}", status.message),
+        None => {
+            transaction.error = Some(jj_daemon_api::protos::google::rpc::Status {
+                code: err.code as i32,
+                message: warning,
+                details: vec![],
+            });
+        }
+    }
+    result
 }
 
 fn read(path: &Path) -> Result<Lookup, DaemonError> {
@@ -252,7 +324,7 @@ mod tests {
         assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Running);
         // A second begin with the same id doesn't run it again.
         assert_eq!(ledger.begin("t1", &workspace()).unwrap(), Lookup::Running);
-        ledger.finish("t1", &workspace(), &result()).unwrap();
+        ledger.finish("t1", &workspace(), result()).1.unwrap();
         let done = Lookup::Done(workspace(), Box::new(result()));
         assert_eq!(ledger.lookup("t1").unwrap(), done);
         assert_eq!(ledger.begin("t1", &workspace()).unwrap(), done);
@@ -264,7 +336,7 @@ mod tests {
         let dir = temp_dir.path().join("transactions");
         let ledger = Ledger::new(dir.clone());
         ledger.begin("done", &workspace()).unwrap();
-        ledger.finish("done", &workspace(), &result()).unwrap();
+        ledger.finish("done", &workspace(), result()).1.unwrap();
         ledger.begin("interrupted", &workspace()).unwrap();
         drop(ledger);
 
@@ -305,7 +377,7 @@ mod tests {
         {
             let ledger = Ledger::new(dir.clone());
             ledger.begin("t1", &workspace()).unwrap();
-            ledger.finish("t1", &workspace(), &result()).unwrap();
+            ledger.finish("t1", &workspace(), result()).1.unwrap();
         }
         let ledger = Ledger::new(dir);
         assert_eq!(
@@ -324,10 +396,55 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         let ledger = Ledger::new(dir.clone());
         ledger.begin("t1", &workspace()).unwrap();
-        ledger.finish("t1", &workspace(), &result()).unwrap();
+        ledger.finish("t1", &workspace(), result()).1.unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&dir.join("t1.toml")), 0o600);
+    }
+
+    #[test]
+    fn test_unrecorded_result_is_kept_in_memory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone());
+        assert_eq!(ledger.begin("t1", &workspace()).unwrap(), Lookup::Unknown);
+        // The final write fails: its temporary file can't be created.
+        fs::create_dir(dir.join("t1.toml.tmp")).unwrap();
+        let (reported, written) = ledger.finish("t1", &workspace(), result());
+        assert!(written.is_err());
+        let transaction = reported.transaction.as_ref().unwrap();
+        assert_eq!(
+            transaction.state(),
+            v1alpha::TransactionState::SucceededWithErrors
+        );
+        assert_eq!(transaction.operation_ids, vec![vec![1, 2, 3]]);
+        let message = &transaction.error.as_ref().unwrap().message;
+        assert!(message.contains("could not record"), "{message}");
+        // This jj-daemon still answers with the result it reported.
+        let done = Lookup::Done(workspace(), Box::new(reported));
+        assert_eq!(ledger.lookup("t1").unwrap(), done);
+        assert_eq!(ledger.begin("t1", &workspace()).unwrap(), done);
+    }
+
+    #[test]
+    fn test_unrecorded_failure_stays_failed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone());
+        ledger.begin("t1", &workspace()).unwrap();
+        fs::create_dir(dir.join("t1.toml.tmp")).unwrap();
+        let mut failed = result();
+        let transaction = failed.transaction.as_mut().unwrap();
+        transaction.state = v1alpha::TransactionState::Failed.into();
+        transaction.operation_ids.clear();
+        let (reported, written) = ledger.finish("t1", &workspace(), failed.clone());
+        assert!(written.is_err());
+        // Nothing was published: the result is unchanged.
+        assert_eq!(reported, failed);
+        assert_eq!(
+            ledger.lookup("t1").unwrap(),
+            Lookup::Done(workspace(), Box::new(failed))
+        );
     }
 
     #[test]

@@ -698,9 +698,10 @@ impl TransactionService for Services {
                     report: None,
                 },
             };
-            if let Err(err) = daemon.ledger.finish(&transaction_id, &workspace, &result) {
-                // The client still gets the result; only a later
-                // GetTransaction can't.
+            let (result, written) = daemon.ledger.finish(&transaction_id, &workspace, result);
+            if let Err(err) = written {
+                // The client still gets the result, and so does a later
+                // GetTransaction to this jj-daemon, but not after a restart.
                 eprintln!("jj-daemon: cannot record transaction {transaction_id}: {err}");
             }
             out_tx
