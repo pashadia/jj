@@ -209,8 +209,14 @@ fn write(
         .map_err(DaemonError::internal)?;
     file.write_all(doc.to_string().as_bytes())
         .map_err(DaemonError::internal)?;
+    // A record counts as written only once it is on disk: sync its contents
+    // before the rename, and the directory entry after it.
+    file.sync_all().map_err(DaemonError::internal)?;
     drop(file);
-    fs::rename(&temp, path).map_err(DaemonError::internal)
+    fs::rename(&temp, path).map_err(DaemonError::internal)?;
+    fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(DaemonError::internal)
 }
 
 #[cfg(test)]
@@ -274,6 +280,37 @@ mod tests {
         assert_eq!(
             ledger.begin("interrupted", &workspace()).unwrap(),
             Lookup::Unresolved(workspace())
+        );
+    }
+
+    #[test]
+    fn test_write_then_read() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("transactions").join("t1.toml");
+        write(&path, &workspace(), None).unwrap();
+        assert_eq!(read(&path).unwrap(), Lookup::Unresolved(workspace()));
+        write(&path, &workspace(), Some(&result())).unwrap();
+        assert_eq!(
+            read(&path).unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
+        );
+        // No temporary file is left behind.
+        assert!(!path.with_extension("toml.tmp").exists());
+    }
+
+    #[test]
+    fn test_record_found_by_new_instance() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        {
+            let ledger = Ledger::new(dir.clone());
+            ledger.begin("t1", &workspace()).unwrap();
+            ledger.finish("t1", &workspace(), &result()).unwrap();
+        }
+        let ledger = Ledger::new(dir);
+        assert_eq!(
+            ledger.lookup("t1").unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
         );
     }
 
