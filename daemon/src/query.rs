@@ -188,18 +188,16 @@ pub fn render_log(
     args: &LogArgs,
 ) -> Result<Vec<u8>, DaemonError> {
     let ui = ui_for(config, render)?;
-    let revset_text = if args.revisions.is_empty() {
-        settings
-            .get_string("revsets.log")
-            .map_err(DaemonError::internal)?
+    let expression = if args.revisions.is_empty() {
+        revsets.parse(
+            &settings
+                .get_string("revsets.log")
+                .map_err(DaemonError::internal)?,
+        )?
     } else {
-        args.revisions
-            .iter()
-            .map(|r| format!("({r})"))
-            .collect::<Vec<_>>()
-            .join("|")
+        revsets.parse_union(&args.revisions)?
     };
-    let ids = revsets.evaluate(repo.as_ref(), &revset_text)?;
+    let ids = revsets.evaluate_expression(repo.as_ref(), expression.clone())?;
     let templates = Templates::new(repo, revsets, config)?;
     let template_text = match &args.template {
         Some(text) => text.clone(),
@@ -240,10 +238,6 @@ pub fn render_log(
         .get_bool("ui.log-synthetic-elided-nodes")
         .unwrap_or(true);
     // Evaluate the graph with jj's prioritisation, like cmd_log.
-    let mut diagnostics = jj_lib::revset::RevsetDiagnostics::new();
-    let context = revsets.env().revset_parse_context();
-    let expression = jj_lib::revset::parse(&mut diagnostics, &revset_text, &context)
-        .map_err(|err| DaemonError::invalid("REVSET_PARSE", err))?;
     let id_prefix_context = revsets.env().new_id_prefix_context();
     let symbol_resolver = jj_lib::revset::SymbolResolver::new(
         repo.as_ref(),
@@ -258,7 +252,10 @@ pub fn render_log(
     let prio_text = settings
         .get_string("revsets.log-graph-prioritize")
         .map_err(DaemonError::internal)?;
-    let prio_ids = revsets.evaluate(repo.as_ref(), &format!("({prio_text}) & ({revset_text})"))?;
+    let prio_ids = revsets.evaluate_expression(
+        repo.as_ref(),
+        revsets.parse(&prio_text)?.intersection(&expression),
+    )?;
 
     let mut formatter = ui.new_formatter(&mut out);
     let mut graph = get_graphlog(&ui, graph_style, formatter.as_mut());

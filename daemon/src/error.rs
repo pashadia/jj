@@ -14,7 +14,14 @@
 
 //! Daemon errors and their mapping to gRPC status (AIP-193 style reason).
 
+use std::error::Error as _;
 use std::fmt;
+use std::iter;
+
+use jj_cli::command_error::CommandError;
+use jj_cli::command_error::CommandErrorKind;
+use jj_cli::command_error::ErrorHint;
+use jj_lib::revset::RevsetParseError;
 
 /// An error with a gRPC code and an `ErrorInfo`-style reason.
 #[derive(Debug, Clone)]
@@ -25,6 +32,11 @@ pub struct DaemonError {
     pub reason: &'static str,
     /// Human-readable message, as jj would print it after "Error: ".
     pub message: String,
+    /// The error's cause chain, outermost first, as jj would print it after
+    /// "Caused by:" (`ErrorSources`).
+    pub sources: Vec<String>,
+    /// jj's hints, as jj would print them after "Hint: " (`google.rpc.Help`).
+    pub hints: Vec<String>,
 }
 
 impl DaemonError {
@@ -33,6 +45,38 @@ impl DaemonError {
             code,
             reason,
             message: message.to_string(),
+            sources: vec![],
+            hints: vec![],
+        }
+    }
+
+    /// An error with the message, cause chain and hints of jj-cli's
+    /// `CommandError`, so that the client prints what stock jj prints.
+    pub fn from_command_error(reason: &'static str, err: &CommandError) -> Self {
+        let code = match err.kind {
+            CommandErrorKind::User | CommandErrorKind::Config | CommandErrorKind::Cli => {
+                tonic::Code::InvalidArgument
+            }
+            CommandErrorKind::BrokenPipe | CommandErrorKind::Internal => tonic::Code::Internal,
+        };
+        let sources = iter::successors(err.error.source(), |&err| err.source())
+            .map(|err| err.to_string())
+            .collect();
+        let hints = err
+            .hints
+            .iter()
+            .map(|hint| match hint {
+                ErrorHint::PlainText(text) => text.clone(),
+                ErrorHint::Formatted(recorded) => {
+                    let text = String::from_utf8_lossy(recorded.data());
+                    text.strip_suffix('\n').unwrap_or(&text).to_owned()
+                }
+            })
+            .collect();
+        Self {
+            sources,
+            hints,
+            ..Self::new(code, reason, &err.error)
         }
     }
 
@@ -88,24 +132,60 @@ impl fmt::Display for DaemonError {
 
 impl std::error::Error for DaemonError {}
 
+impl From<RevsetParseError> for DaemonError {
+    /// INVALID_ARGUMENT, as stock jj reports it (`CommandError::from`).
+    fn from(err: RevsetParseError) -> Self {
+        Self::from_command_error("REVSET_PARSE", &CommandError::from(err))
+    }
+}
+
 impl From<DaemonError> for tonic::Status {
     /// A `google.rpc.Status` with one `google.rpc.ErrorInfo` in domain
-    /// `daemon.jj-vcs.dev` (AIP-193), carried in tonic's status details.
+    /// `daemon.jj-vcs.dev` (AIP-193), carried in tonic's status details,
+    /// followed by an `ErrorSources` if the error has a cause chain and a
+    /// `google.rpc.Help` if it has hints.
     fn from(err: DaemonError) -> Self {
         use jj_daemon_api::protos::google::rpc;
+        use jj_daemon_api::v1alpha;
         use prost::Message as _;
         let info = rpc::ErrorInfo {
             reason: err.reason.to_owned(),
             domain: jj_daemon_api::ERROR_DOMAIN.to_owned(),
             metadata: Default::default(),
         };
+        let mut details = vec![prost_types::Any {
+            type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+            value: info.encode_to_vec(),
+        }];
+        if !err.sources.is_empty() {
+            let sources = v1alpha::ErrorSources {
+                sources: err.sources,
+            };
+            details.push(prost_types::Any {
+                type_url: "type.googleapis.com/jj.daemon.v1alpha.ErrorSources".to_owned(),
+                value: sources.encode_to_vec(),
+            });
+        }
+        if !err.hints.is_empty() {
+            let help = rpc::Help {
+                links: err
+                    .hints
+                    .into_iter()
+                    .map(|description| rpc::help::Link {
+                        description,
+                        url: String::new(),
+                    })
+                    .collect(),
+            };
+            details.push(prost_types::Any {
+                type_url: "type.googleapis.com/google.rpc.Help".to_owned(),
+                value: help.encode_to_vec(),
+            });
+        }
         let details = rpc::Status {
             code: err.code as i32,
             message: err.message.clone(),
-            details: vec![prost_types::Any {
-                type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
-                value: info.encode_to_vec(),
-            }],
+            details,
         };
         Self::with_details(err.code, err.message, details.encode_to_vec().into())
     }
