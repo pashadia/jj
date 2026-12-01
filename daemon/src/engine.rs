@@ -1,0 +1,577 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The jj engine behind the services: workspace cache, repository load,
+//! revset resolution, transaction execution, finish and working-copy update.
+//!
+//! Everything here runs on a blocking thread (jj-lib futures are `!Send`) and
+//! drives jj-lib with `pollster`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use futures::StreamExt as _;
+use jj_cli::cli_util::load_fileset_aliases;
+use jj_cli::cli_util::load_revset_aliases;
+use jj_cli::revset_util::RevsetExpressionEvaluator;
+use jj_cli::ui::Ui;
+use jj_frontend::workspace_env::WorkspaceEnvironment;
+use jj_frontend::workspace_env::WorkspaceEnvironmentDiagnostics;
+use jj_lib::backend::CommitId;
+use jj_lib::commit::Commit;
+use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::default_backend_factories::default_working_copy_factories;
+use jj_lib::default_backend_factories::default_workspace_loader_factory;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::OperationId;
+use jj_lib::op_store::RefTarget;
+use jj_lib::operation::Operation;
+use jj_lib::ref_name::RefNameBuf;
+use jj_lib::ref_name::WorkspaceNameBuf;
+use jj_lib::repo::MutableRepo;
+use jj_lib::repo::ReadonlyRepo;
+use jj_lib::repo::Repo as _;
+use jj_lib::repo::RepoLoader;
+use jj_lib::revset;
+use jj_lib::revset::RevsetDiagnostics;
+use jj_lib::revset::RevsetExtensions;
+use jj_lib::rewrite;
+use jj_lib::transaction::Transaction;
+use jj_lib::workspace::Workspace;
+use pollster::FutureExt as _;
+
+use crate::error::DaemonError;
+use crate::invocation::Invocation;
+
+/// Description prefix that `jj undo` parses (cli/src/commands/undo.rs).
+pub const UNDO_OP_DESC_PREFIX: &str = "undo: restore to operation ";
+
+/// Description prefixes clients may not use for custom commands.
+pub const RESERVED_PREFIXES: &[&str] = &[
+    "undo: ",
+    "redo: ",
+    "push ",
+    "snapshot working copy",
+    "import git",
+    "export git",
+    "reconcile divergent operations",
+];
+
+/// One cached workspace. The mutex is the in-process per-workspace lock that
+/// serialises the snapshot and finish phases of requests on the same
+/// workspace (jj's own `flock` still protects against other processes).
+pub struct WorkspaceEntry {
+    /// The loaded workspace (gix handle, stores, working-copy state).
+    pub workspace: Mutex<Workspace>,
+    /// Settings the `Store` and working copy froze at load time.
+    fingerprint: String,
+    /// Device and inode of `.jj` and `.jj/repo`: a repo re-created at the
+    /// same path gets a fresh entry.
+    identity: Option<[u64; 4]>,
+}
+
+/// Config tables that jj-lib reads once, when the `Store` / working copy are
+/// built (signer, merge options, Git backend, EOL and exec-bit handling,
+/// fsmonitor). A request whose effective values differ gets a freshly loaded
+/// workspace instead of silently inheriting the first request's.
+const LOAD_TIME_CONFIG: &[&str] = &["signing", "merge", "git", "working-copy", "fsmonitor"];
+
+fn load_fingerprint(invocation: &Invocation) -> String {
+    use std::fmt::Write as _;
+    LOAD_TIME_CONFIG
+        .iter()
+        .fold(String::new(), |mut fingerprint, key| {
+            let value = invocation.settings.config().get_value(*key).ok();
+            write!(fingerprint, "{key}={value:?};").expect("writing to a String never fails");
+            fingerprint
+        })
+}
+
+fn repo_identity(root: &std::path::Path) -> Option<[u64; 4]> {
+    use std::os::unix::fs::MetadataExt as _;
+    let jj = std::fs::metadata(root.join(".jj")).ok()?;
+    let repo = std::fs::metadata(root.join(".jj").join("repo")).ok()?;
+    Some([jj.dev(), jj.ino(), repo.dev(), repo.ino()])
+}
+
+/// Daemon-wide cache of loaded workspaces, keyed by workspace root.
+#[derive(Default)]
+pub struct WorkspaceCache {
+    entries: Mutex<HashMap<std::path::PathBuf, Arc<WorkspaceEntry>>>,
+}
+
+impl WorkspaceCache {
+    /// Returns the cached workspace for `invocation`, loading it on first
+    /// use. The lock guards only the map, never I/O.
+    pub fn get(&self, invocation: &Invocation) -> Result<Arc<WorkspaceEntry>, DaemonError> {
+        let existing = self
+            .entries
+            .lock()
+            .expect("cache lock guards only a map lookup")
+            .get(&invocation.workspace_root)
+            .cloned();
+        let fingerprint = load_fingerprint(invocation);
+        let identity = repo_identity(&invocation.workspace_root);
+        if let Some(entry) = existing
+            && entry.fingerprint == fingerprint
+            && entry.identity == identity
+        {
+            return Ok(entry);
+        }
+        let loader = default_workspace_loader_factory()
+            .create(&invocation.workspace_root)
+            .map_err(DaemonError::internal)?;
+        let workspace = loader
+            .load(
+                &invocation.settings,
+                &default_backend_factories(),
+                &default_working_copy_factories(),
+            )
+            .map_err(DaemonError::internal)?;
+        let entry = Arc::new(WorkspaceEntry {
+            workspace: Mutex::new(workspace),
+            fingerprint,
+            identity,
+        });
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("cache lock guards only a map insert");
+        let slot = entries
+            .entry(invocation.workspace_root.clone())
+            .or_insert_with(|| entry.clone());
+        if slot.fingerprint != entry.fingerprint || slot.identity != entry.identity {
+            // Settings or repo identity changed: the new entry replaces the
+            // old one; requests still holding the old entry finish with it.
+            *slot = entry;
+        }
+        Ok(slot.clone())
+    }
+
+    /// Drops a workspace (e.g. after a panic in a request that used it).
+    /// Evicts `entry` if it is still the cached one (a newer healthy entry
+    /// for the same root is left alone).
+    pub fn evict_entry(&self, entry: &Arc<WorkspaceEntry>) {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("cache lock guards only a map remove");
+        entries.retain(|_, cached| !Arc::ptr_eq(cached, entry));
+    }
+
+    /// Locks a workspace. A poisoned mutex (a request panicked while holding
+    /// it) is never read: the entry is evicted and the caller asked to retry,
+    /// which reloads the workspace from disk.
+    pub fn lock<'a>(
+        &self,
+        entry: &'a Arc<WorkspaceEntry>,
+    ) -> Result<std::sync::MutexGuard<'a, Workspace>, DaemonError> {
+        entry.workspace.lock().map_err(|_| {
+            self.evict_entry(entry);
+            DaemonError {
+                code: tonic::Code::Unavailable,
+                reason: "WORKSPACE_RESET",
+                message:
+                    "The daemon reset this workspace after an internal error; retry the command"
+                        .to_owned(),
+            }
+        })
+    }
+
+    /// Number of cached workspaces.
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .expect("cache lock guards only a map read")
+            .len()
+    }
+}
+
+/// Loads the repository at head or at `--at-operation`, bound to the
+/// request's settings, recording the status lines stock jj prints when it
+/// reconciles divergent operation heads (`resolve_operation` in cli_util.rs).
+/// The reconcile operation carries the request's attributes, as in jj.
+pub fn load_repo_reporting(
+    workspace: &Workspace,
+    invocation: &Invocation,
+    notices: &mut Vec<String>,
+) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    let loader = request_loader(workspace, invocation);
+    load_with(&loader, workspace, invocation, notices)
+}
+
+/// A repo loader over the workspace's stores, bound to the request's settings.
+fn request_loader(workspace: &Workspace, invocation: &Invocation) -> RepoLoader {
+    RepoLoader::new(
+        invocation.settings.clone(),
+        workspace.repo_loader().store().clone(),
+        workspace.repo_loader().workspace_store().clone(),
+        workspace.repo_loader().op_store().clone(),
+        workspace.repo_loader().op_heads_store().clone(),
+        workspace.repo_loader().index_store().clone(),
+        workspace.repo_loader().submodule_store().clone(),
+    )
+}
+
+fn load_with(
+    loader: &RepoLoader,
+    workspace: &Workspace,
+    invocation: &Invocation,
+    notices: &mut Vec<String>,
+) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    let loader = loader.clone();
+    match &invocation.at_operation {
+        Some(op_str) => {
+            let op = jj_lib::op_walk::resolve_op_for_load(&loader, op_str)
+                .block_on()
+                .map_err(|err| DaemonError::invalid("OPERATION_RESOLUTION", err))?;
+            loader
+                .load_at(&op)
+                .block_on()
+                .map_err(DaemonError::internal)
+        }
+        None => {
+            let name = workspace.workspace_name();
+            let op = jj_lib::op_heads_store::resolve_op_heads(
+                loader.op_heads_store().as_ref(),
+                loader.op_store(),
+                async |op_heads| -> Result<Operation, jj_lib::repo::RepoLoaderError> {
+                    notices.push("Concurrent modification detected, resolving automatically.".to_owned());
+                    let (merged, rebased) = loader
+                        .merge_operations(
+                            op_heads,
+                            Some(name),
+                            Some("reconcile divergent operations"),
+                            invocation.attributes.iter().map(|(k, v)| (k.clone(), v.clone())),
+                        )
+                        .await?;
+                    if rebased > 0 {
+                        notices.push(format!(
+                            "Rebased {rebased} descendant commits onto commits rewritten by other operation."
+                        ));
+                    }
+                    Ok(merged.operation().clone())
+                },
+            )
+            .block_on()
+            .map_err(DaemonError::internal)?;
+            loader
+                .load_at(&op)
+                .block_on()
+                .map_err(DaemonError::internal)
+        }
+    }
+}
+
+/// Snapshot statistics returned to the client.
+#[derive(Debug, Default)]
+pub struct SnapshotInfo {
+    /// Status lines standalone jj prints before a command (e.g. when it
+    /// reconciles divergent operations).
+    pub notices: Vec<String>,
+}
+
+/// Loads the repository a request runs against.
+///
+/// jj-daemon owns the working copy of a jj-daemon workspace and never scans
+/// a directory for changes: in Demo 2 the client's directory holds only
+/// `.jj`, and from Demo 3 on jj-vfs reports writes. So unlike stock jj (and
+/// the prototype), there is no snapshot here, only the load at head (or at
+/// `--at-operation`). Caller holds the workspace mutex.
+pub fn snapshot(
+    workspace: &mut Workspace,
+    invocation: &Invocation,
+    _revsets: &Revsets,
+) -> Result<(Arc<ReadonlyRepo>, SnapshotInfo), DaemonError> {
+    let mut notices = Vec::new();
+    let repo = load_repo_reporting(workspace, invocation, &mut notices)?;
+    Ok((repo, SnapshotInfo { notices }))
+}
+
+/// Revset helpers bound to a workspace environment.
+pub struct Revsets {
+    env: WorkspaceEnvironment,
+    extensions: Arc<RevsetExtensions>,
+}
+
+impl Revsets {
+    /// Builds the environment (aliases, immutable heads) for an invocation.
+    pub fn new(workspace: &Workspace, invocation: &Invocation) -> Result<Self, DaemonError> {
+        let ui = Ui::null();
+        let revset_aliases =
+            load_revset_aliases(&ui, &invocation.config).map_err(DaemonError::internal_debug)?;
+        let fileset_aliases =
+            load_fileset_aliases(&ui, &invocation.config).map_err(DaemonError::internal_debug)?;
+        let extensions = Arc::new(RevsetExtensions::new());
+        let mut diagnostics = WorkspaceEnvironmentDiagnostics::new();
+        let env = WorkspaceEnvironment::new(
+            &mut diagnostics,
+            workspace,
+            &invocation.cwd,
+            extensions.clone(),
+            fileset_aliases,
+            revset_aliases,
+        )
+        .map_err(DaemonError::internal)?;
+        Ok(Self { env, extensions })
+    }
+
+    /// The workspace environment.
+    pub fn env(&self) -> &WorkspaceEnvironment {
+        &self.env
+    }
+
+    /// Evaluates `text` to commit IDs (reverse topological order).
+    pub fn evaluate(
+        &self,
+        repo: &dyn jj_lib::repo::Repo,
+        text: &str,
+    ) -> Result<Vec<CommitId>, DaemonError> {
+        let mut diagnostics = RevsetDiagnostics::new();
+        let context = self.env.revset_parse_context();
+        let expression = revset::parse(&mut diagnostics, text, &context).map_err(|err| {
+            DaemonError::invalid("REVSET_PARSE", format!("Failed to parse revset: {err}"))
+        })?;
+        let id_prefix_context = self.env.new_id_prefix_context();
+        let evaluator = RevsetExpressionEvaluator::new(
+            repo,
+            self.extensions.clone(),
+            &id_prefix_context,
+            expression,
+        );
+        let stream = evaluator
+            .evaluate_to_commit_ids()
+            .block_on()
+            .map_err(|err| DaemonError::invalid("REVSET_RESOLUTION", format!("{err}")))?;
+        let ids: Vec<Result<CommitId, _>> = stream.collect::<Vec<_>>().block_on();
+        ids.into_iter()
+            .map(|id| id.map_err(|err| DaemonError::internal(format!("{err}"))))
+            .collect()
+    }
+
+    /// Evaluates `text` to exactly one commit.
+    pub fn single(&self, repo: &dyn jj_lib::repo::Repo, text: &str) -> Result<Commit, DaemonError> {
+        let ids = self.evaluate(repo, text)?;
+        match ids.as_slice() {
+            [id] => repo.store().get_commit(id).map_err(DaemonError::internal),
+            [] => Err(DaemonError::invalid(
+                "REVSET_RESOLUTION",
+                format!("Revset `{text}` didn't resolve to any revisions"),
+            )),
+            _ => Err(DaemonError::invalid(
+                "REVSET_RESOLUTION",
+                format!("Revset `{text}` resolved to more than one revision"),
+            )),
+        }
+    }
+
+    /// Checks that none of `ids` is immutable (`immutable_heads()`).
+    /// Whether `id` is in `immutable_heads()::` (or is the root).
+    pub fn is_immutable(
+        &self,
+        repo: &dyn jj_lib::repo::Repo,
+        id: &CommitId,
+    ) -> Result<bool, DaemonError> {
+        match self.check_rewritable(repo, std::slice::from_ref(id)) {
+            Ok(()) => Ok(false),
+            Err(err) if err.reason == "IMMUTABLE_COMMIT" => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn check_rewritable(
+        &self,
+        repo: &dyn jj_lib::repo::Repo,
+        ids: &[CommitId],
+    ) -> Result<(), DaemonError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let root = repo.store().root_commit_id();
+        for id in ids {
+            if id == root {
+                return Err(DaemonError::precondition(
+                    "IMMUTABLE_COMMIT",
+                    "The root commit 000000000000 is immutable",
+                ));
+            }
+        }
+        let immutable = self.env.immutable_expression();
+        let id_prefix_context = self.env.new_id_prefix_context();
+        let candidates = revset::RevsetExpression::commits(ids.to_vec()).intersection(&immutable);
+        let evaluator = RevsetExpressionEvaluator::new(
+            repo,
+            self.extensions.clone(),
+            &id_prefix_context,
+            candidates,
+        );
+        let hits: Vec<_> = evaluator
+            .evaluate_to_commit_ids()
+            .block_on()
+            .map_err(|err| DaemonError::internal(format!("{err}")))?
+            .collect::<Vec<_>>()
+            .block_on();
+        if let Some(Ok(id)) = hits.into_iter().next() {
+            return Err(DaemonError::precondition(
+                "IMMUTABLE_COMMIT",
+                format!("Commit {} is immutable", &id.hex()[..12]),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Restores the portions of a view that `jj undo` restores (relocated from
+/// `cli/src/commands/operation/mod.rs`, DEFAULT_REVERT_WHAT = repo + remote
+/// tracking).
+pub fn view_restored_for_undo(
+    being_restored: &jj_lib::op_store::View,
+    current: &jj_lib::op_store::View,
+) -> jj_lib::op_store::View {
+    jj_lib::op_store::View {
+        head_ids: being_restored.head_ids.clone(),
+        local_bookmarks: being_restored.local_bookmarks.clone(),
+        local_tags: being_restored.local_tags.clone(),
+        remote_views: being_restored.remote_views.clone(),
+        git_refs: current.git_refs.clone(),
+        git_heads: current.git_heads.clone(),
+        wc_commit_ids: being_restored.wc_commit_ids.clone(),
+    }
+}
+
+/// Resolves `jj undo`'s target: (operation being undone, operation restored
+/// to), walking the undo stack like `cmd_undo`.
+pub fn undo_targets(repo: &ReadonlyRepo) -> Result<(Operation, Operation), DaemonError> {
+    let loader = repo.loader();
+    let load = |hex: &str| -> Result<Operation, DaemonError> {
+        let id = OperationId::try_from_hex(hex).ok_or_else(|| {
+            DaemonError::internal("Failed to parse ID of target operation in undo-stack")
+        })?;
+        loader
+            .load_operation(&id)
+            .block_on()
+            .map_err(DaemonError::internal)
+    };
+    let mut target = repo.operation().clone();
+    if let Some(hex) = target
+        .metadata()
+        .description
+        .strip_prefix(UNDO_OP_DESC_PREFIX)
+    {
+        target = load(hex)?;
+    }
+    let parents = target.parents().block_on().map_err(DaemonError::internal)?;
+    let mut parent = match parents.as_slice() {
+        [parent] => parent.clone(),
+        [] => {
+            return Err(DaemonError::precondition(
+                "UNDO_ROOT",
+                "Cannot undo root operation",
+            ));
+        }
+        _ => {
+            return Err(DaemonError::precondition(
+                "UNDO_MERGE",
+                "Cannot undo a merge operation",
+            ));
+        }
+    };
+    if let Some(hex) = parent
+        .metadata()
+        .description
+        .strip_prefix(UNDO_OP_DESC_PREFIX)
+    {
+        parent = load(hex)?;
+    }
+    Ok((target, parent))
+}
+
+/// Applies the transaction attributes recorded on every operation.
+pub fn start_transaction(
+    repo: &Arc<ReadonlyRepo>,
+    invocation: &Invocation,
+    workspace: &WorkspaceNameBuf,
+) -> Transaction {
+    let mut tx = repo.start_transaction();
+    tx.set_workspace_name(workspace);
+    for (key, value) in &invocation.attributes {
+        tx.set_attribute(key.clone(), value.clone());
+    }
+    tx
+}
+
+/// Edits `target` in `workspace`; no-op when already editing it (jj `edit`).
+pub fn edit_workspace(
+    mut_repo: &mut MutableRepo,
+    workspace: WorkspaceNameBuf,
+    target: &Commit,
+) -> Result<(), DaemonError> {
+    if mut_repo.view().get_wc_commit_id(&workspace) == Some(target.id()) {
+        return Ok(());
+    }
+    mut_repo
+        .edit(workspace, target)
+        .block_on()
+        .map_err(DaemonError::internal)
+}
+
+/// Sets a local bookmark to a commit.
+pub fn set_bookmark(mut_repo: &mut MutableRepo, name: &str, target: Option<&CommitId>) {
+    let name: RefNameBuf = name.into();
+    let target = target.map_or_else(RefTarget::absent, |id| RefTarget::normal(id.clone()));
+    mut_repo.set_local_bookmark_target(&name, target);
+}
+
+/// Merges parent trees for a new commit.
+pub fn merged_parent_tree(
+    mut_repo: &MutableRepo,
+    parents: &[Commit],
+) -> Result<jj_lib::merged_tree::MergedTree, DaemonError> {
+    rewrite::merge_commit_trees(mut_repo, parents)
+        .block_on()
+        .map_err(DaemonError::internal)
+}
+
+/// Checks out the workspace's working-copy commit of `new_repo` on disk, as
+/// jj-cli's `update_working_copy` does after publishing.
+pub fn update_working_copy(
+    workspace: &mut Workspace,
+    old_repo: &ReadonlyRepo,
+    new_repo: &ReadonlyRepo,
+) -> Result<Option<jj_lib::working_copy::CheckoutStats>, DaemonError> {
+    let name = workspace.workspace_name().to_owned();
+    let Some(new_id) = new_repo.view().get_wc_commit_id(&name).cloned() else {
+        return Ok(None);
+    };
+    let new_commit = new_repo
+        .store()
+        .get_commit(&new_id)
+        .map_err(DaemonError::internal)?;
+    let old_tree = match old_repo.view().get_wc_commit_id(&name) {
+        Some(id) => Some(
+            old_repo
+                .store()
+                .get_commit(id)
+                .map_err(DaemonError::internal)?
+                .tree(),
+        ),
+        None => None,
+    };
+    let stats = workspace
+        .check_out(new_repo.op_id().clone(), old_tree.as_ref(), &new_commit)
+        .block_on()
+        .map_err(|err| DaemonError::precondition("CHECKOUT_FAILED", err))?;
+    Ok(Some(stats))
+}

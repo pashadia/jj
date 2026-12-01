@@ -3053,6 +3053,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "jj-daemon"
+version = "0.47.1"
+dependencies = [
+ "clap",
+ "dunce",
+ "futures 0.3.34",
+ "indexmap",
+ "jj-cli",
+ "jj-daemon-api",
+ "jj-frontend",
+ "jj-lib",
+ "pollster",
+ "prost",
+ "prost-types",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "toml_edit",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "jj-daemon-api"
 version = "0.47.1"
 dependencies = [
