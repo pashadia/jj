@@ -21,6 +21,18 @@ pub mod native_path {
         WindowsUtf16le(::prost::alloc::vec::Vec<u8>),
     }
 }
+/// Which workspace a request is for. The CLI reads it from
+/// `.jj/working_copy/workspace` and never assigns or changes it.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WorkspaceRef {
+    /// The repository, as commit cloud knows it.
+    #[prost(string, tag = "1")]
+    pub repository_id: ::prost::alloc::string::String,
+    /// The workspace in that repository.
+    #[prost(string, tag = "2")]
+    pub workspace_name: ::prost::alloc::string::String,
+}
 /// Marker for oneof cases that carry no data. Used instead of `bool` so that a
 /// case cannot be "selected but false" (proto3 oneof semantics).
 #[allow(clippy::all)]
@@ -210,6 +222,9 @@ pub struct ResolveInvocationRequest {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    /// The workspace this invocation is for.
+    #[prost(message, optional, tag = "20")]
+    pub workspace: ::core::option::Option<WorkspaceRef>,
 }
 /// The resolved invocation: what a front end needs to parse and translate.
 #[allow(clippy::all)]
@@ -557,6 +572,9 @@ pub struct Query {
     /// Rendering options.
     #[prost(message, optional, tag = "3")]
     pub render: ::core::option::Option<RenderOptions>,
+    /// The workspace; must match the invocation's.
+    #[prost(message, optional, tag = "20")]
+    pub workspace: ::core::option::Option<WorkspaceRef>,
     /// Exactly one query kind.
     #[prost(oneof = "query::Kind", tags = "10, 11, 12, 13, 14, 15, 16, 17")]
     pub kind: ::core::option::Option<query::Kind>,
@@ -1014,6 +1032,9 @@ pub struct TransactionSpec {
     /// 0 = daemon default (900 s).
     #[prost(int32, tag = "13")]
     pub interaction_timeout_seconds: i32,
+    /// The workspace; must match the invocation's.
+    #[prost(message, optional, tag = "20")]
+    pub workspace: ::core::option::Option<WorkspaceRef>,
 }
 /// One action.
 #[allow(clippy::all)]
@@ -2242,6 +2263,10 @@ pub struct TransactionResult {
     /// What standalone jj prints after finish.
     #[prost(message, optional, tag = "3")]
     pub report: ::core::option::Option<RepoChangeReport>,
+    /// How the operation entered the workspace's operation log. UNSPECIFIED if
+    /// the transaction published no operation.
+    #[prost(enumeration = "IntegrationOutcome", tag = "20")]
+    pub integration_outcome: i32,
 }
 /// Output of one step.
 #[allow(clippy::all)]
@@ -3409,6 +3434,40 @@ impl TransactionState {
             "TRANSACTION_STATE_FAILED" => Some(Self::Failed),
             "TRANSACTION_STATE_CANCELLED" => Some(Self::Cancelled),
             "TRANSACTION_STATE_UNRESOLVED" => Some(Self::Unresolved),
+            _ => None,
+        }
+    }
+}
+/// How a published operation entered the workspace's operation log.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum IntegrationOutcome {
+    /// No operation was published.
+    Unspecified = 0,
+    /// Published on the head the command started from.
+    Accepted = 1,
+    /// The head had moved meanwhile; jj-daemon merged the operation with it.
+    Merged = 2,
+}
+impl IntegrationOutcome {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "INTEGRATION_OUTCOME_UNSPECIFIED",
+            Self::Accepted => "INTEGRATION_OUTCOME_ACCEPTED",
+            Self::Merged => "INTEGRATION_OUTCOME_MERGED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "INTEGRATION_OUTCOME_UNSPECIFIED" => Some(Self::Unspecified),
+            "INTEGRATION_OUTCOME_ACCEPTED" => Some(Self::Accepted),
+            "INTEGRATION_OUTCOME_MERGED" => Some(Self::Merged),
             _ => None,
         }
     }

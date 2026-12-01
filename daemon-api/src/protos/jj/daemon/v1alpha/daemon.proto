@@ -16,7 +16,17 @@
 //   own languages.
 // - Fields without a google.api.field_behavior annotation are OPTIONAL.
 // - Errors: google.rpc.Status with exactly one google.rpc.ErrorInfo,
-//   domain "daemon.jj-vcs.dev" (AIP-193).
+//   domain "daemon.jj-vcs.dev" (AIP-193). jj's hints follow in a
+//   google.rpc.Help, one link per hint, with the hint in `description` and an
+//   empty `url`.
+// - Workspaces: one jj-daemon serves all of a user's workspaces, so every
+//   request that runs jj work names its workspace (WorkspaceRef). Reasons:
+//   WORKSPACE_NOT_SERVED (FAILED_PRECONDITION) if jj-daemon doesn't serve it,
+//   WORKSPACE_MISMATCH (INVALID_ARGUMENT) if a request names a different
+//   workspace from its invocation, INVOCATION_EXPIRED (NOT_FOUND) if the
+//   invocation is from before a jj-daemon restart or its lease expired.
+// - Fields added on top of the prototype's interface are numbered from 20,
+//   clear of the prototype's own numbering.
 // - Status: proposal. Validated with protoc and buf lint; not implemented.
 
 syntax = "proto3";
@@ -105,6 +115,15 @@ message NativePath {
     // UTF-16LE code units of a Windows path.
     bytes windows_utf16le = 2;
   }
+}
+
+// Which workspace a request is for. The CLI reads it from
+// `.jj/working_copy/workspace` and never assigns or changes it.
+message WorkspaceRef {
+  // The repository, as commit cloud knows it.
+  string repository_id = 1 [(google.api.field_behavior) = REQUIRED];
+  // The workspace in that repository.
+  string workspace_name = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Marker for oneof cases that carry no data. Used instead of `bool` so that a
@@ -276,6 +295,8 @@ message ResolveInvocationRequest {
   // invocation writes, including snapshot operations started by queries
   // (jj-cli records "args", e.g. "jj commit -m second").
   map<string, string> operation_attributes = 8;
+  // The workspace this invocation is for.
+  WorkspaceRef workspace = 20 [(google.api.field_behavior) = REQUIRED];
 }
 
 // The resolved invocation: what a front end needs to parse and translate.
@@ -549,6 +570,8 @@ message Query {
     // config get / list / path.
     ConfigQuery config = 17;
   }
+  // The workspace; must match the invocation's.
+  WorkspaceRef workspace = 20 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Resolve revisions, a location, or an operation.
@@ -1005,6 +1028,8 @@ message TransactionSpec {
   // Cancel interactions that get no answer within this many seconds;
   // 0 = daemon default (900 s).
   int32 interaction_timeout_seconds = 13;
+  // The workspace; must match the invocation's.
+  WorkspaceRef workspace = 20 [(google.api.field_behavior) = REQUIRED];
 }
 
 // One action.
@@ -1920,6 +1945,20 @@ message TransactionResult {
       [(google.api.field_behavior) = OUTPUT_ONLY];
   // What standalone jj prints after finish.
   RepoChangeReport report = 3 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // How the operation entered the workspace's operation log. UNSPECIFIED if
+  // the transaction published no operation.
+  IntegrationOutcome integration_outcome = 20
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// How a published operation entered the workspace's operation log.
+enum IntegrationOutcome {
+  // No operation was published.
+  INTEGRATION_OUTCOME_UNSPECIFIED = 0;
+  // Published on the head the command started from.
+  INTEGRATION_OUTCOME_ACCEPTED = 1;
+  // The head had moved meanwhile; jj-daemon merged the operation with it.
+  INTEGRATION_OUTCOME_MERGED = 2;
 }
 
 // Output of one step.

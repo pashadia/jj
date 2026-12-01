@@ -62,7 +62,10 @@ fn compile_daemon_api(root: &Path) -> Result<()> {
         .include_file("mod.rs")
         .protoc_arg("--experimental_allow_proto3_optional")
         .compile_protos(
-            &[protos_dir.join("jj/daemon/v1alpha/daemon.proto")],
+            &[
+                protos_dir.join("jj/daemon/v1alpha/daemon.proto"),
+                protos_dir.join("google/rpc/error_details.proto"),
+            ],
             std::slice::from_ref(&protos_dir),
         )
 }

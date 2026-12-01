@@ -33,6 +33,24 @@ pub const PROTOCOL_VERSION: &str = "v1alpha";
 /// crate implements.
 pub const ACTION_CATALOG_VERSION: i32 = 1;
 
+/// `google.rpc.ErrorInfo.domain` of every error jj-daemon returns.
+pub const ERROR_DOMAIN: &str = "daemon.jj-vcs.dev";
+
+/// `google.rpc.ErrorInfo.reason` values that this interface defines on top of
+/// the prototype's.
+pub mod reason {
+    /// `FAILED_PRECONDITION`: this jj-daemon doesn't serve the named
+    /// workspace.
+    pub const WORKSPACE_NOT_SERVED: &str = "WORKSPACE_NOT_SERVED";
+    /// `INVALID_ARGUMENT`: a request names a different workspace from its
+    /// invocation.
+    pub const WORKSPACE_MISMATCH: &str = "WORKSPACE_MISMATCH";
+    /// `NOT_FOUND`: the invocation is from before a jj-daemon restart, or its
+    /// lease expired. The CLI checks compatibility and resolves the
+    /// invocation again.
+    pub const INVOCATION_EXPIRED: &str = "INVOCATION_EXPIRED";
+}
+
 /// Environment variables a client may forward in `ResolveInvocation`, plus
 /// any `GIT_*`. jj-daemon rejects every other key, so a client must filter
 /// its environment to this list.
