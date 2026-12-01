@@ -147,7 +147,9 @@ impl TextEditor {
     }
 }
 
-fn append_blank_line(text: &mut String) {
+/// Ends `text` with a blank line, or a blank `JJ:` comment line if it ends
+/// with comments, before more comments are appended.
+pub fn append_blank_line(text: &mut String) {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -161,7 +163,7 @@ fn append_blank_line(text: &mut String) {
 
 /// Cleanup a description by normalizing line endings, and removing leading and
 /// trailing blank lines.
-fn cleanup_description_lines<I>(lines: I) -> String
+pub fn cleanup_description_lines<I>(lines: I) -> String
 where
     I: IntoIterator,
     I::Item: AsRef<str>,
