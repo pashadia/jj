@@ -51,6 +51,9 @@ use crate::engine::WorkspaceCache;
 use crate::error::DaemonError;
 use crate::invocation;
 use crate::invocation::Invocation;
+use crate::ledger::Ledger;
+use crate::ledger::Lookup;
+use crate::publish;
 use crate::query;
 use crate::query::Render;
 
@@ -59,13 +62,6 @@ const INTERACTION_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// The client's answer to an interaction request, or why there is none.
 type InteractionReply = Result<v1alpha::InteractionResult, DaemonError>;
-
-/// Recorded transaction outcome (in-memory ledger; proposal: SQLite WAL).
-#[derive(Clone)]
-enum Recorded {
-    Running,
-    Done(Box<v1alpha::TransactionResult>),
-}
 
 /// What phase A hands to the rest of a request.
 type PhaseA = (
@@ -82,7 +78,7 @@ pub struct Daemon {
     next_id: AtomicU64,
     invocations: Mutex<HashMap<String, Arc<Invocation>>>,
     pub(crate) workspaces: WorkspaceCache,
-    ledger: Mutex<HashMap<String, Recorded>>,
+    ledger: Ledger,
     active: AtomicUsize,
     pub(crate) shutdown: Arc<Notify>,
     /// The workspace registry file.
@@ -103,7 +99,7 @@ impl Daemon {
             next_id: AtomicU64::new(1),
             invocations: Mutex::new(HashMap::new()),
             workspaces: WorkspaceCache::default(),
-            ledger: Mutex::new(HashMap::new()),
+            ledger: Ledger::new(ledger_dir(&registry_path)),
             active: AtomicUsize::new(0),
             shutdown,
             registry_path,
@@ -169,6 +165,14 @@ impl Daemon {
         }
         Ok(invocation)
     }
+}
+
+/// The ledger's directory: next to the workspace registry.
+fn ledger_dir(registry_path: &std::path::Path) -> PathBuf {
+    registry_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("transactions")
 }
 
 /// Shared handle used by the tonic services.
@@ -355,6 +359,39 @@ impl QueryService for Services {
         .await
         .map_err(|_| Status::cancelled("client went away"))?;
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+/// Refuses to tell one workspace about another's transaction.
+fn check_recorded_workspace(
+    recorded: &v1alpha::WorkspaceRef,
+    requested: &v1alpha::WorkspaceRef,
+) -> Result<(), Status> {
+    if recorded == requested {
+        Ok(())
+    } else {
+        Err(DaemonError::invalid(
+            reason::WORKSPACE_MISMATCH,
+            "The transaction belongs to another workspace",
+        )
+        .into())
+    }
+}
+
+/// The result of a transaction that was running when jj-daemon stopped.
+fn unresolved_result(name: &str) -> v1alpha::TransactionResult {
+    v1alpha::TransactionResult {
+        transaction: Some(v1alpha::Transaction {
+            name: name.to_owned(),
+            state: v1alpha::TransactionState::Unresolved.into(),
+            operation_ids: vec![],
+            error: Some(jj_daemon_api::protos::google::rpc::Status {
+                code: tonic::Code::Unknown as i32,
+                message: "jj-daemon stopped while it ran the command; it may or may not have been applied".to_owned(),
+                details: vec![],
+            }),
+        }),
+        ..Default::default()
     }
 }
 
@@ -552,30 +589,37 @@ impl TransactionService for Services {
             .invocation(&spec.invocation, spec.workspace.as_ref())
             .map_err(Status::from)?;
         let name = format!("transactions/{}", spec.transaction_id);
-        let previous: Option<Recorded> = {
-            let mut ledger = daemon.ledger.lock().expect("ledger lock");
-            let previous = ledger.get(&spec.transaction_id).cloned();
-            if previous.is_none() {
-                ledger.insert(spec.transaction_id.clone(), Recorded::Running);
-            }
-            previous
-        };
-        match previous {
-            Some(Recorded::Done(result)) => {
-                let (tx, rx) = tokio::sync::mpsc::channel(1);
-                tx.send(Ok(v1alpha::ExecuteTransactionResponse {
-                    message: Some(v1alpha::execute_transaction_response::Message::Result(
-                        *result,
-                    )),
-                }))
-                .await
-                .ok();
-                return Ok(Response::new(ReceiverStream::new(rx)));
-            }
-            Some(Recorded::Running) => {
+        let workspace = invocation.workspace.clone();
+        // A transaction runs at most once: a repeated begin gets what the
+        // ledger knows instead.
+        let known_result = match daemon
+            .ledger
+            .begin(&spec.transaction_id, &workspace)
+            .map_err(Status::from)?
+        {
+            Lookup::Unknown => None,
+            Lookup::Running => {
                 return Err(Status::aborted("transaction with this id is running"));
             }
-            None => {}
+            Lookup::Unresolved(recorded) => {
+                check_recorded_workspace(&recorded, &workspace)?;
+                Some(unresolved_result(&name))
+            }
+            Lookup::Done(recorded, result) => {
+                check_recorded_workspace(&recorded, &workspace)?;
+                Some(*result)
+            }
+        };
+        if let Some(result) = known_result {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(Ok(v1alpha::ExecuteTransactionResponse {
+                message: Some(v1alpha::execute_transaction_response::Message::Result(
+                    result,
+                )),
+            }))
+            .await
+            .ok();
+            return Ok(Response::new(ReceiverStream::new(rx)));
         }
         let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
         out_tx
@@ -638,7 +682,7 @@ impl TransactionService for Services {
                     result
                 }
                 Err(status) => v1alpha::TransactionResult {
-                    // ACCEPTED or MERGED come with compare-and-swap publishing.
+                    // Nothing was published.
                     integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
                     transaction: Some(v1alpha::Transaction {
                         name: name.clone(),
@@ -654,11 +698,11 @@ impl TransactionService for Services {
                     report: None,
                 },
             };
-            daemon
-                .ledger
-                .lock()
-                .expect("ledger lock")
-                .insert(transaction_id, Recorded::Done(Box::new(result.clone())));
+            if let Err(err) = daemon.ledger.finish(&transaction_id, &workspace, &result) {
+                // The client still gets the result; only a later
+                // GetTransaction can't.
+                eprintln!("jj-daemon: cannot record transaction {transaction_id}: {err}");
+            }
             out_tx
                 .send(Ok(v1alpha::ExecuteTransactionResponse {
                     message: Some(v1alpha::execute_transaction_response::Message::Result(
@@ -675,23 +719,36 @@ impl TransactionService for Services {
         &self,
         request: Request<v1alpha::GetTransactionRequest>,
     ) -> Result<Response<v1alpha::Transaction>, Status> {
-        let name = request.into_inner().name;
-        let id = name
-            .strip_prefix("transactions/")
-            .unwrap_or(&name)
-            .to_owned();
-        match self.0.ledger.lock().expect("ledger lock").get(&id) {
-            Some(Recorded::Done(result)) => Ok(Response::new(
-                result.transaction.clone().unwrap_or_default(),
-            )),
-            Some(Recorded::Running) => Ok(Response::new(v1alpha::Transaction {
+        let request = request.into_inner();
+        let name = request.name;
+        let id = name.strip_prefix("transactions/").unwrap_or(&name);
+        let workspace = request
+            .workspace
+            .ok_or_else(|| Status::invalid_argument("workspace is required"))?;
+        let transaction = match self.0.ledger.lookup(id).map_err(Status::from)? {
+            Lookup::Unknown => {
+                return Err(DaemonError::not_found(
+                    "TRANSACTION_NOT_FOUND",
+                    format!("jj-daemon has no record of {name}: it wasn't applied"),
+                )
+                .into());
+            }
+            Lookup::Running => v1alpha::Transaction {
                 name,
                 state: v1alpha::TransactionState::Running.into(),
                 operation_ids: vec![],
                 error: None,
-            })),
-            None => Err(Status::not_found("unknown transaction")),
-        }
+            },
+            Lookup::Unresolved(recorded) => {
+                check_recorded_workspace(&recorded, &workspace)?;
+                unresolved_result(&name).transaction.unwrap_or_default()
+            }
+            Lookup::Done(recorded, result) => {
+                check_recorded_workspace(&recorded, &workspace)?;
+                result.transaction.unwrap_or_default()
+            }
+        };
+        Ok(Response::new(transaction))
     }
 
     async fn cancel_transaction(
@@ -1599,16 +1656,16 @@ fn execute(
         became_immutable = true;
     }
     let mut workspace = daemon.workspaces.lock(&entry)?;
-    let published = tx
-        .commit(op_description)
-        .block_on()
-        .map_err(DaemonError::internal)?;
-    // Like stock jj: check out the operation we just published. Concurrent
-    // heads stay divergent until the next command reconciles them.
+    let published = publish::publish(tx, &op_description, &workspace, invocation)?;
+    // As stock jj prints when it merges concurrent operations.
+    for notice in &published.notices {
+        rendered.extend_from_slice(notice.as_bytes());
+        rendered.push(b'\n');
+    }
     // Stock jj updates and reports the working copy only at the head
     // operation (no `--at-op`, or `--at-op=@`) and without
     // `--ignore-working-copy`.
-    let head = published.clone();
+    let head = published.repo.clone();
     let may_update_working_copy = matches!(invocation.at_operation.as_deref(), None | Some("@"))
         && spec.snapshot_policy() != v1alpha::SnapshotPolicy::Skip;
     let checkout = if may_update_working_copy {
@@ -1689,12 +1746,11 @@ fn execute(
         ),
     };
     Ok(v1alpha::TransactionResult {
-        // ACCEPTED or MERGED come with compare-and-swap publishing.
-        integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
+        integration_outcome: published.outcome.into(),
         transaction: Some(v1alpha::Transaction {
             name: String::new(),
             state: state.into(),
-            operation_ids: vec![published.op_id().as_bytes().to_vec()],
+            operation_ids: published.operation_ids.clone(),
             error,
         }),
         step_outputs: outputs
