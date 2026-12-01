@@ -38,6 +38,17 @@ pub struct WorkspaceRef {
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Selected {}
+/// Cause chain of an error, in google.rpc.Status.details next to its
+/// ErrorInfo. Stock jj prints these as "Caused by:" lines under the error.
+/// Additive within v1alpha: clients that don't know it ignore it.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ErrorSources {
+    /// The error's sources, outermost first, each rendered as standalone jj
+    /// renders it (`to_string()` of the source error).
+    #[prost(string, repeated, tag = "1")]
+    pub sources: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 /// Non-fatal message from jj (warnings, hints), rendered or structured.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

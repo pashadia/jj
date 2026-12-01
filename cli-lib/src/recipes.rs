@@ -58,12 +58,18 @@ fn step_output(index: i32) -> v1alpha::CommitSelector {
     }
 }
 
+/// The union of `revisions` as one revset. A single revision goes as is, so
+/// that jj-daemon's parse errors point at the text the user typed, as stock
+/// jj's do.
 fn union(revisions: &[String]) -> String {
-    revisions
-        .iter()
-        .map(|r| format!("({r})"))
-        .collect::<Vec<_>>()
-        .join("|")
+    match revisions {
+        [revision] => revision.clone(),
+        _ => revisions
+            .iter()
+            .map(|r| format!("({r})"))
+            .collect::<Vec<_>>()
+            .join("|"),
+    }
 }
 
 /// `-m` paragraphs, or the editor when none were given.

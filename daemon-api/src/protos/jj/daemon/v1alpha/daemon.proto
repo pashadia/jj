@@ -18,7 +18,7 @@
 // - Errors: google.rpc.Status with exactly one google.rpc.ErrorInfo,
 //   domain "daemon.jj-vcs.dev" (AIP-193). jj's hints follow in a
 //   google.rpc.Help, one link per hint, with the hint in `description` and an
-//   empty `url`.
+//   empty `url`. An error with a cause chain also carries one ErrorSources.
 // - Workspaces: one jj-daemon serves all of a user's workspaces, so every
 //   request that runs jj work names its workspace (WorkspaceRef). Reasons:
 //   WORKSPACE_NOT_SERVED (FAILED_PRECONDITION) if jj-daemon doesn't serve it,
@@ -129,6 +129,15 @@ message WorkspaceRef {
 // Marker for oneof cases that carry no data. Used instead of `bool` so that a
 // case cannot be "selected but false" (proto3 oneof semantics).
 message Selected {}
+
+// Cause chain of an error, in google.rpc.Status.details next to its
+// ErrorInfo. Stock jj prints these as "Caused by:" lines under the error.
+// Additive within v1alpha: clients that don't know it ignore it.
+message ErrorSources {
+  // The error's sources, outermost first, each rendered as standalone jj
+  // renders it (`to_string()` of the source error).
+  repeated string sources = 1;
+}
 
 // Non-fatal message from jj (warnings, hints), rendered or structured.
 message Diagnostic {

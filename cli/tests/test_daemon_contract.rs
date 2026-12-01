@@ -163,6 +163,14 @@ impl Contract {
         });
     }
 
+    /// Runs `jj args` as stock jj on both sides, in `backing` and `repo`.
+    /// Only for setting up history, like [`Self::write_and_run`].
+    fn both_run(&self, args: &[&str]) {
+        for (env, dir) in [(&self.daemon_env, "backing"), (&self.stock_env, "repo")] {
+            env.work_dir(dir).run_jj(args).success();
+        }
+    }
+
     /// Runs `jj args` through jj-daemon and as stock jj, checks that the
     /// outputs match, and returns jj-daemon's.
     #[track_caller]
@@ -437,4 +445,169 @@ fn test_jj_daemon_restart() {
     [EOF]
     [exit status: 1]
     ");
+}
+
+/// A repository with two commits, `first` (`@-`, with `a.txt`) and `second`
+/// (`@`, with `b.txt`), on both sides.
+fn contract_with_history() -> Contract {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.write_and_run(&[("b.txt", "world\n")], &["describe", "-m", "second"]);
+    contract
+}
+
+// Error paths of the demo commands: jj-daemon must fail like stock jj, with
+// the same stdout, stderr and exit code. One case per test, so that one
+// mismatch doesn't hide the others.
+
+#[test]
+fn test_error_log_revset_syntax() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["log", "-r", "foo("]), @"
+    ------- stderr -------
+    Error: Failed to parse revset: Syntax error
+    Caused by:  --> 1:5
+      |
+    1 | foo(
+      |     ^---
+      |
+      = expected <argument>
+    Hint: See https://docs.jj-vcs.dev/latest/revsets/ or use `jj help -k revsets` for revsets syntax and how to quote symbols.
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
+fn test_error_log_unknown_function() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["log", "-r", "foo()"]), @"
+    ------- stderr -------
+    Error: Failed to parse revset: Function `foo` doesn't exist
+    Caused by:  --> 1:1
+      |
+    1 | foo()
+      | ^-^
+      |
+      = Function `foo` doesn't exist
+    Hint: Did you mean `fork_point`, `root`?
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
+fn test_error_log_unknown_revision_with_hint() {
+    let contract = contract_with_history();
+    // A near miss of an existing bookmark: stock jj suggests it.
+    contract.both_run(&["bookmark", "create", "-r", "@-", "feature"]);
+    insta::assert_snapshot!(contract.run(&["log", "-r", "featur"]), @"
+    ------- stderr -------
+    Error: Revision `featur` doesn't exist
+    Hint: Did you mean `feature`?
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
+fn test_error_log_revset_evaluation() {
+    let contract = contract_with_history();
+    // The revset parses and resolves, but evaluating it reads the contents of
+    // `a.txt` in `first`, and that object is gone.
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        let blob = find_file(env.env_root(), "013625030ba8dba906f756967f9e9ca394464a");
+        std::fs::remove_file(blob).unwrap();
+    }
+    insta::assert_snapshot!(contract.run(&["log", "-r", r#"diff_lines("hello")"#]), @"
+    ------- stderr -------
+    Error: Unexpected error from commit backend
+    Caused by: Object ce013625030ba8dba906f756967f9e9ca394464a of type file not found
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+/// The only file named `name` under `dir`.
+fn find_file(dir: &Path, name: &str) -> PathBuf {
+    let mut found = vec![];
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|file_name| file_name == name) {
+                found.push(path);
+            }
+        }
+    }
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.pop().unwrap()
+}
+
+#[test]
+fn test_status_with_conflict() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "base\n")], &["commit", "-m", "base"]);
+    contract.write_and_run(&[("a.txt", "left\n")], &["describe", "-m", "left"]);
+    contract.both_run(&["bookmark", "create", "-r", "@", "left"]);
+    contract.both_run(&["new", "-m", "right", "@-"]);
+    contract.write_and_run(
+        &[("a.txt", "right\n")],
+        &["new", "-m", "merge", "@", "left"],
+    );
+    insta::assert_snapshot!(contract.run(&["status"]), @"
+    The working copy has no changes.
+    Working copy  (@) : royxmykx ce6bcfd8 (conflict) (empty) merge
+    Parent commit (@-): mzvwutvl e57eb959 right
+    Parent commit (@-): rlvkpnrz 3ac316a1 left | left
+    Warning: There are unresolved conflicts at these paths:
+    a.txt    2-sided conflict
+    [EOF]
+    ");
+}
+
+// The checkout risk: with `--ignore-working-copy` or `--at-operation`,
+// jj-daemon skips the checkout after the transaction. The next plain command
+// must behave as in stock jj (which reports a stale working copy, or updates
+// it).
+
+#[test]
+fn test_ignore_working_copy_describe() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(
+        contract.run(&["describe", "-m", "changed", "--ignore-working-copy"]), @"");
+}
+
+#[test]
+fn test_ignore_working_copy_new() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["new", "--ignore-working-copy"]), @"");
+}
+
+#[test]
+fn test_at_operation_describe_then_status() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(
+        contract.run(&["describe", "-m", "changed", "--at-op", "@"]), @"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz cb5560e4 changed
+    Parent commit (@-)      : qpvuntsm 8466042f first
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["status"]), @"
+    Working copy changes:
+    A b.txt
+    Working copy  (@) : rlvkpnrz cb5560e4 changed
+    Parent commit (@-): qpvuntsm 8466042f first
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_at_operation_older_describe() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(
+        contract.run(&["describe", "-m", "changed", "--at-op", "@-"]), @"");
 }
