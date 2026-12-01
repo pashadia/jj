@@ -50,5 +50,19 @@ fn main() -> Result<()> {
                 &[&protos_dir],
             )?;
     }
-    Ok(())
+    compile_daemon_api(root)
+}
+
+/// Generates messages and gRPC stubs (clients and servers) for the
+/// `jj.daemon.v1alpha` interface between the jj CLI and jj-daemon.
+fn compile_daemon_api(root: &Path) -> Result<()> {
+    let protos_dir = root.join("daemon-api").join("src").join("protos");
+    tonic_prost_build::configure()
+        .out_dir(&protos_dir)
+        .include_file("mod.rs")
+        .protoc_arg("--experimental_allow_proto3_optional")
+        .compile_protos(
+            &[protos_dir.join("jj/daemon/v1alpha/daemon.proto")],
+            std::slice::from_ref(&protos_dir),
+        )
 }
