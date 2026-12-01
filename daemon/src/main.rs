@@ -12,45 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `jj-daemon`: the per-user daemon that runs jj commands for jj-daemon
-//! workspaces.
-//!
-//! jj (the CLI) parses the command line in a jj-daemon workspace and sends
-//! typed `jj.daemon.v1alpha` requests over a Unix socket; jj-daemon runs them
-//! with jj-lib and renders the output with jj-cli's templater. One jj-daemon
-//! serves all of a user's workspaces. jj never starts it: running it is a
-//! deployment matter.
-//!
-//! Ported from the jj-cli-daemon prototype. Its Git colocation, automatic
-//! start and drain-on-upgrade are left out (see the contract draft, section
-//! 9).
-
-mod engine;
-mod error;
-mod invocation;
-mod query;
-mod registry;
-mod service;
-mod workspace_add;
+//! The `jj-daemon` command line: serve, and manage served workspaces.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::Parser as _;
+use jj_daemon::registry;
+use jj_daemon::workspace_add;
 use jj_daemon_api::endpoint;
-use jj_daemon_api::v1alpha::invocation_service_server::InvocationServiceServer;
-use jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleServiceServer;
-use jj_daemon_api::v1alpha::query_service_server::QueryServiceServer;
-use jj_daemon_api::v1alpha::transaction_service_server::TransactionServiceServer;
-use tokio::net::UnixListener;
-use tokio::sync::Notify;
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::UnixListenerStream;
-
-use crate::service::Daemon;
-use crate::service::Services;
-
 /// The per-user daemon that runs jj commands for jj-daemon workspaces.
 #[derive(clap::Parser, Debug)]
 #[command(version)]
@@ -89,37 +59,17 @@ enum WorkspaceCommand {
 async fn serve(
     socket_path: PathBuf,
     registry_path: PathBuf,
-) -> Result<(), Box<dyn std::error::Error>> {
-    endpoint::prepare(&socket_path)?;
-    let listener = UnixListener::bind(&socket_path)?;
-    let uid = endpoint::euid();
-    // Owner-only: drop connections from other users.
-    let incoming = UnixListenerStream::new(listener).filter(move |stream| match stream {
-        Ok(stream) => stream.peer_cred().is_ok_and(|cred| cred.uid() == uid),
-        Err(_) => true,
-    });
-    let shutdown = Arc::new(Notify::new());
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     eprintln!(
         "jj-daemon: listening on {} (pid {}), workspaces in {}",
         socket_path.display(),
         std::process::id(),
         registry_path.display()
     );
-    let services = Services(Arc::new(Daemon::new(shutdown.clone(), registry_path)));
-    let stop = async move {
-        tokio::select! {
-            () = shutdown.notified() => {},
-            _ = tokio::signal::ctrl_c() => {},
-        }
+    let stop = async {
+        tokio::signal::ctrl_c().await.ok();
     };
-    tonic::transport::Server::builder()
-        .add_service(LifecycleServiceServer::new(services.clone()))
-        .add_service(InvocationServiceServer::new(services.clone()))
-        .add_service(QueryServiceServer::new(services.clone()))
-        .add_service(TransactionServiceServer::new(services))
-        .serve_with_incoming_shutdown(incoming, stop)
-        .await?;
-    std::fs::remove_file(&socket_path).ok();
+    jj_daemon::serve(socket_path, registry_path, stop).await?;
     eprintln!("jj-daemon: stopped");
     Ok(())
 }
@@ -142,6 +92,7 @@ fn main() -> ExitCode {
         }
         Command::Workspace(WorkspaceCommand::Add { args, registry }) => {
             workspace_add::run(&args, &registry.unwrap_or_else(registry::default_path))
+                .map_err(|err| err.to_string().into())
         }
     };
     match result {
