@@ -387,6 +387,33 @@ fn check_recorded_workspace(
     }
 }
 
+/// What a begin of transaction `name` in `workspace` answers when the ledger
+/// already knows the transaction: `None` if it doesn't, and the transaction
+/// runs now.
+fn known_result(
+    known: Lookup,
+    workspace: &v1alpha::WorkspaceRef,
+    name: &str,
+) -> Result<Option<v1alpha::TransactionResult>, Status> {
+    match known {
+        Lookup::Unknown => Ok(None),
+        // Check the workspace first: another workspace mustn't learn whether
+        // the transaction is running.
+        Lookup::Running(recorded) => {
+            check_recorded_workspace(&recorded, workspace)?;
+            Err(Status::aborted("transaction with this id is running"))
+        }
+        Lookup::Unresolved(recorded) => {
+            check_recorded_workspace(&recorded, workspace)?;
+            Ok(Some(unresolved_result(name)))
+        }
+        Lookup::Done(recorded, result) => {
+            check_recorded_workspace(&recorded, workspace)?;
+            Ok(Some(*result))
+        }
+    }
+}
+
 /// The result of a transaction that was running when jj-daemon stopped.
 fn unresolved_result(name: &str) -> v1alpha::TransactionResult {
     v1alpha::TransactionResult {
@@ -601,24 +628,11 @@ impl TransactionService for Services {
         let workspace = invocation.workspace.clone();
         // A transaction runs at most once: a repeated begin gets what the
         // ledger knows instead.
-        let known_result = match daemon
+        let known = daemon
             .ledger
             .begin(&spec.transaction_id, &workspace)
-            .map_err(Status::from)?
-        {
-            Lookup::Unknown => None,
-            Lookup::Running => {
-                return Err(Status::aborted("transaction with this id is running"));
-            }
-            Lookup::Unresolved(recorded) => {
-                check_recorded_workspace(&recorded, &workspace)?;
-                Some(unresolved_result(&name))
-            }
-            Lookup::Done(recorded, result) => {
-                check_recorded_workspace(&recorded, &workspace)?;
-                Some(*result)
-            }
-        };
+            .map_err(Status::from)?;
+        let known_result = known_result(known, &workspace, &name)?;
         if let Some(result) = known_result {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             tx.send(Ok(v1alpha::ExecuteTransactionResponse {
@@ -743,12 +757,17 @@ impl TransactionService for Services {
                 )
                 .into());
             }
-            Lookup::Running => v1alpha::Transaction {
-                name,
-                state: v1alpha::TransactionState::Running.into(),
-                operation_ids: vec![],
-                error: None,
-            },
+            // Check the workspace first: another workspace mustn't learn
+            // whether the transaction is running.
+            Lookup::Running(recorded) => {
+                check_recorded_workspace(&recorded, &workspace)?;
+                v1alpha::Transaction {
+                    name,
+                    state: v1alpha::TransactionState::Running.into(),
+                    operation_ids: vec![],
+                    error: None,
+                }
+            }
             Lookup::Unresolved(recorded) => {
                 check_recorded_workspace(&recorded, &workspace)?;
                 unresolved_result(&name).transaction.unwrap_or_default()
@@ -1812,6 +1831,50 @@ mod tests {
         let future = daemon.invocation_name(1000);
         assert_eq!(reason_of(&future), "INVOCATION_NOT_FOUND");
         assert_eq!(reason_of("garbage"), "INVOCATION_NAME");
+    }
+
+    #[test]
+    fn test_running_transaction_of_another_workspace() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Notify::new()),
+            &temp_dir.path().join("daemon.sock"),
+            temp_dir.path().join("workspaces.toml"),
+        );
+        let workspace = |name: &str| v1alpha::WorkspaceRef {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: name.to_owned(),
+        };
+        let (mine, other) = (workspace("default"), workspace("other"));
+        assert_eq!(daemon.ledger.begin("t1", &mine).unwrap(), Lookup::Unknown);
+        let is_mismatch = |status: &Status| {
+            status.code() == tonic::Code::InvalidArgument
+                && status.message() == "The transaction belongs to another workspace"
+        };
+
+        // A repeated begin from another workspace.
+        let known = daemon.ledger.begin("t1", &other).unwrap();
+        let status = known_result(known, &other, "transactions/t1").unwrap_err();
+        assert!(is_mismatch(&status), "{status:?}");
+        // From the same workspace, it is running.
+        let known = daemon.ledger.begin("t1", &mine).unwrap();
+        let status = known_result(known, &mine, "transactions/t1").unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Aborted, "{status:?}");
+
+        // GetTransaction.
+        let services = Services(Arc::new(daemon));
+        let get = |workspace: &v1alpha::WorkspaceRef| {
+            services
+                .get_transaction(Request::new(v1alpha::GetTransactionRequest {
+                    name: "transactions/t1".to_owned(),
+                    workspace: Some(workspace.clone()),
+                }))
+                .block_on()
+        };
+        let status = get(&other).unwrap_err();
+        assert!(is_mismatch(&status), "{status:?}");
+        let transaction = get(&mine).unwrap().into_inner();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Running);
     }
 
     #[test]

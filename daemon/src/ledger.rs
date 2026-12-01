@@ -30,7 +30,6 @@
 //! move to the server.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::io::Write as _;
@@ -58,8 +57,8 @@ const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub enum Lookup {
     /// Never seen: it didn't reach jj-daemon, so it wasn't applied.
     Unknown,
-    /// Running now.
-    Running,
+    /// Running now, in this workspace.
+    Running(v1alpha::WorkspaceRef),
     /// Started before jj-daemon stopped; its effects are unknown.
     Unresolved(v1alpha::WorkspaceRef),
     /// Finished with this result.
@@ -79,8 +78,8 @@ pub struct Ledger {
 /// What the ledger holds in memory.
 #[derive(Default)]
 struct State {
-    /// Transactions running in this jj-daemon.
-    running: HashSet<String>,
+    /// Transactions running in this jj-daemon, with their workspaces.
+    running: HashMap<String, v1alpha::WorkspaceRef>,
     /// Transactions that finished in this jj-daemon but whose record couldn't
     /// be written: their results, so that this jj-daemon still answers with
     /// them.
@@ -89,8 +88,8 @@ struct State {
 
 impl State {
     fn get(&self, id: &str) -> Option<Lookup> {
-        if self.running.contains(id) {
-            return Some(Lookup::Running);
+        if let Some(workspace) = self.running.get(id) {
+            return Some(Lookup::Running(workspace.clone()));
         }
         let (workspace, result) = self.unrecorded.get(id)?;
         Some(Lookup::Done(workspace.clone(), Box::new(result.clone())))
@@ -159,7 +158,7 @@ impl Ledger {
             return Ok(known);
         }
         write(&path, workspace, None)?;
-        state.running.insert(id.to_owned());
+        state.running.insert(id.to_owned(), workspace.clone());
         Ok(Lookup::Unknown)
     }
 
@@ -359,9 +358,12 @@ mod tests {
         let ledger = Ledger::new(temp_dir.path().join("transactions"));
         assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Unknown);
         assert_eq!(ledger.begin("t1", &workspace()).unwrap(), Lookup::Unknown);
-        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Running);
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Running(workspace()));
         // A second begin with the same id doesn't run it again.
-        assert_eq!(ledger.begin("t1", &workspace()).unwrap(), Lookup::Running);
+        assert_eq!(
+            ledger.begin("t1", &workspace()).unwrap(),
+            Lookup::Running(workspace())
+        );
         ledger.finish("t1", &workspace(), result()).1.unwrap();
         let done = Lookup::Done(workspace(), Box::new(result()));
         assert_eq!(ledger.lookup("t1").unwrap(), done);
@@ -521,11 +523,11 @@ mod tests {
             // Before the begin, or while it runs: never a transaction that
             // a stopped jj-daemon left behind.
             assert!(
-                matches!(seen, Lookup::Unknown | Lookup::Running),
+                matches!(seen, Lookup::Unknown | Lookup::Running(_)),
                 "{seen:?}"
             );
         });
-        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Running);
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Running(workspace()));
     }
 
     #[test]
