@@ -29,6 +29,10 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::io::Write as _;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -183,12 +187,29 @@ fn write(
     if let Some(result) = result {
         doc["result"] = toml_edit::value(hex_util::encode_hex(&result.encode_to_vec()));
     }
+    // Records hold the rendered report, so only this user may read them: the
+    // directory is 0700 and each record 0600, whatever the umask.
     let dir = path.parent().expect("records live in a directory");
-    fs::create_dir_all(dir).map_err(DaemonError::internal)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(DaemonError::internal)?;
+    // A directory made by an earlier version may be more open.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(DaemonError::internal)?;
     // Write a sibling and rename it, so that a crash never leaves a partial
     // record.
     let temp = path.with_extension("toml.tmp");
-    fs::write(&temp, doc.to_string()).map_err(DaemonError::internal)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(DaemonError::internal)?;
+    file.write_all(doc.to_string().as_bytes())
+        .map_err(DaemonError::internal)?;
+    drop(file);
     fs::rename(&temp, path).map_err(DaemonError::internal)
 }
 
@@ -254,6 +275,22 @@ mod tests {
             ledger.begin("interrupted", &workspace()).unwrap(),
             Lookup::Unresolved(workspace())
         );
+    }
+
+    #[test]
+    fn test_records_are_private() {
+        use std::os::unix::fs::MetadataExt as _;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        // As an earlier version left it: open to others.
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let ledger = Ledger::new(dir.clone());
+        ledger.begin("t1", &workspace()).unwrap();
+        ledger.finish("t1", &workspace(), &result()).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("t1.toml")), 0o600);
     }
 
     #[test]
