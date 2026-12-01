@@ -511,6 +511,42 @@ fn test_error_log_unknown_revision_with_hint() {
 }
 
 #[test]
+fn test_error_log_revset_evaluation() {
+    let contract = contract_with_history();
+    // The revset parses and resolves, but evaluating it reads the contents of
+    // `a.txt` in `first`, and that object is gone.
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        let blob = find_file(env.env_root(), "013625030ba8dba906f756967f9e9ca394464a");
+        std::fs::remove_file(blob).unwrap();
+    }
+    insta::assert_snapshot!(contract.run(&["log", "-r", r#"diff_lines("hello")"#]), @"
+    ------- stderr -------
+    Error: Unexpected error from commit backend
+    Caused by: Object ce013625030ba8dba906f756967f9e9ca394464a of type file not found
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+/// The only file named `name` under `dir`.
+fn find_file(dir: &Path, name: &str) -> PathBuf {
+    let mut found = vec![];
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|file_name| file_name == name) {
+                found.push(path);
+            }
+        }
+    }
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.pop().unwrap()
+}
+
+#[test]
 fn test_status_with_conflict() {
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "base\n")], &["commit", "-m", "base"]);

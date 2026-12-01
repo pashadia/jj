@@ -384,18 +384,18 @@ impl Revsets {
         let stream = evaluator
             .evaluate_to_commit_ids()
             .block_on()
-            .map_err(|err| match err {
-                // Fail like stock jj (`CommandError::from`), with its hints.
-                UserRevsetEvaluationError::Resolution(err) => {
-                    DaemonError::from_command_error("REVSET_RESOLUTION", &CommandError::from(err))
-                }
-                UserRevsetEvaluationError::Evaluation(err) => {
-                    DaemonError::invalid("REVSET_RESOLUTION", format!("{err}"))
-                }
+            // Fail like stock jj (`CommandError::from`), with its cause chain
+            // and hints.
+            .map_err(|err: UserRevsetEvaluationError| {
+                DaemonError::from_command_error("REVSET_RESOLUTION", &CommandError::from(err))
             })?;
         let ids: Vec<Result<CommitId, _>> = stream.collect::<Vec<_>>().block_on();
         ids.into_iter()
-            .map(|id| id.map_err(|err| DaemonError::internal(format!("{err}"))))
+            .map(|id| {
+                id.map_err(|err| {
+                    DaemonError::from_command_error("REVSET_EVALUATION", &CommandError::from(err))
+                })
+            })
             .collect()
     }
 
