@@ -1,0 +1,137 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! How jj detects jj-daemon workspaces. Talking to jj-daemon is tested in
+//! jj-cli-lib.
+
+use crate::common::TestEnvironment;
+use crate::common::TestWorkDir;
+
+const IDENTITY: &str = "repository_id = \"repo-1\"\nworkspace_name = \"default\"\n";
+
+/// Writes a jj-daemon workspace's `.jj` in `work_dir`: the guard, the
+/// marker, the given identity (if any) and, if `address`, a link to a socket
+/// that nobody listens on.
+fn write_daemon_workspace(work_dir: &TestWorkDir, identity: Option<&str>, address: bool) {
+    work_dir.write_file(".jj/repo/store/type", "jj_daemon");
+    work_dir.write_file(".jj/working_copy/type", "jj_daemon");
+    if let Some(identity) = identity {
+        work_dir.write_file(".jj/working_copy/workspace", identity);
+    }
+    if address {
+        std::os::unix::fs::symlink(
+            work_dir.root().join("../run/jj-daemon/daemon.sock"),
+            work_dir.root().join(".jj/daemon.sock"),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn test_regular_workspace_with_vfs() {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+
+    // Without --vfs, nothing changes.
+    work_dir.run_jj(["status"]).success();
+
+    let output = work_dir.run_jj(["--vfs", "status"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Error: There is no jj-daemon workspace in "$TEST_ENV/repo"
+    Hint: --vfs requires a workspace that jj-daemon serves. Drop it to use a regular workspace.
+    [EOF]
+    [exit status: 1]
+    "#);
+}
+
+#[test]
+fn test_daemon_workspace_not_running() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+
+    let output = work_dir.run_jj(["status"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)
+    Caused by: No such file or directory (os error 2)
+    Hint: jj doesn't start jj-daemon. Start it, or ask whoever runs it on this machine.
+    [EOF]
+    [exit status: 1]
+    "#);
+
+    // Found from a subdirectory and through -R, as stock jj finds workspaces.
+    let sub_dir = work_dir.create_dir_all("sub");
+    let output = sub_dir.run_jj(["status"]);
+    insta::assert_snapshot!(output.normalize_stderr_with(|s| s.lines().next().unwrap().to_owned()), @r"
+    ------- stderr -------
+    Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)[EOF]
+    [exit status: 1]
+    ");
+    let output = test_env.run_jj_in(".", ["status", "-R", "ws"]);
+    insta::assert_snapshot!(output.normalize_stderr_with(|s| s.lines().next().unwrap().to_owned()), @r"
+    ------- stderr -------
+    Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)[EOF]
+    [exit status: 1]
+    ");
+    // --vfs is accepted in a jj-daemon workspace.
+    let output = work_dir.run_jj(["--vfs", "status"]);
+    insta::assert_snapshot!(output.normalize_stderr_with(|s| s.lines().next().unwrap().to_owned()), @r"
+    ------- stderr -------
+    Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)[EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
+fn test_daemon_workspace_identity_errors() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, None, true);
+
+    let output = work_dir.run_jj(["status"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Error: Cannot read the jj-daemon workspace identity $TEST_ENV/ws/.jj/working_copy/workspace
+    Caused by: No such file or directory (os error 2)
+    [EOF]
+    [exit status: 1]
+    "#);
+
+    work_dir.write_file(".jj/working_copy/workspace", "repository_id = \"repo-1\"\n");
+    let output = work_dir.run_jj(["status"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Error: The jj-daemon workspace identity $TEST_ENV/ws/.jj/working_copy/workspace has no workspace_name
+    [EOF]
+    [exit status: 1]
+    "#);
+}
+
+#[test]
+fn test_daemon_workspace_no_address() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), false);
+
+    let output = work_dir.run_jj(["status"]);
+    insta::assert_snapshot!(output, @r#"
+    ------- stderr -------
+    Error: The jj-daemon workspace at $TEST_ENV/ws has no jj-daemon address
+    [EOF]
+    [exit status: 1]
+    "#);
+}

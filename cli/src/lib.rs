@@ -23,6 +23,8 @@ pub mod commit_ref_list;
 pub mod commit_templater;
 pub mod complete;
 pub mod config;
+#[cfg(feature = "jj-daemon")]
+pub mod daemon_client;
 pub mod description_util;
 pub mod diff_util;
 pub mod formatter;
