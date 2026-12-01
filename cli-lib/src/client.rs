@@ -22,11 +22,14 @@ use std::sync::Mutex;
 use hyper_util::rt::TokioIo;
 use jj_daemon_api::endpoint;
 use jj_daemon_api::v1alpha;
+use jj_daemon_api::v1alpha::execute_transaction_request;
+use jj_daemon_api::v1alpha::execute_transaction_response;
 use jj_daemon_api::v1alpha::invocation_service_client::InvocationServiceClient;
 use jj_daemon_api::v1alpha::lifecycle_service_client::LifecycleServiceClient;
 use jj_daemon_api::v1alpha::query_service_client::QueryServiceClient;
 use jj_daemon_api::v1alpha::run_query_request;
 use jj_daemon_api::v1alpha::run_query_response;
+use jj_daemon_api::v1alpha::transaction_service_client::TransactionServiceClient;
 use tokio::net::UnixStream;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
@@ -173,6 +176,79 @@ impl Client {
             on_payload(payload)?;
         }
         Ok(())
+    }
+}
+
+impl Client {
+    /// `ExecuteTransaction`: runs one mutating command. jj-daemon may ask for
+    /// interactions (e.g. an editor) on the way; `on_interaction` answers
+    /// each one.
+    ///
+    /// Never retry this after it was called: jj-daemon may have applied the
+    /// transaction. Ask `GetTransaction` instead.
+    ///
+    /// # Errors
+    ///
+    /// jj-daemon's error, the first error `on_interaction` returns, or
+    /// [`ClientError::Protocol`] if the stream ends without a result.
+    pub async fn execute_transaction(
+        &self,
+        spec: v1alpha::TransactionSpec,
+        mut on_interaction: impl FnMut(
+            &v1alpha::InteractionRequest,
+        )
+            -> Result<v1alpha::interaction_result::Result, ClientError>,
+    ) -> Result<v1alpha::TransactionResult, ClientError> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let send = |message| {
+            let sender = sender.clone();
+            async move {
+                sender
+                    .send(v1alpha::ExecuteTransactionRequest {
+                        message: Some(message),
+                    })
+                    .await
+                    .map_err(|_| ClientError::Protocol("request stream closed".to_owned()))
+            }
+        };
+        send(execute_transaction_request::Message::Begin(spec)).await?;
+        let mut responses = TransactionServiceClient::new(self.channel.clone())
+            .execute_transaction(ReceiverStream(receiver))
+            .await?
+            .into_inner();
+        while let Some(response) = responses.message().await? {
+            match response.message {
+                Some(execute_transaction_response::Message::Result(result)) => return Ok(result),
+                Some(execute_transaction_response::Message::Interaction(request)) => {
+                    let answer = on_interaction(&request)?;
+                    send(execute_transaction_request::Message::InteractionResult(
+                        v1alpha::InteractionResult {
+                            interaction_id: request.interaction_id,
+                            result: Some(answer),
+                        },
+                    ))
+                    .await?;
+                }
+                _ => {}
+            }
+        }
+        Err(ClientError::Protocol(
+            "the transaction stream ended without a result".to_owned(),
+        ))
+    }
+}
+
+/// A `Stream` over a tokio mpsc receiver.
+struct ReceiverStream<T>(tokio::sync::mpsc::Receiver<T>);
+
+impl<T> tonic::codegen::tokio_stream::Stream for ReceiverStream<T> {
+    type Item = T;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<T>> {
+        self.0.poll_recv(cx)
     }
 }
 

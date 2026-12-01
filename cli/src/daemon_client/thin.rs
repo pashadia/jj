@@ -207,14 +207,59 @@ fn unsupported(command: &str) -> CommandError {
     ))
 }
 
-/// Translates a parsed read command into a query.
+/// A command as jj-daemon runs it.
+enum Request {
+    /// A read.
+    Query(v1alpha::Query),
+    /// A mutating command: one transaction.
+    Transaction(v1alpha::TransactionSpec),
+}
+
+/// Translates a parsed command into a request.
 fn translate(
     matches: &ArgMatches,
     context: &mut recipes::Context,
-) -> Result<v1alpha::Query, CommandError> {
+) -> Result<Request, CommandError> {
     let Some((name, sub)) = matches.subcommand() else {
         return Err(unsupported(""));
     };
+    let mut revisions = raw_strings(sub, "revisions_pos");
+    revisions.extend(raw_strings(sub, "revisions_opt"));
+    let paragraphs = raw_strings(sub, "message_paragraphs");
+    match name {
+        "new" => {
+            if sub.try_get_raw("insert_after").ok().flatten().is_some()
+                || sub.try_get_raw("insert_before").ok().flatten().is_some()
+            {
+                return Err(unsupported("new -A/-B"));
+            }
+            Ok(Request::Transaction(recipes::new_commit(
+                context,
+                &revisions,
+                &paragraphs,
+                flag(sub, "no_edit"),
+            )))
+        }
+        "describe" | "desc" => {
+            if paragraphs.is_empty() {
+                return Err(unsupported("describe without -m"));
+            }
+            Ok(Request::Transaction(recipes::describe(
+                context,
+                &revisions,
+                Some(&paragraphs),
+            )))
+        }
+        _ => translate_query(name, sub, context).map(Request::Query),
+    }
+}
+
+/// Translates a parsed read command into a query.
+fn translate_query(
+    name: &str,
+    sub: &ArgMatches,
+    context: &mut recipes::Context,
+) -> Result<v1alpha::Query, CommandError> {
     match name {
         "log" => {
             if !raw_strings(sub, "paths").is_empty() || flag(sub, "patch") {
@@ -360,7 +405,8 @@ pub async fn run(
 }
 
 /// One attempt at the whole exchange. Sets `printed` once any output has
-/// been written.
+/// been written or a transaction has been sent, after which the attempt
+/// must not be repeated.
 async fn attempt(
     ui: &mut Ui,
     workspace: &DaemonWorkspace,
@@ -417,10 +463,18 @@ async fn attempt(
             graph: true,
         },
     };
-    let query = translate(&matches, &mut context)?;
+    let request = translate(&matches, &mut context)?;
     for warning in &invocation.warnings {
         writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;
     }
+    let query = match request {
+        Request::Query(query) => query,
+        Request::Transaction(spec) => {
+            // From here on, jj-daemon may apply the transaction: never retry.
+            *printed = true;
+            return run_transaction(ui, &client, spec).await;
+        }
+    };
     ui.request_pager();
     let mut write_error = None;
     let result = client
@@ -445,4 +499,50 @@ async fn attempt(
     result?;
     ui.stdout().flush().map_err(internal_error)?;
     Ok(())
+}
+
+/// Runs a transaction and prints its report, as stock jj prints it after a
+/// mutating command.
+async fn run_transaction(
+    ui: &mut Ui,
+    client: &Client,
+    spec: v1alpha::TransactionSpec,
+) -> Result<(), AttemptError> {
+    let result = client
+        .execute_transaction(spec, |_request| {
+            // Interactions (the editor) aren't supported yet; the commands
+            // that need them are refused before they get here.
+            Ok(v1alpha::interaction_result::Result::Cancelled(
+                v1alpha::Selected {},
+            ))
+        })
+        .await
+        .map_err(|err| {
+            if err.is_retryable() {
+                // The connection dropped: the transaction may or may not
+                // have been applied.
+                user_error(
+                    "Lost the connection to jj-daemon while it ran the command; it may or may not have been applied",
+                )
+                .hinted("Run `jj op log` to see whether it was.")
+            } else {
+                super::client_error(err)
+            }
+        })?;
+    if let Some(report) = &result.report {
+        ui.stderr()
+            .write_all(&report.rendered)
+            .map_err(internal_error)?;
+    }
+    let transaction = result.transaction.unwrap_or_default();
+    match transaction.state() {
+        v1alpha::TransactionState::Succeeded => Ok(()),
+        _ => {
+            let (code, message) = transaction.error.map_or_else(
+                || (tonic::Code::Internal, "The command failed".to_owned()),
+                |status| (tonic::Code::from_i32(status.code), status.message),
+            );
+            Err(super::status_error(&tonic::Status::new(code, message)).into())
+        }
+    }
 }

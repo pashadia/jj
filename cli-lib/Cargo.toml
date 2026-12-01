@@ -29,7 +29,7 @@ uuid = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 hyper-util = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "sync"] }
 tower = { workspace = true }
 
 [dev-dependencies]
