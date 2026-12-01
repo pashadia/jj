@@ -8,6 +8,7 @@ members = [
     "config",
     "core",
     "core/proc-macros",
+    "daemon",
     "daemon-api",
     "default-index",
     "dsl",
@@ -163,6 +164,7 @@ winreg = "0.56"
 
 # put all inter-workspace libraries, i.e. those that use 'path = ...' here in
 # their own (alphabetically sorted) block
+jj-cli = { path = "cli", version = "0.47.1", default-features = false }
 jj-cli-lib = { path = "cli-lib", version = "0.47.1" }
 jj-config = { path = "config", version = "0.47.1" }
 jj-core = { path = "core", version = "0.47.1" }

@@ -1,0 +1,1650 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! gRPC services. Every request runs its jj work on a blocking thread
+//! (jj-lib futures are `!Send`); tokio only does I/O.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use jj_daemon_api::reason;
+use jj_daemon_api::v1alpha;
+use jj_daemon_api::v1alpha::invocation_service_server::InvocationService;
+use jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleService;
+use jj_daemon_api::v1alpha::query_service_server::QueryService;
+use jj_daemon_api::v1alpha::transaction_service_server::TransactionService;
+use jj_lib::backend::CommitId;
+use jj_lib::commit::Commit;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::ref_name::WorkspaceNameBuf;
+use jj_lib::repo::Repo as _;
+use pollster::FutureExt as _;
+use tokio::sync::Notify;
+use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Request;
+use tonic::Response;
+use tonic::Status;
+use tonic::Streaming;
+
+use crate::engine;
+use crate::engine::Revsets;
+use crate::engine::WorkspaceCache;
+use crate::error::DaemonError;
+use crate::invocation;
+use crate::invocation::Invocation;
+use crate::query;
+use crate::query::Render;
+
+/// Interaction answers have this long before the transaction is cancelled.
+const INTERACTION_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// Recorded transaction outcome (in-memory ledger; proposal: SQLite WAL).
+#[derive(Clone)]
+enum Recorded {
+    Running,
+    Done(Box<v1alpha::TransactionResult>),
+}
+
+/// What phase A hands to the rest of a request.
+type PhaseA = (
+    Arc<engine::WorkspaceEntry>,
+    Arc<jj_lib::repo::ReadonlyRepo>,
+    WorkspaceNameBuf,
+    Revsets,
+    Vec<String>,
+);
+
+/// Shared daemon state.
+pub struct Daemon {
+    pub(crate) instance: String,
+    next_id: AtomicU64,
+    invocations: Mutex<HashMap<String, Arc<Invocation>>>,
+    pub(crate) workspaces: WorkspaceCache,
+    ledger: Mutex<HashMap<String, Recorded>>,
+    active: AtomicUsize,
+    pub(crate) shutdown: Arc<Notify>,
+    /// The workspace registry file.
+    registry_path: PathBuf,
+}
+
+impl Daemon {
+    /// Creates the daemon state.
+    pub fn new(shutdown: Arc<Notify>, registry_path: PathBuf) -> Self {
+        Self {
+            instance: format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis())
+            ),
+            next_id: AtomicU64::new(1),
+            invocations: Mutex::new(HashMap::new()),
+            workspaces: WorkspaceCache::default(),
+            ledger: Mutex::new(HashMap::new()),
+            active: AtomicUsize::new(0),
+            shutdown,
+            registry_path,
+        }
+    }
+
+    /// The invocation `name`, which must be for `workspace`.
+    ///
+    /// An unknown invocation is from before a restart of this jj-daemon, or
+    /// its lease expired: the client resolves it again.
+    fn invocation(
+        &self,
+        name: &str,
+        workspace: Option<&v1alpha::WorkspaceRef>,
+    ) -> Result<Arc<Invocation>, DaemonError> {
+        let invocation = self
+            .invocations
+            .lock()
+            .expect("map lock")
+            .get(name)
+            .cloned()
+            .ok_or_else(|| {
+                DaemonError::not_found(
+                    reason::INVOCATION_EXPIRED,
+                    format!("Invocation {name} has expired; resolve it again"),
+                )
+            })?;
+        if workspace != Some(&invocation.workspace) {
+            return Err(DaemonError::invalid(
+                reason::WORKSPACE_MISMATCH,
+                format!(
+                    "The request is not for the workspace of invocation {name} (workspace {} of repository {})",
+                    invocation.workspace.workspace_name, invocation.workspace.repository_id
+                ),
+            ));
+        }
+        Ok(invocation)
+    }
+}
+
+/// Shared handle used by the tonic services.
+#[derive(Clone)]
+pub struct Services(pub Arc<Daemon>);
+
+fn render_of(options: Option<&v1alpha::RenderOptions>) -> Render {
+    let color = match options.map(|o| o.color()) {
+        Some(v1alpha::ColorMode::Always) => "always",
+        Some(v1alpha::ColorMode::Debug) => "debug",
+        _ => "never",
+    };
+    Render {
+        color,
+        width: options.map_or(0, |o| o.terminal_width),
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    _daemon: &Arc<Daemon>,
+    _root: Option<std::path::PathBuf>,
+    work: impl FnOnce() -> Result<T, DaemonError> + Send + 'static,
+) -> Result<T, Status> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result.map_err(Status::from),
+        Err(join_error) => {
+            // A panic while holding a workspace mutex poisons it, and the
+            // next `WorkspaceCache::lock` evicts exactly that entry; other
+            // entries stay valid.
+            Err(Status::internal(format!("request panicked: {join_error}")))
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl LifecycleService for Services {
+    async fn check_compatibility(
+        &self,
+        request: Request<v1alpha::CheckCompatibilityRequest>,
+    ) -> Result<Response<v1alpha::CheckCompatibilityResponse>, Status> {
+        let request = request.into_inner();
+        if !request
+            .protocol_versions
+            .iter()
+            .any(|v| v == jj_daemon_api::PROTOCOL_VERSION)
+        {
+            return Err(Status::failed_precondition(
+                "INCOMPATIBLE_CLIENT: no common protocol version",
+            ));
+        }
+        Ok(Response::new(v1alpha::CheckCompatibilityResponse {
+            protocol_version: jj_daemon_api::PROTOCOL_VERSION.to_owned(),
+            jj_version: "0.47.1".to_owned(),
+            action_catalog_version: jj_daemon_api::ACTION_CATALOG_VERSION,
+            daemon_capabilities: vec!["interaction.edit_text".to_owned()],
+            daemon_instance: self.0.instance.clone(),
+        }))
+    }
+
+    async fn get_daemon_status(
+        &self,
+        _request: Request<v1alpha::GetDaemonStatusRequest>,
+    ) -> Result<Response<v1alpha::DaemonStatus>, Status> {
+        Ok(Response::new(v1alpha::DaemonStatus {
+            ready: true,
+            tracked_repository_count: i32::try_from(self.0.workspaces.len()).unwrap_or(i32::MAX),
+            active_transaction_count: i32::try_from(self.0.active.load(Ordering::SeqCst))
+                .unwrap_or(i32::MAX),
+        }))
+    }
+
+    async fn drain_daemon(
+        &self,
+        request: Request<v1alpha::DrainDaemonRequest>,
+    ) -> Result<Response<v1alpha::DrainDaemonResponse>, Status> {
+        let request = request.into_inner();
+        if !request.expected_daemon_instance.is_empty()
+            && request.expected_daemon_instance != self.0.instance
+        {
+            return Err(Status::failed_precondition("instance mismatch"));
+        }
+        let active = self.0.active.load(Ordering::SeqCst);
+        if active > 0 {
+            return Ok(Response::new(v1alpha::DrainDaemonResponse {
+                drained: false,
+                blocking_transactions: vec![format!("{active} active transaction(s)")],
+            }));
+        }
+        self.0.shutdown.notify_waiters();
+        Ok(Response::new(v1alpha::DrainDaemonResponse {
+            drained: true,
+            blocking_transactions: vec![],
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl InvocationService for Services {
+    async fn resolve_invocation(
+        &self,
+        request: Request<v1alpha::ResolveInvocationRequest>,
+    ) -> Result<Response<v1alpha::Invocation>, Status> {
+        let daemon = self.0.clone();
+        let id = daemon.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = request.into_inner();
+        let registry_path = daemon.registry_path.clone();
+        let (invocation, wire) = blocking(&daemon, None, move || {
+            invocation::resolve(&request, id, &registry_path)
+        })
+        .await?;
+        let mut map = daemon.invocations.lock().expect("map lock");
+        // Leases: drop invocations older than 10 minutes.
+        map.retain(|_, inv| inv.created.elapsed() < Duration::from_secs(600));
+        map.insert(wire.name.clone(), Arc::new(invocation));
+        Ok(Response::new(wire))
+    }
+}
+
+/// Snapshot (per policy) under the workspace lock; returns the base repo, the
+/// workspace name, and the revset environment.
+fn phase_a(
+    daemon: &Daemon,
+    invocation: &Invocation,
+    policy: v1alpha::SnapshotPolicy,
+) -> Result<PhaseA, DaemonError> {
+    let entry = daemon.workspaces.get(invocation)?;
+    let mut workspace = daemon.workspaces.lock(&entry)?;
+    let revsets = Revsets::new(&workspace, invocation)?;
+    let (repo, notices) = if policy == v1alpha::SnapshotPolicy::Skip {
+        let mut notices = Vec::new();
+        let repo = engine::load_repo_reporting(&workspace, invocation, &mut notices)?;
+        (repo, notices)
+    } else {
+        let (repo, info) = engine::snapshot(&mut workspace, invocation, &revsets)?;
+        (repo, info.notices)
+    };
+    let name = workspace.workspace_name().to_owned();
+    drop(workspace);
+    Ok((entry, repo, name, revsets, notices))
+}
+
+#[tonic::async_trait]
+impl QueryService for Services {
+    type RunQueryStream = ReceiverStream<Result<v1alpha::RunQueryResponse, Status>>;
+
+    async fn run_query(
+        &self,
+        request: Request<Streaming<v1alpha::RunQueryRequest>>,
+    ) -> Result<Response<Self::RunQueryStream>, Status> {
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .next()
+            .await
+            .ok_or_else(|| Status::invalid_argument("empty stream"))??;
+        let Some(v1alpha::run_query_request::Message::Query(query)) = first.message else {
+            return Err(Status::invalid_argument("first message must be a query"));
+        };
+        let daemon = self.0.clone();
+        let invocation = daemon
+            .invocation(&query.invocation, query.workspace.as_ref())
+            .map_err(Status::from)?;
+        let root = invocation.workspace_root.clone();
+        let (notices, bytes) = blocking(&daemon.clone(), Some(root), move || {
+            run_query(&daemon, &invocation, &query)
+        })
+        .await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(notices.len() + 1);
+        for message in notices {
+            tx.send(Ok(v1alpha::RunQueryResponse {
+                payload: Some(v1alpha::run_query_response::Payload::Diagnostic(
+                    v1alpha::Diagnostic {
+                        reason: "SNAPSHOT_NOTICE".to_owned(),
+                        message,
+                        hints: vec![],
+                    },
+                )),
+            }))
+            .await
+            .map_err(|_| Status::cancelled("client went away"))?;
+        }
+        tx.send(Ok(v1alpha::RunQueryResponse {
+            payload: Some(v1alpha::run_query_response::Payload::Rendered(bytes)),
+        }))
+        .await
+        .map_err(|_| Status::cancelled("client went away"))?;
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+fn run_query(
+    daemon: &Daemon,
+    invocation: &Invocation,
+    query: &v1alpha::Query,
+) -> Result<(Vec<String>, Vec<u8>), DaemonError> {
+    if query.snapshot_policy() == v1alpha::SnapshotPolicy::RecoverStale {
+        // jj-daemon keeps the working copy current itself, so a jj-daemon
+        // workspace is never stale.
+        return Err(DaemonError::unimplemented(
+            "jj-daemon workspaces are never stale; `jj workspace update-stale` is not needed",
+        ));
+    }
+    let (_entry, repo, name, revsets, mut notices) =
+        phase_a(daemon, invocation, query.snapshot_policy())?;
+    if let Some(v1alpha::query::Kind::File(file)) = &query.kind {
+        if !matches!(
+            file.operation,
+            Some(v1alpha::file_query::Operation::Show(_))
+        ) {
+            return Err(DaemonError::unimplemented(
+                "Only `jj file show` is supported among the file commands",
+            ));
+        }
+        let (bytes, warnings) = query::render_file_show(&repo, &revsets, file)?;
+        notices.extend(warnings);
+        return Ok((notices, bytes));
+    }
+    render_query(&repo, &name, &revsets, invocation, query).map(|bytes| (notices, bytes))
+}
+
+/// jj's diff format flags for a `DiffQuery` (parsed daemon-side by jj's own
+/// `DiffFormatArgs`).
+fn diff_flags(diff: &v1alpha::DiffQuery) -> Vec<String> {
+    let mut flags: Vec<String> = diff
+        .formats()
+        .filter_map(|f| match f {
+            v1alpha::DiffFormat::Summary => Some("--summary"),
+            v1alpha::DiffFormat::Stat => Some("--stat"),
+            v1alpha::DiffFormat::Types => Some("--types"),
+            v1alpha::DiffFormat::NameOnly => Some("--name-only"),
+            v1alpha::DiffFormat::Git => Some("--git"),
+            v1alpha::DiffFormat::ColorWords => Some("--color-words"),
+            _ => None,
+        })
+        .map(str::to_owned)
+        .collect();
+    if diff.context_lines >= 0 {
+        flags.push(format!("--context={}", diff.context_lines));
+    }
+    flags
+}
+
+fn render_query(
+    repo: &Arc<jj_lib::repo::ReadonlyRepo>,
+    name: &WorkspaceNameBuf,
+    revsets: &Revsets,
+    invocation: &Invocation,
+    query: &v1alpha::Query,
+) -> Result<Vec<u8>, DaemonError> {
+    let render = render_of(query.render.as_ref());
+    match &query.kind {
+        Some(v1alpha::query::Kind::Log(log)) if log.show => {
+            let text = match log.revisions.as_ref().and_then(|r| r.selector.as_ref()) {
+                Some(v1alpha::revision_set::Selector::Revset(text)) => text.clone(),
+                _ => "@".to_owned(),
+            };
+            let template = query
+                .render
+                .as_ref()
+                .map(|o| o.template.as_str())
+                .filter(|t| !t.is_empty());
+            let flags = log.patch.as_ref().map(diff_flags);
+            query::render_show(
+                repo,
+                revsets,
+                invocation,
+                &render,
+                &text,
+                template,
+                flags.as_deref(),
+                log.reversed,
+            )
+        }
+        Some(v1alpha::query::Kind::Log(log)) => {
+            let revisions = match log.revisions.as_ref().and_then(|r| r.selector.as_ref()) {
+                Some(v1alpha::revision_set::Selector::Revset(text)) => vec![text.clone()],
+                _ => vec![],
+            };
+            let options = query.render.clone().unwrap_or_default();
+            let args = query::LogArgs {
+                revisions,
+                template: (!options.template.is_empty()).then(|| options.template.clone()),
+                limit: (log.limit > 0).then(|| usize::try_from(log.limit).unwrap_or(usize::MAX)),
+                no_graph: !options.graph,
+                reversed: log.reversed,
+            };
+            query::render_log(
+                repo,
+                revsets,
+                &invocation.config,
+                &invocation.settings,
+                &render,
+                &args,
+            )
+        }
+        Some(v1alpha::query::Kind::Status(_)) => query::render_status(
+            repo,
+            revsets,
+            &invocation.config,
+            &invocation.settings,
+            &render,
+            name,
+        ),
+        Some(v1alpha::query::Kind::OperationLog(op_log)) => {
+            let options = query.render.as_ref();
+            let template = options
+                .map(|o| o.template.as_str())
+                .filter(|t| !t.is_empty());
+            query::render_op_log(
+                repo,
+                invocation,
+                &render,
+                (op_log.limit > 0).then(|| usize::try_from(op_log.limit).unwrap_or(usize::MAX)),
+                template,
+                options.is_none_or(|o| o.graph),
+            )
+        }
+        Some(v1alpha::query::Kind::Diff(diff)) => {
+            let commit_of = |tree: Option<&v1alpha::TreeRef>| -> Result<Commit, DaemonError> {
+                match tree.and_then(|t| t.source.as_ref()) {
+                    Some(v1alpha::tree_ref::Source::CommitTree(v1alpha::CommitSelector {
+                        selector: Some(v1alpha::commit_selector::Selector::Revset(text)),
+                    })) => revsets.single(repo.as_ref(), text),
+                    _ => Err(DaemonError::unimplemented(
+                        "diff source must be a commit revset in the demo",
+                    )),
+                }
+            };
+            let to = commit_of(diff.destination.as_ref())?;
+            let (from_tree, pairs) = if diff.source.is_some() {
+                let from = commit_of(diff.source.as_ref())?;
+                (from.tree(), vec![(from.id().clone(), to.id().clone())])
+            } else {
+                let parents = to.parents().block_on().map_err(DaemonError::internal)?;
+                let tree = jj_lib::rewrite::merge_commit_trees(repo.as_ref(), &parents)
+                    .block_on()
+                    .map_err(DaemonError::internal)?;
+                (
+                    tree,
+                    parents
+                        .iter()
+                        .map(|p| (p.id().clone(), to.id().clone()))
+                        .collect(),
+                )
+            };
+            let flags = diff_flags(diff);
+            query::render_diff(
+                repo,
+                revsets,
+                invocation,
+                &render,
+                (&from_tree, &to.tree()),
+                &pairs,
+                &flags,
+            )
+        }
+        _ => Err(DaemonError::unimplemented(
+            "query kind not implemented in the demo daemon",
+        )),
+    }
+}
+
+#[tonic::async_trait]
+impl TransactionService for Services {
+    type ExecuteTransactionStream =
+        ReceiverStream<Result<v1alpha::ExecuteTransactionResponse, Status>>;
+
+    async fn execute_transaction(
+        &self,
+        request: Request<Streaming<v1alpha::ExecuteTransactionRequest>>,
+    ) -> Result<Response<Self::ExecuteTransactionStream>, Status> {
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .next()
+            .await
+            .ok_or_else(|| Status::invalid_argument("empty stream"))??;
+        let Some(v1alpha::execute_transaction_request::Message::Begin(spec)) = first.message else {
+            return Err(Status::invalid_argument("first message must be begin"));
+        };
+        let daemon = self.0.clone();
+        let invocation = daemon
+            .invocation(&spec.invocation, spec.workspace.as_ref())
+            .map_err(Status::from)?;
+        let name = format!("transactions/{}", spec.transaction_id);
+        let previous: Option<Recorded> = {
+            let mut ledger = daemon.ledger.lock().expect("ledger lock");
+            let previous = ledger.get(&spec.transaction_id).cloned();
+            if previous.is_none() {
+                ledger.insert(spec.transaction_id.clone(), Recorded::Running);
+            }
+            previous
+        };
+        match previous {
+            Some(Recorded::Done(result)) => {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tx.send(Ok(v1alpha::ExecuteTransactionResponse {
+                    message: Some(v1alpha::execute_transaction_response::Message::Result(
+                        *result,
+                    )),
+                }))
+                .await
+                .ok();
+                return Ok(Response::new(ReceiverStream::new(rx)));
+            }
+            Some(Recorded::Running) => {
+                return Err(Status::aborted("transaction with this id is running"));
+            }
+            None => {}
+        }
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
+        out_tx
+            .send(Ok(v1alpha::ExecuteTransactionResponse {
+                message: Some(v1alpha::execute_transaction_response::Message::Accepted(
+                    v1alpha::Transaction {
+                        name: name.clone(),
+                        state: v1alpha::TransactionState::Running.into(),
+                        operation_ids: vec![],
+                        error: None,
+                    },
+                )),
+            }))
+            .await
+            .ok();
+        // Interaction answers flow from the inbound stream to the blocking
+        // thread through a std channel.
+        let (answer_tx, answer_rx) = mpsc::channel::<v1alpha::InteractionResult>();
+        tokio::spawn(async move {
+            while let Some(Ok(message)) = inbound.next().await {
+                if let Some(v1alpha::execute_transaction_request::Message::InteractionResult(
+                    result,
+                )) = message.message
+                    && answer_tx.send(result).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let root = invocation.workspace_root.clone();
+        let out_for_work = out_tx.clone();
+        let daemon_for_work = daemon.clone();
+        daemon.active.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let transaction_id = spec.transaction_id.clone();
+            let outcome = blocking(&daemon_for_work.clone(), Some(root), move || {
+                let mut interact = |request: v1alpha::InteractionRequest| -> Result<v1alpha::InteractionResult, DaemonError> {
+                    out_for_work
+                        .blocking_send(Ok(v1alpha::ExecuteTransactionResponse {
+                            message: Some(v1alpha::execute_transaction_response::Message::Interaction(request)),
+                        }))
+                        .map_err(|_| DaemonError::precondition("INTERACTION_CANCELLED", "client went away"))?;
+                    answer_rx
+                        .recv_timeout(INTERACTION_TIMEOUT)
+                        .map_err(|_| DaemonError::precondition("INTERACTION_DEADLINE", "no answer from client"))
+                };
+                execute(&daemon_for_work, &invocation, &spec, &mut interact)
+            })
+            .await;
+            daemon.active.fetch_sub(1, Ordering::SeqCst);
+            let result = match outcome {
+                Ok(mut result) => {
+                    if let Some(transaction) = result.transaction.as_mut() {
+                        transaction.name = name.clone();
+                    }
+                    result
+                }
+                Err(status) => v1alpha::TransactionResult {
+                    // ACCEPTED or MERGED come with compare-and-swap publishing.
+                    integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
+                    transaction: Some(v1alpha::Transaction {
+                        name: name.clone(),
+                        state: v1alpha::TransactionState::Failed.into(),
+                        operation_ids: vec![],
+                        error: Some(jj_daemon_api::protos::google::rpc::Status {
+                            code: status.code() as i32,
+                            message: status.message().to_owned(),
+                            details: vec![],
+                        }),
+                    }),
+                    step_outputs: vec![],
+                    report: None,
+                },
+            };
+            daemon
+                .ledger
+                .lock()
+                .expect("ledger lock")
+                .insert(transaction_id, Recorded::Done(Box::new(result.clone())));
+            out_tx
+                .send(Ok(v1alpha::ExecuteTransactionResponse {
+                    message: Some(v1alpha::execute_transaction_response::Message::Result(
+                        result,
+                    )),
+                }))
+                .await
+                .ok();
+        });
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn get_transaction(
+        &self,
+        request: Request<v1alpha::GetTransactionRequest>,
+    ) -> Result<Response<v1alpha::Transaction>, Status> {
+        let name = request.into_inner().name;
+        let id = name
+            .strip_prefix("transactions/")
+            .unwrap_or(&name)
+            .to_owned();
+        match self.0.ledger.lock().expect("ledger lock").get(&id) {
+            Some(Recorded::Done(result)) => Ok(Response::new(
+                result.transaction.clone().unwrap_or_default(),
+            )),
+            Some(Recorded::Running) => Ok(Response::new(v1alpha::Transaction {
+                name,
+                state: v1alpha::TransactionState::Running.into(),
+                operation_ids: vec![],
+                error: None,
+            })),
+            None => Err(Status::not_found("unknown transaction")),
+        }
+    }
+
+    async fn cancel_transaction(
+        &self,
+        _request: Request<v1alpha::CancelTransactionRequest>,
+    ) -> Result<Response<v1alpha::Transaction>, Status> {
+        Err(Status::unimplemented(
+            "cancellation: close the stream instead (demo daemon)",
+        ))
+    }
+}
+
+/// Resolved value of a step.
+#[derive(Clone, Default)]
+struct StepValue {
+    commit: Option<CommitId>,
+    commits: Vec<CommitId>,
+}
+
+struct Context<'a> {
+    base: &'a Arc<jj_lib::repo::ReadonlyRepo>,
+    revsets: &'a Revsets,
+    outputs: &'a [StepValue],
+}
+
+impl Context<'_> {
+    fn commit(&self, selector: Option<&v1alpha::CommitSelector>) -> Result<Commit, DaemonError> {
+        let selector = selector
+            .and_then(|s| s.selector.as_ref())
+            .ok_or_else(|| DaemonError::invalid("SELECTOR_REQUIRED", "commit selector required"))?;
+        match selector {
+            v1alpha::commit_selector::Selector::Revset(text) => {
+                self.revsets.single(self.base.as_ref(), text)
+            }
+            v1alpha::commit_selector::Selector::CommitId(bytes) => self
+                .base
+                .store()
+                .get_commit(&CommitId::new(bytes.clone()))
+                .map_err(DaemonError::internal),
+            v1alpha::commit_selector::Selector::StepOutput(output) => {
+                let id = self.step_commit(output)?;
+                self.base
+                    .store()
+                    .get_commit(&id)
+                    .map_err(DaemonError::internal)
+            }
+        }
+    }
+
+    fn step_commit(&self, output: &v1alpha::StepOutputRef) -> Result<CommitId, DaemonError> {
+        let index = usize::try_from(output.step_index).map_err(DaemonError::internal)?;
+        self.outputs
+            .get(index)
+            .and_then(|value| value.commit.clone())
+            .ok_or_else(|| {
+                DaemonError::invalid("STEP_OUTPUT", format!("step {index} produced no commit"))
+            })
+    }
+
+    fn commits(&self, set: Option<&v1alpha::RevisionSet>) -> Result<Vec<Commit>, DaemonError> {
+        let selector = set
+            .and_then(|s| s.selector.as_ref())
+            .ok_or_else(|| DaemonError::invalid("SELECTOR_REQUIRED", "revision set required"))?;
+        let ids: Vec<CommitId> = match selector {
+            v1alpha::revision_set::Selector::Revset(text) => {
+                self.revsets.evaluate(self.base.as_ref(), text)?
+            }
+            v1alpha::revision_set::Selector::CommitIds(list) => list
+                .commit_ids
+                .iter()
+                .map(|b| CommitId::new(b.clone()))
+                .collect(),
+            v1alpha::revision_set::Selector::StepOutput(output) => vec![self.step_commit(output)?],
+        };
+        ids.iter()
+            .map(|id| {
+                self.base
+                    .store()
+                    .get_commit(id)
+                    .map_err(DaemonError::internal)
+            })
+            .collect()
+    }
+}
+
+/// jj-cli's `join_message_paragraphs` (complete each paragraph's newline,
+/// blank line between paragraphs).
+fn join_paragraphs(paragraphs: &[String]) -> String {
+    paragraphs
+        .iter()
+        .map(|p| {
+            if p.is_empty() || p.ends_with('\n') {
+                p.clone()
+            } else {
+                format!("{p}\n")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn description(
+    spec: Option<&v1alpha::DescriptionSpec>,
+    current: &str,
+    step_index: i32,
+    interact: &mut dyn FnMut(
+        v1alpha::InteractionRequest,
+    ) -> Result<v1alpha::InteractionResult, DaemonError>,
+) -> Result<Option<String>, DaemonError> {
+    let Some(source) = spec.and_then(|s| s.source.as_ref()) else {
+        return Ok(None);
+    };
+    Ok(Some(match source {
+        v1alpha::description_spec::Source::Keep(_) => return Ok(None),
+        v1alpha::description_spec::Source::MessageParagraphs(p) => join_paragraphs(&p.paragraphs),
+        v1alpha::description_spec::Source::Exact(text) => text.clone(),
+        v1alpha::description_spec::Source::Editor(editor) => {
+            let initial = format!(
+                "{current}{}\nJJ: Enter a description for the commit.\nJJ: Lines starting with \"JJ:\" will be removed.\n",
+                if editor.intro.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nJJ: {}", editor.intro)
+                }
+            );
+            let answer = interact(v1alpha::InteractionRequest {
+                interaction_id: format!("edit-{step_index}"),
+                step_index,
+                kind: Some(v1alpha::interaction_request::Kind::EditText(
+                    v1alpha::EditText {
+                        initial_text: initial,
+                        file_name_hint: "description.jjdescription".to_owned(),
+                    },
+                )),
+            })?;
+            match answer.result {
+                Some(v1alpha::interaction_result::Result::Text(text)) => {
+                    let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with("JJ:")).collect();
+                    let joined = kept.join("\n");
+                    let trimmed = joined.trim_end_matches('\n');
+                    if trimmed.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n", trimmed.trim_start_matches('\n'))
+                    }
+                }
+                _ => {
+                    return Err(DaemonError::precondition(
+                        "INTERACTION_CANCELLED",
+                        "editor was aborted",
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(DaemonError::unimplemented(
+                "description source not implemented in the demo daemon",
+            ));
+        }
+    }))
+}
+
+fn names_symbol(names: &[String]) -> String {
+    names.join(", ")
+}
+
+/// Executes one transaction: phase A (snapshot, locked), phase B (steps, no
+/// lock, may interact), phase C (publish + working-copy update, locked).
+#[expect(clippy::too_many_lines)]
+fn execute(
+    daemon: &Daemon,
+    invocation: &Invocation,
+    spec: &v1alpha::TransactionSpec,
+    interact: &mut dyn FnMut(
+        v1alpha::InteractionRequest,
+    ) -> Result<v1alpha::InteractionResult, DaemonError>,
+) -> Result<v1alpha::TransactionResult, DaemonError> {
+    let kind = spec.command();
+    if kind == v1alpha::CommandKind::Custom
+        && engine::RESERVED_PREFIXES
+            .iter()
+            .any(|p| spec.custom_description.starts_with(p))
+    {
+        return Err(DaemonError::invalid(
+            "RESERVED_DESCRIPTION",
+            "custom description uses a reserved prefix",
+        ));
+    }
+    // Phase A.
+    let (entry, base, ws_name, revsets, notices) =
+        phase_a(daemon, invocation, spec.snapshot_policy())?;
+    if !spec.expected_operation_id.is_empty()
+        && spec.expected_operation_id != base.op_id().as_bytes()
+    {
+        return Err(DaemonError {
+            code: tonic::Code::Aborted,
+            reason: "HEAD_MOVED",
+            message: "The repository changed since it was observed".to_owned(),
+        });
+    }
+    let old_wc: Option<CommitId> = base.view().get_wc_commit_id(&ws_name).cloned();
+    // Phase B.
+    let mut tx = engine::start_transaction(&base, invocation, &ws_name);
+    let mut outputs: Vec<StepValue> = Vec::with_capacity(spec.steps.len());
+    let mut description_subject: Vec<CommitId> = Vec::new();
+    let mut bookmark_desc: Option<String> = None;
+    let mut undo_parent: Option<String> = None;
+    let mut rebase_desc: Option<String> = None;
+    // Commands that stop early without a transaction (e.g. "No revisions to
+    // rebase.") print no "Nothing changed." line, as in jj.
+    let mut early_exit = false;
+    // Command status lines, rendered like jj-cli does: against the base repo
+    // (abandon, undo) or the transaction's repo (bookmarks).
+    let mut base_lines: Vec<query::ReportLine> = Vec::new();
+    let mut tx_lines: Vec<query::ReportLine> = Vec::new();
+    for (index, step) in spec.steps.iter().enumerate() {
+        let step_index = i32::try_from(index).map_err(DaemonError::internal)?;
+        let context = Context {
+            base: &base,
+            revsets: &revsets,
+            outputs: &outputs,
+        };
+        let action = step
+            .action
+            .as_ref()
+            .and_then(|a| a.action.as_ref())
+            .ok_or_else(|| DaemonError::invalid("ACTION_REQUIRED", "step without action"))?;
+        let value = match action {
+            v1alpha::action::Action::Rewrite(rewrite) => {
+                let commits = context.commits(rewrite.commits.as_ref())?;
+                if kind != v1alpha::CommandKind::Commit && !spec.ignore_immutable {
+                    revsets.check_rewritable(
+                        base.as_ref(),
+                        &commits.iter().map(|c| c.id().clone()).collect::<Vec<_>>(),
+                    )?;
+                }
+                let mut value = StepValue::default();
+                for commit in &commits {
+                    description_subject.push(commit.id().clone());
+                    let new_description = description(
+                        rewrite.description.as_ref(),
+                        commit.description(),
+                        step_index,
+                        interact,
+                    )?;
+                    let mut builder = tx.repo_mut().rewrite_commit(commit).block_on();
+                    if let Some(text) = new_description {
+                        builder = builder.set_description(text);
+                    }
+                    let new_commit = builder.write().block_on().map_err(DaemonError::internal)?;
+                    value.commits.push(new_commit.id().clone());
+                    value.commit.get_or_insert(new_commit.id().clone());
+                }
+                value
+            }
+            v1alpha::action::Action::NewCommit(new_commit) => {
+                let location = new_commit.location.clone().unwrap_or_default();
+                if location.insert_after.is_some() || location.insert_before.is_some() {
+                    return Err(DaemonError::unimplemented(
+                        "new -A/-B is not in the demo daemon",
+                    ));
+                }
+                let parents = if location.onto.is_some() {
+                    context.commits(location.onto.as_ref())?
+                } else {
+                    vec![context.commit(Some(&v1alpha::CommitSelector {
+                        selector: Some(v1alpha::commit_selector::Selector::Revset("@".to_owned())),
+                    }))?]
+                };
+                let mut_repo = tx.repo_mut();
+                let tree = match new_commit.tree.as_ref().and_then(|t| t.source.as_ref()) {
+                    Some(v1alpha::tree_ref::Source::CommitTree(selector)) => {
+                        context.commit(Some(selector))?.tree()
+                    }
+                    _ => {
+                        // Parents produced by earlier steps live in the tx.
+                        let parent_commits: Vec<Commit> = parents
+                            .iter()
+                            .map(|p| {
+                                mut_repo
+                                    .store()
+                                    .get_commit(p.id())
+                                    .map_err(DaemonError::internal)
+                            })
+                            .collect::<Result<_, _>>()?;
+                        engine::merged_parent_tree(mut_repo, &parent_commits)?
+                    }
+                };
+                let text = description(new_commit.description.as_ref(), "", step_index, interact)?
+                    .unwrap_or_default();
+                let commit = tx
+                    .repo_mut()
+                    .new_commit(parents.iter().map(|p| p.id().clone()).collect(), tree)
+                    .set_description(text)
+                    .write()
+                    .block_on()
+                    .map_err(DaemonError::internal)?;
+                StepValue {
+                    commit: Some(commit.id().clone()),
+                    commits: vec![commit.id().clone()],
+                }
+            }
+            v1alpha::action::Action::SetWorkingCopy(set_wc) => {
+                let target = context.commit(set_wc.commit.as_ref())?;
+                if kind == v1alpha::CommandKind::Edit && !spec.ignore_immutable {
+                    revsets.check_rewritable(base.as_ref(), std::slice::from_ref(target.id()))?;
+                }
+                description_subject.push(target.id().clone());
+                let target = tx
+                    .repo_mut()
+                    .store()
+                    .get_commit(target.id())
+                    .map_err(DaemonError::internal)?;
+                let names: Vec<WorkspaceNameBuf> = match &set_wc.workspaces {
+                    Some(v1alpha::set_working_copy_action::Workspaces::AllEditing(selector)) => {
+                        let edited = context.commit(Some(selector))?;
+                        base.view().workspaces_for_wc_commit_id(edited.id())
+                    }
+                    Some(v1alpha::set_working_copy_action::Workspaces::Named(name)) => {
+                        vec![name.as_str().into()]
+                    }
+                    _ => vec![ws_name.clone()],
+                };
+                for name in names {
+                    if set_wc.mode() == v1alpha::WorkingCopyMode::CheckOut {
+                        tx.repo_mut()
+                            .check_out(name, &target)
+                            .block_on()
+                            .map_err(DaemonError::internal)?;
+                    } else {
+                        engine::edit_workspace(tx.repo_mut(), name, &target)?;
+                    }
+                }
+                StepValue::default()
+            }
+            v1alpha::action::Action::SetRef(set_ref) => {
+                if set_ref.kind() != v1alpha::RefKind::Bookmark {
+                    return Err(DaemonError::unimplemented(
+                        "only bookmarks in the demo daemon",
+                    ));
+                }
+                match &set_ref.target {
+                    Some(v1alpha::set_ref_action::Target::Commit(selector)) => {
+                        let target = context.commit(Some(selector))?;
+                        let (mut created, mut moved) = (0_usize, 0_usize);
+                        for name in &set_ref.names {
+                            let old = tx
+                                .repo()
+                                .view()
+                                .get_local_bookmark(name.as_str().as_ref())
+                                .clone();
+                            if old.is_absent() {
+                                created += 1;
+                            } else if set_ref.require_new {
+                                return Err(DaemonError::precondition(
+                                    "BOOKMARK_EXISTS",
+                                    format!(
+                                        "Bookmark already exists: {name}\nHint: Use `jj bookmark set` to update it."
+                                    ),
+                                ));
+                            } else if old.as_normal() != Some(target.id()) {
+                                moved += 1;
+                                let forward = match old.as_normal() {
+                                    Some(old_id) => base
+                                        .index()
+                                        .is_ancestor(old_id, target.id())
+                                        .block_on()
+                                        .map_err(DaemonError::internal)?,
+                                    None => true,
+                                };
+                                if !forward && !set_ref.allow_backwards {
+                                    return Err(DaemonError::precondition(
+                                        "BOOKMARK_BACKWARDS",
+                                        format!(
+                                            "Refusing to move bookmark backwards or sideways: {name}\nHint: Use --allow-backwards to allow it."
+                                        ),
+                                    ));
+                                }
+                            }
+                            engine::set_bookmark(tx.repo_mut(), name, Some(target.id()));
+                        }
+                        if target
+                            .is_discardable(base.index())
+                            .block_on()
+                            .map_err(DaemonError::internal)?
+                        {
+                            base_lines.push(query::ReportLine::Warning(
+                                "Target revision is empty.".to_owned(),
+                            ));
+                        }
+                        if created > 0 {
+                            tx_lines.push(query::ReportLine::Commit {
+                                prefix: format!("Created {created} bookmarks pointing to "),
+                                commit: target.clone(),
+                            });
+                        }
+                        if moved > 0 {
+                            tx_lines.push(query::ReportLine::Commit {
+                                prefix: format!("Moved {moved} bookmarks to "),
+                                commit: target.clone(),
+                            });
+                        }
+                        let verb = if set_ref.require_new {
+                            "create"
+                        } else {
+                            "point"
+                        };
+                        bookmark_desc = Some(if set_ref.require_new {
+                            format!(
+                                "{verb} bookmark {} pointing to commit {}",
+                                names_symbol(&set_ref.names),
+                                target.id().hex()
+                            )
+                        } else {
+                            format!(
+                                "{verb} bookmark {} to commit {}",
+                                names_symbol(&set_ref.names),
+                                target.id().hex()
+                            )
+                        });
+                    }
+                    Some(v1alpha::set_ref_action::Target::Delete(_)) => {
+                        let mut deleted = 0_usize;
+                        for name in &set_ref.names {
+                            if tx
+                                .repo()
+                                .view()
+                                .get_local_bookmark(name.as_str().as_ref())
+                                .is_absent()
+                            {
+                                return Err(DaemonError::not_found(
+                                    "BOOKMARK_NOT_FOUND",
+                                    format!("No such bookmark: {name}"),
+                                ));
+                            }
+                            engine::set_bookmark(tx.repo_mut(), name, None);
+                            deleted += 1;
+                        }
+                        base_lines.push(query::ReportLine::Text(format!(
+                            "Deleted {deleted} bookmarks."
+                        )));
+                        bookmark_desc =
+                            Some(format!("delete bookmark {}", names_symbol(&set_ref.names)));
+                    }
+                    _ => {
+                        return Err(DaemonError::unimplemented(
+                            "bookmark forget in the demo daemon",
+                        ));
+                    }
+                }
+                StepValue::default()
+            }
+            v1alpha::action::Action::AdvanceBookmarks(_) => StepValue::default(),
+            v1alpha::action::Action::Abandon(abandon) => {
+                let commits = context.commits(abandon.commits.as_ref())?;
+                if !spec.ignore_immutable {
+                    revsets.check_rewritable(
+                        base.as_ref(),
+                        &commits.iter().map(|c| c.id().clone()).collect::<Vec<_>>(),
+                    )?;
+                }
+                let to_abandon: std::collections::HashSet<CommitId> =
+                    commits.iter().map(|c| c.id().clone()).collect();
+                description_subject.extend(commits.iter().map(|c| c.id().clone()));
+                let options = jj_lib::rewrite::RewriteRefsOptions {
+                    delete_abandoned_bookmarks: !abandon.retain_bookmarks,
+                };
+                let mut num_rebased = 0_usize;
+                tx.repo_mut()
+                    .transform_descendants_with_options(
+                        commits.iter().map(|c| c.id().clone()).collect(),
+                        &jj_lib::revset::RevsetExpression::none(),
+                        &HashMap::new(),
+                        &options,
+                        async |rewriter| {
+                            if to_abandon.contains(rewriter.old_commit().id()) {
+                                rewriter.abandon();
+                            } else {
+                                rewriter.rebase().await?.write().await?;
+                                num_rebased += 1;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .block_on()
+                    .map_err(DaemonError::internal)?;
+                let deleted: Vec<String> = jj_lib::refs::diff_named_ref_targets(
+                    base.view().local_bookmarks(),
+                    tx.repo().view().local_bookmarks(),
+                )
+                .filter(|(_, (_old, new))| new.is_absent())
+                .map(|(name, _)| name.as_symbol().to_string())
+                .collect();
+                base_lines.push(query::ReportLine::Text(format!(
+                    "Abandoned {} commits:",
+                    commits.len()
+                )));
+                for commit in commits.iter().take(10) {
+                    base_lines.push(query::ReportLine::Commit {
+                        prefix: "  ".to_owned(),
+                        commit: commit.clone(),
+                    });
+                }
+                if commits.len() > 10 {
+                    base_lines.push(query::ReportLine::Text("  ...".to_owned()));
+                }
+                if !deleted.is_empty() {
+                    base_lines.push(query::ReportLine::Text(format!(
+                        "Deleted bookmarks: {}",
+                        deleted.join(", ")
+                    )));
+                }
+                if num_rebased > 0 {
+                    base_lines.push(query::ReportLine::Text(format!("Rebased {num_rebased} descendant commits onto parents of abandoned commits.")));
+                }
+                StepValue::default()
+            }
+            v1alpha::action::Action::MoveCommits(mv) => {
+                use jj_lib::rewrite::MoveCommitsTarget;
+                let location = mv.location.clone().unwrap_or_default();
+                if location.insert_after.is_some()
+                    || location.insert_before.is_some()
+                    || location.onto.is_none()
+                {
+                    return Err(DaemonError::unimplemented(
+                        "rebase -A/-B is not in the demo daemon",
+                    ));
+                }
+                let hexes =
+                    |ids: &[CommitId]| ids.iter().map(CommitId::hex).collect::<Vec<_>>().join("|");
+                let short = |id: &CommitId| id.hex()[..12].to_owned();
+                let new_parent_ids: Vec<CommitId> = context
+                    .commits(location.onto.as_ref())?
+                    .iter()
+                    .map(|c| c.id().clone())
+                    .collect();
+                let ids_of =
+                    |set: Option<&v1alpha::RevisionSet>| -> Result<Vec<CommitId>, DaemonError> {
+                        Ok(context
+                            .commits(set)?
+                            .iter()
+                            .map(|c| c.id().clone())
+                            .collect())
+                    };
+                // rebase.rs check_rebase_destinations.
+                let check_destinations = |roots: &[CommitId]| -> Result<(), DaemonError> {
+                    for root in roots {
+                        for parent in &new_parent_ids {
+                            if parent == root {
+                                return Err(DaemonError::invalid(
+                                    "REBASE_ONTO_ITSELF",
+                                    format!("Cannot rebase {} onto itself", short(root)),
+                                ));
+                            }
+                            if base
+                                .index()
+                                .is_ancestor(root, parent)
+                                .block_on()
+                                .map_err(DaemonError::internal)?
+                            {
+                                return Err(DaemonError::invalid(
+                                    "REBASE_ONTO_DESCENDANT",
+                                    format!(
+                                        "Cannot rebase {} onto descendant {}",
+                                        short(root),
+                                        short(parent)
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                let target = match &mv.target {
+                    Some(v1alpha::move_commits_action::Target::Revisions(set)) => {
+                        let ids = ids_of(Some(set))?;
+                        if !spec.ignore_immutable {
+                            revsets.check_rewritable(base.as_ref(), &ids)?;
+                        }
+                        if let Some(id) = ids.iter().find(|id| new_parent_ids.contains(id)) {
+                            return Err(DaemonError::invalid(
+                                "REBASE_ONTO_ITSELF",
+                                format!("Cannot rebase {} onto itself", short(id)),
+                            ));
+                        }
+                        MoveCommitsTarget::Commits(ids)
+                    }
+                    Some(v1alpha::move_commits_action::Target::Sources(set)) => {
+                        let ids = ids_of(Some(set))?;
+                        if !spec.ignore_immutable {
+                            revsets.check_rewritable(base.as_ref(), &ids)?;
+                        }
+                        check_destinations(&ids)?;
+                        MoveCommitsTarget::Roots(ids)
+                    }
+                    Some(v1alpha::move_commits_action::Target::Branches(set)) => {
+                        let branch = ids_of(Some(set))?;
+                        let roots = revsets.evaluate(
+                            base.as_ref(),
+                            &format!("roots(({})..({}))", hexes(&new_parent_ids), hexes(&branch)),
+                        )?;
+                        if !spec.ignore_immutable {
+                            revsets.check_rewritable(base.as_ref(), &roots)?;
+                        }
+                        check_destinations(&roots)?;
+                        MoveCommitsTarget::Roots(roots)
+                    }
+                    None => {
+                        return Err(DaemonError::invalid(
+                            "TARGET_REQUIRED",
+                            "rebase needs -r, -s or -b",
+                        ));
+                    }
+                };
+                let target_ids = match &target {
+                    MoveCommitsTarget::Commits(ids) | MoveCommitsTarget::Roots(ids) => ids.clone(),
+                };
+                if target_ids.is_empty() {
+                    base_lines.push(query::ReportLine::Text(
+                        "No revisions to rebase.".to_owned(),
+                    ));
+                    early_exit = true;
+                } else {
+                    let loc = jj_lib::rewrite::MoveCommitsLocation {
+                        new_parent_ids: new_parent_ids.clone(),
+                        new_child_ids: vec![],
+                        target: target.clone(),
+                    };
+                    let mut computed = jj_lib::rewrite::compute_move_commits(tx.repo(), &loc)
+                        .block_on()
+                        .map_err(DaemonError::internal)?;
+                    if !mv.keep_divergent {
+                        let divergent = jj_lib::rewrite::find_duplicate_divergent_commits(
+                            tx.repo(),
+                            &loc.new_parent_ids,
+                            &loc.target,
+                        )
+                        .block_on()
+                        .map_err(DaemonError::internal)?;
+                        computed.record_to_abandon(divergent.iter().map(|c| c.id().clone()));
+                        if !divergent.is_empty() {
+                            base_lines.push(query::ReportLine::Text(format!(
+                                "Abandoned {} divergent commits that were already present in the destination:",
+                                divergent.len()
+                            )));
+                            for commit in divergent.iter().take(10) {
+                                base_lines.push(query::ReportLine::Commit {
+                                    prefix: "  ".to_owned(),
+                                    commit: commit.clone(),
+                                });
+                            }
+                        }
+                    }
+                    let options = jj_lib::rewrite::RebaseOptions {
+                        empty: if mv.skip_emptied {
+                            jj_lib::rewrite::EmptyBehavior::AbandonNewlyEmpty
+                        } else {
+                            jj_lib::rewrite::EmptyBehavior::Keep
+                        },
+                        rewrite_refs: jj_lib::rewrite::RewriteRefsOptions {
+                            delete_abandoned_bookmarks: false,
+                        },
+                        simplify_ancestor_merge: mv.simplify_parents,
+                    };
+                    let stats = computed
+                        .apply(tx.repo_mut(), &options)
+                        .block_on()
+                        .map_err(DaemonError::internal)?;
+                    // rebase.rs print_move_commits_stats.
+                    let mut line = |text: String| base_lines.push(query::ReportLine::Text(text));
+                    if stats.num_skipped_rebases > 0 {
+                        line(format!(
+                            "Skipped rebase of {} commits that were already in place.",
+                            stats.num_skipped_rebases
+                        ));
+                    }
+                    if stats.num_rebased_targets > 0 {
+                        line(format!(
+                            "Rebased {} commits to destination.",
+                            stats.num_rebased_targets
+                        ));
+                    }
+                    if stats.num_rebased_descendants > 0 {
+                        line(format!(
+                            "Rebased {} descendant commits.",
+                            stats.num_rebased_descendants
+                        ));
+                    }
+                    if stats.num_abandoned_empty > 0 {
+                        line(format!(
+                            "Abandoned {} newly emptied commits.",
+                            stats.num_abandoned_empty
+                        ));
+                    }
+                }
+                // rebase.rs tx_description.
+                rebase_desc = Some(match &target {
+                    MoveCommitsTarget::Commits(ids) => match &ids[..] {
+                        [] => format!("rebase {} commits", ids.len()),
+                        [id] => format!("rebase commit {}", id.hex()),
+                        [first, others @ ..] => {
+                            format!("rebase commit {} and {} more", first.hex(), others.len())
+                        }
+                    },
+                    MoveCommitsTarget::Roots(ids) => match &ids[..] {
+                        [id] => format!("rebase commit {} and descendants", id.hex()),
+                        _ => format!("rebase {} commits and their descendants", ids.len()),
+                    },
+                });
+                StepValue::default()
+            }
+            v1alpha::action::Action::OperationRestore(restore) => {
+                match &restore.target {
+                    Some(v1alpha::operation_restore_action::Target::Undo(_)) => {
+                        let (target, parent) = engine::undo_targets(&base)?;
+                        // undo.rs: refuse to undo another workspace's operation.
+                        if !restore.allow_cross_workspace
+                            && let Some(op_ws) = &target.metadata().workspace_name
+                            && op_ws != &ws_name
+                        {
+                            return Err(DaemonError::precondition(
+                                "CROSS_WORKSPACE_UNDO",
+                                format!(
+                                    "Refusing to undo operation {} because it was performed in workspace {}\nHint: Use `--allow-cross-workspace` to undo it anyway, or use `jj op revert` to revert a specific operation",
+                                    &target.id().hex()[..12],
+                                    op_ws.as_symbol()
+                                ),
+                            ));
+                        }
+                        if target.metadata().description.starts_with("push ") {
+                            base_lines.push(query::ReportLine::Warning(
+                                "Undoing a push operation often leads to conflicted bookmarks."
+                                    .to_owned(),
+                            ));
+                            base_lines.push(query::ReportLine::Text(
+                                "Hint: To avoid this, run `jj redo` now.".to_owned(),
+                            ));
+                        }
+                        if target
+                            .metadata()
+                            .description
+                            .starts_with("remove workspace")
+                        {
+                            base_lines.push(query::ReportLine::Warning("Undoing a workspace removal restores the workspace, but does not restore the workspace directory.".to_owned()));
+                            base_lines.push(query::ReportLine::Text("Hint: Run `jj workspace forget` then `jj workspace add` to recreate the directory.".to_owned()));
+                        }
+                        base_lines.push(query::ReportLine::Operation {
+                            prefix: "Undid operation: ".to_owned(),
+                            operation: target.clone(),
+                        });
+                        base_lines.push(query::ReportLine::Operation {
+                            prefix: "Restored to operation: ".to_owned(),
+                            operation: parent.clone(),
+                        });
+                        let parent_view =
+                            parent.view().block_on().map_err(DaemonError::internal)?;
+                        let new_view = engine::view_restored_for_undo(
+                            parent_view.store_view(),
+                            base.view().store_view(),
+                        );
+                        tx.repo_mut().set_view(new_view);
+                        undo_parent = Some(parent.id().hex());
+                    }
+                    _ => return Err(DaemonError::unimplemented("only undo in the demo daemon")),
+                }
+                StepValue::default()
+            }
+            _ => {
+                return Err(DaemonError::unimplemented(
+                    "action not implemented in the demo daemon",
+                ));
+            }
+        };
+        outputs.push(value);
+    }
+    let first_subject = || {
+        description_subject
+            .first()
+            .map(CommitId::hex)
+            .unwrap_or_default()
+    };
+    let more = |verb: &str| {
+        let n = description_subject.len();
+        if n > 1 {
+            format!("{verb} {} and {} more", first_subject(), n - 1)
+        } else {
+            format!("{verb} {}", first_subject())
+        }
+    };
+    let op_description = match kind {
+        v1alpha::CommandKind::Commit => format!(
+            "commit {}",
+            old_wc.as_ref().map(CommitId::hex).unwrap_or_default()
+        ),
+        v1alpha::CommandKind::Describe => more("describe commit"),
+        v1alpha::CommandKind::New => "new empty commit".to_owned(),
+        v1alpha::CommandKind::Edit => format!("edit commit {}", first_subject()),
+        v1alpha::CommandKind::Abandon => more("abandon commit"),
+        v1alpha::CommandKind::Bookmark => bookmark_desc.unwrap_or_else(|| "bookmark".to_owned()),
+        v1alpha::CommandKind::Rebase => rebase_desc.unwrap_or_default(),
+        v1alpha::CommandKind::Undo => format!(
+            "{}{}",
+            engine::UNDO_OP_DESC_PREFIX,
+            undo_parent.unwrap_or_default()
+        ),
+        v1alpha::CommandKind::Custom => spec.custom_description.clone(),
+        _ => {
+            return Err(DaemonError::unimplemented(
+                "command kind not implemented in the demo daemon",
+            ));
+        }
+    };
+    let report_render = render_of(spec.report_render.as_ref());
+    let mut rendered: Vec<u8> = notices
+        .iter()
+        .flat_map(|n| format!("{n}\n").into_bytes())
+        .collect();
+    rendered.extend(query::render_report_lines(
+        &base,
+        &revsets,
+        invocation,
+        &report_render,
+        &base_lines,
+    )?);
+    if !tx.repo().has_changes() {
+        if !early_exit {
+            rendered.extend_from_slice(b"Nothing changed.\n");
+        }
+        return Ok(v1alpha::TransactionResult {
+            // ACCEPTED or MERGED come with compare-and-swap publishing.
+            integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
+            transaction: Some(v1alpha::Transaction {
+                name: String::new(),
+                state: v1alpha::TransactionState::Succeeded.into(),
+                operation_ids: vec![],
+                error: None,
+            }),
+            step_outputs: vec![],
+            report: Some(v1alpha::RepoChangeReport {
+                rendered,
+                ..Default::default()
+            }),
+        });
+    }
+    let rebased = tx
+        .repo_mut()
+        .rebase_descendants()
+        .block_on()
+        .map_err(DaemonError::internal)?;
+    if spec.end() == v1alpha::TransactionEnd::DryRun
+        || spec.end() == v1alpha::TransactionEnd::Discard
+    {
+        return Ok(v1alpha::TransactionResult::default());
+    }
+    // Phase C.
+    // WorkingCopyBecameImmutable (jj-cli finish_transaction): never leave @
+    // on an immutable commit; start a new one on top of it.
+    let mut became_immutable = false;
+    if let Some(wc_id) = tx.repo().view().get_wc_commit_id(&ws_name).cloned()
+        && revsets.is_immutable(tx.repo(), &wc_id)?
+    {
+        let wc = tx
+            .repo()
+            .store()
+            .get_commit(&wc_id)
+            .map_err(DaemonError::internal)?;
+        let new_wc = tx
+            .repo_mut()
+            .new_commit(vec![wc_id], wc.tree())
+            .write()
+            .block_on()
+            .map_err(DaemonError::internal)?;
+        tx.repo_mut()
+            .set_wc_commit(ws_name.clone(), new_wc.id().clone())
+            .map_err(DaemonError::internal)?;
+        became_immutable = true;
+    }
+    let mut workspace = daemon.workspaces.lock(&entry)?;
+    let published = tx
+        .commit(op_description)
+        .block_on()
+        .map_err(DaemonError::internal)?;
+    // Like stock jj: check out the operation we just published. Concurrent
+    // heads stay divergent until the next command reconciles them.
+    let head = published.clone();
+    let checkout = if invocation.at_operation.is_none()
+        && spec.snapshot_policy() != v1alpha::SnapshotPolicy::Skip
+    {
+        engine::update_working_copy(&mut workspace, &base, &head)
+    } else {
+        Ok(None)
+    };
+    drop(workspace);
+    // From here on the operation is published: nothing may turn the result
+    // into a failure (a retry would run the command twice). Errors become
+    // SUCCEEDED_WITH_ERRORS with the operation id kept.
+    let stats = checkout.as_ref().ok().and_then(Option::as_ref);
+    let report = (|| -> Result<Vec<u8>, DaemonError> {
+        let mut out =
+            query::render_report_lines(&head, &revsets, invocation, &report_render, &tx_lines)?;
+        if became_immutable {
+            out.extend(query::render_report_lines(&head, &revsets, invocation, &report_render, &[query::ReportLine::Warning(
+                "The working-copy commit became immutable; a new commit has been created on top of it.".to_owned(),
+            )])?);
+        }
+        if rebased > 0 {
+            out.extend_from_slice(format!("Rebased {rebased} descendant commits.\n").as_bytes());
+        }
+        out.extend(query::render_wc_report(
+            &head,
+            &revsets,
+            &invocation.config,
+            &invocation.settings,
+            &report_render,
+            old_wc.as_ref(),
+            &ws_name,
+            stats,
+        )?);
+        out.extend(query::render_conflict_report(
+            &base,
+            &head,
+            &revsets,
+            invocation,
+            &report_render,
+            old_wc.as_ref(),
+            &ws_name,
+        )?);
+        Ok(out)
+    })();
+    let error = match (checkout, report) {
+        (Ok(_), Ok(report)) => {
+            rendered.extend(report);
+            None
+        }
+        (Err(err), report) => {
+            // Checkout failed (e.g. a concurrent checkout): still show the report.
+            if let Ok(report) = report {
+                rendered.extend(report);
+            }
+            Some(err)
+        }
+        (Ok(_), Err(err)) => Some(err),
+    };
+    let (state, error) = match error {
+        None => (v1alpha::TransactionState::Succeeded, None),
+        Some(err) => (
+            v1alpha::TransactionState::SucceededWithErrors,
+            Some(jj_daemon_api::protos::google::rpc::Status {
+                code: err.code as i32,
+                message: err.message,
+                details: vec![],
+            }),
+        ),
+    };
+    Ok(v1alpha::TransactionResult {
+        // ACCEPTED or MERGED come with compare-and-swap publishing.
+        integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
+        transaction: Some(v1alpha::Transaction {
+            name: String::new(),
+            state: state.into(),
+            operation_ids: vec![published.op_id().as_bytes().to_vec()],
+            error,
+        }),
+        step_outputs: outputs
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v1alpha::StepOutput {
+                step_index: i32::try_from(i).unwrap_or(i32::MAX),
+                commit_id: v
+                    .commit
+                    .as_ref()
+                    .map(|c| c.as_bytes().to_vec())
+                    .unwrap_or_default(),
+                rewrites: vec![],
+                tree_id: vec![],
+            })
+            .collect(),
+        report: Some(v1alpha::RepoChangeReport {
+            working_copy_commit_id: head
+                .view()
+                .get_wc_commit_id(&ws_name)
+                .map(|c| c.as_bytes().to_vec())
+                .unwrap_or_default(),
+            rebased_descendant_count: i32::try_from(rebased).unwrap_or(i32::MAX),
+            new_conflicted_commit_ids: vec![],
+            rendered,
+            events: vec![],
+        }),
+    })
+}
