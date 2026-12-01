@@ -2973,6 +2973,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jj-cli-lib"
+version = "0.47.1"
+dependencies = [
+ "hyper-util",
+ "jj-daemon-api",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "toml_edit",
+ "tonic",
+ "tower",
+]
+
+[[package]]
 name = "jj-config"
 version = "0.47.1"
 dependencies = [

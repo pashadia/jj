@@ -1,0 +1,41 @@
+[package]
+name = "jj-cli-lib"
+description = "Client side of the interface between the jj CLI and jj-daemon"
+publish = false
+
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+categories.workspace = true
+keywords.workspace = true
+
+include = [
+    "/LICENSE",
+    "/src/",
+]
+
+[dependencies]
+jj-daemon-api = { workspace = true }
+thiserror = { workspace = true }
+toml_edit = { workspace = true }
+tonic = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+hyper-util = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+tower = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net"] }
+tokio-stream = { workspace = true }
+
+[lints]
+workspace = true
