@@ -209,7 +209,25 @@ pub fn load_repo_reporting(
     notices: &mut Vec<String>,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
     let loader = request_loader(workspace, invocation);
-    load_with(&loader, workspace, invocation, notices)
+    load_with(
+        &loader,
+        workspace,
+        invocation,
+        invocation.at_operation.as_deref(),
+        notices,
+    )
+}
+
+/// Loads the repository at head, even with `--at-operation`, reconciling
+/// divergent operation heads as stock jj does, and recording the status
+/// lines it prints when it does.
+pub fn load_head_reporting(
+    workspace: &Workspace,
+    invocation: &Invocation,
+    notices: &mut Vec<String>,
+) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    let loader = request_loader(workspace, invocation);
+    load_with(&loader, workspace, invocation, None, notices)
 }
 
 /// A repo loader over the workspace's stores, bound to the request's settings.
@@ -229,10 +247,11 @@ fn load_with(
     loader: &RepoLoader,
     workspace: &Workspace,
     invocation: &Invocation,
+    at_operation: Option<&str>,
     notices: &mut Vec<String>,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
     let loader = loader.clone();
-    match &invocation.at_operation {
+    match at_operation {
         Some(op_str) => {
             let op = jj_lib::op_walk::resolve_op_for_load(&loader, op_str)
                 .block_on()
