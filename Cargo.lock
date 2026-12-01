@@ -2934,6 +2934,7 @@ dependencies = [
  "jiff 1.0.3",
  "jj-cli",
  "jj-cli-lib",
+ "jj-daemon",
  "jj-daemon-api",
  "jj-frontend",
  "jj-lib",
