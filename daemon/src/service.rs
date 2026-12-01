@@ -920,6 +920,18 @@ fn execute(
                     };
                     let new_description =
                         description(rewrite.description.as_ref(), &draft, step_index, interact)?;
+                    // As stock jj describe: a commit whose description doesn't
+                    // change isn't rewritten (descriptions are all this step
+                    // changes so far).
+                    if !rewrite.force_rewrite
+                        && new_description
+                            .as_deref()
+                            .is_none_or(|text| text == commit.description())
+                    {
+                        value.commits.push(commit.id().clone());
+                        value.commit.get_or_insert(commit.id().clone());
+                        continue;
+                    }
                     let mut builder = tx.repo_mut().rewrite_commit(commit).block_on();
                     if let Some(text) = new_description {
                         builder = builder.set_description(text);
