@@ -168,6 +168,7 @@ use crate::cli_args::parse_early_args;
 use crate::cli_args::to_string_args;
 use crate::cli_args::warn_if_args_mismatch;
 use crate::command_error::CommandError;
+use crate::command_error::ErrorHint;
 use crate::command_error::handle_command_result;
 use crate::command_error::internal_error;
 use crate::command_error::internal_error_with_message;
@@ -2740,28 +2741,16 @@ to the current parents may contain changes from multiple commits.
         } else {
             let mut error = user_error(format!("Commit {commit_id:.12} is immutable"));
             let commit = repo.store().get_commit_async(&commit_id).await?;
-            error.add_formatted_hint_with(|formatter| {
-                write!(formatter, "Could not modify commit: ")?;
-                self.write_commit_summary(formatter, &commit)?;
-                Ok(())
-            });
-            error.add_hint("Immutable commits are used to protect shared history.");
-            error.add_hint(indoc::indoc! {"
-                For more information, see:
-                      - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits
-                      - `jj help -k config`, \"Set of immutable commits\""});
-
-            let (lower_bound, upper_bound) = immutable_expr
+            let rewrite_count = immutable_expr
                 .intersection(&to_rewrite_expr.descendants())
                 .evaluate(repo)?
                 .count_estimate()
                 .await?;
-            let exact = upper_bound == Some(lower_bound);
-            let or_more = if exact { "" } else { " or more" };
-            error.add_hint(format!(
-                "This operation would rewrite {lower_bound}{or_more} immutable commits."
+            error.hints.extend(immutable_commit_hints(
+                &commit,
+                &self.commit_summary_template(),
+                rewrite_count,
             ));
-
             error
         };
         Err(error)
@@ -3519,6 +3508,46 @@ pub fn print_updated_commits<'a>(
         writeln!(formatter, "  ...")?;
     }
     Ok(())
+}
+
+/// Returns the hints shown when an operation would rewrite the immutable
+/// `commit`.
+///
+/// The hints are, in order: the summary of `commit` rendered with
+/// `commit_summary_template`, why commits are immutable, where to read more,
+/// and how many immutable commits the operation would rewrite.
+///
+/// `rewrite_count` is the `(lower_bound, upper_bound)` estimate of the number
+/// of immutable commits the operation would rewrite, as returned by
+/// `Revset::count_estimate()`. If the bounds differ, the count is
+/// reported as "`lower_bound` or more".
+pub fn immutable_commit_hints(
+    commit: &Commit,
+    commit_summary_template: &TemplateRenderer<'_, Commit>,
+    rewrite_count: (usize, Option<usize>),
+) -> Vec<ErrorHint> {
+    let mut summary = FormatRecorder::new(true);
+    write!(summary, "Could not modify commit: ")
+        .and_then(|()| commit_summary_template.format(commit, &mut summary))
+        .expect("write() to FormatRecorder should never fail");
+
+    let (lower_bound, upper_bound) = rewrite_count;
+    let exact = upper_bound == Some(lower_bound);
+    let or_more = if exact { "" } else { " or more" };
+    vec![
+        ErrorHint::Formatted(summary),
+        ErrorHint::PlainText("Immutable commits are used to protect shared history.".to_owned()),
+        ErrorHint::PlainText(
+            indoc::indoc! {"
+                For more information, see:
+                      - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits
+                      - `jj help -k config`, \"Set of immutable commits\""}
+            .to_owned(),
+        ),
+        ErrorHint::PlainText(format!(
+            "This operation would rewrite {lower_bound}{or_more} immutable commits."
+        )),
+    ]
 }
 
 #[instrument(skip_all)]
@@ -4817,7 +4846,11 @@ pub fn shell_quote(s: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    use testutils::TestRepo;
+
     use super::*;
+    use crate::formatter::PlainTextFormatter;
+    use crate::templater::PropertyPlaceholder;
 
     #[test]
     fn test_parse_index_or_match_choice() {
@@ -4928,5 +4961,91 @@ mod tests {
         );
         assert_eq!(parse("1", &candidates), Ok(0));
         assert_eq!(parse("2", &candidates), Ok(1));
+    }
+
+    /// Renders `hints` as text, with colour disabled.
+    fn render_hints(hints: &[ErrorHint]) -> Vec<String> {
+        hints
+            .iter()
+            .map(|hint| match hint {
+                ErrorHint::PlainText(message) => message.clone(),
+                ErrorHint::Formatted(recorded) => {
+                    let mut output = Vec::new();
+                    recorded
+                        .replay(&mut PlainTextFormatter::new(&mut output))
+                        .unwrap();
+                    String::from_utf8(output).unwrap()
+                }
+            })
+            .collect()
+    }
+
+    /// Renders the hints for the root commit, with a commit summary template
+    /// that prints a fixed placeholder.
+    fn render_immutable_commit_hints(rewrite_count: (usize, Option<usize>)) -> Vec<String> {
+        let test_repo = TestRepo::init();
+        let commit = test_repo.repo.store().root_commit();
+        let template = TemplateRenderer::new(
+            Box::new("<commit summary>".to_owned()),
+            PropertyPlaceholder::new(),
+        )
+        .labeled(["commit"]);
+        render_hints(&immutable_commit_hints(&commit, &template, rewrite_count))
+    }
+
+    #[test]
+    fn test_immutable_commit_hints() {
+        assert_eq!(
+            render_immutable_commit_hints((1, Some(1))),
+            [
+                "Could not modify commit: <commit summary>",
+                "Immutable commits are used to protect shared history.",
+                "For more information, see:\n      \
+                 - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits\n      \
+                 - `jj help -k config`, \"Set of immutable commits\"",
+                // The count is not pluralised: one commit is "1 immutable commits".
+                "This operation would rewrite 1 immutable commits.",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_immutable_commit_hints_commit_summary() {
+        let hints = render_immutable_commit_hints((1, Some(1)));
+        // Only the first hint shows the commit summary, rendered from the
+        // template and prefixed with plain text.
+        assert_eq!(hints[0], "Could not modify commit: <commit summary>");
+        assert!(
+            hints[1..]
+                .iter()
+                .all(|hint| !hint.contains("<commit summary>"))
+        );
+    }
+
+    #[test]
+    fn test_immutable_commit_hints_rewrite_count() {
+        let count_hint = |rewrite_count| render_immutable_commit_hints(rewrite_count)[3].clone();
+        // Exact counts
+        assert_eq!(
+            count_hint((0, Some(0))),
+            "This operation would rewrite 0 immutable commits."
+        );
+        assert_eq!(
+            count_hint((1, Some(1))),
+            "This operation would rewrite 1 immutable commits."
+        );
+        assert_eq!(
+            count_hint((2, Some(2))),
+            "This operation would rewrite 2 immutable commits."
+        );
+        // Inexact counts report the lower bound
+        assert_eq!(
+            count_hint((1, Some(3))),
+            "This operation would rewrite 1 or more immutable commits."
+        );
+        assert_eq!(
+            count_hint((2, None)),
+            "This operation would rewrite 2 or more immutable commits."
+        );
     }
 }
