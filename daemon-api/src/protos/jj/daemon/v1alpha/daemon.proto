@@ -1,0 +1,2111 @@
+// Copyright 2026 The GCS proposal authors.
+// Licensed under the Apache License, Version 2.0.
+//
+// jj-daemon action interface, v1alpha (proposal v2).
+//
+// The contract between any jj front end (jj-cli, IDE plugin, GUI, script
+// runner) and jj-daemon. Front ends never send argv for execution. They
+// resolve an invocation, run read-only queries, and submit transactions made
+// of typed actions. One transaction ends in at most one jj operation (the
+// documented exceptions are listed on CommandKind), so composite CLI commands
+// such as `jj commit` (= describe + new) keep standalone semantics.
+//
+// Conventions
+// - IDs: commit, change, tree and operation IDs are raw bytes (`bytes`), never
+//   hex strings and never prefixes. Revsets and filesets are strings in jj's
+//   own languages.
+// - Fields without a google.api.field_behavior annotation are OPTIONAL.
+// - Errors: google.rpc.Status with exactly one google.rpc.ErrorInfo,
+//   domain "daemon.jj-vcs.dev" (AIP-193). jj's hints follow in a
+//   google.rpc.Help, one link per hint, with the hint in `description` and an
+//   empty `url`.
+// - Workspaces: one jj-daemon serves all of a user's workspaces, so every
+//   request that runs jj work names its workspace (WorkspaceRef). Reasons:
+//   WORKSPACE_NOT_SERVED (FAILED_PRECONDITION) if jj-daemon doesn't serve it,
+//   WORKSPACE_MISMATCH (INVALID_ARGUMENT) if a request names a different
+//   workspace from its invocation, INVOCATION_EXPIRED (NOT_FOUND) if the
+//   invocation is from before a jj-daemon restart or its lease expired.
+// - Fields added on top of the prototype's interface are numbered from 20,
+//   clear of the prototype's own numbering.
+// - Status: proposal. Validated with protoc and buf lint; not implemented.
+
+syntax = "proto3";
+
+package jj.daemon.v1alpha;
+
+import "google/api/field_behavior.proto";
+import "google/api/field_info.proto";
+import "google/protobuf/timestamp.proto";
+import "google/rpc/status.proto";
+
+option go_package = "jj-vcs.dev/daemon/apiv1alpha/daemonpb;daemonpb";
+option java_multiple_files = true;
+option java_package = "dev.jjvcs.daemon.v1alpha";
+
+// ===========================================================================
+// Services
+// ===========================================================================
+
+// Compatibility and lifecycle. Kept minimal and stable so an incompatible
+// client can still diagnose and drain a daemon.
+service LifecycleService {
+  // Negotiates protocol version, action catalog version and capabilities.
+  rpc CheckCompatibility(CheckCompatibilityRequest)
+      returns (CheckCompatibilityResponse);
+  // Reports readiness, tracked repositories and active work.
+  rpc GetDaemonStatus(GetDaemonStatusRequest) returns (DaemonStatus);
+  // Stops admission and shuts down at an idle boundary (PRD safe stop).
+  rpc DrainDaemon(DrainDaemonRequest) returns (DrainDaemonResponse);
+}
+
+// Resolves what an invocation refers to. Never mutates the repository and
+// never snapshots: the snapshot policy is chosen per request, after the client
+// knows which command it is running.
+service InvocationService {
+  // Workspace, effective config, alias + default-command expansion.
+  rpc ResolveInvocation(ResolveInvocationRequest) returns (Invocation);
+}
+
+// Read-only work. Never creates an operation other than the optional
+// working-copy snapshot that standalone jj also performs before a read.
+service QueryService {
+  // Bidirectional only so the client can signal that an external diff tool
+  // finished with daemon-materialised directories (`jj diff --tool`).
+  rpc RunQuery(stream RunQueryRequest) returns (stream RunQueryResponse);
+}
+
+// Mutations. One stream == one jj transaction.
+service TransactionService {
+  // First client message must be `begin`. The daemon may pause at a step with
+  // a client-deferred input and send `interaction`; the client answers with
+  // `interaction_result`. Closing the stream before `result` cancels at the
+  // next safe point unless the transaction passed its point of no return.
+  rpc ExecuteTransaction(stream ExecuteTransactionRequest)
+      returns (stream ExecuteTransactionResponse);
+  // Returns the recorded state of a transaction by name, e.g. after a lost
+  // reply. Never re-executes (PRD no-replay rule).
+  rpc GetTransaction(GetTransactionRequest) returns (Transaction);
+  // Requests cancellation at the next safe point.
+  rpc CancelTransaction(CancelTransactionRequest) returns (Transaction);
+}
+
+// Repository registry and bootstrap (clone/init have no repository yet).
+service RepositoryService {
+  // Creates a repository (git init / clone); streams progress.
+  rpc CreateRepository(stream CreateRepositoryRequest)
+      returns (stream CreateRepositoryResponse);
+  // Lists tracked repositories (AIP-158 pagination).
+  rpc ListRepositories(ListRepositoriesRequest)
+      returns (ListRepositoriesResponse);
+  // Untracks a repository without touching its data (PRD management).
+  rpc UntrackRepository(UntrackRepositoryRequest)
+      returns (UntrackRepositoryResponse);
+}
+
+// ===========================================================================
+// Shared value types
+// ===========================================================================
+
+// Native path. Unix bytes or Windows UTF-16LE; never lossy-converted.
+message NativePath {
+  // Exactly one encoding, matching the client's platform.
+  oneof encoding {
+    // Raw bytes of a Unix path.
+    bytes unix_bytes = 1;
+    // UTF-16LE code units of a Windows path.
+    bytes windows_utf16le = 2;
+  }
+}
+
+// Which workspace a request is for. The CLI reads it from
+// `.jj/working_copy/workspace` and never assigns or changes it.
+message WorkspaceRef {
+  // The repository, as commit cloud knows it.
+  string repository_id = 1 [(google.api.field_behavior) = REQUIRED];
+  // The workspace in that repository.
+  string workspace_name = 2 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Marker for oneof cases that carry no data. Used instead of `bool` so that a
+// case cannot be "selected but false" (proto3 oneof semantics).
+message Selected {}
+
+// Non-fatal message from jj (warnings, hints), rendered or structured.
+message Diagnostic {
+  // ErrorInfo-style reason, e.g. "DESCENDANTS_REBASED".
+  string reason = 1;
+  // Human-readable text, identical to standalone jj's stderr line.
+  string message = 2;
+  // jj hints that follow the message.
+  repeated string hints = 3;
+}
+
+// Progress of a long step (git fetch/push sideband, signing, tool runs).
+message Progress {
+  // Step that reports progress.
+  int32 step_index = 1;
+  // Progress label, e.g. "Signing".
+  string label = 2;
+  // Items done.
+  int64 current = 3;
+  // Total items, 0 if unknown.
+  int64 total = 4;
+  // Remote sideband bytes (git), forwarded verbatim.
+  bytes remote_message = 5;
+}
+
+// ===========================================================================
+// Lifecycle
+// ===========================================================================
+
+// Request for LifecycleService.CheckCompatibility.
+message CheckCompatibilityRequest {
+  // Protocol versions the client speaks, e.g. "v1alpha".
+  repeated string protocol_versions = 1
+      [(google.api.field_behavior) = REQUIRED];
+  // Client build identity, for diagnostics.
+  string client_build = 2;
+  // Action catalog version the client was built against.
+  int32 action_catalog_version = 3 [(google.api.field_behavior) = REQUIRED];
+  // Capabilities the client offers, e.g. "interaction.edit_text",
+  // "interaction.select_changes.local_directories", "interaction.credential".
+  repeated string client_capabilities = 4;
+}
+
+// Response for LifecycleService.CheckCompatibility.
+message CheckCompatibilityResponse {
+  // Selected protocol version.
+  string protocol_version = 1 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Pinned jj release the daemon executes against, e.g. "0.47.1".
+  string jj_version = 2 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Action catalog version of the daemon.
+  int32 action_catalog_version = 3
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Daemon capabilities, including extension action type URLs.
+  repeated string daemon_capabilities = 4
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Identifies this daemon process instance.
+  string daemon_instance = 5 [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// Request for LifecycleService.GetDaemonStatus.
+message GetDaemonStatusRequest {}
+
+// Daemon health and load.
+message DaemonStatus {
+  // True once the daemon accepts requests.
+  bool ready = 1 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Tracked repositories.
+  int32 tracked_repository_count = 2
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Transactions not yet finished.
+  int32 active_transaction_count = 3
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// Request for LifecycleService.DrainDaemon.
+message DrainDaemonRequest {
+  // Guards against draining a replacement instance.
+  string expected_daemon_instance = 1
+      [(google.api.field_behavior) = REQUIRED];
+}
+
+// Response for LifecycleService.DrainDaemon.
+message DrainDaemonResponse {
+  // True if the daemon reached an idle boundary and stops.
+  bool drained = 1 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Transactions that block shutdown.
+  repeated string blocking_transactions = 2
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// ===========================================================================
+// Invocation
+// ===========================================================================
+
+// How a request treats the working copy before reading the repository.
+enum SnapshotPolicy {
+  // Treated as SNAPSHOT_POLICY_AUTO.
+  SNAPSHOT_POLICY_UNSPECIFIED = 0;
+  // Snapshot as its own operation first (jj default). Requests on the same
+  // workspace share a snapshot only if it *started after* they were
+  // admitted; otherwise they wait and share the next one (single-flight
+  // without missing edits made before the request).
+  SNAPSHOT_POLICY_AUTO = 1;
+  // `--ignore-working-copy`, `op integrate`, `workspace root`, config reads.
+  SNAPSHOT_POLICY_SKIP = 2;
+  // `jj workspace update-stale`.
+  SNAPSHOT_POLICY_RECOVER_STALE = 3;
+}
+
+// Colour mode for rendered output.
+enum ColorMode {
+  // Daemon default (never).
+  COLOR_MODE_UNSPECIFIED = 0;
+  // No colour.
+  COLOR_MODE_NEVER = 1;
+  // ANSI colour.
+  COLOR_MODE_ALWAYS = 2;
+  // jj's `--color=debug` label output.
+  COLOR_MODE_DEBUG = 3;
+}
+
+// A `--config NAME=VALUE` or `--config-file PATH` occurrence.
+message ConfigOverride {
+  // Exactly one source.
+  oneof source {
+    // A single NAME=VALUE pair.
+    NameValue name_value = 1;
+    // A config file path.
+    NativePath file = 2;
+  }
+}
+
+// A config key and its TOML value text.
+message NameValue {
+  // Dotted config key, e.g. "ui.color".
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+  // TOML value text, parsed like `--config`.
+  string value = 2 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Request for InvocationService.ResolveInvocation.
+message ResolveInvocationRequest {
+  // Caller cwd.
+  NativePath cwd = 1 [(google.api.field_behavior) = REQUIRED];
+  // `-R/--repository`, if given.
+  NativePath repository = 2;
+  // `--config` / `--config-file` occurrences, in order.
+  repeated ConfigOverride config_overrides = 3;
+  // `--at-operation`; empty means head.
+  string at_operation = 4;
+  // Command-line words after global flags. The daemon expands aliases and the
+  // default command with jj's own resolver and returns the result. Non-CLI
+  // clients leave this empty.
+  repeated string args = 5;
+  // Per-invocation environment. Only the allowlisted keys are accepted
+  // (JJ_USER, JJ_EMAIL, JJ_TIMESTAMP, JJ_OP_TIMESTAMP, JJ_OP_HOSTNAME,
+  // JJ_OP_USERNAME, JJ_RANDOMNESS_SEED, JJ_CONFIG, JJ_EDITOR, EDITOR, VISUAL,
+  // HOME, XDG_CONFIG_HOME, PATH, SSH_AUTH_SOCK, GPG_TTY, GIT_*); others are
+  // rejected with INVALID_ARGUMENT. Never persisted.
+  map<string, string> environment = 6;
+  // Path of the client's controlling terminal, if any (for GPG_TTY/pinentry).
+  NativePath terminal_path = 7;
+  // Operation attributes recorded verbatim on every operation this
+  // invocation writes, including snapshot operations started by queries
+  // (jj-cli records "args", e.g. "jj commit -m second").
+  map<string, string> operation_attributes = 8;
+  // The workspace this invocation is for.
+  WorkspaceRef workspace = 20 [(google.api.field_behavior) = REQUIRED];
+}
+
+// The resolved invocation: what a front end needs to parse and translate.
+message Invocation {
+  // Resource name: "invocations/{invocation}". A lease: valid until idle
+  // expiry; pins nothing that `util gc` may prune.
+  string name = 1 [
+    (google.api.field_behavior) = IDENTIFIER,
+    (google.api.field_behavior) = OUTPUT_ONLY
+  ];
+  // "repositories/{repository}".
+  string repository = 2 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Workspace name, e.g. "default".
+  string workspace = 3 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Workspace root on disk.
+  NativePath workspace_root = 4 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Alias- and default-command-expanded args, ready for client parsing.
+  repeated string expanded_args = 5
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Config values the client itself needs: ui.editor, ui.pager, ui.color,
+  // ui.paginate, ui.diff-editor, ui.merge-editor, merge-tools.*. Policy
+  // config (advance-bookmarks, ui.movement.edit, trailers, signing) is applied
+  // daemon-side and not exposed here.
+  map<string, string> client_settings = 6
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Non-fatal diagnostics (deprecated config, alias warnings).
+  repeated Diagnostic warnings = 7 [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// ===========================================================================
+// Selectors
+// ===========================================================================
+
+// Output of an earlier step in the same transaction, e.g. step 0's commit.
+message StepOutputRef {
+  // Index of an earlier step.
+  int32 step_index = 1 [(google.api.field_behavior) = REQUIRED];
+  // Which output of that step.
+  StepOutputField field = 2;
+}
+
+// Selects one output of a step.
+enum StepOutputField {
+  // The step's primary commit.
+  STEP_OUTPUT_FIELD_UNSPECIFIED = 0;
+  // The step's primary commit (explicit).
+  STEP_OUTPUT_FIELD_COMMIT = 1;
+  // The step's computed tree.
+  STEP_OUTPUT_FIELD_TREE = 2;
+  // All commits the step created or rewrote (new IDs).
+  STEP_OUTPUT_FIELD_COMMITS = 3;
+}
+
+// Exactly one commit.
+message CommitSelector {
+  // Exactly one form.
+  oneof selector {
+    // Revset that must resolve to exactly one commit, evaluated against the
+    // transaction's base repo with the invocation's aliases ("@", "@-").
+    string revset = 1;
+    // Full commit ID.
+    bytes commit_id = 2;
+    // Output of an earlier step.
+    StepOutputRef step_output = 3;
+  }
+}
+
+// Zero or more commits.
+message RevisionSet {
+  // Exactly one form.
+  oneof selector {
+    // Revset expression.
+    string revset = 1;
+    // Explicit commit IDs.
+    CommitIds commit_ids = 2;
+    // Output of an earlier step.
+    StepOutputRef step_output = 3;
+  }
+}
+
+// A list of full commit IDs.
+message CommitIds {
+  // Full commit IDs.
+  repeated bytes commit_ids = 1;
+}
+
+// Where new or moved commits go (`-o`, `-A`, `-B`).
+message Location {
+  // `-o/--onto`.
+  RevisionSet onto = 1;
+  // `-A/--insert-after`.
+  RevisionSet insert_after = 2;
+  // `-B/--insert-before`.
+  RevisionSet insert_before = 3;
+}
+
+// A tree computed earlier in the transaction or taken from commits.
+message TreeRef {
+  // Exactly one source.
+  oneof source {
+    // Tree of one commit.
+    CommitSelector commit_tree = 1;
+    // Merge of the commits' trees (default for new commits).
+    RevisionSet merge_of = 2;
+    // Tree output of an earlier step.
+    StepOutputRef step_output = 3;
+  }
+}
+
+// A description. `editor` makes the daemon send an EditText interaction.
+message DescriptionSpec {
+  // Exactly one source.
+  oneof source {
+    // Keep the current description.
+    Selected keep = 1;
+    // Raw `-m` paragraphs as typed; joined daemon-side with jj-cli's
+    // join_message_paragraphs (single source of truth).
+    MessageParagraphs message_paragraphs = 2;
+    // Exact text, used as-is (API clients that already normalised).
+    string exact = 3;
+    // Open the editor on jj's rendered description template.
+    EditorDescription editor = 4;
+    // Combine the sources' descriptions (squash), editing if they conflict.
+    CombineDescriptions combine = 5;
+    // Render a configured template (e.g. "templates.revert_description").
+    TemplateDescription template = 6;
+  }
+  // Apply `templates.commit_trailers` with jj's rule (only when the
+  // description is non-empty or the editor is used).
+  bool add_trailers = 7;
+}
+
+// Raw `-m` paragraphs.
+message MessageParagraphs {
+  // Paragraphs as typed.
+  repeated string paragraphs = 1;
+}
+
+// Open the description editor.
+message EditorDescription {
+  // Intro comment shown above the description.
+  string intro = 1;
+}
+
+// Combine descriptions of several commits.
+message CombineDescriptions {
+  // Commits whose descriptions are combined.
+  RevisionSet sources = 1 [(google.api.field_behavior) = REQUIRED];
+  // Destination commit.
+  CommitSelector destination = 2;
+}
+
+// Render a description from a configured template.
+message TemplateDescription {
+  // Config key of the template.
+  string config_key = 1 [(google.api.field_behavior) = REQUIRED];
+  // Commit the template is evaluated against (e.g. the reverted commit).
+  CommitSelector subject = 2 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Path restriction plus optional interactive selection.
+message ChangeSelection {
+  // Fileset expression, evaluated relative to the invocation cwd.
+  string fileset = 1;
+  // If set, the daemon sends a SelectChanges interaction.
+  InteractiveSelection interactive = 2;
+}
+
+// Interactive selection options.
+message InteractiveSelection {
+  // Tool name, ":builtin", or empty for ui.diff-editor.
+  string tool = 1;
+  // Instructions shown to the user.
+  string instructions = 2;
+}
+
+// A file's state in a tree.
+message FileValue {
+  // Exactly one kind.
+  oneof kind {
+    // Regular file.
+    RegularFile file = 1;
+    // Symlink target.
+    bytes symlink_target = 2;
+    // Path absent / deleted.
+    Selected absent = 3;
+    // Materialised conflict (markers in jj's configured style).
+    bytes conflict_markers = 4;
+  }
+}
+
+// A regular file.
+message RegularFile {
+  // File contents.
+  bytes contents = 1;
+  // Executable bit.
+  bool executable = 2;
+}
+
+// A path and its state.
+message FileEntry {
+  // Repository-relative path, '/'-separated.
+  string repo_path = 1 [(google.api.field_behavior) = REQUIRED];
+  // State of the file.
+  FileValue value = 2 [(google.api.field_behavior) = REQUIRED];
+}
+
+// ===========================================================================
+// Queries
+// ===========================================================================
+
+// Output form of a query.
+enum OutputFormat {
+  // Treated as OUTPUT_FORMAT_RENDERED.
+  OUTPUT_FORMAT_UNSPECIFIED = 0;
+  // Bytes rendered by jj's templater/formatter for a terminal or pipe.
+  OUTPUT_FORMAT_RENDERED = 1;
+  // Typed records (QueryRecord).
+  OUTPUT_FORMAT_STRUCTURED = 2;
+}
+
+// How rendered output is produced.
+message RenderOptions {
+  // Rendered or structured.
+  OutputFormat format = 1;
+  // Colour mode chosen by the client after terminal detection.
+  ColorMode color = 2;
+  // Terminal width in columns, 0 if not a terminal.
+  int32 terminal_width = 3;
+  // Template text or config key (e.g. "templates.log").
+  string template = 4;
+  // Draw the graph.
+  bool graph = 5;
+}
+
+// Client -> daemon messages of RunQuery.
+message RunQueryRequest {
+  // First message: the query; later: external tool completion.
+  oneof message {
+    // The query. Must be first.
+    Query query = 1;
+    // External diff tool finished with the materialised directories.
+    Selected external_tool_done = 2;
+  }
+}
+
+// A read-only query.
+message Query {
+  // "invocations/{invocation}".
+  string invocation = 1 [(google.api.field_behavior) = REQUIRED];
+  // Snapshot policy for this request.
+  SnapshotPolicy snapshot_policy = 2;
+  // Rendering options.
+  RenderOptions render = 3;
+  // Exactly one query kind.
+  oneof kind {
+    // Revisions, locations, operations.
+    ResolveQuery resolve = 10;
+    // log / show / evolog.
+    LogQuery log = 11;
+    // diff / interdiff.
+    DiffQuery diff = 12;
+    // status.
+    StatusQuery status = 13;
+    // file list / show / search / annotate.
+    FileQuery file = 14;
+    // bookmark / tag / workspace / remote lists.
+    RefListQuery ref_list = 15;
+    // op log / show / diff.
+    OperationLogQuery operation_log = 16;
+    // config get / list / path.
+    ConfigQuery config = 17;
+  }
+  // The workspace; must match the invocation's.
+  WorkspaceRef workspace = 20 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Resolve revisions, a location, or an operation.
+message ResolveQuery {
+  // What to resolve.
+  oneof target {
+    // Revisions.
+    RevisionSet revisions = 1;
+    // A `-o/-A/-B` location.
+    Location location = 2;
+    // An operation expression.
+    string operation = 3;
+  }
+}
+
+// log, show, evolog.
+message LogQuery {
+  // Revisions to show.
+  RevisionSet revisions = 1;
+  // Evolution log of these commits instead of the graph.
+  bool evolution = 2;
+  // Maximum entries; 0 = no limit.
+  int32 limit = 3;
+  // Reverse order.
+  bool reversed = 4;
+  // Also show patches.
+  DiffQuery patch = 5;
+  // `jj show`: `templates.show`, no graph, "show" labels; `patch` absent
+  // means `--no-patch`. (Added after the demo implementation found the gap.)
+  bool show = 6;
+}
+
+// Diff output format.
+enum DiffFormat {
+  // jj default from config.
+  DIFF_FORMAT_UNSPECIFIED = 0;
+  // --color-words.
+  DIFF_FORMAT_COLOR_WORDS = 1;
+  // --git.
+  DIFF_FORMAT_GIT = 2;
+  // --summary.
+  DIFF_FORMAT_SUMMARY = 3;
+  // --stat.
+  DIFF_FORMAT_STAT = 4;
+  // --name-only.
+  DIFF_FORMAT_NAME_ONLY = 5;
+  // --types.
+  DIFF_FORMAT_TYPES = 6;
+  // --tool: materialise and let the client run the tool.
+  DIFF_FORMAT_EXTERNAL_TOOL = 7;
+}
+
+// diff between two trees.
+message DiffQuery {
+  // Left side.
+  TreeRef source = 1;
+  // Right side.
+  TreeRef destination = 2;
+  // Path restriction.
+  string fileset = 3;
+  // Formats to produce.
+  repeated DiffFormat formats = 4;
+  // Context lines.
+  int32 context_lines = 5;
+}
+
+// status.
+message StatusQuery {
+  // Path restriction.
+  string fileset = 1;
+}
+
+// file list / show / search / annotate.
+message FileQuery {
+  // Revision to read.
+  CommitSelector revision = 1;
+  // Path restriction.
+  string fileset = 2;
+  // Exactly one operation.
+  oneof operation {
+    // file list.
+    Selected list = 3;
+    // file show (binary-safe).
+    Selected show = 4;
+    // file search pattern.
+    string search_pattern = 5;
+    // file annotate.
+    Selected annotate = 6;
+  }
+}
+
+// Kinds of named refs.
+enum RefKind {
+  // Invalid.
+  REF_KIND_UNSPECIFIED = 0;
+  // Bookmarks.
+  REF_KIND_BOOKMARK = 1;
+  // Tags.
+  REF_KIND_TAG = 2;
+  // Workspaces.
+  REF_KIND_WORKSPACE = 3;
+  // Git remotes.
+  REF_KIND_GIT_REMOTE = 4;
+}
+
+// bookmark/tag/workspace/remote lists.
+message RefListQuery {
+  // What to list.
+  RefKind kind = 1 [(google.api.field_behavior) = REQUIRED];
+  // Name patterns.
+  repeated string name_patterns = 2;
+  // Include remote refs.
+  bool include_remotes = 3;
+}
+
+// op log / show / diff.
+message OperationLogQuery {
+  // Start operation expression; empty = head.
+  string from_operation = 1;
+  // Maximum entries; 0 = no limit.
+  int32 limit = 2;
+  // Include operation diffs.
+  bool with_diff = 3;
+}
+
+// config get / list / path.
+message ConfigQuery {
+  // Key or prefix; empty = all.
+  string name = 1;
+  // Include built-in defaults.
+  bool include_defaults = 2;
+  // Return file paths for this level instead of values (`config path`).
+  ConfigLevel path_of_level = 3;
+}
+
+// Daemon -> client messages of RunQuery.
+message RunQueryResponse {
+  // One payload per message.
+  oneof payload {
+    // Rendered stdout bytes.
+    bytes rendered = 1;
+    // Structured record.
+    QueryRecord record = 2;
+    // Stderr line (warning or hint).
+    Diagnostic diagnostic = 3;
+    // `--tool` diff: run the tool on these directories, then send
+    // external_tool_done; the daemon deletes them afterwards.
+    LocalDirectories external_tool_directories = 4;
+  }
+}
+
+// Typed record for structured output (PRD AC-26).
+message QueryRecord {
+  // Exactly one record kind.
+  oneof record {
+    // A commit (log/show/evolog/resolve).
+    CommitRecord commit = 1;
+    // A changed path (diff/status).
+    FileChangeRecord file_change = 2;
+    // A ref (ref_list).
+    RefRecord ref = 3;
+    // An operation (operation_log/resolve).
+    OperationRecord operation = 4;
+    // A config value (config).
+    NameValue config_value = 5;
+    // File content chunk (file show).
+    FileEntry file = 6;
+  }
+}
+
+// Commit metadata.
+message CommitRecord {
+  // Commit ID.
+  bytes commit_id = 1;
+  // Change ID.
+  bytes change_id = 2;
+  // Parent commit IDs.
+  repeated bytes parent_ids = 3;
+  // Full description.
+  string description = 4;
+  // Author name.
+  string author_name = 5;
+  // Author email.
+  string author_email = 6;
+  // Author timestamp.
+  google.protobuf.Timestamp author_time = 7;
+  // True if immutable per immutable_heads().
+  bool immutable = 8;
+  // True if the tree has conflicts.
+  bool conflicted = 9;
+  // Workspaces editing this commit.
+  repeated string working_copy_of = 10;
+  // Local bookmarks pointing here.
+  repeated string bookmarks = 11;
+  // Graph edges to draw before this node (graph mode only).
+  repeated bytes graph_edge_targets = 12;
+}
+
+// Kind of change to a path.
+enum FileChangeKind {
+  // Invalid.
+  FILE_CHANGE_KIND_UNSPECIFIED = 0;
+  // Added.
+  FILE_CHANGE_KIND_ADDED = 1;
+  // Modified.
+  FILE_CHANGE_KIND_MODIFIED = 2;
+  // Removed.
+  FILE_CHANGE_KIND_REMOVED = 3;
+  // Copied.
+  FILE_CHANGE_KIND_COPIED = 4;
+  // Renamed.
+  FILE_CHANGE_KIND_RENAMED = 5;
+}
+
+// A changed path.
+message FileChangeRecord {
+  // Path after the change.
+  string repo_path = 1;
+  // Path before a copy/rename.
+  string source_path = 2;
+  // Kind of change.
+  FileChangeKind kind = 3;
+  // True if the result is conflicted.
+  bool conflicted = 4;
+}
+
+// A named ref.
+message RefRecord {
+  // Ref kind.
+  RefKind kind = 1;
+  // Name.
+  string name = 2;
+  // Remote, empty for local.
+  string remote = 3;
+  // Target commits (several if conflicted).
+  repeated bytes target_commit_ids = 4;
+  // Tracked remote ref.
+  bool tracked = 5;
+}
+
+// An operation.
+message OperationRecord {
+  // Operation ID.
+  bytes operation_id = 1;
+  // Parent operation IDs.
+  repeated bytes parent_ids = 2;
+  // Description.
+  string description = 3;
+  // Attributes (e.g. "args").
+  map<string, string> attributes = 4;
+  // End time.
+  google.protobuf.Timestamp end_time = 5;
+}
+
+// Config file level.
+enum ConfigLevel {
+  // Not set.
+  CONFIG_LEVEL_UNSPECIFIED = 0;
+  // User config.
+  CONFIG_LEVEL_USER = 1;
+  // Repository config (secure config location).
+  CONFIG_LEVEL_REPO = 2;
+  // Workspace config.
+  CONFIG_LEVEL_WORKSPACE = 3;
+}
+
+// ===========================================================================
+// Transactions
+// ===========================================================================
+
+// Client -> daemon messages of ExecuteTransaction.
+message ExecuteTransactionRequest {
+  // First message is `begin`.
+  oneof message {
+    // The transaction. Must be first.
+    TransactionSpec begin = 1;
+    // Answer to an InteractionRequest.
+    InteractionResult interaction_result = 2;
+  }
+}
+
+// Daemon -> client messages of ExecuteTransaction.
+message ExecuteTransactionResponse {
+  // One payload per message.
+  oneof message {
+    // Admission acknowledged; carries the resource name.
+    Transaction accepted = 1;
+    // Client input needed.
+    InteractionRequest interaction = 2;
+    // Progress of a long step.
+    Progress progress = 3;
+    // Non-fatal diagnostic for stderr.
+    Diagnostic diagnostic = 4;
+    // Final result. The stream ends after this.
+    TransactionResult result = 5;
+  }
+}
+
+// What the command is. The daemon derives the operation description from
+// this and the execution results, using jj's exact format strings, and
+// applies the command's immutability rule and no-op guards.
+enum CommandKind {
+  // Invalid; use CUSTOM for extension commands.
+  COMMAND_KIND_UNSPECIFIED = 0;
+  // Extension or client-defined command; requires custom_description.
+  COMMAND_KIND_CUSTOM = 1;
+  // jj commit.
+  COMMAND_KIND_COMMIT = 2;
+  // jj describe.
+  COMMAND_KIND_DESCRIBE = 3;
+  // jj new.
+  COMMAND_KIND_NEW = 4;
+  // jj edit.
+  COMMAND_KIND_EDIT = 5;
+  // jj next.
+  COMMAND_KIND_NEXT = 6;
+  // jj prev.
+  COMMAND_KIND_PREV = 7;
+  // jj abandon.
+  COMMAND_KIND_ABANDON = 8;
+  // jj rebase.
+  COMMAND_KIND_REBASE = 9;
+  // jj squash.
+  COMMAND_KIND_SQUASH = 10;
+  // jj split.
+  COMMAND_KIND_SPLIT = 11;
+  // jj restore.
+  COMMAND_KIND_RESTORE = 12;
+  // jj diffedit.
+  COMMAND_KIND_DIFFEDIT = 13;
+  // jj resolve.
+  COMMAND_KIND_RESOLVE = 14;
+  // jj absorb.
+  COMMAND_KIND_ABSORB = 15;
+  // jj duplicate.
+  COMMAND_KIND_DUPLICATE = 16;
+  // jj revert.
+  COMMAND_KIND_REVERT = 17;
+  // jj metaedit.
+  COMMAND_KIND_METAEDIT = 18;
+  // jj sign.
+  COMMAND_KIND_SIGN = 19;
+  // jj unsign.
+  COMMAND_KIND_UNSIGN = 20;
+  // jj parallelize.
+  COMMAND_KIND_PARALLELIZE = 21;
+  // jj simplify-parents.
+  COMMAND_KIND_SIMPLIFY_PARENTS = 22;
+  // jj arrange.
+  COMMAND_KIND_ARRANGE = 23;
+  // jj converge.
+  COMMAND_KIND_CONVERGE = 24;
+  // jj bookmark *.
+  COMMAND_KIND_BOOKMARK = 25;
+  // jj tag *.
+  COMMAND_KIND_TAG = 26;
+  // jj undo.
+  COMMAND_KIND_UNDO = 27;
+  // jj redo.
+  COMMAND_KIND_REDO = 28;
+  // jj op restore / op revert.
+  COMMAND_KIND_OPERATION_RESTORE = 29;
+  // jj git fetch.
+  COMMAND_KIND_GIT_FETCH = 30;
+  // jj git push (may write 2 operations with sign-on-push).
+  COMMAND_KIND_GIT_PUSH = 31;
+  // jj git import / export.
+  COMMAND_KIND_GIT_REF_SYNC = 32;
+  // jj git remote *.
+  COMMAND_KIND_GIT_REMOTE = 33;
+  // jj workspace add / forget / rename (add writes 2 operations).
+  COMMAND_KIND_WORKSPACE = 34;
+  // jj file chmod / delete / edit / track / untrack.
+  COMMAND_KIND_FILE = 35;
+  // jj sparse *.
+  COMMAND_KIND_SPARSE = 36;
+  // jj fix.
+  COMMAND_KIND_FIX = 37;
+  // jj run.
+  COMMAND_KIND_RUN = 38;
+  // jj gerrit upload.
+  COMMAND_KIND_GERRIT_UPLOAD = 39;
+  // jj util gc.
+  COMMAND_KIND_GARBAGE_COLLECT = 40;
+  // jj config set / unset.
+  COMMAND_KIND_CONFIG = 41;
+  // jj op abandon / op integrate.
+  COMMAND_KIND_OPERATION_HEADS = 42;
+}
+
+// How the transaction ends.
+enum TransactionEnd {
+  // Treated as TRANSACTION_END_FINISH.
+  TRANSACTION_END_UNSPECIFIED = 0;
+  // jj's finish: no operation if nothing changed; otherwise rebase mutable
+  // descendants, keep @ mutable, Git export/HEAD reset, write + publish one
+  // operation, update the working copy.
+  TRANSACTION_END_FINISH = 1;
+  // Run the steps, report, write nothing (e.g. `gerrit upload`).
+  TRANSACTION_END_DISCARD = 2;
+  // Validate and report what would change.
+  TRANSACTION_END_DRY_RUN = 3;
+}
+
+// Whether the operation is published.
+enum IntegrationPolicy {
+  // Treated as INTEGRATION_POLICY_PUBLISH.
+  INTEGRATION_POLICY_UNSPECIFIED = 0;
+  // Publish and update the working copy (jj default).
+  INTEGRATION_POLICY_PUBLISH = 1;
+  // `--no-integrate-operation`: write but leave unpublished.
+  INTEGRATION_POLICY_LEAVE_UNPUBLISHED = 2;
+}
+
+// A transaction to execute.
+message TransactionSpec {
+  // "invocations/{invocation}".
+  string invocation = 1 [(google.api.field_behavior) = REQUIRED];
+  // Client-assigned ID (AIP-133 style); also the idempotency key. Resending
+  // `begin` with the same ID returns the recorded outcome, or attaches as a
+  // read-only observer while it runs; it never executes twice. A reused ID
+  // with a different spec fails with ALREADY_EXISTS.
+  string transaction_id = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (google.api.field_info).format = UUID4
+  ];
+  // Command semantics: operation description, immutability rule, guards.
+  CommandKind command = 3 [(google.api.field_behavior) = REQUIRED];
+  // Only for COMMAND_KIND_CUSTOM. Must not start with a reserved prefix
+  // ("undo: ", "redo: ", "push ", "snapshot working copy", "import git",
+  // "export git", "reconcile divergent operations").
+  string custom_description = 4;
+  // Snapshot policy for this request. As in jj (may_update_working_copy),
+  // the working copy is updated after finish only when the invocation is at
+  // head (no `--at-operation`) and the policy is not SKIP.
+  SnapshotPolicy snapshot_policy = 5;
+  // Optional etag-style guard (AIP-154 semantics under a jj-specific name):
+  // if set and the operation after the snapshot differs, fail with ABORTED
+  // (reason HEAD_MOVED). If unset, the transaction starts at the
+  // post-snapshot head, as standalone jj does.
+  bytes expected_operation_id = 6;
+  // `--ignore-immutable`.
+  bool ignore_immutable = 7;
+  // `--no-integrate-operation`.
+  IntegrationPolicy integration = 8;
+  // Ordered steps. Later steps may reference earlier outputs.
+  repeated Step steps = 9 [(google.api.field_behavior) = REQUIRED];
+  // How the transaction ends.
+  TransactionEnd end = 10;
+  // Rendering of the change report (new @, rebased counts, conflicts).
+  RenderOptions report_render = 11;
+  reserved 12;
+  reserved "operation_attributes";
+  // Cancel interactions that get no answer within this many seconds;
+  // 0 = daemon default (900 s).
+  int32 interaction_timeout_seconds = 13;
+  // The workspace; must match the invocation's.
+  WorkspaceRef workspace = 20 [(google.api.field_behavior) = REQUIRED];
+}
+
+// One action.
+message Step {
+  // Label for diagnostics.
+  string label = 1;
+  // The action.
+  Action action = 2 [(google.api.field_behavior) = REQUIRED];
+}
+
+// The action vocabulary (31 actions + extension). Each variant is a
+// jj-lib-level primitive; commands are compositions of these.
+//
+// Descendant rule (one knob per action): `descendants` UNSPECIFIED means
+// "record only" (like rewrite_commit().write()); descendants are rebased by a
+// later RebaseDescendants step or by finish. REBASE / REPARENT are applied
+// inline in one transform_descendants batch. Actions whose jj-lib call
+// rebases internally (move_commits, squash_commits, absorb_hunks,
+// duplicate_commits) always do so, as in jj.
+//
+// Standalone actions (set_tracking, set_sparse, workspace_add,
+// operation_heads, garbage_collect, update_config) manage their own
+// persistence like their jj commands do; they must be the only step.
+message Action {
+  // Exactly one action.
+  oneof action {
+    // Create a commit.
+    NewCommitAction new_commit = 1;
+    // Rewrite metadata/content of commits.
+    RewriteAction rewrite = 2;
+    // Compute a tree without creating a commit.
+    ComputeTreeAction compute_tree = 3;
+    // Abandon commits.
+    AbandonAction abandon = 4;
+    // Rebase commits (-r/-s/-b).
+    MoveCommitsAction move_commits = 5;
+    // Re-point parents (parallelize, simplify-parents, arrange).
+    ReparentAction reparent = 6;
+    // Flush recorded rewrites so later steps see rewritten IDs.
+    RebaseDescendantsAction rebase_descendants = 7;
+    // Squash changes between commits.
+    SquashAction squash = 8;
+    // Split a commit.
+    SplitAction split = 9;
+    // Absorb changes into ancestors.
+    AbsorbAction absorb = 10;
+    // Duplicate commits.
+    DuplicateAction duplicate = 11;
+    // Converge a divergent change.
+    ConvergeAction converge = 12;
+    // Revert commits (coarse: chained reverts + child re-pointing).
+    RevertAction revert = 13;
+    // Set, move, delete or forget refs.
+    SetRefAction set_ref = 20;
+    // Track or untrack remote refs.
+    TrackRefAction track_ref = 21;
+    // Rename a ref, copying conflicted targets and tracking.
+    RenameRefAction rename_ref = 22;
+    // Advance bookmarks per `advance-bookmarks` config.
+    AdvanceBookmarksAction advance_bookmarks = 23;
+    // Edit or check out a commit in workspaces.
+    SetWorkingCopyAction set_working_copy = 30;
+    // Standalone: file track / untrack.
+    SetTrackingAction set_tracking = 31;
+    // Standalone: sparse patterns.
+    SetSparseAction set_sparse = 32;
+    // Standalone: workspace add (2 operations).
+    WorkspaceAddAction workspace_add = 33;
+    // Forget or rename workspaces.
+    WorkspaceUpdateAction workspace_update = 34;
+    // git fetch.
+    GitFetchAction git_fetch = 40;
+    // git push (owns sign-on-push).
+    GitPushAction git_push = 41;
+    // git import / export / HEAD sync.
+    GitRefSyncAction git_ref_sync = 42;
+    // git remote changes.
+    GitRemoteAction git_remote = 43;
+    // undo / redo / op restore / op revert.
+    OperationRestoreAction operation_restore = 50;
+    // Standalone: op abandon / op integrate.
+    OperationHeadsAction operation_heads = 51;
+    // Standalone: util gc.
+    GarbageCollectAction garbage_collect = 52;
+    // fix / run.
+    RunToolsAction run_tools = 60;
+    // Standalone: config set / unset.
+    UpdateConfigAction update_config = 70;
+    // Extension action registered by a daemon plugin.
+    ExtensionAction extension = 100;
+  }
+}
+
+// How descendants of rewritten commits are handled.
+enum DescendantMode {
+  // Record the rewrite only; rebase later (RebaseDescendants or finish).
+  DESCENDANT_MODE_UNSPECIFIED = 0;
+  // Rebase descendants (content follows).
+  DESCENDANT_MODE_REBASE = 1;
+  // Reparent: descendants keep their trees (`--restore-descendants`).
+  DESCENDANT_MODE_REPARENT = 2;
+}
+
+// Create a commit (`jj new`, second half of `jj commit`).
+message NewCommitAction {
+  // Parents / insertion point.
+  Location location = 1 [(google.api.field_behavior) = REQUIRED];
+  // Content; default is the merge of the parents' trees.
+  TreeRef tree = 2;
+  // Description; default is `templates.new_description` with trailers.
+  DescriptionSpec description = 3;
+}
+
+// Change-ID policy for rewrites.
+enum ChangeIdPolicy {
+  // Keep.
+  CHANGE_ID_POLICY_UNSPECIFIED = 0;
+  // Keep (explicit).
+  CHANGE_ID_POLICY_KEEP = 1;
+  // Generate a new change ID (`metaedit --update-change-id`).
+  CHANGE_ID_POLICY_NEW = 2;
+}
+
+// An author/committer signature.
+message Signature {
+  // Name.
+  string name = 1;
+  // Email.
+  string email = 2;
+  // Timestamp.
+  google.protobuf.Timestamp time = 3;
+}
+
+// Signing behaviour for rewritten commits.
+enum SigningPolicy {
+  // Per `signing.behavior` config.
+  SIGNING_POLICY_UNSPECIFIED = 0;
+  // Keep existing signatures where possible.
+  SIGNING_POLICY_KEEP = 1;
+  // Force signing (`jj sign`).
+  SIGNING_POLICY_FORCE = 2;
+  // Drop signatures (`jj unsign`).
+  SIGNING_POLICY_DROP = 3;
+}
+
+// Rewrite commits in one transform_descendants batch.
+message RewriteAction {
+  // Commits to rewrite.
+  RevisionSet commits = 1 [(google.api.field_behavior) = REQUIRED];
+  // New description (multi-commit editor = one EditText for all).
+  DescriptionSpec description = 2;
+  // New tree.
+  TreeRef tree = 3;
+  // New parents.
+  RevisionSet parents = 4;
+  // New author.
+  Signature author = 5;
+  // `--reset-author`.
+  bool reset_author = 6;
+  // Change-ID policy.
+  ChangeIdPolicy change_id = 7;
+  // Signing policy.
+  SigningPolicy signing = 8;
+  // Descendant handling, applied inline.
+  DescendantMode descendants = 9;
+  // `--force-rewrite`: rewrite even if unchanged.
+  bool force_rewrite = 10;
+  // Signing key override.
+  string signing_key = 11;
+}
+
+// Compute a tree; output is a TreeRef.
+message ComputeTreeAction {
+  // Exactly one computation.
+  oneof computation {
+    // Restore paths of `destination` from `source`.
+    RestoreTree restore = 1;
+    // Select changes between two trees (may send SelectChanges).
+    SelectTree select = 2;
+    // Apply file states to a base tree.
+    ApplyFiles apply_files = 3;
+    // Resolve conflicts (`:ours`, `:theirs`, or MergeFiles interaction).
+    ResolveConflicts resolve_conflicts = 4;
+  }
+}
+
+// Restore paths.
+message RestoreTree {
+  // Tree to take paths from.
+  TreeRef source = 1 [(google.api.field_behavior) = REQUIRED];
+  // Tree to restore into.
+  TreeRef destination = 2 [(google.api.field_behavior) = REQUIRED];
+  // Paths (and optional interactive selection).
+  ChangeSelection paths = 3;
+}
+
+// Select changes between two trees.
+message SelectTree {
+  // Left side.
+  TreeRef left = 1 [(google.api.field_behavior) = REQUIRED];
+  // Right side.
+  TreeRef right = 2 [(google.api.field_behavior) = REQUIRED];
+  // Selection.
+  ChangeSelection selection = 3;
+}
+
+// Apply file states.
+message ApplyFiles {
+  // Base tree.
+  TreeRef base = 1 [(google.api.field_behavior) = REQUIRED];
+  // New file states.
+  repeated FileEntry files = 2;
+}
+
+// Conflict resolution strategy.
+enum ResolveStrategy {
+  // Use the merge tool (MergeFiles interaction).
+  RESOLVE_STRATEGY_UNSPECIFIED = 0;
+  // Merge tool (explicit).
+  RESOLVE_STRATEGY_MERGE_TOOL = 1;
+  // `:ours`.
+  RESOLVE_STRATEGY_OURS = 2;
+  // `:theirs`.
+  RESOLVE_STRATEGY_THEIRS = 3;
+}
+
+// Resolve conflicts in a commit's tree.
+message ResolveConflicts {
+  // Commit with conflicts.
+  CommitSelector commit = 1 [(google.api.field_behavior) = REQUIRED];
+  // Paths.
+  string fileset = 2;
+  // Strategy.
+  ResolveStrategy strategy = 3;
+  // Tool name for MERGE_TOOL.
+  string tool = 4;
+}
+
+// Abandon commits.
+message AbandonAction {
+  // Commits to abandon (visible ones only, as jj).
+  RevisionSet commits = 1 [(google.api.field_behavior) = REQUIRED];
+  // Descendant handling.
+  DescendantMode descendants = 2;
+  // `--retain-bookmarks`.
+  bool retain_bookmarks = 3;
+}
+
+// Rebase commits.
+message MoveCommitsAction {
+  // What to move.
+  oneof target {
+    // `-r`.
+    RevisionSet revisions = 1;
+    // `-s`.
+    RevisionSet sources = 2;
+    // `-b`.
+    RevisionSet branches = 3;
+  }
+  // Destination.
+  Location location = 4 [(google.api.field_behavior) = REQUIRED];
+  // `--skip-emptied`.
+  bool skip_emptied = 5;
+  // `--simplify-parents`.
+  bool simplify_parents = 6;
+  // `--keep-divergent`.
+  bool keep_divergent = 7;
+}
+
+// New parents for one commit.
+message ParentAssignment {
+  // Commit to re-parent.
+  CommitSelector commit = 1 [(google.api.field_behavior) = REQUIRED];
+  // New parents.
+  RevisionSet parents = 2;
+  // Abandon instead.
+  bool abandon = 3;
+}
+
+// parallelize / simplify-parents / arrange.
+message ReparentAction {
+  // Explicit assignments.
+  repeated ParentAssignment assignments = 1;
+  // Simplify ancestor merges of these commits.
+  RevisionSet simplify_ancestor_merges_of = 2;
+  // Descendant handling.
+  DescendantMode descendants = 3;
+}
+
+// Flush recorded rewrites (rebase), so later steps see rewritten IDs.
+message RebaseDescendantsAction {}
+
+// Squash changes.
+message SquashAction {
+  // Source commits (`-r` / `--from`).
+  RevisionSet sources = 1 [(google.api.field_behavior) = REQUIRED];
+  // Destination (`--into`).
+  CommitSelector destination = 2;
+  // New destination (`-o/-A/-B`).
+  Location new_destination = 3;
+  // Paths / interactive selection.
+  ChangeSelection selection = 4;
+  // `--keep-emptied`.
+  bool keep_emptied = 5;
+  // Description of the result.
+  DescriptionSpec description = 6;
+}
+
+// Split a commit.
+message SplitAction {
+  // Commit to split.
+  CommitSelector commit = 1 [(google.api.field_behavior) = REQUIRED];
+  // Selection for the first commit.
+  ChangeSelection selection = 2;
+  // `--parallel`.
+  bool parallel = 3;
+  // `-o/-A/-B` for the first commit.
+  Location location = 4;
+  // Description of the first commit.
+  DescriptionSpec first_description = 5;
+  // Description of the second commit.
+  DescriptionSpec second_description = 6;
+}
+
+// Absorb changes into ancestors.
+message AbsorbAction {
+  // Source commit.
+  CommitSelector source = 1 [(google.api.field_behavior) = REQUIRED];
+  // Candidate destinations.
+  RevisionSet destinations = 2;
+  // Paths / interactive selection.
+  ChangeSelection selection = 3;
+}
+
+// Duplicate commits.
+message DuplicateAction {
+  // Commits to duplicate.
+  RevisionSet commits = 1 [(google.api.field_behavior) = REQUIRED];
+  // Destination.
+  Location location = 2;
+}
+
+// Converge a divergent change.
+message ConvergeAction {
+  // Change ID (raw bytes).
+  bytes change_id = 1 [(google.api.field_behavior) = REQUIRED];
+  // Author override.
+  Signature author = 2;
+  // Description override.
+  DescriptionSpec description = 3;
+  // Parent override.
+  RevisionSet parents = 4;
+}
+
+// Revert commits onto a location (coarse; handles N-commit chains and
+// re-pointing children to the last revert, as revert.rs does).
+message RevertAction {
+  // Commits to revert.
+  RevisionSet commits = 1 [(google.api.field_behavior) = REQUIRED];
+  // Destination.
+  Location location = 2 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Set, move, delete or forget refs.
+message SetRefAction {
+  // Ref kind.
+  RefKind kind = 1 [(google.api.field_behavior) = REQUIRED];
+  // Names (patterns allowed for delete/forget).
+  repeated string names = 2;
+  // New target.
+  oneof target {
+    // Point at this commit.
+    CommitSelector commit = 3;
+    // Delete (keep remote tracking state).
+    Selected delete = 4;
+    // Forget (also drop remote tracking state).
+    Selected forget = 5;
+  }
+  // `bookmark create`: fail if it exists.
+  bool require_new = 6;
+  // `--allow-backwards`.
+  bool allow_backwards = 7;
+  // Also forget remote refs (`forget --include-remotes`).
+  bool include_remotes = 8;
+}
+
+// Track or untrack remote refs.
+message TrackRefAction {
+  // Ref kind.
+  RefKind kind = 1 [(google.api.field_behavior) = REQUIRED];
+  // `name@remote` symbols.
+  repeated string symbols = 2;
+  // True to track, false to untrack.
+  bool track = 3;
+}
+
+// Rename a ref (copies conflicted targets; transfers tracking as jj does).
+message RenameRefAction {
+  // Ref kind.
+  RefKind kind = 1 [(google.api.field_behavior) = REQUIRED];
+  // Old name.
+  string old_name = 2 [(google.api.field_behavior) = REQUIRED];
+  // New name.
+  string new_name = 3 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Advance bookmarks per config (`advance-bookmarks`). The daemon resolves
+// which bookmarks are advanceable from `from` (jj's get_advanceable_bookmarks)
+// and moves them to `to`.
+message AdvanceBookmarksAction {
+  // Commits whose advanceable bookmarks move.
+  RevisionSet from = 1 [(google.api.field_behavior) = REQUIRED];
+  // New target.
+  CommitSelector to = 2 [(google.api.field_behavior) = REQUIRED];
+}
+
+// How a commit becomes the working copy.
+enum WorkingCopyMode {
+  // Per `ui.movement.edit` config for next/prev, EDIT otherwise.
+  WORKING_COPY_MODE_UNSPECIFIED = 0;
+  // `jj edit`: edit the commit itself.
+  WORKING_COPY_MODE_EDIT = 1;
+  // New empty commit on top, then edit it.
+  WORKING_COPY_MODE_CHECK_OUT = 2;
+}
+
+// Edit or check out a commit in workspaces. No-op (no rewrite, no abandon)
+// when the target already is the workspace's working-copy commit.
+message SetWorkingCopyAction {
+  // Target commit.
+  CommitSelector commit = 1 [(google.api.field_behavior) = REQUIRED];
+  // Edit or check out.
+  WorkingCopyMode mode = 2;
+  // Which workspaces move.
+  oneof workspaces {
+    // The invocation's workspace.
+    Selected current = 3;
+    // Every workspace editing this commit at the base operation.
+    CommitSelector all_editing = 4;
+    // A named workspace.
+    string named = 5;
+  }
+}
+
+// Standalone: file track / untrack.
+message SetTrackingAction {
+  // Paths.
+  string fileset = 1 [(google.api.field_behavior) = REQUIRED];
+  // True to track, false to untrack.
+  bool track = 2;
+  // Include ignored files.
+  bool include_ignored = 3;
+}
+
+// Standalone: sparse patterns. For `edit`, the daemon reads the patterns,
+// releases the working-copy lock, sends EditText, then re-locks and applies
+// the result only if the patterns did not change meanwhile.
+message SetSparseAction {
+  // Patterns to add.
+  repeated string add_patterns = 1;
+  // Patterns to remove.
+  repeated string remove_patterns = 2;
+  // `--clear`.
+  bool clear = 3;
+  // `sparse reset`.
+  bool reset = 4;
+  // `sparse edit`.
+  bool edit = 5;
+}
+
+// Sparse mode of a new workspace.
+enum SparseMode {
+  // Copy the current workspace's patterns.
+  SPARSE_MODE_UNSPECIFIED = 0;
+  // Copy (explicit).
+  SPARSE_MODE_COPY = 1;
+  // Full checkout.
+  SPARSE_MODE_FULL = 2;
+  // Empty checkout.
+  SPARSE_MODE_EMPTY = 3;
+}
+
+// Standalone: workspace add (writes 2 operations, as jj).
+message WorkspaceAddAction {
+  // New workspace directory.
+  NativePath destination = 1 [(google.api.field_behavior) = REQUIRED];
+  // Name; default from the directory.
+  string name = 2;
+  // Parents of the new working-copy commit.
+  RevisionSet parents = 3;
+  // Description of the new working-copy commit.
+  DescriptionSpec description = 4;
+  // Sparse mode.
+  SparseMode sparse = 5;
+  // Create a colocated Git worktree.
+  bool colocate = 6;
+}
+
+// Forget or rename workspaces.
+message WorkspaceUpdateAction {
+  // Exactly one change.
+  oneof change {
+    // Forget workspaces.
+    WorkspaceForget forget = 1;
+    // Rename the current workspace.
+    WorkspaceRename rename = 2;
+  }
+}
+
+// Forget workspaces.
+message WorkspaceForget {
+  // Names.
+  repeated string names = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Rename the current workspace.
+message WorkspaceRename {
+  // New name.
+  string new_name = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+// git fetch.
+message GitFetchAction {
+  // Remotes; empty = configured default.
+  repeated string remotes = 1;
+  // Bookmark patterns.
+  repeated string bookmark_patterns = 2;
+  // `--all-remotes`.
+  bool all_remotes = 3;
+  // Shallow depth; 0 = full.
+  int32 depth = 4;
+}
+
+// git push. Owns push planning and sign-on-push: when
+// `git.sign-on-push` selects commits, the daemon writes the
+// "sign commits before push" operation and then the "push ..." operation,
+// exactly like jj (documented 2-operation case). The remote update is a point
+// of no return: after it, cancellation is ignored and the transaction always
+// finishes and records its outcome.
+message GitPushAction {
+  // `--remote` patterns (repeatable); empty = configured default.
+  repeated string remotes = 1;
+  // `--all`.
+  bool all = 2;
+  // `--tracked`.
+  bool tracked = 3;
+  // `--deleted`.
+  bool deleted = 4;
+  // `-b/--bookmark` patterns (repeatable, combinable).
+  repeated string bookmarks = 5;
+  // `-r/--revisions`.
+  repeated string revisions = 6;
+  // `-c/--change` (creates bookmarks).
+  repeated string changes = 7;
+  // `-t/--tag`.
+  repeated string tags = 8;
+  // `--named NAME=REVISION`.
+  repeated NameValue named = 9;
+  // `--allow-empty-description`.
+  bool allow_empty_description = 11;
+  // `--allow-private`.
+  bool allow_private = 12;
+  // `--dry-run`.
+  bool dry_run = 13;
+  // `-o/--option` push options.
+  repeated string push_options = 14;
+  // `--allow-conflicts`.
+  bool allow_conflicts = 15;
+  reserved 10;
+  reserved "allow_new";
+}
+
+// git import / export / HEAD sync.
+message GitRefSyncAction {
+  // Exactly one direction.
+  oneof direction {
+    // git import.
+    Selected import_refs = 1;
+    // git export.
+    Selected export_refs = 2;
+    // Import HEAD.
+    Selected import_head = 3;
+    // Reset HEAD to @'s parent.
+    Selected reset_head = 4;
+  }
+}
+
+// git remote changes.
+message GitRemoteAction {
+  // Remote name.
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+  // Exactly one change.
+  oneof change {
+    // Add with URL.
+    string add_url = 2;
+    // Remove.
+    Selected remove = 3;
+    // Rename to.
+    string rename_to = 4;
+    // Set URL.
+    string set_url = 5;
+  }
+}
+
+// Restore or revert an operation.
+enum OperationRestoreMode {
+  // Restore.
+  OPERATION_RESTORE_MODE_UNSPECIFIED = 0;
+  // `op restore` / `undo` (restore to the target's parent).
+  OPERATION_RESTORE_MODE_RESTORE = 1;
+  // `op revert`.
+  OPERATION_RESTORE_MODE_REVERT = 2;
+}
+
+// undo / redo / op restore / op revert. The daemon resolves undo/redo
+// targets by walking the undo stack (description prefixes) and writes the
+// corresponding description; clients cannot author those strings.
+message OperationRestoreAction {
+  // Exactly one target.
+  oneof target {
+    // Operation expression.
+    string operation = 1;
+    // `jj undo`.
+    Selected undo = 2;
+    // `jj redo`.
+    Selected redo = 3;
+  }
+  // Restore or revert.
+  OperationRestoreMode mode = 4;
+  // Restore repo state.
+  bool restore_repo = 5;
+  // Restore remote-tracking state.
+  bool restore_remote_tracking = 6;
+  // Allow undoing another workspace's operation.
+  bool allow_cross_workspace = 7;
+}
+
+// Standalone: op abandon / op integrate.
+message OperationHeadsAction {
+  // Exactly one change.
+  oneof change {
+    // Abandon an operation range.
+    string abandon_range = 1;
+    // Integrate an unpublished operation.
+    bytes integrate_operation_id = 2;
+  }
+}
+
+// Standalone: util gc.
+message GarbageCollectAction {
+  // Expire unreachable objects older than this.
+  google.protobuf.Timestamp expire_before = 1;
+}
+
+// Standalone: config set / unset.
+message UpdateConfigAction {
+  // Level.
+  ConfigLevel level = 1 [(google.api.field_behavior) = REQUIRED];
+  // Key.
+  string name = 2 [(google.api.field_behavior) = REQUIRED];
+  // Exactly one change.
+  oneof change {
+    // TOML value text, parsed like `jj config set`.
+    string set_value = 3;
+    // Unset.
+    Selected unset = 4;
+  }
+}
+
+// fix / run. Tools run in a worker process with the invocation's
+// allowlisted environment, never with the daemon's own environment.
+message RunToolsAction {
+  // Commits to process.
+  RevisionSet commits = 1 [(google.api.field_behavior) = REQUIRED];
+  // Paths.
+  string fileset = 2;
+  // Exactly one tool source.
+  oneof tools {
+    // `fix.tools.*`.
+    Selected configured_fix_tools = 3;
+    // `jj run` command.
+    RunCommand command = 4;
+  }
+}
+
+// `jj run` command.
+message RunCommand {
+  // Command words.
+  repeated string args = 1 [(google.api.field_behavior) = REQUIRED];
+  // Parallel jobs; 0 = default.
+  int32 jobs = 2;
+}
+
+// Extension action, e.g. Commit Cloud. Owned wrapper so the generated code
+// stays private to jj-daemon-api.
+message ExtensionAction {
+  // "type.googleapis.com/<package>.<Message>" registered by a plugin.
+  string type_url = 1 [(google.api.field_behavior) = REQUIRED];
+  // Serialized message.
+  bytes value = 2;
+}
+
+// ===========================================================================
+// Interactions (daemon -> client, mid-transaction)
+// ===========================================================================
+
+// Client input needed to continue a step.
+message InteractionRequest {
+  // Correlates the result.
+  string interaction_id = 1 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Step that asks.
+  int32 step_index = 2 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Exactly one kind.
+  oneof kind {
+    // Edit text in the editor.
+    EditText edit_text = 3;
+    // Select changes with a diff tool.
+    SelectChanges select_changes = 4;
+    // Resolve conflicts with a merge tool.
+    MergeFiles merge_files = 5;
+    // Choose an option or type an answer.
+    Choose choose = 6;
+    // Credential or passphrase (git askpass, ssh, signing).
+    Credential credential = 7;
+  }
+}
+
+// Edit text.
+message EditText {
+  // Initial text (rendered template).
+  string initial_text = 1;
+  // File name hint, e.g. "description.jjdescription".
+  string file_name_hint = 2;
+}
+
+// Select changes between two sides.
+message SelectChanges {
+  // Exactly one transport for the two sides.
+  oneof sides {
+    // Owner-only directories materialised by the daemon (local clients).
+    LocalDirectories directories = 1;
+    // File states inline (remote / sandboxed clients).
+    InlineSides inline = 2;
+  }
+  // Instructions for the user.
+  string instructions = 3;
+  // Tool name.
+  string tool = 4;
+}
+
+// Daemon-materialised directories for a tool.
+message LocalDirectories {
+  // Left side.
+  NativePath left = 1;
+  // Right side (edited in place by diff editors).
+  NativePath right = 2;
+  // Output directory, if the tool uses one.
+  NativePath output = 3;
+}
+
+// Two sides inline.
+message InlineSides {
+  // Left file states.
+  repeated FileEntry left_files = 1;
+  // Right file states.
+  repeated FileEntry right_files = 2;
+}
+
+// Resolve conflicts with a merge tool.
+message MergeFiles {
+  // One entry per conflicted file.
+  repeated ConflictedFile files = 1;
+  // Tool name.
+  string tool = 2;
+}
+
+// One conflicted file.
+message ConflictedFile {
+  // Repository path.
+  string repo_path = 1;
+  // Exactly one transport.
+  oneof sides {
+    // Materialised base/left/right/output files.
+    ConflictFilePaths paths = 2;
+    // Inline sides.
+    ConflictFileContents inline = 3;
+  }
+}
+
+// Paths of materialised conflict files.
+message ConflictFilePaths {
+  // Base.
+  NativePath base = 1;
+  // Left.
+  NativePath left = 2;
+  // Right.
+  NativePath right = 3;
+  // Output written by the tool.
+  NativePath output = 4;
+}
+
+// Inline conflict sides.
+message ConflictFileContents {
+  // Base.
+  bytes base = 1;
+  // Left.
+  bytes left = 2;
+  // Right.
+  bytes right = 3;
+}
+
+// Choose an option.
+message Choose {
+  // Prompt.
+  string prompt = 1;
+  // Options; index answers refer to these.
+  repeated string options = 2;
+  // True if free text (e.g. a change ID) is also accepted.
+  bool allow_text = 3;
+}
+
+// Credential prompt kinds.
+enum CredentialKind {
+  // Generic secret.
+  CREDENTIAL_KIND_UNSPECIFIED = 0;
+  // Username.
+  CREDENTIAL_KIND_USERNAME = 1;
+  // Password or token.
+  CREDENTIAL_KIND_PASSWORD = 2;
+  // Key passphrase.
+  CREDENTIAL_KIND_PASSPHRASE = 3;
+  // SSH host-key confirmation (yes/no).
+  CREDENTIAL_KIND_CONFIRMATION = 4;
+}
+
+// Credential request bridged from GIT_ASKPASS / SSH_ASKPASS.
+message Credential {
+  // Prompt text from the subprocess.
+  string prompt = 1;
+  // Kind.
+  CredentialKind kind = 2;
+}
+
+// Client answer to an InteractionRequest.
+message InteractionResult {
+  // Correlates the request.
+  string interaction_id = 1 [(google.api.field_behavior) = REQUIRED];
+  // Exactly one answer.
+  oneof result {
+    // Edited text, chosen text, or credential.
+    string text = 2;
+    // Directory mode: the daemon snapshots the right/output directory.
+    Selected directories_ready = 3;
+    // Inline mode: selected right side.
+    InlineSides selected = 4;
+    // Inline merge results, one per file in request order.
+    MergedFiles merged = 5;
+    // Chosen option index.
+    int32 chosen_index = 6;
+    // User aborted: transaction ends without an operation (before the point
+    // of no return).
+    Selected cancelled = 7;
+  }
+}
+
+// Inline merge results.
+message MergedFiles {
+  // Resolved file states.
+  repeated FileEntry files = 1;
+}
+
+// ===========================================================================
+// Results
+// ===========================================================================
+
+// Lifecycle state of a transaction.
+enum TransactionState {
+  // Not set.
+  TRANSACTION_STATE_UNSPECIFIED = 0;
+  // Admitted, running or waiting on an interaction.
+  TRANSACTION_STATE_RUNNING = 1;
+  // Finished; operation(s) published or nothing changed.
+  TRANSACTION_STATE_SUCCEEDED = 2;
+  // Operation published, then a later stage failed (partial push,
+  // partial resolve, working-copy update error). Do not retry blindly.
+  TRANSACTION_STATE_SUCCEEDED_WITH_ERRORS = 3;
+  // Failed before anything was published.
+  TRANSACTION_STATE_FAILED = 4;
+  // Cancelled before anything was published.
+  TRANSACTION_STATE_CANCELLED = 5;
+  // Effects could not be established (crash after write); PRD unresolved.
+  TRANSACTION_STATE_UNRESOLVED = 6;
+}
+
+// A transaction resource.
+message Transaction {
+  // "transactions/{transaction_id}".
+  string name = 1 [(google.api.field_behavior) = IDENTIFIER];
+  // State.
+  TransactionState state = 2 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Published operations (0..2).
+  repeated bytes operation_ids = 3 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Error, if FAILED / SUCCEEDED_WITH_ERRORS.
+  google.rpc.Status error = 4 [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// Final result of ExecuteTransaction.
+message TransactionResult {
+  // Final resource state (also returned by GetTransaction).
+  Transaction transaction = 1 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // One output per step.
+  repeated StepOutput step_outputs = 2
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+  // What standalone jj prints after finish.
+  RepoChangeReport report = 3 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // How the operation entered the workspace's operation log. UNSPECIFIED if
+  // the transaction published no operation.
+  IntegrationOutcome integration_outcome = 20
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// How a published operation entered the workspace's operation log.
+enum IntegrationOutcome {
+  // No operation was published.
+  INTEGRATION_OUTCOME_UNSPECIFIED = 0;
+  // Published on the head the command started from.
+  INTEGRATION_OUTCOME_ACCEPTED = 1;
+  // The head had moved meanwhile; jj-daemon merged the operation with it.
+  INTEGRATION_OUTCOME_MERGED = 2;
+}
+
+// Output of one step.
+message StepOutput {
+  // Step index.
+  int32 step_index = 1;
+  // Primary commit, if any.
+  bytes commit_id = 2;
+  // Rewrites performed by the step.
+  repeated Rewrite rewrites = 3;
+  // Computed tree, if any.
+  bytes tree_id = 4;
+}
+
+// An old -> new commit mapping.
+message Rewrite {
+  // Old commit ID.
+  bytes old_commit_id = 1;
+  // New commit IDs (empty if abandoned).
+  repeated bytes new_commit_ids = 2;
+}
+
+// What standalone jj prints after finish.
+message RepoChangeReport {
+  // New working-copy commit.
+  bytes working_copy_commit_id = 1;
+  // Rebased descendants.
+  int32 rebased_descendant_count = 2;
+  // Newly conflicted commits.
+  repeated bytes new_conflicted_commit_ids = 3;
+  // Rendered stderr bytes, identical to standalone jj.
+  bytes rendered = 4;
+  // Structured events (jj-frontend RunnerEvent).
+  repeated Diagnostic events = 5;
+}
+
+// Request for TransactionService.GetTransaction.
+message GetTransactionRequest {
+  // "transactions/{transaction_id}".
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Request for TransactionService.CancelTransaction.
+message CancelTransactionRequest {
+  // "transactions/{transaction_id}".
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+// ===========================================================================
+// Repositories
+// ===========================================================================
+
+// Client -> daemon messages of CreateRepository.
+message CreateRepositoryRequest {
+  // First message is `begin`; later ones answer credential prompts.
+  oneof message {
+    // The repository to create. Must be first.
+    CreateRepositorySpec begin = 1;
+    // Answer to a Credential interaction (git clone over HTTPS/SSH).
+    InteractionResult interaction_result = 2;
+  }
+}
+
+// What CreateRepository creates.
+message CreateRepositorySpec {
+  // Destination directory.
+  NativePath destination = 1 [(google.api.field_behavior) = REQUIRED];
+  // Exactly one kind.
+  oneof kind {
+    // git init.
+    GitInit git_init = 2;
+    // git clone.
+    GitClone git_clone = 3;
+  }
+  // Idempotency key (AIP-155).
+  string request_id = 4 [(google.api.field_info).format = UUID4];
+  // Allowlisted environment, as in ResolveInvocationRequest.
+  map<string, string> environment = 5;
+  // Client terminal path (GPG_TTY / pinentry).
+  NativePath terminal_path = 6;
+}
+
+// git init options.
+message GitInit {
+  // `--colocate`.
+  bool colocate = 1;
+  // `--git-repo`.
+  NativePath external_git_repo = 2;
+}
+
+// git clone options.
+message GitClone {
+  // Source URL or path.
+  string source = 1 [(google.api.field_behavior) = REQUIRED];
+  // Remote name.
+  string remote_name = 2;
+  // Shallow depth; 0 = full.
+  int32 depth = 3;
+  // `--colocate`.
+  bool colocate = 4;
+}
+
+// Streamed response of CreateRepository.
+message CreateRepositoryResponse {
+  // One payload per message.
+  oneof message {
+    // Progress.
+    Progress progress = 1;
+    // The created repository. The stream ends after this.
+    Repository repository = 2;
+    // Credential prompt bridged from git (askpass).
+    InteractionRequest interaction = 3;
+  }
+}
+
+// Request for RepositoryService.ListRepositories.
+message ListRepositoriesRequest {
+  // Page size; 0 = default, negative = INVALID_ARGUMENT.
+  int32 page_size = 1;
+  // Page token.
+  string page_token = 2;
+}
+
+// A tracked repository.
+message Repository {
+  // "repositories/{repository}".
+  string name = 1 [(google.api.field_behavior) = IDENTIFIER];
+  // Repository path.
+  NativePath repo_path = 2 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Workspace names.
+  repeated string workspace_names = 3
+      [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// Response for RepositoryService.ListRepositories.
+message ListRepositoriesResponse {
+  // Repositories.
+  repeated Repository repositories = 1;
+  // Next page token.
+  string next_page_token = 2;
+}
+
+// Request for RepositoryService.UntrackRepository.
+message UntrackRepositoryRequest {
+  // "repositories/{repository}".
+  string name = 1 [(google.api.field_behavior) = REQUIRED];
+}
+
+// Response for RepositoryService.UntrackRepository.
+message UntrackRepositoryResponse {}

@@ -1,0 +1,82 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The `jj.daemon.v1alpha` interface between the jj CLI and jj-daemon.
+//!
+//! The messages and gRPC stubs are generated from
+//! `src/protos/jj/daemon/v1alpha/daemon.proto` by the `gen-protos` crate and
+//! checked in, like jj's other protobuf definitions. Both sides depend on
+//! this crate for the wire format; it has no jj-lib dependency.
+
+#![expect(missing_docs)]
+
+#[cfg(unix)]
+pub mod endpoint;
+pub mod protos;
+
+pub use protos::jj::daemon::v1alpha;
+
+/// Protocol version this crate implements. `CheckCompatibility` refuses a
+/// peer that doesn't speak it.
+pub const PROTOCOL_VERSION: &str = "v1alpha";
+
+/// Version of the action catalogue (the `Action` and `Query` kinds) this
+/// crate implements.
+pub const ACTION_CATALOG_VERSION: i32 = 1;
+
+/// `google.rpc.ErrorInfo.domain` of every error jj-daemon returns.
+pub const ERROR_DOMAIN: &str = "daemon.jj-vcs.dev";
+
+/// `google.rpc.ErrorInfo.reason` values that this interface defines on top of
+/// the prototype's.
+pub mod reason {
+    /// `FAILED_PRECONDITION`: this jj-daemon doesn't serve the named
+    /// workspace.
+    pub const WORKSPACE_NOT_SERVED: &str = "WORKSPACE_NOT_SERVED";
+    /// `INVALID_ARGUMENT`: a request names a different workspace from its
+    /// invocation.
+    pub const WORKSPACE_MISMATCH: &str = "WORKSPACE_MISMATCH";
+    /// `NOT_FOUND`: the invocation is from before a jj-daemon restart, or its
+    /// lease expired. The CLI checks compatibility and resolves the
+    /// invocation again.
+    pub const INVOCATION_EXPIRED: &str = "INVOCATION_EXPIRED";
+}
+
+/// Environment variables a client may forward in `ResolveInvocation`, plus
+/// any `GIT_*`. jj-daemon rejects every other key, so a client must filter
+/// its environment to this list.
+pub const ALLOWED_ENVIRONMENT: &[&str] = &[
+    "JJ_USER",
+    "JJ_EMAIL",
+    "JJ_TIMESTAMP",
+    "JJ_OP_TIMESTAMP",
+    "JJ_OP_HOSTNAME",
+    "JJ_OP_USERNAME",
+    "JJ_RANDOMNESS_SEED",
+    "JJ_CONFIG",
+    "JJ_EDITOR",
+    "EDITOR",
+    "VISUAL",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "PATH",
+    "SSH_AUTH_SOCK",
+    "GPG_TTY",
+    "NO_COLOR",
+];
+
+/// Whether a client may forward the environment variable `key`.
+pub fn environment_key_allowed(key: &str) -> bool {
+    ALLOWED_ENVIRONMENT.contains(&key) || key.starts_with("GIT_")
+}
