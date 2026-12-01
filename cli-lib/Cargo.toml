@@ -24,6 +24,7 @@ jj-daemon-api = { workspace = true }
 thiserror = { workspace = true }
 toml_edit = { workspace = true }
 tonic = { workspace = true }
+uuid = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 hyper-util = { workspace = true }

@@ -2934,6 +2934,7 @@ dependencies = [
  "jiff 1.0.3",
  "jj-cli",
  "jj-cli-lib",
+ "jj-daemon-api",
  "jj-frontend",
  "jj-lib",
  "jsonschema",
@@ -2966,6 +2967,7 @@ dependencies = [
  "tokio",
  "toml",
  "toml_edit",
+ "tonic",
  "tracing",
  "tracing-chrome",
  "tracing-subscriber",
@@ -2986,6 +2988,7 @@ dependencies = [
  "toml_edit",
  "tonic",
  "tower",
+ "uuid",
 ]
 
 [[package]]
