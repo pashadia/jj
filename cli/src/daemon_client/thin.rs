@@ -23,6 +23,8 @@ use std::env;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
+use std::time::Duration;
+use std::time::Instant;
 
 use clap::ArgMatches;
 use jj_cli_lib::Client;
@@ -294,10 +296,40 @@ fn reset_ui(
     ui.reset(raw.as_ref())
 }
 
+/// How long jj keeps retrying while jj-daemon is unreachable (it may be
+/// restarting) and nothing has been printed yet.
+const RETRY_BUDGET: Duration = Duration::from_secs(5);
+const FIRST_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Why an attempt failed: talking to jj-daemon (maybe worth retrying), or
+/// the command itself (never retried).
+enum AttemptError {
+    Client(ClientError),
+    Command(CommandError),
+}
+
+impl From<ClientError> for AttemptError {
+    fn from(err: ClientError) -> Self {
+        Self::Client(err)
+    }
+}
+
+impl From<CommandError> for AttemptError {
+    fn from(err: CommandError) -> Self {
+        Self::Command(err)
+    }
+}
+
 /// Runs one command in `workspace` through jj-daemon.
+///
+/// Following the contract draft (section 8.2): while nothing has been
+/// printed, a failure that may be transient (jj-daemon restarting, a dropped
+/// connection, an expired invocation, the server unreachable) starts over
+/// with back-off: connect, check compatibility, resolve the invocation and
+/// run the query again. Once output is printed, a failure is an error.
 pub async fn run(
     ui: &mut Ui,
-    client: &Client,
     workspace: &DaemonWorkspace,
     args: Vec<OsString>,
 ) -> Result<(), CommandError> {
@@ -308,7 +340,36 @@ pub async fn run(
                 .map_err(|arg| user_error(format!("Non-UTF-8 argument: {}", arg.to_string_lossy())))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let (globals, rest) = split_globals(&args);
+    let deadline = Instant::now() + RETRY_BUDGET;
+    let mut backoff = FIRST_BACKOFF;
+    let mut printed = false;
+    loop {
+        match attempt(ui, workspace, &args, &mut printed).await {
+            Ok(()) => return Ok(()),
+            Err(AttemptError::Client(err))
+                if err.is_retryable() && !printed && Instant::now() + backoff < deadline =>
+            {
+                tracing::debug!(?err, "retrying the command through jj-daemon");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            Err(AttemptError::Client(err)) => return Err(super::client_error(err)),
+            Err(AttemptError::Command(err)) => return Err(err),
+        }
+    }
+}
+
+/// One attempt at the whole exchange. Sets `printed` once any output has
+/// been written.
+async fn attempt(
+    ui: &mut Ui,
+    workspace: &DaemonWorkspace,
+    args: &[String],
+    printed: &mut bool,
+) -> Result<(), AttemptError> {
+    let client = Client::connect(&workspace.socket).await?;
+    client.check_compatibility().await?;
+    let (globals, rest) = split_globals(args);
     let cwd = env::current_dir().map_err(internal_error)?;
     let invocation = client
         .resolve_invocation(v1alpha::ResolveInvocationRequest {
@@ -319,20 +380,18 @@ pub async fn run(
             args: rest,
             environment: allowed_environment(),
             terminal_path: None,
-            operation_attributes: HashMap::from([("args".to_owned(), args_attribute(&args))]),
+            operation_attributes: HashMap::from([("args".to_owned(), args_attribute(args))]),
             workspace: Some(workspace.workspace.clone()),
         })
-        .await
-        .map_err(super::client_error)?;
-    for warning in &invocation.warnings {
-        writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;
-    }
+        .await?;
     reset_ui(ui, &invocation.client_settings, &globals)?;
 
     let mut words: Vec<String> = vec!["jj".to_owned()];
     words.extend(globals.words.iter().cloned());
     words.extend(invocation.expanded_args.iter().cloned());
-    let matches = crate::commands::default_app().try_get_matches_from(words)?;
+    let matches = crate::commands::default_app()
+        .try_get_matches_from(words)
+        .map_err(CommandError::from)?;
 
     let mut context = recipes::Context {
         invocation: invocation.name.clone(),
@@ -359,15 +418,19 @@ pub async fn run(
         },
     };
     let query = translate(&matches, &mut context)?;
+    for warning in &invocation.warnings {
+        writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;
+    }
     ui.request_pager();
     let mut write_error = None;
-    client
+    let result = client
         .run_query(query, |payload| {
             let result = match payload {
                 Payload::Rendered(bytes) => ui.stdout().write_all(&bytes),
                 Payload::Diagnostic(diagnostic) => writeln!(ui.stderr(), "{}", diagnostic.message),
-                _ => Ok(()),
+                _ => return Ok(()),
             };
+            *printed = true;
             if let Err(err) = result {
                 // Stop reading; the error is reported below.
                 write_error = Some(err);
@@ -375,11 +438,11 @@ pub async fn run(
             }
             Ok(())
         })
-        .await
-        .map_err(|err| match write_error.take() {
-            Some(io_err) => io_err.into(),
-            None => super::client_error(err),
-        })?;
+        .await;
+    if let Some(err) = write_error {
+        return Err(CommandError::from(err).into());
+    }
+    result?;
     ui.stdout().flush().map_err(internal_error)?;
     Ok(())
 }

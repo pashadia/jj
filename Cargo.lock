@@ -2981,6 +2981,8 @@ version = "0.47.1"
 dependencies = [
  "hyper-util",
  "jj-daemon-api",
+ "prost",
+ "prost-types",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

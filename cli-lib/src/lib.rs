@@ -71,6 +71,51 @@ pub enum ClientError {
     Protocol(String),
 }
 
+impl ClientError {
+    /// The `google.rpc.ErrorInfo.reason` of jj-daemon's error, if it sent
+    /// one.
+    pub fn reason(&self) -> Option<String> {
+        let Self::Status(status) = self else {
+            return None;
+        };
+        error_info(status).map(|info| info.reason)
+    }
+
+    /// Whether running the request again may succeed: jj-daemon isn't
+    /// reachable (it may be restarting), the connection dropped, jj-daemon
+    /// can't reach the server, or the invocation expired (after a restart).
+    /// The caller retries only while it has printed nothing (the contract
+    /// draft, section 8.2), resolving the invocation again.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Unavailable { .. } => true,
+            Self::Status(status) => match status.code() {
+                // A refused or dropped connection, or SERVER_UNAVAILABLE.
+                tonic::Code::Unavailable | tonic::Code::Unknown => true,
+                tonic::Code::NotFound => {
+                    self.reason().as_deref() == Some(jj_daemon_api::reason::INVOCATION_EXPIRED)
+                }
+                _ => false,
+            },
+            Self::Untrusted { .. } | Self::IncompatibleProtocol { .. } | Self::Protocol(_) => false,
+        }
+    }
+}
+
+/// The `google.rpc.ErrorInfo` in jj-daemon's domain among `status`'s
+/// details.
+fn error_info(status: &tonic::Status) -> Option<jj_daemon_api::protos::google::rpc::ErrorInfo> {
+    use jj_daemon_api::protos::google::rpc;
+    use prost::Message as _;
+    let details = rpc::Status::decode(status.details()).ok()?;
+    details
+        .details
+        .iter()
+        .filter(|any| any.type_url.ends_with("/google.rpc.ErrorInfo"))
+        .filter_map(|any| rpc::ErrorInfo::decode(any.value.as_slice()).ok())
+        .find(|info| info.domain == jj_daemon_api::ERROR_DOMAIN)
+}
+
 impl From<tonic::Status> for ClientError {
     fn from(status: tonic::Status) -> Self {
         Self::Status(Box::new(status))
@@ -110,6 +155,46 @@ fn check_compatibility_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_reason_and_retryable() {
+        use jj_daemon_api::protos::google::rpc;
+        use prost::Message as _;
+        let status = |code: tonic::Code, reason: &str| {
+            let info = rpc::ErrorInfo {
+                reason: reason.to_owned(),
+                domain: jj_daemon_api::ERROR_DOMAIN.to_owned(),
+                metadata: Default::default(),
+            };
+            let details = rpc::Status {
+                code: code as i32,
+                message: "message".to_owned(),
+                details: vec![prost_types::Any {
+                    type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+                    value: info.encode_to_vec(),
+                }],
+            };
+            ClientError::from(tonic::Status::with_details(
+                code,
+                "message",
+                details.encode_to_vec().into(),
+            ))
+        };
+        let expired = status(
+            tonic::Code::NotFound,
+            jj_daemon_api::reason::INVOCATION_EXPIRED,
+        );
+        assert_eq!(expired.reason().as_deref(), Some("INVOCATION_EXPIRED"));
+        assert!(expired.is_retryable());
+        assert!(status(tonic::Code::Unavailable, "SERVER_UNAVAILABLE").is_retryable());
+        assert!(ClientError::from(tonic::Status::unavailable("connection refused")).is_retryable());
+        assert!(!status(tonic::Code::NotFound, "INVOCATION_NOT_FOUND").is_retryable());
+        assert!(!status(tonic::Code::InvalidArgument, "REVSET_PARSE").is_retryable());
+        assert_eq!(
+            ClientError::from(tonic::Status::internal("x")).reason(),
+            None
+        );
+    }
 
     #[test]
     fn test_protocol_major() {
