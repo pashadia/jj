@@ -497,6 +497,20 @@ fn test_error_log_unknown_function() {
 }
 
 #[test]
+fn test_error_log_unknown_revision_with_hint() {
+    let contract = contract_with_history();
+    // A near miss of an existing bookmark: stock jj suggests it.
+    contract.both_run(&["bookmark", "create", "-r", "@-", "feature"]);
+    insta::assert_snapshot!(contract.run(&["log", "-r", "featur"]), @"
+    ------- stderr -------
+    Error: Revision `featur` doesn't exist
+    Hint: Did you mean `feature`?
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
 fn test_status_with_conflict() {
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "base\n")], &["commit", "-m", "base"]);
