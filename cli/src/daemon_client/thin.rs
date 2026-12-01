@@ -539,17 +539,18 @@ async fn run_transaction(
         return Err(err.into());
     }
     let result = result.map_err(|err| {
-            if err.is_retryable() {
-                // The connection dropped: the transaction may or may not
-                // have been applied.
-                user_error(
-                    "Lost the connection to jj-daemon while it ran the command; it may or may not have been applied",
-                )
-                .hinted("Run `jj op log` to see whether it was.")
-            } else {
-                super::client_error(err)
-            }
-        })?;
+        if err.is_retryable() {
+            // The connection dropped: the transaction may or may not
+            // have been applied.
+            user_error(
+                "Lost the connection to jj-daemon while it ran the command; it may or may not \
+                 have been applied",
+            )
+            .hinted("Run `jj op log` to see whether it was.")
+        } else {
+            super::client_error(err)
+        }
+    })?;
     if let Some(report) = &result.report {
         ui.stderr()
             .write_all(&report.rendered)

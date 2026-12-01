@@ -57,6 +57,9 @@ use crate::query::Render;
 /// Interaction answers have this long before the transaction is cancelled.
 const INTERACTION_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// The client's answer to an interaction request, or why there is none.
+type InteractionReply = Result<v1alpha::InteractionResult, DaemonError>;
+
 /// Recorded transaction outcome (in-memory ledger; proposal: SQLite WAL).
 #[derive(Clone)]
 enum Recorded {
@@ -158,7 +161,8 @@ impl Daemon {
             return Err(DaemonError::invalid(
                 reason::WORKSPACE_MISMATCH,
                 format!(
-                    "The request is not for the workspace of invocation {name} (workspace {} of repository {})",
+                    "The request is not for the workspace of invocation {name} (workspace {} of \
+                     repository {})",
                     invocation.workspace.workspace_name, invocation.workspace.repository_id
                 ),
             ));
@@ -608,15 +612,19 @@ impl TransactionService for Services {
         tokio::spawn(async move {
             let transaction_id = spec.transaction_id.clone();
             let outcome = blocking(&daemon_for_work.clone(), Some(root), move || {
-                let mut interact = |request: v1alpha::InteractionRequest| -> Result<v1alpha::InteractionResult, DaemonError> {
+                let mut interact = |request: v1alpha::InteractionRequest| -> InteractionReply {
+                    let message =
+                        v1alpha::execute_transaction_response::Message::Interaction(request);
                     out_for_work
                         .blocking_send(Ok(v1alpha::ExecuteTransactionResponse {
-                            message: Some(v1alpha::execute_transaction_response::Message::Interaction(request)),
+                            message: Some(message),
                         }))
-                        .map_err(|_| DaemonError::precondition("INTERACTION_CANCELLED", "client went away"))?;
-                    answer_rx
-                        .recv_timeout(INTERACTION_TIMEOUT)
-                        .map_err(|_| DaemonError::precondition("INTERACTION_DEADLINE", "no answer from client"))
+                        .map_err(|_| {
+                            DaemonError::precondition("INTERACTION_CANCELLED", "client went away")
+                        })?;
+                    answer_rx.recv_timeout(INTERACTION_TIMEOUT).map_err(|_| {
+                        DaemonError::precondition("INTERACTION_DEADLINE", "no answer from client")
+                    })
                 };
                 execute(&daemon_for_work, &invocation, &spec, &mut interact)
             })
@@ -791,9 +799,7 @@ fn description(
     spec: Option<&v1alpha::DescriptionSpec>,
     draft: &dyn Fn() -> Result<String, DaemonError>,
     step_index: i32,
-    interact: &mut dyn FnMut(
-        v1alpha::InteractionRequest,
-    ) -> Result<v1alpha::InteractionResult, DaemonError>,
+    interact: &mut dyn FnMut(v1alpha::InteractionRequest) -> InteractionReply,
 ) -> Result<Option<String>, DaemonError> {
     let Some(source) = spec.and_then(|s| s.source.as_ref()) else {
         return Ok(None);
@@ -849,9 +855,7 @@ fn execute(
     daemon: &Daemon,
     invocation: &Invocation,
     spec: &v1alpha::TransactionSpec,
-    interact: &mut dyn FnMut(
-        v1alpha::InteractionRequest,
-    ) -> Result<v1alpha::InteractionResult, DaemonError>,
+    interact: &mut dyn FnMut(v1alpha::InteractionRequest) -> InteractionReply,
 ) -> Result<v1alpha::TransactionResult, DaemonError> {
     let kind = spec.command();
     if kind == v1alpha::CommandKind::Custom
@@ -1058,7 +1062,8 @@ fn execute(
                                 return Err(DaemonError::precondition(
                                     "BOOKMARK_EXISTS",
                                     format!(
-                                        "Bookmark already exists: {name}\nHint: Use `jj bookmark set` to update it."
+                                        "Bookmark already exists: {name}\nHint: Use `jj bookmark \
+                                         set` to update it."
                                     ),
                                 ));
                             } else if old.as_normal() != Some(target.id()) {
@@ -1075,7 +1080,8 @@ fn execute(
                                     return Err(DaemonError::precondition(
                                         "BOOKMARK_BACKWARDS",
                                         format!(
-                                            "Refusing to move bookmark backwards or sideways: {name}\nHint: Use --allow-backwards to allow it."
+                                            "Refusing to move bookmark backwards or sideways: \
+                                             {name}\nHint: Use --allow-backwards to allow it."
                                         ),
                                     ));
                                 }
@@ -1214,7 +1220,10 @@ fn execute(
                     )));
                 }
                 if num_rebased > 0 {
-                    base_lines.push(query::ReportLine::Text(format!("Rebased {num_rebased} descendant commits onto parents of abandoned commits.")));
+                    base_lines.push(query::ReportLine::Text(format!(
+                        "Rebased {num_rebased} descendant commits onto parents of abandoned \
+                         commits."
+                    )));
                 }
                 StepValue::default()
             }
@@ -1343,7 +1352,8 @@ fn execute(
                         computed.record_to_abandon(divergent.iter().map(|c| c.id().clone()));
                         if !divergent.is_empty() {
                             base_lines.push(query::ReportLine::Text(format!(
-                                "Abandoned {} divergent commits that were already present in the destination:",
+                                "Abandoned {} divergent commits that were already present in the \
+                                 destination:",
                                 divergent.len()
                             )));
                             for commit in divergent.iter().take(10) {
@@ -1424,7 +1434,9 @@ fn execute(
                             return Err(DaemonError::precondition(
                                 "CROSS_WORKSPACE_UNDO",
                                 format!(
-                                    "Refusing to undo operation {} because it was performed in workspace {}\nHint: Use `--allow-cross-workspace` to undo it anyway, or use `jj op revert` to revert a specific operation",
+                                    "Refusing to undo operation {} because it was performed in \
+                                     workspace {}\nHint: Use `--allow-cross-workspace` to undo it \
+                                     anyway, or use `jj op revert` to revert a specific operation",
                                     &target.id().hex()[..12],
                                     op_ws.as_symbol()
                                 ),
@@ -1444,8 +1456,16 @@ fn execute(
                             .description
                             .starts_with("remove workspace")
                         {
-                            base_lines.push(query::ReportLine::Warning("Undoing a workspace removal restores the workspace, but does not restore the workspace directory.".to_owned()));
-                            base_lines.push(query::ReportLine::Text("Hint: Run `jj workspace forget` then `jj workspace add` to recreate the directory.".to_owned()));
+                            base_lines.push(query::ReportLine::Warning(
+                                "Undoing a workspace removal restores the workspace, but does not \
+                                 restore the workspace directory."
+                                    .to_owned(),
+                            ));
+                            base_lines.push(query::ReportLine::Text(
+                                "Hint: Run `jj workspace forget` then `jj workspace add` to \
+                                 recreate the directory."
+                                    .to_owned(),
+                            ));
                         }
                         base_lines.push(query::ReportLine::Operation {
                             prefix: "Undid operation: ".to_owned(),
@@ -1605,9 +1625,17 @@ fn execute(
         let mut out =
             query::render_report_lines(&head, &revsets, invocation, &report_render, &tx_lines)?;
         if became_immutable {
-            out.extend(query::render_report_lines(&head, &revsets, invocation, &report_render, &[query::ReportLine::Warning(
-                "The working-copy commit became immutable; a new commit has been created on top of it.".to_owned(),
-            )])?);
+            out.extend(query::render_report_lines(
+                &head,
+                &revsets,
+                invocation,
+                &report_render,
+                &[query::ReportLine::Warning(
+                    "The working-copy commit became immutable; a new commit has been created on \
+                     top of it."
+                        .to_owned(),
+                )],
+            )?);
         }
         if rebased > 0 {
             out.extend_from_slice(format!("Rebased {rebased} descendant commits.\n").as_bytes());
