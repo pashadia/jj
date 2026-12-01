@@ -23,6 +23,7 @@
 #[cfg(unix)]
 mod client;
 pub mod discovery;
+pub mod recipes;
 
 use std::io;
 use std::path::PathBuf;

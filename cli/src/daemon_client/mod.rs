@@ -20,6 +20,8 @@
 //! `main` calls [`run_if_daemon_workspace`] before anything else.
 
 mod early_args;
+#[cfg(unix)]
+mod thin;
 
 use std::env;
 use std::path::Path;
@@ -57,24 +59,25 @@ pub fn run_if_daemon_workspace() -> Option<u8> {
         }
         None => discovery::find_workspace_root(&cwd).to_owned(),
     };
-    let result = match discovery::detect(&root) {
-        Ok(None) if !scanned.vfs => return None,
-        Ok(None) => Err(not_a_daemon_workspace(&root)),
-        Ok(Some(workspace)) => run(&workspace),
-        Err(err) => Err(user_error(err)),
-    };
-    Some(report(result))
-}
-
-/// Prints the outcome the way stock jj does, and returns the exit code.
-fn report(result: Result<(), CommandError>) -> u8 {
-    // Only jj's default config: the user's config is jj-daemon's to resolve.
+    let detected = discovery::detect(&root);
+    if matches!(detected, Ok(None)) && !scanned.vfs {
+        return None;
+    }
+    // Tell crossterm to ignore NO_COLOR (Ui checks it), as stock jj does.
+    crossterm::style::force_color_output(true);
+    // jj's defaults until jj-daemon has resolved the user's config.
     let config = config_from_environment(default_config_layers());
     let mut ui = Ui::with_config(config.as_ref())
         .expect("default config should be valid, env vars are stringly typed");
+    let result = match detected {
+        Ok(None) => Err(not_a_daemon_workspace(&root)),
+        Ok(Some(workspace)) => run(&mut ui, &workspace, scanned.args),
+        Err(err) => Err(user_error(err)),
+    };
+    // Prints the outcome the way stock jj does.
     let exit_code = handle_command_result(&mut ui, result);
     ui.finalize_pager();
-    exit_code
+    Some(exit_code)
 }
 
 fn not_a_daemon_workspace(root: &Path) -> CommandError {
@@ -89,7 +92,11 @@ fn not_a_daemon_workspace(root: &Path) -> CommandError {
 }
 
 #[cfg(unix)]
-fn run(workspace: &DaemonWorkspace) -> Result<(), CommandError> {
+fn run(
+    ui: &mut Ui,
+    workspace: &DaemonWorkspace,
+    args: Vec<std::ffi::OsString>,
+) -> Result<(), CommandError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -99,15 +106,16 @@ fn run(workspace: &DaemonWorkspace) -> Result<(), CommandError> {
             .await
             .map_err(client_error)?;
         client.check_compatibility().await.map_err(client_error)?;
-        Err(user_error(format!(
-            r#"Commands in jj-daemon workspaces aren't supported yet (workspace "{}" of repository "{}")"#,
-            workspace.workspace.workspace_name, workspace.workspace.repository_id
-        )))
+        thin::run(ui, &client, workspace, args).await
     })
 }
 
 #[cfg(not(unix))]
-fn run(_workspace: &DaemonWorkspace) -> Result<(), CommandError> {
+fn run(
+    _ui: &mut Ui,
+    _workspace: &DaemonWorkspace,
+    _args: Vec<std::ffi::OsString>,
+) -> Result<(), CommandError> {
     Err(user_error(
         "jj-daemon workspaces are only supported on Unix",
     ))
@@ -121,6 +129,22 @@ fn client_error(err: ClientError) -> CommandError {
             "jj doesn't start jj-daemon. Start it, or ask whoever runs it on this machine.",
         ),
         ClientError::Untrusted { .. } | ClientError::IncompatibleProtocol { .. } => user_error(err),
-        ClientError::Status(_) | ClientError::Protocol(_) => internal_error(err),
+        ClientError::Status(status) => status_error(&status),
+        ClientError::Protocol(_) => internal_error(err),
+    }
+}
+
+/// Maps jj-daemon's error to jj's categories: what jj reports as a user error
+/// (exit code 1) comes as INVALID_ARGUMENT, FAILED_PRECONDITION, NOT_FOUND
+/// or UNIMPLEMENTED; anything else is internal (exit code 255).
+fn status_error(status: &tonic::Status) -> CommandError {
+    let message = status.message().to_owned();
+    match status.code() {
+        tonic::Code::InvalidArgument
+        | tonic::Code::FailedPrecondition
+        | tonic::Code::NotFound
+        | tonic::Code::AlreadyExists
+        | tonic::Code::Unimplemented => user_error(message),
+        _ => internal_error(message),
     }
 }
