@@ -163,6 +163,14 @@ impl Contract {
         });
     }
 
+    /// Runs `jj args` as stock jj on both sides, in `backing` and `repo`.
+    /// Only for setting up history, like [`Self::write_and_run`].
+    fn both_run(&self, args: &[&str]) {
+        for (env, dir) in [(&self.daemon_env, "backing"), (&self.stock_env, "repo")] {
+            env.work_dir(dir).run_jj(args).success();
+        }
+    }
+
     /// Runs `jj args` through jj-daemon and as stock jj, checks that the
     /// outputs match, and returns jj-daemon's.
     #[track_caller]
@@ -437,4 +445,79 @@ fn test_jj_daemon_restart() {
     [EOF]
     [exit status: 1]
     ");
+}
+
+/// A repository with two commits, `first` (`@-`, with `a.txt`) and `second`
+/// (`@`, with `b.txt`), on both sides.
+fn contract_with_history() -> Contract {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.write_and_run(&[("b.txt", "world\n")], &["describe", "-m", "second"]);
+    contract
+}
+
+#[test]
+fn test_status_with_conflict() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "base\n")], &["commit", "-m", "base"]);
+    contract.write_and_run(&[("a.txt", "left\n")], &["describe", "-m", "left"]);
+    contract.both_run(&["bookmark", "create", "-r", "@", "left"]);
+    contract.both_run(&["new", "-m", "right", "@-"]);
+    contract.write_and_run(
+        &[("a.txt", "right\n")],
+        &["new", "-m", "merge", "@", "left"],
+    );
+    insta::assert_snapshot!(contract.run(&["status"]), @"
+    The working copy has no changes.
+    Working copy  (@) : royxmykx ce6bcfd8 (conflict) (empty) merge
+    Parent commit (@-): mzvwutvl e57eb959 right
+    Parent commit (@-): rlvkpnrz 3ac316a1 left | left
+    Warning: There are unresolved conflicts at these paths:
+    a.txt    2-sided conflict
+    [EOF]
+    ");
+}
+
+// The checkout risk: with `--ignore-working-copy` or `--at-operation`,
+// jj-daemon skips the checkout after the transaction. The next plain command
+// must behave as in stock jj (which reports a stale working copy, or updates
+// it).
+
+#[test]
+fn test_ignore_working_copy_describe() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(
+        contract.run(&["describe", "-m", "changed", "--ignore-working-copy"]), @"");
+}
+
+#[test]
+fn test_ignore_working_copy_new() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["new", "--ignore-working-copy"]), @"");
+}
+
+#[test]
+fn test_at_operation_describe_then_status() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(
+        contract.run(&["describe", "-m", "changed", "--at-op", "@"]), @"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz cb5560e4 changed
+    Parent commit (@-)      : qpvuntsm 8466042f first
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["status"]), @"
+    Working copy changes:
+    A b.txt
+    Working copy  (@) : rlvkpnrz cb5560e4 changed
+    Parent commit (@-): qpvuntsm 8466042f first
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_at_operation_older_describe() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(
+        contract.run(&["describe", "-m", "changed", "--at-op", "@-"]), @"");
 }
