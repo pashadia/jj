@@ -2336,6 +2336,11 @@ pub struct GetTransactionRequest {
     /// "transactions/{transaction_id}".
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
+    /// The workspace the transaction ran in. No invocation is needed: the CLI
+    /// asks after a dropped connection, possibly from before a jj-daemon
+    /// restart.
+    #[prost(message, optional, tag = "20")]
+    pub workspace: ::core::option::Option<WorkspaceRef>,
 }
 /// Request for TransactionService.CancelTransaction.
 #[allow(clippy::all)]
