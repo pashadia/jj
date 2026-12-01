@@ -28,6 +28,7 @@ use jj_cli::cli_util::load_template_aliases;
 use jj_cli::commit_templater::CommitTemplateLanguage;
 use jj_cli::commit_templater::CommitTemplateLanguageExtension;
 use jj_cli::formatter::FormatterExt as _;
+use jj_cli::formatter::PlainTextFormatter;
 use jj_cli::graphlog::GraphStyle;
 use jj_cli::graphlog::get_graphlog;
 use jj_cli::template_builder;
@@ -1073,4 +1074,28 @@ fn write_file_value(
             )),
     }
     Ok(())
+}
+
+/// The text stock jj opens the editor with to describe `commit`:
+/// `templates.draft_commit_description`, then the line saying that `JJ:`
+/// lines will be removed.
+pub fn render_draft_description(
+    repo: &ReadonlyRepo,
+    revsets: &Revsets,
+    config: &StackedConfig,
+    commit: &Commit,
+) -> Result<String, DaemonError> {
+    let text = config
+        .get::<String>("templates.draft_commit_description")
+        .map_err(DaemonError::internal)?;
+    let templates = Templates::new(repo, revsets, config)?;
+    let template = templates.commit_template(&text, &[])?;
+    let mut output = Vec::new();
+    template
+        .format(commit, &mut PlainTextFormatter::new(&mut output))
+        .map_err(DaemonError::internal)?;
+    let mut draft = String::from_utf8_lossy(&output).into_owned();
+    jj_cli::description_util::append_blank_line(&mut draft);
+    draft.push_str("JJ: Lines starting with \"JJ:\" (like this one) will be removed.\n");
+    Ok(draft)
 }

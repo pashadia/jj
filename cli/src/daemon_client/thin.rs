@@ -23,6 +23,7 @@ use std::env;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -36,12 +37,16 @@ use jj_daemon_api::v1alpha::run_query_response::Payload;
 use jj_lib::config::ConfigLayer;
 use jj_lib::config::ConfigNamePathBuf;
 use jj_lib::config::ConfigSource;
+use jj_lib::config::StackedConfig;
+use jj_lib::settings::UserSettings;
 
 use crate::command_error::CommandError;
 use crate::command_error::internal_error;
 use crate::command_error::user_error;
 use crate::config::config_from_environment;
 use crate::config::default_config_layers;
+use crate::description_util::LineNumber;
+use crate::description_util::TextEditor;
 use crate::ui::Ui;
 
 /// Global flags that take a value, separated before alias expansion.
@@ -241,13 +246,10 @@ fn translate(
             )))
         }
         "describe" | "desc" => {
-            if paragraphs.is_empty() {
-                return Err(unsupported("describe without -m"));
-            }
+            // Without -m, jj-daemon asks for the editor (EditText).
+            let paragraphs = (!paragraphs.is_empty()).then_some(paragraphs.as_slice());
             Ok(Request::Transaction(recipes::describe(
-                context,
-                &revisions,
-                Some(&paragraphs),
+                context, &revisions, paragraphs,
             )))
         }
         _ => translate_query(name, sub, context).map(Request::Query),
@@ -313,12 +315,13 @@ fn translate_query(
 }
 
 /// Configures `ui` from jj's defaults, the client settings jj-daemon
-/// resolved (pager, colour, editor) and the global flags.
+/// resolved (pager, colour, editor) and the global flags, and returns that
+/// configuration.
 fn reset_ui(
     ui: &mut Ui,
     client_settings: &HashMap<String, String>,
     globals: &Globals,
-) -> Result<(), CommandError> {
+) -> Result<StackedConfig, CommandError> {
     let mut raw = config_from_environment(default_config_layers());
     let mut settings = ConfigLayer::empty(ConfigSource::User);
     for (key, value) in client_settings {
@@ -338,7 +341,8 @@ fn reset_ui(
             .map_err(internal_error)?;
     }
     raw.as_mut().add_layer(args);
-    ui.reset(raw.as_ref())
+    ui.reset(raw.as_ref())?;
+    Ok(raw.as_ref().clone())
 }
 
 /// How long jj keeps retrying while jj-daemon is unreachable (it may be
@@ -430,7 +434,7 @@ async fn attempt(
             workspace: Some(workspace.workspace.clone()),
         })
         .await?;
-    reset_ui(ui, &invocation.client_settings, &globals)?;
+    let config = reset_ui(ui, &invocation.client_settings, &globals)?;
 
     let mut words: Vec<String> = vec!["jj".to_owned()];
     words.extend(globals.words.iter().cloned());
@@ -470,7 +474,10 @@ async fn attempt(
         Request::Transaction(spec) => {
             // From here on, jj-daemon may apply the transaction: never retry.
             *printed = true;
-            return run_transaction(ui, &client, spec).await;
+            let settings = UserSettings::from_config_and_home_dir(config, env::home_dir())
+                .map_err(internal_error)?;
+            let editor = TextEditor::from_settings(&settings).map_err(CommandError::from)?;
+            return run_transaction(ui, &client, spec, &editor).await;
         }
     };
     ui.request_pager();
@@ -505,17 +512,31 @@ async fn run_transaction(
     ui: &mut Ui,
     client: &Client,
     spec: v1alpha::TransactionSpec,
+    editor: &TextEditor,
 ) -> Result<(), AttemptError> {
+    let mut interaction_error = None;
     let result = client
-        .execute_transaction(spec, |_request| {
-            // Interactions (the editor) aren't supported yet; the commands
-            // that need them are refused before they get here.
-            Ok(v1alpha::interaction_result::Result::Cancelled(
+        .execute_transaction(spec, |request| match &request.kind {
+            Some(v1alpha::interaction_request::Kind::EditText(edit)) => {
+                match edit_text(editor, edit) {
+                    Ok(text) => Ok(v1alpha::interaction_result::Result::Text(text)),
+                    Err(err) => {
+                        // Stop the transaction; the error is reported below.
+                        interaction_error = Some(err);
+                        Err(ClientError::Protocol("interaction failed".to_owned()))
+                    }
+                }
+            }
+            // jj-daemon asks only for interactions the client offered.
+            _ => Ok(v1alpha::interaction_result::Result::Cancelled(
                 v1alpha::Selected {},
-            ))
+            )),
         })
-        .await
-        .map_err(|err| {
+        .await;
+    if let Some(err) = interaction_error {
+        return Err(err.into());
+    }
+    let result = result.map_err(|err| {
             if err.is_retryable() {
                 // The connection dropped: the transaction may or may not
                 // have been applied.
@@ -543,4 +564,25 @@ async fn run_transaction(
             Err(super::status_error(&tonic::Status::new(code, message)).into())
         }
     }
+}
+
+/// Answers `EditText` with the user's editor (`ui.editor`), as stock jj edits
+/// a description: in a temporary `.jjdescription` file, with the cursor on
+/// the first line that isn't a `JJ:` comment. jj-daemon removes the
+/// comments.
+fn edit_text(editor: &TextEditor, edit: &v1alpha::EditText) -> Result<String, CommandError> {
+    let suffix = Path::new(&edit.file_name_hint)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{extension}"));
+    let comment_lines = edit
+        .initial_text
+        .lines()
+        .take_while(|line| line.starts_with("JJ:"))
+        .count();
+    let line =
+        LineNumber::new(u32::try_from(comment_lines + 1).unwrap_or(1)).unwrap_or(LineNumber::MIN);
+    Ok(editor
+        .edit_str(&edit.initial_text, suffix.as_deref(), line)
+        .map_err(|err| err.with_name("description"))?)
 }

@@ -785,9 +785,11 @@ fn join_paragraphs(paragraphs: &[String]) -> String {
         .join("\n")
 }
 
+/// The description a step sets. `draft` renders the text the editor opens
+/// with, if the description comes from the editor.
 fn description(
     spec: Option<&v1alpha::DescriptionSpec>,
-    current: &str,
+    draft: &dyn Fn() -> Result<String, DaemonError>,
     step_index: i32,
     interact: &mut dyn FnMut(
         v1alpha::InteractionRequest,
@@ -801,14 +803,11 @@ fn description(
         v1alpha::description_spec::Source::MessageParagraphs(p) => join_paragraphs(&p.paragraphs),
         v1alpha::description_spec::Source::Exact(text) => text.clone(),
         v1alpha::description_spec::Source::Editor(editor) => {
-            let initial = format!(
-                "{current}{}\nJJ: Enter a description for the commit.\nJJ: Lines starting with \"JJ:\" will be removed.\n",
-                if editor.intro.is_empty() {
-                    String::new()
-                } else {
-                    format!("\nJJ: {}", editor.intro)
-                }
-            );
+            let mut initial = String::new();
+            if !editor.intro.is_empty() {
+                initial = format!("JJ: {}\n", editor.intro);
+            }
+            initial.push_str(&draft()?);
             let answer = interact(v1alpha::InteractionRequest {
                 interaction_id: format!("edit-{step_index}"),
                 step_index,
@@ -821,14 +820,7 @@ fn description(
             })?;
             match answer.result {
                 Some(v1alpha::interaction_result::Result::Text(text)) => {
-                    let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with("JJ:")).collect();
-                    let joined = kept.join("\n");
-                    let trimmed = joined.trim_end_matches('\n');
-                    if trimmed.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!("{}\n", trimmed.trim_start_matches('\n'))
-                    }
+                    jj_cli::description_util::cleanup_description_lines(text.lines())
                 }
                 _ => {
                     return Err(DaemonError::precondition(
@@ -923,12 +915,11 @@ fn execute(
                 let mut value = StepValue::default();
                 for commit in &commits {
                     description_subject.push(commit.id().clone());
-                    let new_description = description(
-                        rewrite.description.as_ref(),
-                        commit.description(),
-                        step_index,
-                        interact,
-                    )?;
+                    let draft = || {
+                        query::render_draft_description(&base, &revsets, &invocation.config, commit)
+                    };
+                    let new_description =
+                        description(rewrite.description.as_ref(), &draft, step_index, interact)?;
                     let mut builder = tx.repo_mut().rewrite_commit(commit).block_on();
                     if let Some(text) = new_description {
                         builder = builder.set_description(text);
@@ -972,8 +963,20 @@ fn execute(
                         engine::merged_parent_tree(mut_repo, &parent_commits)?
                     }
                 };
-                let text = description(new_commit.description.as_ref(), "", step_index, interact)?
-                    .unwrap_or_default();
+                // A new commit has nothing to show in the editor yet.
+                let draft = || {
+                    Ok(
+                        "JJ: Lines starting with \"JJ:\" (like this one) will be removed.\n"
+                            .to_owned(),
+                    )
+                };
+                let text = description(
+                    new_commit.description.as_ref(),
+                    &draft,
+                    step_index,
+                    interact,
+                )?
+                .unwrap_or_default();
                 let commit = tx
                     .repo_mut()
                     .new_commit(parents.iter().map(|p| p.id().clone()).collect(), tree)
