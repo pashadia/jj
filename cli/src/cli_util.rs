@@ -4984,7 +4984,7 @@ mod tests {
     /// that prints a fixed placeholder.
     fn render_immutable_commit_hints(rewrite_count: (usize, Option<usize>)) -> Vec<String> {
         let test_repo = TestRepo::init();
-        let commit = test_repo.repo.store().root_commit();
+        let commit = test_repo.repo.store().root_commit().block_on();
         let template = TemplateRenderer::new(
             Box::new("<commit summary>".to_owned()),
             PropertyPlaceholder::new(),
