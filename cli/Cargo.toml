@@ -133,6 +133,7 @@ datatest-stable = { workspace = true }
 gix = { workspace = true }
 hegeltest = { workspace = true }
 insta = { workspace = true }
+jj-daemon = { workspace = true }
 jsonschema = { workspace = true }
 test-case = { workspace = true }
 testutils = { workspace = true }
