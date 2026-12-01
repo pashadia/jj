@@ -23,8 +23,11 @@
 //! means jj-daemon stopped in the middle: whether the operation was
 //! published can't be established, so the transaction is `UNRESOLVED`.
 //!
-//! The records live with jj-daemon. If outcomes must outlive the machine,
-//! this module is where they move to the server.
+//! The records live with jj-daemon, in the per-user directory that holds its
+//! socket. By default that is the runtime directory (`$XDG_RUNTIME_DIR`),
+//! usually a tmpfs cleared at logout, so records don't survive a logout or
+//! a reboot. If outcomes must outlive the machine, this module is where they
+//! move to the server.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -131,6 +134,12 @@ impl Ledger {
             #[cfg(test)]
             pause_lookup: Mutex::new(None),
         }
+    }
+
+    /// The directory the records live in.
+    #[cfg(test)]
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Starts `id` in `workspace`, unless the ledger knows it already: then

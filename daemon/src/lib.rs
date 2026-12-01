@@ -72,7 +72,11 @@ pub async fn serve(
         Err(_) => true,
     });
     let shutdown = Arc::new(Notify::new());
-    let services = Services(Arc::new(Daemon::new(shutdown.clone(), registry_path)));
+    let services = Services(Arc::new(Daemon::new(
+        shutdown.clone(),
+        &socket_path,
+        registry_path,
+    )));
     let stop = async move {
         tokio::select! {
             () = shutdown.notified() => {},

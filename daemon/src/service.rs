@@ -86,8 +86,13 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Creates the daemon state.
-    pub fn new(shutdown: Arc<Notify>, registry_path: PathBuf) -> Self {
+    /// Creates the daemon state for a jj-daemon that listens on
+    /// `socket_path`.
+    pub fn new(
+        shutdown: Arc<Notify>,
+        socket_path: &std::path::Path,
+        registry_path: PathBuf,
+    ) -> Self {
         Self {
             instance: format!(
                 "{}-{}",
@@ -99,7 +104,7 @@ impl Daemon {
             next_id: AtomicU64::new(1),
             invocations: Mutex::new(HashMap::new()),
             workspaces: WorkspaceCache::default(),
-            ledger: Ledger::new(ledger_dir(&registry_path)),
+            ledger: Ledger::new(ledger_dir(socket_path)),
             active: AtomicUsize::new(0),
             shutdown,
             registry_path,
@@ -167,9 +172,13 @@ impl Daemon {
     }
 }
 
-/// The ledger's directory: next to the workspace registry.
-fn ledger_dir(registry_path: &std::path::Path) -> PathBuf {
-    registry_path
+/// The ledger's directory: in the per-user directory that holds the socket.
+///
+/// By default that is the runtime directory (`$XDG_RUNTIME_DIR`), which is
+/// usually a tmpfs cleared at logout: records don't survive a logout or a
+/// reboot, only a restart of jj-daemon.
+fn ledger_dir(socket_path: &std::path::Path) -> PathBuf {
+    socket_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("transactions")
@@ -1788,7 +1797,11 @@ mod tests {
 
     #[test]
     fn test_unknown_invocation_reasons() {
-        let daemon = Daemon::new(Arc::new(Notify::new()), PathBuf::from("/nonexistent"));
+        let daemon = Daemon::new(
+            Arc::new(Notify::new()),
+            std::path::Path::new("/nonexistent/daemon.sock"),
+            PathBuf::from("/nonexistent/workspaces.toml"),
+        );
         let issued = daemon.invocation_name(daemon.next_id.fetch_add(1, Ordering::SeqCst));
         let reason_of = |name: &str| daemon.unknown_invocation(name).reason;
         // Issued by this instance, lease gone: resolve again.
@@ -1799,5 +1812,23 @@ mod tests {
         let future = daemon.invocation_name(1000);
         assert_eq!(reason_of(&future), "INVOCATION_NOT_FOUND");
         assert_eq!(reason_of("garbage"), "INVOCATION_NAME");
+    }
+
+    #[test]
+    fn test_ledger_dir_follows_socket() {
+        let socket = std::path::Path::new("/run/user/1000/jj-daemon/daemon.sock");
+        let ledger_dir = |registry: &str| {
+            Daemon::new(Arc::new(Notify::new()), socket, PathBuf::from(registry))
+                .ledger
+                .dir()
+                .to_owned()
+        };
+        let expected = PathBuf::from("/run/user/1000/jj-daemon/transactions");
+        assert_eq!(
+            ledger_dir("/home/u/.local/state/jj-daemon/workspaces.toml"),
+            expected
+        );
+        // The registry doesn't move it.
+        assert_eq!(ledger_dir("/elsewhere/workspaces.toml"), expected);
     }
 }
