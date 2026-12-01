@@ -66,6 +66,12 @@ pub fn publish(
     workspace: &Workspace,
     invocation: &Invocation,
 ) -> Result<Published, DaemonError> {
+    // TODO: Replace this body with compare-and-swap against Commit Cloud:
+    // publish the operation only if the workspace's head on the server is
+    // still the one `tx` started from (ACCEPTED); otherwise merge it with the
+    // new head and publish the merge (MERGED). Keep the signature and the
+    // `Published` fields: the caller, the ledger and the CLI depend on them,
+    // not on how publishing works.
     let repo = tx
         .commit(description)
         .block_on()
