@@ -170,6 +170,7 @@ jj-cli-lib = { path = "cli-lib", version = "0.47.1" }
 jj-config = { path = "config", version = "0.47.1" }
 jj-core = { path = "core", version = "0.47.1" }
 jj-core-proc-macros = { path = "core/proc-macros", version = "0.47.1" }
+jj-daemon = { path = "daemon", version = "0.47.1" }
 jj-daemon-api = { path = "daemon-api", version = "0.47.1" }
 jj-default-index = { path = "default-index", version = "0.47.1" }
 jj-dsl = { path = "dsl", version = "0.47.1" }
