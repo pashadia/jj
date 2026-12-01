@@ -107,6 +107,37 @@ impl Daemon {
         }
     }
 
+    /// The name of this instance's invocation number `id`. It includes the
+    /// instance, so a name from before a restart never matches.
+    fn invocation_name(&self, id: u64) -> String {
+        format!("invocations/{}.{id}", self.instance)
+    }
+
+    /// The error for an invocation `name` that isn't (or is no longer)
+    /// leased: `INVOCATION_EXPIRED` if another instance issued it or its lease
+    /// expired, so the client resolves it again; `INVOCATION_NOT_FOUND` if
+    /// this instance never issued it.
+    fn unknown_invocation(&self, name: &str) -> DaemonError {
+        let issued_here = name
+            .strip_prefix("invocations/")
+            .and_then(|rest| rest.rsplit_once('.'))
+            .and_then(|(instance, id)| Some((instance, id.parse::<u64>().ok()?)));
+        match issued_here {
+            Some((instance, id))
+                if instance == self.instance && id >= self.next_id.load(Ordering::SeqCst) =>
+            {
+                DaemonError::not_found("INVOCATION_NOT_FOUND", format!("Unknown invocation {name}"))
+            }
+            Some(_) => DaemonError::not_found(
+                reason::INVOCATION_EXPIRED,
+                format!("Invocation {name} has expired; resolve it again"),
+            ),
+            None => {
+                DaemonError::invalid("INVOCATION_NAME", format!("Invalid invocation name {name}"))
+            }
+        }
+    }
+
     /// The invocation `name`, which must be for `workspace`.
     ///
     /// An unknown invocation is from before a restart of this jj-daemon, or
@@ -122,12 +153,7 @@ impl Daemon {
             .expect("map lock")
             .get(name)
             .cloned()
-            .ok_or_else(|| {
-                DaemonError::not_found(
-                    reason::INVOCATION_EXPIRED,
-                    format!("Invocation {name} has expired; resolve it again"),
-                )
-            })?;
+            .ok_or_else(|| self.unknown_invocation(name))?;
         if workspace != Some(&invocation.workspace) {
             return Err(DaemonError::invalid(
                 reason::WORKSPACE_MISMATCH,
@@ -242,11 +268,11 @@ impl InvocationService for Services {
         request: Request<v1alpha::ResolveInvocationRequest>,
     ) -> Result<Response<v1alpha::Invocation>, Status> {
         let daemon = self.0.clone();
-        let id = daemon.next_id.fetch_add(1, Ordering::SeqCst);
+        let name = daemon.invocation_name(daemon.next_id.fetch_add(1, Ordering::SeqCst));
         let request = request.into_inner();
         let registry_path = daemon.registry_path.clone();
         let (invocation, wire) = blocking(&daemon, None, move || {
-            invocation::resolve(&request, id, &registry_path)
+            invocation::resolve(&request, name, &registry_path)
         })
         .await?;
         let mut map = daemon.invocations.lock().expect("map lock");
@@ -1647,4 +1673,24 @@ fn execute(
             events: vec![],
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unknown_invocation_reasons() {
+        let daemon = Daemon::new(Arc::new(Notify::new()), PathBuf::from("/nonexistent"));
+        let issued = daemon.invocation_name(daemon.next_id.fetch_add(1, Ordering::SeqCst));
+        let reason_of = |name: &str| daemon.unknown_invocation(name).reason;
+        // Issued by this instance, lease gone: resolve again.
+        assert_eq!(reason_of(&issued), reason::INVOCATION_EXPIRED);
+        // Issued before a restart.
+        assert_eq!(reason_of("invocations/1-2.1"), reason::INVOCATION_EXPIRED);
+        // Never issued by this instance.
+        let future = daemon.invocation_name(1000);
+        assert_eq!(reason_of(&future), "INVOCATION_NOT_FOUND");
+        assert_eq!(reason_of("garbage"), "INVOCATION_NAME");
+    }
 }

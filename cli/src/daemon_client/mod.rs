@@ -101,13 +101,7 @@ fn run(
         .enable_all()
         .build()
         .map_err(internal_error)?;
-    runtime.block_on(async {
-        let client = jj_cli_lib::Client::connect(&workspace.socket)
-            .await
-            .map_err(client_error)?;
-        client.check_compatibility().await.map_err(client_error)?;
-        thin::run(ui, &client, workspace, args).await
-    })
+    runtime.block_on(thin::run(ui, workspace, args))
 }
 
 #[cfg(not(unix))]
