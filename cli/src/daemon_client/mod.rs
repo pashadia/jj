@@ -1,0 +1,126 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! jj's path in a jj-daemon workspace.
+//!
+//! In a jj-daemon workspace, the repository lives in jj-daemon: jj parses the
+//! command line, sends jj-daemon typed requests and displays what it
+//! renders. Everywhere else jj runs as stock jj, unchanged. The binary's
+//! `main` calls [`run_if_daemon_workspace`] before anything else.
+
+mod early_args;
+
+use std::env;
+use std::path::Path;
+
+use jj_cli_lib::ClientError;
+use jj_cli_lib::discovery;
+use jj_cli_lib::discovery::DaemonWorkspace;
+
+use crate::command_error::CommandError;
+use crate::command_error::handle_command_result;
+use crate::command_error::internal_error;
+use crate::command_error::user_error;
+use crate::config::config_from_environment;
+use crate::config::default_config_layers;
+use crate::ui::Ui;
+
+/// Runs the command if the workspace it is for is a jj-daemon workspace, and
+/// returns its exit code. Returns `None` to let stock jj run it: outside a
+/// jj-daemon workspace, nothing here changes what jj does.
+///
+/// The workspace is the one `-R`/`--repository` names, or the nearest
+/// ancestor of the current directory with a `.jj`, as in stock jj. Only its
+/// `.jj/working_copy/type` is read to decide.
+pub fn run_if_daemon_workspace() -> Option<u8> {
+    let scanned = early_args::scan(env::args_os().skip(1));
+    let Ok(cwd) = env::current_dir() else {
+        // Stock jj reports this.
+        return None;
+    };
+    let root = match &scanned.repository {
+        // As stock jj does with -R: no search upwards.
+        Some(path) => {
+            let path = cwd.join(path);
+            dunce::canonicalize(&path).unwrap_or(path)
+        }
+        None => discovery::find_workspace_root(&cwd).to_owned(),
+    };
+    let result = match discovery::detect(&root) {
+        Ok(None) if !scanned.vfs => return None,
+        Ok(None) => Err(not_a_daemon_workspace(&root)),
+        Ok(Some(workspace)) => run(&workspace),
+        Err(err) => Err(user_error(err)),
+    };
+    Some(report(result))
+}
+
+/// Prints the outcome the way stock jj does, and returns the exit code.
+fn report(result: Result<(), CommandError>) -> u8 {
+    // Only jj's default config: the user's config is jj-daemon's to resolve.
+    let config = config_from_environment(default_config_layers());
+    let mut ui = Ui::with_config(config.as_ref())
+        .expect("default config should be valid, env vars are stringly typed");
+    let exit_code = handle_command_result(&mut ui, result);
+    ui.finalize_pager();
+    exit_code
+}
+
+fn not_a_daemon_workspace(root: &Path) -> CommandError {
+    user_error(format!(
+        r#"There is no jj-daemon workspace in "{}""#,
+        root.display()
+    ))
+    .hinted(format!(
+        "{} requires a workspace that jj-daemon serves. Drop it to use a regular workspace.",
+        early_args::VFS_FLAG
+    ))
+}
+
+#[cfg(unix)]
+fn run(workspace: &DaemonWorkspace) -> Result<(), CommandError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(internal_error)?;
+    runtime.block_on(async {
+        let client = jj_cli_lib::Client::connect(&workspace.socket)
+            .await
+            .map_err(client_error)?;
+        client.check_compatibility().await.map_err(client_error)?;
+        Err(user_error(format!(
+            r#"Commands in jj-daemon workspaces aren't supported yet (workspace "{}" of repository "{}")"#,
+            workspace.workspace.workspace_name, workspace.workspace.repository_id
+        )))
+    })
+}
+
+#[cfg(not(unix))]
+fn run(_workspace: &DaemonWorkspace) -> Result<(), CommandError> {
+    Err(user_error(
+        "jj-daemon workspaces are only supported on Unix",
+    ))
+}
+
+/// Maps a client error to jj's error categories.
+#[cfg_attr(not(unix), expect(dead_code))]
+fn client_error(err: ClientError) -> CommandError {
+    match err {
+        ClientError::Unavailable { .. } => user_error(err).hinted(
+            "jj doesn't start jj-daemon. Start it, or ask whoever runs it on this machine.",
+        ),
+        ClientError::Untrusted { .. } | ClientError::IncompatibleProtocol { .. } => user_error(err),
+        ClientError::Status(_) | ClientError::Protocol(_) => internal_error(err),
+    }
+}

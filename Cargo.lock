@@ -2933,6 +2933,7 @@ dependencies = [
  "itertools 0.15.0",
  "jiff 1.0.3",
  "jj-cli",
+ "jj-cli-lib",
  "jj-frontend",
  "jj-lib",
  "jsonschema",

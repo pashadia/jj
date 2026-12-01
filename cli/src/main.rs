@@ -26,5 +26,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use jj_cli::cli_util::CliRunner;
 
 fn main() -> std::process::ExitCode {
+    // In a jj-daemon workspace, jj-daemon runs the command. Anywhere else this
+    // returns None and jj runs as usual.
+    #[cfg(feature = "jj-daemon")]
+    if let Some(exit_code) = jj_cli::daemon_client::run_if_daemon_workspace() {
+        return exit_code.into();
+    }
     CliRunner::init().version(env!("JJ_VERSION")).run().into()
 }
