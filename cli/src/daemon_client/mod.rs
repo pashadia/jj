@@ -131,14 +131,52 @@ fn client_error(err: ClientError) -> CommandError {
 /// Maps jj-daemon's error to jj's categories: what jj reports as a user error
 /// (exit code 1) comes as INVALID_ARGUMENT, FAILED_PRECONDITION, NOT_FOUND
 /// or UNIMPLEMENTED; anything else is internal (exit code 255).
+/// The error's cause chain (`ErrorSources`) and hints (`google.rpc.Help`)
+/// come back as stock jj prints them ("Caused by:", "Hint:").
 pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
-    let message = status.message().to_owned();
-    match status.code() {
+    let error = RemoteError::new(
+        status.message().to_owned(),
+        jj_cli_lib::error_sources(status),
+    );
+    let mut err = match status.code() {
         tonic::Code::InvalidArgument
         | tonic::Code::FailedPrecondition
         | tonic::Code::NotFound
         | tonic::Code::AlreadyExists
-        | tonic::Code::Unimplemented => user_error(message),
-        _ => internal_error(message),
+        | tonic::Code::Unimplemented => user_error(error),
+        _ => internal_error(error),
+    };
+    err.extend_hints(jj_cli_lib::error_hints(status));
+    err
+}
+
+/// jj-daemon's error, rebuilt from its message and cause chain.
+#[derive(Debug)]
+struct RemoteError {
+    message: String,
+    source: Option<Box<Self>>,
+}
+
+impl RemoteError {
+    /// The error with `message`, caused by `sources` (outermost first).
+    fn new(message: String, sources: Vec<String>) -> Self {
+        let source = sources.into_iter().rev().fold(None, |source, message| {
+            Some(Box::new(Self { message, source }))
+        });
+        Self { message, source }
+    }
+}
+
+impl std::fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RemoteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
     }
 }

@@ -46,7 +46,9 @@ use jj_lib::repo::Repo as _;
 use jj_lib::repo::RepoLoader;
 use jj_lib::revset;
 use jj_lib::revset::RevsetDiagnostics;
+use jj_lib::revset::RevsetExpression;
 use jj_lib::revset::RevsetExtensions;
+use jj_lib::revset::UserRevsetExpression;
 use jj_lib::rewrite;
 use jj_lib::transaction::Transaction;
 use jj_lib::workspace::Workspace;
@@ -186,6 +188,8 @@ impl WorkspaceCache {
                 message:
                     "The daemon reset this workspace after an internal error; retry the command"
                         .to_owned(),
+                sources: vec![],
+                hints: vec![],
             }
         })
     }
@@ -333,17 +337,41 @@ impl Revsets {
         &self.env
     }
 
+    /// Parses `text`, failing like stock jj (`CommandError::from`).
+    pub fn parse(&self, text: &str) -> Result<Arc<UserRevsetExpression>, DaemonError> {
+        self.parse_union(&[text])
+    }
+
+    /// Parses each of `texts` on its own and unions them, as stock jj does
+    /// for repeated `-r` arguments (`parse_union_revsets`).
+    pub fn parse_union(
+        &self,
+        texts: &[impl AsRef<str>],
+    ) -> Result<Arc<UserRevsetExpression>, DaemonError> {
+        let mut diagnostics = RevsetDiagnostics::new();
+        let context = self.env.revset_parse_context();
+        let expressions: Vec<_> = texts
+            .iter()
+            .map(|text| revset::parse(&mut diagnostics, text.as_ref(), &context))
+            .collect::<Result<_, _>>()?;
+        Ok(RevsetExpression::union_all(&expressions))
+    }
+
     /// Evaluates `text` to commit IDs (reverse topological order).
     pub fn evaluate(
         &self,
         repo: &dyn jj_lib::repo::Repo,
         text: &str,
     ) -> Result<Vec<CommitId>, DaemonError> {
-        let mut diagnostics = RevsetDiagnostics::new();
-        let context = self.env.revset_parse_context();
-        let expression = revset::parse(&mut diagnostics, text, &context).map_err(|err| {
-            DaemonError::invalid("REVSET_PARSE", format!("Failed to parse revset: {err}"))
-        })?;
+        self.evaluate_expression(repo, self.parse(text)?)
+    }
+
+    /// Evaluates `expression` to commit IDs (reverse topological order).
+    pub fn evaluate_expression(
+        &self,
+        repo: &dyn jj_lib::repo::Repo,
+        expression: Arc<UserRevsetExpression>,
+    ) -> Result<Vec<CommitId>, DaemonError> {
         let id_prefix_context = self.env.new_id_prefix_context();
         let evaluator = RevsetExpressionEvaluator::new(
             repo,

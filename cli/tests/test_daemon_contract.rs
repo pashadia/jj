@@ -456,6 +456,46 @@ fn contract_with_history() -> Contract {
     contract
 }
 
+// Error paths of the demo commands: jj-daemon must fail like stock jj, with
+// the same stdout, stderr and exit code. One case per test, so that one
+// mismatch doesn't hide the others.
+
+#[test]
+fn test_error_log_revset_syntax() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["log", "-r", "foo("]), @"
+    ------- stderr -------
+    Error: Failed to parse revset: Syntax error
+    Caused by:  --> 1:5
+      |
+    1 | foo(
+      |     ^---
+      |
+      = expected <argument>
+    Hint: See https://docs.jj-vcs.dev/latest/revsets/ or use `jj help -k revsets` for revsets syntax and how to quote symbols.
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
+fn test_error_log_unknown_function() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["log", "-r", "foo()"]), @"
+    ------- stderr -------
+    Error: Failed to parse revset: Function `foo` doesn't exist
+    Caused by:  --> 1:1
+      |
+    1 | foo()
+      | ^-^
+      |
+      = Function `foo` doesn't exist
+    Hint: Did you mean `fork_point`, `root`?
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
 #[test]
 fn test_status_with_conflict() {
     let mut contract = Contract::new();

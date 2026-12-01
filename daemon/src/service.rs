@@ -874,6 +874,8 @@ fn execute(
             code: tonic::Code::Aborted,
             reason: "HEAD_MOVED",
             message: "The repository changed since it was observed".to_owned(),
+            sources: vec![],
+            hints: vec![],
         });
     }
     let old_wc: Option<CommitId> = base.view().get_wc_commit_id(&ws_name).cloned();
