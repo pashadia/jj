@@ -102,18 +102,47 @@ impl ClientError {
     }
 }
 
+/// The details of type `M` (named `type_name`) among `status`'s details.
+/// Details that don't decode are skipped.
+fn status_details<M: prost::Message + Default>(
+    status: &tonic::Status,
+    type_name: &str,
+) -> impl Iterator<Item = M> {
+    use jj_daemon_api::protos::google::rpc;
+    use prost::Message as _;
+    let suffix = format!("/{type_name}");
+    rpc::Status::decode(status.details())
+        .map(|details| details.details)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(move |any| any.type_url.ends_with(&suffix))
+        .filter_map(|any| M::decode(any.value.as_slice()).ok())
+}
+
 /// The `google.rpc.ErrorInfo` in jj-daemon's domain among `status`'s
 /// details.
 fn error_info(status: &tonic::Status) -> Option<jj_daemon_api::protos::google::rpc::ErrorInfo> {
     use jj_daemon_api::protos::google::rpc;
-    use prost::Message as _;
-    let details = rpc::Status::decode(status.details()).ok()?;
-    details
-        .details
-        .iter()
-        .filter(|any| any.type_url.ends_with("/google.rpc.ErrorInfo"))
-        .filter_map(|any| rpc::ErrorInfo::decode(any.value.as_slice()).ok())
+    status_details::<rpc::ErrorInfo>(status, "google.rpc.ErrorInfo")
         .find(|info| info.domain == jj_daemon_api::ERROR_DOMAIN)
+}
+
+/// The cause chain of jj-daemon's error (its `ErrorSources`), outermost
+/// first. Empty if the error has none.
+pub fn error_sources(status: &tonic::Status) -> Vec<String> {
+    status_details::<v1alpha::ErrorSources>(status, "jj.daemon.v1alpha.ErrorSources")
+        .flat_map(|sources| sources.sources)
+        .collect()
+}
+
+/// jj's hints for jj-daemon's error: the descriptions of its
+/// `google.rpc.Help` links.
+pub fn error_hints(status: &tonic::Status) -> Vec<String> {
+    use jj_daemon_api::protos::google::rpc;
+    status_details::<rpc::Help>(status, "google.rpc.Help")
+        .flat_map(|help| help.links)
+        .map(|link| link.description)
+        .collect()
 }
 
 impl From<tonic::Status> for ClientError {
@@ -194,6 +223,44 @@ mod tests {
             ClientError::from(tonic::Status::internal("x")).reason(),
             None
         );
+    }
+
+    #[test]
+    fn test_error_sources_and_hints() {
+        use jj_daemon_api::protos::google::rpc;
+        use prost::Message as _;
+        let any = |type_name: &str, value: Vec<u8>| prost_types::Any {
+            type_url: format!("type.googleapis.com/{type_name}"),
+            value,
+        };
+        let sources = v1alpha::ErrorSources {
+            sources: vec!["outer".to_owned(), "inner".to_owned()],
+        };
+        let help = rpc::Help {
+            links: vec![rpc::help::Link {
+                description: "a hint".to_owned(),
+                url: String::new(),
+            }],
+        };
+        let details = rpc::Status {
+            code: tonic::Code::InvalidArgument as i32,
+            message: "message".to_owned(),
+            details: vec![
+                any("jj.daemon.v1alpha.ErrorSources", sources.encode_to_vec()),
+                any("google.rpc.Help", help.encode_to_vec()),
+                any("google.rpc.Unknown", vec![1, 2, 3]),
+            ],
+        };
+        let status = tonic::Status::with_details(
+            tonic::Code::InvalidArgument,
+            "message",
+            details.encode_to_vec().into(),
+        );
+        assert_eq!(error_sources(&status), ["outer", "inner"]);
+        assert_eq!(error_hints(&status), ["a hint"]);
+        let bare = tonic::Status::invalid_argument("message");
+        assert!(error_sources(&bare).is_empty());
+        assert!(error_hints(&bare).is_empty());
     }
 
     #[test]
