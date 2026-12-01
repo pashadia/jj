@@ -401,7 +401,12 @@ fn known_result(
         // the transaction is running.
         Lookup::Running(recorded) => {
             check_recorded_workspace(&recorded, workspace)?;
-            Err(Status::aborted("transaction with this id is running"))
+            Err(DaemonError::new(
+                tonic::Code::Aborted,
+                reason::TRANSACTION_RUNNING,
+                "A transaction with this id is running",
+            )
+            .into())
         }
         Lookup::Unresolved(recorded) => {
             check_recorded_workspace(&recorded, workspace)?;
@@ -752,7 +757,7 @@ impl TransactionService for Services {
         let transaction = match self.0.ledger.lookup(id).map_err(Status::from)? {
             Lookup::Unknown => {
                 return Err(DaemonError::not_found(
-                    "TRANSACTION_NOT_FOUND",
+                    reason::TRANSACTION_NOT_FOUND,
                     format!("jj-daemon has no record of {name}: it wasn't applied"),
                 )
                 .into());

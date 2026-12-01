@@ -40,7 +40,8 @@ pub struct DaemonError {
 }
 
 impl DaemonError {
-    fn new(code: tonic::Code, reason: &'static str, message: impl fmt::Display) -> Self {
+    /// An error with `code`, `reason` and `message`.
+    pub fn new(code: tonic::Code, reason: &'static str, message: impl fmt::Display) -> Self {
         Self {
             code,
             reason,

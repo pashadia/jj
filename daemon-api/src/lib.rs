@@ -54,6 +54,13 @@ pub mod reason {
     /// `UNAVAILABLE`: jj-daemon can't reach the server. The CLI retries with
     /// back-off while it has printed nothing.
     pub const SERVER_UNAVAILABLE: &str = "SERVER_UNAVAILABLE";
+    /// `ABORTED`, on ExecuteTransaction: a transaction with this
+    /// `transaction_id` is running. The CLI waits for it (GetTransaction),
+    /// then sends the same begin again to get its result.
+    pub const TRANSACTION_RUNNING: &str = "TRANSACTION_RUNNING";
+    /// `NOT_FOUND`, on GetTransaction: jj-daemon never got this transaction,
+    /// so it wasn't applied.
+    pub const TRANSACTION_NOT_FOUND: &str = "TRANSACTION_NOT_FOUND";
 }
 
 /// Environment variables a client may forward in `ResolveInvocation`, plus
