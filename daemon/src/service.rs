@@ -1607,7 +1607,7 @@ fn execute(
             rendered.extend_from_slice(b"Nothing changed.\n");
         }
         return Ok(v1alpha::TransactionResult {
-            // ACCEPTED or MERGED come with compare-and-swap publishing.
+            // Nothing was published, so there is no outcome to report.
             integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
             transaction: Some(v1alpha::Transaction {
                 name: String::new(),
