@@ -20,7 +20,8 @@
 //   google.rpc.Help, one link per hint, with the hint in `description` and an
 //   empty `url`.
 // - Workspaces: one jj-daemon serves all of a user's workspaces, so every
-//   request that runs jj work names its workspace (WorkspaceRef). Reasons:
+//   request that runs jj work, and GetTransaction, names its workspace
+//   (WorkspaceRef). Reasons:
 //   WORKSPACE_NOT_SERVED (FAILED_PRECONDITION) if jj-daemon doesn't serve it,
 //   WORKSPACE_MISMATCH (INVALID_ARGUMENT) if a request names a different
 //   workspace from its invocation, INVOCATION_EXPIRED (NOT_FOUND) if the
@@ -1999,6 +2000,10 @@ message RepoChangeReport {
 message GetTransactionRequest {
   // "transactions/{transaction_id}".
   string name = 1 [(google.api.field_behavior) = REQUIRED];
+  // The workspace the transaction ran in. No invocation is needed: the CLI
+  // asks after a dropped connection, possibly from before a jj-daemon
+  // restart.
+  WorkspaceRef workspace = 20 [(google.api.field_behavior) = REQUIRED];
 }
 
 // Request for TransactionService.CancelTransaction.
