@@ -67,6 +67,10 @@ pub enum Lookup {
 pub struct Ledger {
     dir: PathBuf,
     state: Mutex<State>,
+    /// Runs once in the middle of the next [`Self::lookup`], between its
+    /// steps.
+    #[cfg(test)]
+    pause_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// What the ledger holds in memory.
@@ -111,6 +115,8 @@ impl Ledger {
         Self {
             dir,
             state: Mutex::new(State::default()),
+            #[cfg(test)]
+            pause_lookup: Mutex::new(None),
         }
     }
 
@@ -171,8 +177,18 @@ impl Ledger {
     /// What the ledger knows about `id`.
     pub fn lookup(&self, id: &str) -> Result<Lookup, DaemonError> {
         let path = self.path(id)?;
-        if let Some(known) = self.state.lock().expect("ledger lock").get(id) {
+        // Decide with the lock held throughout: a begin between the check
+        // and the read would make a running transaction look unresolved.
+        let state = self.state.lock().expect("ledger lock");
+        if let Some(known) = state.get(id) {
             return Ok(known);
+        }
+        #[cfg(test)]
+        {
+            let pause = self.pause_lookup.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause();
+            }
         }
         read(&path)
     }
@@ -445,6 +461,49 @@ mod tests {
             ledger.lookup("t1").unwrap(),
             Lookup::Done(workspace(), Box::new(failed))
         );
+    }
+
+    #[test]
+    fn test_lookup_during_begin() {
+        use std::sync::Arc;
+        use std::sync::Barrier;
+        use std::sync::mpsc;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(temp_dir.path().join("transactions"));
+        // The lookup waits at the barrier twice: once to say it is paused,
+        // once to be resumed.
+        let barrier = Arc::new(Barrier::new(2));
+        let pause = barrier.clone();
+        *ledger.pause_lookup.lock().unwrap() = Some(Box::new(move || {
+            pause.wait();
+            pause.wait();
+        }));
+        let ledger = &ledger;
+        std::thread::scope(|scope| {
+            let lookup = scope.spawn(|| ledger.lookup("t1").unwrap());
+            barrier.wait();
+            // The lookup is paused between its steps: run a begin now. If
+            // the lookup doesn't hold the lock, the begin finishes before the
+            // lookup resumes.
+            let (begun_tx, begun_rx) = mpsc::channel();
+            let begin = scope.spawn(move || {
+                let begun = ledger.begin("t1", &workspace()).unwrap();
+                begun_tx.send(()).ok();
+                begun
+            });
+            begun_rx.recv_timeout(Duration::from_millis(500)).ok();
+            barrier.wait();
+            let seen = lookup.join().unwrap();
+            assert_eq!(begin.join().unwrap(), Lookup::Unknown);
+            // Before the begin, or while it runs: never a transaction that
+            // a stopped jj-daemon left behind.
+            assert!(
+                matches!(seen, Lookup::Unknown | Lookup::Running),
+                "{seen:?}"
+            );
+        });
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Running);
     }
 
     #[test]
