@@ -215,7 +215,7 @@ fn expand_args(config: &StackedConfig, args: &[String]) -> Result<Vec<String>, D
 /// keys or bad `--config` values.
 pub fn resolve(
     request: &v1alpha::ResolveInvocationRequest,
-    id: u64,
+    name: String,
     registry_path: &Path,
 ) -> Result<(Invocation, v1alpha::Invocation), DaemonError> {
     for key in request.environment.keys() {
@@ -328,7 +328,6 @@ pub fn resolve(
             client_settings.insert(key.to_owned(), value);
         }
     }
-    let name = format!("invocations/{id}");
     let wire = v1alpha::Invocation {
         name,
         repository: format!("repositories/{}", workspace.repository_id),
