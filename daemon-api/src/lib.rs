@@ -21,6 +21,8 @@
 
 #![expect(missing_docs)]
 
+#[cfg(unix)]
+pub mod endpoint;
 pub mod protos;
 
 pub use protos::jj::daemon::v1alpha;

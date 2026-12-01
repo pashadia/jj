@@ -25,5 +25,11 @@ prost-types = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

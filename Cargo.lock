@@ -3042,6 +3042,8 @@ version = "0.47.1"
 dependencies = [
  "prost",
  "prost-types",
+ "rustix",
+ "tempfile",
  "tonic",
  "tonic-prost",
 ]
