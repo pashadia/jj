@@ -187,9 +187,9 @@ impl WorkspaceCache {
             DaemonError {
                 code: tonic::Code::Unavailable,
                 reason: "WORKSPACE_RESET",
-                message:
-                    "The daemon reset this workspace after an internal error; retry the command"
-                        .to_owned(),
+                message: "The daemon reset this workspace after an internal error; retry the \
+                          command"
+                    .to_owned(),
                 sources: vec![],
                 hints: vec![],
             }
@@ -254,18 +254,24 @@ fn load_with(
                 loader.op_heads_store().as_ref(),
                 loader.op_store(),
                 async |op_heads| -> Result<Operation, jj_lib::repo::RepoLoaderError> {
-                    notices.push("Concurrent modification detected, resolving automatically.".to_owned());
+                    notices.push(
+                        "Concurrent modification detected, resolving automatically.".to_owned(),
+                    );
                     let (merged, rebased) = loader
                         .merge_operations(
                             op_heads,
                             Some(name),
                             Some("reconcile divergent operations"),
-                            invocation.attributes.iter().map(|(k, v)| (k.clone(), v.clone())),
+                            invocation
+                                .attributes
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone())),
                         )
                         .await?;
                     if rebased > 0 {
                         notices.push(format!(
-                            "Rebased {rebased} descendant commits onto commits rewritten by other operation."
+                            "Rebased {rebased} descendant commits onto commits rewritten by other \
+                             operation."
                         ));
                     }
                     Ok(merged.operation().clone())

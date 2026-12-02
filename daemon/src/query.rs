@@ -794,11 +794,14 @@ pub fn render_conflict_report(
                 RevsetExpression::commits(added.iter().map(|c| c.id().clone()).collect()).roots(),
             )?;
             let instruction = if only_one {
-                "To resolve the conflicts, start by creating a commit on top of\nthe conflicted commit:\n"
+                "To resolve the conflicts, start by creating a commit on top of\nthe conflicted \
+                 commit:\n"
             } else if roots.len() == 1 {
-                "To resolve the conflicts, start by creating a commit on top of\nthe first conflicted commit:\n"
+                "To resolve the conflicts, start by creating a commit on top of\nthe first \
+                 conflicted commit:\n"
             } else {
-                "To resolve the conflicts, start by creating a commit on top of\none of the first conflicted commits:\n"
+                "To resolve the conflicts, start by creating a commit on top of\none of the first \
+                 conflicted commits:\n"
             };
             write!(fmt.labeled("hint").with_heading("Hint: "), "{instruction}")
                 .map_err(DaemonError::internal)?;
@@ -818,9 +821,9 @@ pub fn render_conflict_report(
             }
             write!(
                 fmt.labeled("hint"),
-                "Then use `jj resolve`, or edit the conflict markers in the file directly.\n\
-                 Once the conflicts are resolved, you can inspect the result with `jj diff`.\n\
-                 Then run `jj squash` to move the resolution into the conflicted commit.\n"
+                "Then use `jj resolve`, or edit the conflict markers in the file directly.\nOnce \
+                 the conflicts are resolved, you can inspect the result with `jj diff`.\nThen run \
+                 `jj squash` to move the resolution into the conflicted commit.\n"
             )
             .map_err(DaemonError::internal)?;
         }
@@ -853,7 +856,8 @@ fn diff_renderer<'a>(
         .map_err(DaemonError::internal_debug)?;
     if formats.iter().any(|f| matches!(f, DiffFormat::Tool(_))) {
         return Err(DaemonError::unimplemented(
-            "external diff formatters (`--tool`, `ui.diff-formatter`) run client-side; not in the demo",
+            "external diff formatters (`--tool`, `ui.diff-formatter`) run client-side; not in the \
+             demo",
         ));
     }
     Ok(jj_cli::diff_util::DiffRenderer::new(
