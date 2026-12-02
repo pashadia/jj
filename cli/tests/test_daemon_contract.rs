@@ -175,6 +175,33 @@ impl Contract {
         });
     }
 
+    /// Adds a second workspace, `b`, of the same repository on both sides:
+    /// a jj workspace `backing-b` next to `backing`, served by jj-daemon to
+    /// the client `client-b`, and a regular workspace `repo-b` next to
+    /// `repo`. Each client of a repository needs a jj workspace of its own on
+    /// jj-daemon's side, as each stock jj workspace has its own `@`.
+    fn add_second_workspace(&mut self) {
+        self.daemon_env
+            .work_dir("backing")
+            .run_jj(["workspace", "add", "--name", "b", "../backing-b"])
+            .success();
+        self.stock_env
+            .work_dir("repo")
+            .run_jj(["workspace", "add", "--name", "b", "../repo-b"])
+            .success();
+        jj_daemon::workspace_add::run(
+            &WorkspaceAddArgs {
+                destination: self.daemon_env.env_root().join("client-b"),
+                backing: self.daemon_env.env_root().join("backing-b"),
+                repository_id: Some("repo-1".to_owned()),
+                workspace_name: Some("b".to_owned()),
+                socket: Some(self.daemon.socket.clone()),
+            },
+            &self.daemon.registry,
+        )
+        .unwrap();
+    }
+
     /// Runs `jj args` as stock jj on both sides, in `backing` and `repo`.
     /// Only for setting up history, like [`Self::write_and_run`].
     fn both_run(&self, args: &[&str]) {
@@ -194,14 +221,32 @@ impl Contract {
     /// first.
     #[track_caller]
     fn run_normalized(&self, args: &[&str], normalize: impl Fn(String) -> String) -> CommandOutput {
+        self.run_in_normalized("client", "repo", args, normalize)
+    }
+
+    /// [`Self::run`] in the workspace `client_dir` on jj-daemon's side and
+    /// `stock_dir` on the stock side.
+    #[track_caller]
+    fn run_in(&self, client_dir: &str, stock_dir: &str, args: &[&str]) -> CommandOutput {
+        self.run_in_normalized(client_dir, stock_dir, args, |text| text)
+    }
+
+    #[track_caller]
+    fn run_in_normalized(
+        &self,
+        client_dir: &str,
+        stock_dir: &str,
+        args: &[&str],
+        normalize: impl Fn(String) -> String,
+    ) -> CommandOutput {
         let daemon_output = self
             .daemon_env
-            .work_dir("client")
+            .work_dir(client_dir)
             .run_jj(args)
             .normalize_stderr_with(&normalize);
         let stock_output = self
             .stock_env
-            .work_dir("repo")
+            .work_dir(stock_dir)
             .run_jj(args)
             .normalize_stderr_with(&normalize);
         assert_eq!(
@@ -406,7 +451,7 @@ fn test_describe_with_editor() {
     let output = contract.run_normalized(&["describe"], |text| {
         let text = regex::Regex::new(r"Editor '[^']*'")
             .unwrap()
-            .replace_all(&text, "Editor '$FAKE_EDITOR'");
+            .replace_all(&text, regex::NoExpand("Editor '$FAKE_EDITOR'"));
         regex::Regex::new(r"editor-\w+\.jjdescription")
             .unwrap()
             .replace_all(&text, "editor-XXXXXX.jjdescription")
@@ -415,7 +460,7 @@ fn test_describe_with_editor() {
     insta::assert_snapshot!(output, @r"
     ------- stderr -------
     Error: Failed to edit description
-    Caused by: Editor '' exited with exit status: 1
+    Caused by: Editor '$FAKE_EDITOR' exited with exit status: 1
     Hint: Edited description is left in $TEST_ENV/tmp/editor-XXXXXX.jjdescription
     [EOF]
     [exit status: 1]
@@ -987,6 +1032,67 @@ fn test_concurrent_transactions_are_accepted() {
     snapshot working copy
     add workspace 'default'
 
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_two_clients() {
+    // Demo 2, step 4: client B makes a change, and client A sees it; then
+    // the other way round.
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.add_second_workspace();
+    // jj-daemon has A's workspace loaded when B changes the repository.
+    contract.run(&["log"]);
+
+    insta::assert_snapshot!(contract.run_in("client-b", "repo-b", &["describe", "-m", "from B"]), @r"
+    ------- stderr -------
+    Working copy  (@) now at: pmmvwywv 3a52a8df (empty) from B
+    Parent commit (@-)      : zzzzzzzz 00000000 (empty) (no description set)
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["log"]), @r"
+    @  rlvkpnrz test.user@example.com 2001-02-02 21:05:08 default@ 1793df28
+    │  (empty) (no description set)
+    ○  qpvuntsm test.user@example.com 2001-02-02 21:05:08 8466042f
+    │  first
+    │ ○  pmmvwywv test.user@example.com 2001-02-02 21:05:11 b@ 3a52a8df
+    ├─╯  (empty) from B
+    ◆  zzzzzzzz root() 00000000
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["new", "-m", "from A"]), @r"
+    ------- stderr -------
+    Working copy  (@) now at: yqosqzyt 0398441e (empty) from A
+    Parent commit (@-)      : rlvkpnrz 1793df28 (empty) (no description set)
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run_in("client-b", "repo-b", &["log"]), @r"
+    @  pmmvwywv test.user@example.com 2001-02-02 21:05:11 b@ 3a52a8df
+    │  (empty) from B
+    │ ○  yqosqzyt test.user@example.com 2001-02-02 21:05:13 default@ 0398441e
+    │ │  (empty) from A
+    │ ○  rlvkpnrz test.user@example.com 2001-02-02 21:05:08 1793df28
+    │ │  (empty) (no description set)
+    │ ○  qpvuntsm test.user@example.com 2001-02-02 21:05:08 8466042f
+    ├─╯  first
+    ◆  zzzzzzzz root() 00000000
+    [EOF]
+    "); // Both clients' operations, in order. Only the descriptions: the
+    // setup's `workspace add` arguments differ between the two sides, and
+    // so do the operation ids.
+    insta::assert_snapshot!(
+        contract.run_in("client-b", "repo-b", &["op", "log", "-T", "description ++ \"\\n\""]),
+        @r"
+    @  new empty commit
+    ○  describe commit 337ba39f440ed5303225529cd74b3ffb790d486b
+    ○  create initial working-copy commit in workspace b
+    ○  add workspace 'b'
+    ○  commit f9f80beda0a6d860a87e765b920e9b7a525f35f8
+    ○  snapshot working copy
+    ○  add workspace 'default'
+    ○
     [EOF]
     ");
 }
