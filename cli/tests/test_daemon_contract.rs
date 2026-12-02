@@ -1005,14 +1005,17 @@ fn test_concurrent_transactions_are_accepted() {
 
 #[test]
 fn test_two_clients() {
-    // Demo 2, step 4: client B makes a change, and client A sees it.
+    // Demo 2, step 4: client B makes a change, and client A sees it; then
+    // the other way round.
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
     contract.add_second_workspace();
+    // jj-daemon has A's workspace loaded when B changes the repository.
+    contract.run(&["log"]);
 
     insta::assert_snapshot!(contract.run_in("client-b", "repo-b", &["describe", "-m", "from B"]), @r"
     ------- stderr -------
-    Working copy  (@) now at: pmmvwywv 5b04467b (empty) from B
+    Working copy  (@) now at: pmmvwywv 3a52a8df (empty) from B
     Parent commit (@-)      : zzzzzzzz 00000000 (empty) (no description set)
     [EOF]
     ");
@@ -1021,21 +1024,21 @@ fn test_two_clients() {
     │  (empty) (no description set)
     ○  qpvuntsm test.user@example.com 2001-02-02 21:05:08 8466042f
     │  first
-    │ ○  pmmvwywv test.user@example.com 2001-02-02 21:05:10 b@ 5b04467b
+    │ ○  pmmvwywv test.user@example.com 2001-02-02 21:05:11 b@ 3a52a8df
     ├─╯  (empty) from B
     ◆  zzzzzzzz root() 00000000
     [EOF]
     ");
     insta::assert_snapshot!(contract.run(&["new", "-m", "from A"]), @r"
     ------- stderr -------
-    Working copy  (@) now at: royxmykx 39e77684 (empty) from A
+    Working copy  (@) now at: yqosqzyt 0398441e (empty) from A
     Parent commit (@-)      : rlvkpnrz 1793df28 (empty) (no description set)
     [EOF]
     ");
     insta::assert_snapshot!(contract.run_in("client-b", "repo-b", &["log"]), @r"
-    @  pmmvwywv test.user@example.com 2001-02-02 21:05:10 b@ 5b04467b
+    @  pmmvwywv test.user@example.com 2001-02-02 21:05:11 b@ 3a52a8df
     │  (empty) from B
-    │ ○  royxmykx test.user@example.com 2001-02-02 21:05:12 default@ 39e77684
+    │ ○  yqosqzyt test.user@example.com 2001-02-02 21:05:13 default@ 0398441e
     │ │  (empty) from A
     │ ○  rlvkpnrz test.user@example.com 2001-02-02 21:05:08 1793df28
     │ │  (empty) (no description set)
