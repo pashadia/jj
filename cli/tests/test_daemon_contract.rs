@@ -706,3 +706,254 @@ fn test_at_operation_older_describe() {
     insta::assert_snapshot!(
         contract.run(&["describe", "-m", "changed", "--at-op", "@-"]), @"");
 }
+
+#[test]
+fn test_operation_on_older_head_is_merged_by_next_command() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.run(&["describe", "-m", "second"]).success();
+
+    // A command run on an older operation publishes next to the head:
+    // nothing merges during the publish. As in stock jj, the next command
+    // merges the two heads and says so.
+    insta::assert_snapshot!(contract.run(&["--at-op", "@-", "describe", "-m", "concurrent"]), @"");
+    insta::assert_snapshot!(contract.run(&["log", "--no-graph", "-r", "@", "-T", "description"]), @r"
+    second
+    [EOF]
+    ------- stderr -------
+    Concurrent modification detected, resolving automatically.
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["op", "log", "-n", "4", "-T", "description ++ \"\\n\""]), @r"
+    @    reconcile divergent operations
+    ├─╮
+    ○ │  describe commit 1793df28a8b339d00fe962b517ba8a40b49a6ec9
+    │ ○  describe commit 1793df28a8b339d00fe962b517ba8a40b49a6ec9
+    ├─╯
+    ○  commit f9f80beda0a6d860a87e765b920e9b7a525f35f8
+    [EOF]
+    ");
+}
+
+/// Runs `future` on a runtime of its own. Dropping the runtime closes the
+/// client's connections, which jj-daemon's graceful shutdown waits for.
+fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[test]
+fn test_transaction_runs_at_most_once() {
+    use jj_cli_lib::recipes;
+    use jj_daemon_api::v1alpha;
+
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    let client_root = contract.daemon_env.env_root().join("client");
+    let connect = || connect(&client_root);
+    let op_count = |contract: &Contract| {
+        contract
+            .daemon_env
+            .work_dir("client")
+            .run_jj(["op", "log", "--no-graph", "-T", "\"x\""])
+            .stdout
+            .normalized()
+            .len()
+    };
+
+    let spec = block_on(async {
+        let client = connect().await;
+        let context = resolve(&client_root, &client).await;
+        recipes::describe(&context, &[], Some(&["once".to_owned()]))
+    });
+    let workspace = v1alpha::WorkspaceRef {
+        repository_id: "repo-1".to_owned(),
+        workspace_name: "default".to_owned(),
+    };
+    let transaction_id = spec.transaction_id.clone();
+    let ops_before = op_count(&contract);
+
+    let (first, recorded) = block_on(async {
+        let client = connect().await;
+        let first = client
+            .execute_transaction(spec.clone(), |_| unreachable!("no interaction"))
+            .await
+            .unwrap();
+        let recorded = client
+            .get_transaction(&transaction_id, &workspace)
+            .await
+            .unwrap();
+        (first, recorded)
+    });
+    let first_transaction = first.transaction.clone().unwrap();
+    assert_eq!(
+        first_transaction.state(),
+        v1alpha::TransactionState::Succeeded
+    );
+    assert_eq!(
+        first.integration_outcome(),
+        v1alpha::IntegrationOutcome::Accepted
+    );
+    assert_eq!(recorded, first_transaction);
+    let ops_after = op_count(&contract);
+    assert!(ops_after > ops_before);
+
+    // The same transaction again gets the recorded result and runs nothing.
+    let again = block_on(async {
+        connect()
+            .await
+            .execute_transaction(spec.clone(), |_| unreachable!("no interaction"))
+            .await
+            .unwrap()
+    });
+    assert_eq!(again.transaction.unwrap(), first_transaction);
+    assert_eq!(op_count(&contract), ops_after);
+
+    // The record survives a jj-daemon restart.
+    contract.daemon.stop();
+    contract.daemon = Daemon::start(
+        &contract.daemon.socket.clone(),
+        &contract.daemon.registry.clone(),
+        &contract.daemon.ledger.clone(),
+    );
+    let (after_restart, unknown) = block_on(async {
+        let client = connect().await;
+        (
+            client
+                .get_transaction(&transaction_id, &workspace)
+                .await
+                .unwrap(),
+            client
+                .get_transaction("never-sent", &workspace)
+                .await
+                .unwrap_err(),
+        )
+    });
+    assert_eq!(after_restart, first_transaction);
+    // A transaction jj-daemon never got wasn't applied.
+    assert_eq!(
+        unknown.reason().as_deref(),
+        Some(jj_daemon_api::reason::TRANSACTION_NOT_FOUND)
+    );
+}
+
+/// A client of the jj-daemon workspace at `client_root`, connected and
+/// checked.
+async fn connect(client_root: &Path) -> jj_cli_lib::Client {
+    let link = client_root.join(".jj").join("daemon.sock");
+    let client = jj_cli_lib::Client::connect(&link).await.unwrap();
+    client.check_compatibility().await.unwrap();
+    client
+}
+
+/// The context of a command run in the jj-daemon workspace at
+/// `client_root`.
+async fn resolve(client_root: &Path, client: &jj_cli_lib::Client) -> jj_cli_lib::recipes::Context {
+    use jj_daemon_api::v1alpha;
+    let workspace = v1alpha::WorkspaceRef {
+        repository_id: "repo-1".to_owned(),
+        workspace_name: "default".to_owned(),
+    };
+    let invocation = client
+        .resolve_invocation(v1alpha::ResolveInvocationRequest {
+            cwd: Some(v1alpha::NativePath {
+                encoding: Some(v1alpha::native_path::Encoding::UnixBytes(
+                    client_root.as_os_str().as_encoded_bytes().to_vec(),
+                )),
+            }),
+            workspace: Some(workspace.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    jj_cli_lib::recipes::Context {
+        invocation: invocation.name,
+        workspace,
+        snapshot_policy: jj_daemon_api::v1alpha::SnapshotPolicy::Auto,
+        ignore_immutable: false,
+        render: v1alpha::RenderOptions::default(),
+    }
+}
+
+#[test]
+fn test_concurrent_transactions_are_accepted() {
+    use jj_cli_lib::recipes;
+    use jj_daemon_api::v1alpha;
+
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    let client_root = contract.daemon_env.env_root().join("client");
+
+    // Transaction A waits in the editor while transaction B runs and is
+    // published: two transactions on one workspace at once. Neither waits
+    // for the other, and both are ACCEPTED.
+    let (a, b) = block_on(async {
+        let client = connect(&client_root).await;
+        let context = resolve(&client_root, &client).await;
+        let mut b = None;
+        let a = client
+            .execute_transaction(recipes::describe(&context, &[], None), |request| {
+                assert!(matches!(
+                    request.kind,
+                    Some(v1alpha::interaction_request::Kind::EditText(_))
+                ));
+                // B runs from another thread, with its own connection, while
+                // jj-daemon waits for A's answer.
+                b = Some(
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                block_on(async {
+                                    let client = connect(&client_root).await;
+                                    let context = resolve(&client_root, &client).await;
+                                    let spec = recipes::describe(
+                                        &context,
+                                        &["@-".to_owned()],
+                                        Some(&["from B".to_owned()]),
+                                    );
+                                    client.execute_transaction(spec, |_| unreachable!()).await
+                                })
+                            })
+                            .join()
+                            .unwrap()
+                    })
+                    .unwrap(),
+                );
+                Ok(v1alpha::interaction_result::Result::Text(
+                    "from A\n".to_owned(),
+                ))
+            })
+            .await
+            .unwrap();
+        (a, b.unwrap())
+    });
+    for result in [&a, &b] {
+        assert_eq!(
+            result.transaction.as_ref().unwrap().state(),
+            v1alpha::TransactionState::Succeeded
+        );
+        assert_eq!(
+            result.integration_outcome(),
+            v1alpha::IntegrationOutcome::Accepted
+        );
+    }
+
+    // Two heads: the next command merges them, as in stock jj.
+    let output =
+        contract
+            .daemon_env
+            .work_dir("client")
+            .run_jj(["log", "--no-graph", "-T", "description"]);
+    insta::assert_snapshot!(output, @r"
+    from A
+    from B
+    [EOF]
+    ------- stderr -------
+    Concurrent modification detected, resolving automatically.
+    Rebased 1 descendant commits onto commits rewritten by other operation.
+    [EOF]
+    ");
+}
