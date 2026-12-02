@@ -194,15 +194,27 @@ impl Contract {
     /// first.
     #[track_caller]
     fn run_normalized(&self, args: &[&str], normalize: impl Fn(String) -> String) -> CommandOutput {
+        self.run_configured(args, |cmd| cmd, normalize)
+    }
+
+    /// [`Self::run_normalized`], with the command configured by `configure`
+    /// on both sides.
+    #[track_caller]
+    fn run_configured(
+        &self,
+        args: &[&str],
+        configure: impl Fn(&mut assert_cmd::Command) -> &mut assert_cmd::Command,
+        normalize: impl Fn(String) -> String,
+    ) -> CommandOutput {
         let daemon_output = self
             .daemon_env
             .work_dir("client")
-            .run_jj(args)
+            .run_jj_with(|cmd| configure(cmd.args(args)))
             .normalize_stderr_with(&normalize);
         let stock_output = self
             .stock_env
             .work_dir("repo")
-            .run_jj(args)
+            .run_jj_with(|cmd| configure(cmd.args(args)))
             .normalize_stderr_with(&normalize);
         assert_eq!(
             daemon_output.to_string(),
@@ -956,4 +968,64 @@ fn test_concurrent_transactions_are_accepted() {
     Rebased 1 descendant commits onto commits rewritten by other operation.
     [EOF]
     ");
+}
+
+// Flags jj-daemon can't honour yet: jj refuses the command, before it sends
+// anything to run, instead of ignoring the flag and doing something else
+// than stock jj would.
+
+/// Runs `jj args` through jj-daemon only, for a command it must refuse, and
+/// checks that the repository didn't change.
+#[track_caller]
+fn run_refused(contract: &Contract, args: &[&str]) -> CommandOutput {
+    let backing = contract.daemon_env.work_dir("backing");
+    let before = backing.current_operation_id();
+    let output = contract.daemon_env.work_dir("client").run_jj(args);
+    assert_eq!(
+        backing.current_operation_id(),
+        before,
+        "jj {args:?} changed the repository"
+    );
+    output
+}
+
+#[test]
+fn test_refused_flags() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(run_refused(&contract, &["log", "--stat"]), @r"
+    ------- stderr -------
+    Error: `jj log --stat` is not supported in jj-daemon workspaces yet
+    [EOF]
+    [exit status: 1]
+    ");
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--no-integrate-operation", "describe", "-m", "x"],
+            "--no-integrate-operation",
+        ),
+        (&["describe", "--editor", "-m", "x"], "describe --editor"),
+        (&["describe", "--editor", "--stdin"], "describe --editor"),
+        (&["describe", "--stdin"], "describe --stdin"),
+        (&["log", "--count"], "log --count"),
+        (&["log", "-s"], "log --summary"),
+        (&["log", "--stat"], "log --stat"),
+        (&["log", "--git"], "log --git"),
+        (&["log", "--types"], "log --types"),
+        (&["log", "--name-only"], "log --name-only"),
+        (&["log", "--color-words"], "log --color-words"),
+        (&["log", "--context", "5"], "log --context"),
+        (&["op", "log", "--stat"], "op log --stat"),
+        (&["status", "a.txt"], "status PATHS"),
+    ];
+    for (args, refused) in cases {
+        let output = run_refused(&contract, args);
+        assert_eq!(
+            output.to_string(),
+            format!(
+                "------- stderr -------\nError: `jj {refused}` is not supported in jj-daemon \
+                 workspaces yet\n[EOF]\n[exit status: 1]\n"
+            ),
+            "jj {args:?}"
+        );
+    }
 }

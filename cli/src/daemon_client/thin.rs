@@ -28,6 +28,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use clap::ArgMatches;
+use clap::parser::ValueSource;
 use jj_cli_lib::Client;
 use jj_cli_lib::ClientError;
 use jj_cli_lib::discovery::DaemonWorkspace;
@@ -68,6 +69,7 @@ const BOOL_FLAGS: &[&str] = &[
     "--no-pager",
     "--quiet",
     "--debug",
+    "--no-integrate-operation",
 ];
 
 #[derive(Default)]
@@ -78,6 +80,7 @@ struct Globals {
     ignore_working_copy: bool,
     ignore_immutable: bool,
     no_pager: bool,
+    no_integrate_operation: bool,
     /// The global words, put back before parsing.
     words: Vec<String>,
 }
@@ -144,6 +147,7 @@ fn split_globals(args: &[String]) -> (Globals, Vec<String>) {
                 "--ignore-working-copy" => globals.ignore_working_copy = true,
                 "--ignore-immutable" => globals.ignore_immutable = true,
                 "--no-pager" => globals.no_pager = true,
+                "--no-integrate-operation" => globals.no_integrate_operation = true,
                 _ => {}
             }
             globals.words.push(arg.clone());
@@ -213,6 +217,34 @@ fn unsupported(command: &str) -> CommandError {
     ))
 }
 
+/// Whether `id` was given on the command line.
+fn given(matches: &ArgMatches, id: &str) -> bool {
+    matches.value_source(id) == Some(ValueSource::CommandLine)
+}
+
+/// The diff-format flags (`DiffFormatArgs`) by argument id. jj-daemon can't
+/// show diffs in `log` or `op log` yet, and each of these flags asks for one.
+const DIFF_FORMAT_FLAGS: &[(&str, &str)] = &[
+    ("summary", "--summary"),
+    ("stat", "--stat"),
+    ("types", "--types"),
+    ("name_only", "--name-only"),
+    ("git", "--git"),
+    ("color_words", "--color-words"),
+    ("tool", "--tool"),
+    ("context", "--context"),
+    ("ignore_all_space", "--ignore-all-space"),
+    ("ignore_space_change", "--ignore-space-change"),
+];
+
+/// Refuses `jj {command}` if any diff-format flag was given.
+fn refuse_diff_formats(command: &str, matches: &ArgMatches) -> Result<(), CommandError> {
+    match DIFF_FORMAT_FLAGS.iter().find(|(id, _)| given(matches, id)) {
+        Some((_, flag)) => Err(unsupported(&format!("{command} {flag}"))),
+        None => Ok(()),
+    }
+}
+
 /// A command as jj-daemon runs it.
 enum Request {
     /// A read.
@@ -247,6 +279,14 @@ fn translate(
             )))
         }
         "describe" | "desc" => {
+            // jj-daemon edits the description either from -m or in the
+            // editor, not one and then the other.
+            if flag(sub, "editor") && (!paragraphs.is_empty() || flag(sub, "stdin")) {
+                return Err(unsupported("describe --editor"));
+            }
+            if flag(sub, "stdin") {
+                return Err(unsupported("describe --stdin"));
+            }
             // Without -m, jj-daemon asks for the editor (EditText).
             let paragraphs = (!paragraphs.is_empty()).then_some(paragraphs.as_slice());
             Ok(Request::Transaction(recipes::describe(
@@ -268,6 +308,10 @@ fn translate_query(
             if !raw_strings(sub, "paths").is_empty() || flag(sub, "patch") {
                 return Err(unsupported("log PATHS / log -p"));
             }
+            if flag(sub, "count") {
+                return Err(unsupported("log --count"));
+            }
+            refuse_diff_formats("log", sub)?;
             let template = raw_strings(sub, "template").into_iter().next();
             Ok(recipes::log(
                 context,
@@ -278,7 +322,12 @@ fn translate_query(
                 flag(sub, "reversed"),
             ))
         }
-        "status" | "st" => Ok(recipes::status(context)),
+        "status" | "st" => {
+            if !raw_strings(sub, "paths").is_empty() {
+                return Err(unsupported("status PATHS"));
+            }
+            Ok(recipes::status(context))
+        }
         "file" => match sub.subcommand() {
             Some(("show", args)) => {
                 if args.try_get_raw("template").ok().flatten().is_some() {
@@ -302,6 +351,7 @@ fn translate_query(
                 if flag(args, "reversed") || flag(args, "op_diff") || flag(args, "patch") {
                     return Err(unsupported("op log --reversed / --op-diff / -p"));
                 }
+                refuse_diff_formats("op log", args)?;
                 context.render.graph = !flag(args, "no_graph");
                 if let Some(template) = raw_strings(args, "template").into_iter().next() {
                     context.render.template = template;
@@ -401,6 +451,7 @@ pub async fn run(
                 .map_err(|arg| user_error(format!("Non-UTF-8 argument: {}", arg.to_string_lossy())))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    check_globals(&split_globals(&args).0)?;
     let mut backoff = FIRST_BACKOFF;
     let mut state = AttemptState {
         transaction_id: recipes::new_transaction_id(),
@@ -495,6 +546,15 @@ fn keep_edited(mut err: CommandError, edited: Option<&str>) -> CommandError {
         Err(io_err) => tracing::warn!(?io_err, "couldn't save the edited description"),
     }
     err
+}
+
+/// Refuses global flags jj-daemon can't honour yet, before jj talks to it.
+fn check_globals(globals: &Globals) -> Result<(), CommandError> {
+    if globals.no_integrate_operation {
+        // jj-daemon always publishes the operation.
+        return Err(unsupported("--no-integrate-operation"));
+    }
+    Ok(())
 }
 
 /// One attempt at the whole exchange.
