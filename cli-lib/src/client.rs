@@ -18,6 +18,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use jj_daemon_api::endpoint;
@@ -39,6 +40,23 @@ use crate::check_compatibility_response;
 
 /// Capabilities the CLI offers jj-daemon in `CheckCompatibility`.
 const CLIENT_CAPABILITIES: &[&str] = &["interaction.edit_text"];
+
+/// How long jj waits for jj-daemon to answer a request that it answers at
+/// once (connecting, `CheckCompatibility`, `ResolveInvocation`,
+/// `GetTransaction`). Without a limit, a hung jj-daemon would hang jj.
+/// Streams (queries, transactions) have none: a transaction may wait for
+/// the user's editor.
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Waits for the answer to a unary call, at most [`ANSWER_TIMEOUT`].
+async fn answer<T>(
+    call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<T, ClientError> {
+    match tokio::time::timeout(ANSWER_TIMEOUT, call).await {
+        Ok(response) => Ok(response?.into_inner()),
+        Err(_) => Err(ClientError::NoAnswer(ANSWER_TIMEOUT)),
+    }
+}
 
 /// A connection to jj-daemon.
 #[derive(Clone, Debug)]
@@ -89,6 +107,7 @@ impl Client {
         // ever reconnects.
         let first = Arc::new(Mutex::new(Some(stream)));
         let channel = Endpoint::from_static("http://jj-daemon.invalid")
+            .connect_timeout(ANSWER_TIMEOUT)
             .connect_with_connector(tower::service_fn(move |_| {
                 let first = first.lock().unwrap().take();
                 let target = target.clone();
@@ -128,10 +147,9 @@ impl Client {
             action_catalog_version: jj_daemon_api::ACTION_CATALOG_VERSION,
             client_capabilities: CLIENT_CAPABILITIES.iter().map(|&c| c.to_owned()).collect(),
         };
-        let response = LifecycleServiceClient::new(self.channel.clone())
-            .check_compatibility(request)
-            .await?
-            .into_inner();
+        let response =
+            answer(LifecycleServiceClient::new(self.channel.clone()).check_compatibility(request))
+                .await?;
         check_compatibility_response(&response)?;
         Ok(response)
     }
@@ -145,10 +163,7 @@ impl Client {
         &self,
         request: v1alpha::ResolveInvocationRequest,
     ) -> Result<v1alpha::Invocation, ClientError> {
-        Ok(InvocationServiceClient::new(self.channel.clone())
-            .resolve_invocation(request)
-            .await?
-            .into_inner())
+        answer(InvocationServiceClient::new(self.channel.clone()).resolve_invocation(request)).await
     }
 
     /// `RunQuery`: runs a read-only query and passes each response payload
@@ -259,10 +274,7 @@ impl Client {
             name: format!("transactions/{transaction_id}"),
             workspace: Some(workspace.clone()),
         };
-        Ok(TransactionServiceClient::new(self.channel.clone())
-            .get_transaction(request)
-            .await?
-            .into_inner())
+        answer(TransactionServiceClient::new(self.channel.clone()).get_transaction(request)).await
     }
 }
 
