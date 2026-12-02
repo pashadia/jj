@@ -1024,7 +1024,19 @@ fn test_refused_flags() {
         (&["log", "--name-only"], "log --name-only"),
         (&["log", "--color-words"], "log --color-words"),
         (&["log", "--context", "5"], "log --context"),
+        (&["log", "--tool", "meld"], "log --tool"),
+        (&["log", "--ignore-all-space"], "log --ignore-all-space"),
+        (
+            &["log", "--ignore-space-change"],
+            "log --ignore-space-change",
+        ),
         (&["op", "log", "--stat"], "op log --stat"),
+        (&["op", "log", "--summary"], "op log --summary"),
+        (&["op", "log", "--tool", "meld"], "op log --tool"),
+        (
+            &["op", "log", "--ignore-all-space"],
+            "op log --ignore-all-space",
+        ),
         (&["status", "a.txt"], "status PATHS"),
     ];
     for (args, refused) in cases {
@@ -1140,6 +1152,44 @@ fn test_malformed_config() {
     [EOF]
     [exit status: 1]
     ");
+    insta::assert_snapshot!(contract.run(&["--config-file", "missing.toml", "describe", "-m", "x"]), @"
+    ------- stderr -------
+    Config error: Failed to read configuration file
+    Caused by:
+    1: Cannot access missing.toml
+    2: No such file or directory (os error 2)
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    std::fs::write(
+        contract
+            .daemon_env
+            .env_root()
+            .join("client")
+            .join("bad.toml"),
+        "a b",
+    )
+    .unwrap();
+    std::fs::write(
+        contract.stock_env.env_root().join("repo").join("bad.toml"),
+        "a b",
+    )
+    .unwrap();
+    insta::assert_snapshot!(contract.run(&["--config-file", "bad.toml", "log"]), @"
+    ------- stderr -------
+    Config error: Configuration cannot be parsed as TOML document
+    Caused by: TOML parse error at line 1, column 3
+      |
+    1 | a b
+      |   ^
+    key with no value, expected `=`
+
+    Hint: Check the config file: bad.toml
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
     // Nothing changed.
     insta::assert_snapshot!(contract.run(&["log", "-r", "@", "--no-graph", "-T", "description"]), @"
     second
@@ -1157,6 +1207,15 @@ fn test_quiet_read_after_concurrent_operation() {
     insta::assert_snapshot!(
         contract.run(&["--quiet", "log", "--no-graph", "-r", "@", "-T", "description"]),
         @"");
+}
+
+#[test]
+fn test_quiet_write_after_concurrent_operation() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.run(&["--at-op", "@-", "describe", "-m", "concurrent"]);
+    // A write merges the two heads first; with --quiet, it doesn't say so.
+    insta::assert_snapshot!(contract.run(&["--quiet", "describe", "-m", "after"]), @"");
 }
 
 #[test]

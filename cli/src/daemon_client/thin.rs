@@ -79,8 +79,8 @@ const BOOL_FLAGS: &[&str] = &[
 #[derive(Default)]
 struct Globals {
     config: Vec<v1alpha::ConfigOverride>,
-    /// The values of `--config`, as given.
-    config_items: Vec<String>,
+    /// The values of `--config` and `--config-file`, as given and in order.
+    config_args: Vec<(ConfigArgKind, String)>,
     at_operation: Option<String>,
     color: Option<String>,
     ignore_working_copy: bool,
@@ -126,7 +126,9 @@ fn split_globals(args: &[String]) -> (Globals, Vec<String>) {
                 "--at-op" | "--at-operation" => globals.at_operation = Some(value),
                 "--color" => globals.color = Some(value),
                 "--config" => {
-                    globals.config_items.push(value.clone());
+                    globals
+                        .config_args
+                        .push((ConfigArgKind::Item, value.clone()));
                     if let Some((name, value)) = value.split_once('=') {
                         globals.config.push(v1alpha::ConfigOverride {
                             source: Some(v1alpha::config_override::Source::NameValue(
@@ -139,6 +141,9 @@ fn split_globals(args: &[String]) -> (Globals, Vec<String>) {
                     }
                 }
                 _ => {
+                    globals
+                        .config_args
+                        .push((ConfigArgKind::File, value.clone()));
                     // --config-file: relative to the client's cwd.
                     let path = env::current_dir()
                         .map_or_else(|_| value.clone().into(), |cwd| cwd.join(&value));
@@ -602,14 +607,14 @@ fn keep_edited(mut err: CommandError, edited: Option<&str>) -> CommandError {
 /// malformed `--config`, as stock jj does, and refuses the flags jj-daemon
 /// can't honour yet.
 fn check_globals(globals: &Globals) -> Result<(), CommandError> {
-    // Stock jj reports a malformed --config (no `=`, a bad name or value)
-    // before anything else.
-    let items = globals
-        .config_items
+    // Stock jj reports a malformed --config (no `=`, a bad name or value) or
+    // a --config-file it can't read before anything else.
+    let args = globals
+        .config_args
         .iter()
-        .map(|item| (ConfigArgKind::Item, item.as_str()))
+        .map(|(kind, value)| (*kind, value.as_str()))
         .collect::<Vec<_>>();
-    parse_config_args(&items)?;
+    parse_config_args(&args)?;
     if globals.no_integrate_operation {
         // jj-daemon always publishes the operation.
         return Err(unsupported("--no-integrate-operation"));
@@ -980,5 +985,22 @@ mod tests {
         assert!(err.is_retryable());
         assert!(nothing_published(&transaction(Failed, "INTERACTION_CANCELLED")).is_none());
         assert!(nothing_published(&transaction(Unresolved, reason::SERVER_UNAVAILABLE)).is_none());
+    }
+
+    #[test]
+    fn test_limit_zero_asks_for_one_entry() {
+        let limit = |args: &[&str]| {
+            let matches = crate::commands::default_app()
+                .try_get_matches_from(["jj"].iter().chain(args))
+                .unwrap();
+            let (_, sub) = matches.subcommand().unwrap();
+            let mut print = true;
+            (limit_arg(sub, &mut print), print)
+        };
+        // jj-daemon reads 0 as no limit: jj asks for one entry and prints
+        // nothing.
+        assert_eq!(limit(&["log", "-n", "0"]), (Some(1), false));
+        assert_eq!(limit(&["log", "-n", "3"]), (Some(3), true));
+        assert_eq!(limit(&["log"]), (None, true));
     }
 }
