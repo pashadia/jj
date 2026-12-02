@@ -205,7 +205,7 @@ fn protocol_major(version: &str) -> &str {
 /// Checks jj-daemon's `CheckCompatibility` answer: only a different major
 /// protocol version refuses. Additions within a major version are backwards
 /// compatible.
-fn check_compatibility_response(
+pub fn check_compatibility_response(
     response: &v1alpha::CheckCompatibilityResponse,
 ) -> Result<(), ClientError> {
     let client = jj_daemon_api::PROTOCOL_VERSION;

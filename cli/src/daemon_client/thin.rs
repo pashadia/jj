@@ -454,8 +454,9 @@ pub async fn run(
 
 /// Answers `jj --version` and `jj version`. clap checks the global flags as
 /// in stock jj, and answers `--version` with an error that the caller prints.
-/// `jj version` prints jj's line, then jj-daemon's from the handshake, or a
-/// warning if jj-daemon doesn't answer: stock `jj version` never fails.
+/// `jj version` prints jj's line, then jj-daemon's from the handshake, with a
+/// warning if jj-daemon speaks another major protocol version, or a warning
+/// if jj-daemon doesn't answer: stock `jj version` never fails.
 async fn print_version(
     ui: &mut Ui,
     workspace: &DaemonWorkspace,
@@ -470,19 +471,28 @@ async fn print_version(
     let compatibility = async {
         Client::connect(&workspace.socket)
             .await?
-            .check_compatibility()
+            .compatibility()
             .await
     };
     match compatibility.await {
-        Ok(compatibility) => writeln!(
-            ui.stdout(),
-            "jj-daemon {} (protocol {})",
-            compatibility.jj_version,
-            compatibility.protocol_version
-        ),
-        Err(err) => writeln!(ui.warning_default(), "jj-daemon didn't answer: {err}"),
+        Ok(compatibility) => {
+            writeln!(
+                ui.stdout(),
+                "jj-daemon {} (protocol {})",
+                compatibility.jj_version,
+                compatibility.protocol_version
+            )
+            .map_err(internal_error)?;
+            // The case where the user most needs both versions.
+            if let Err(err) = jj_cli_lib::check_compatibility_response(&compatibility) {
+                writeln!(ui.warning_default(), "{err}").map_err(internal_error)?;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            writeln!(ui.warning_default(), "jj-daemon didn't answer: {err}").map_err(internal_error)
+        }
     }
-    .map_err(internal_error)
 }
 
 /// What carries over from one attempt to the next.

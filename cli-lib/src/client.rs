@@ -122,6 +122,18 @@ impl Client {
     pub async fn check_compatibility(
         &self,
     ) -> Result<v1alpha::CheckCompatibilityResponse, ClientError> {
+        let response = self.compatibility().await?;
+        check_compatibility_response(&response)?;
+        Ok(response)
+    }
+
+    /// `CheckCompatibility` without the check: jj-daemon's answer, also when
+    /// it speaks another major protocol version, e.g. for `jj version`.
+    ///
+    /// # Errors
+    ///
+    /// jj-daemon's error.
+    pub async fn compatibility(&self) -> Result<v1alpha::CheckCompatibilityResponse, ClientError> {
         let request = v1alpha::CheckCompatibilityRequest {
             protocol_versions: vec![jj_daemon_api::PROTOCOL_VERSION.to_owned()],
             client_build: concat!("jj ", env!("CARGO_PKG_VERSION")).to_owned(),
@@ -132,7 +144,6 @@ impl Client {
             .check_compatibility(request)
             .await?
             .into_inner();
-        check_compatibility_response(&response)?;
         Ok(response)
     }
 
