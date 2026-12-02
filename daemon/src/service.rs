@@ -2051,6 +2051,104 @@ mod tests {
     }
 
     #[test]
+    fn test_recorded_transaction_of_another_workspace() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let transactions = temp_dir.path().join("transactions");
+        let new_daemon = || {
+            Daemon::new(
+                Arc::new(Notify::new()),
+                transactions.clone(),
+                temp_dir.path().join("workspaces.toml"),
+            )
+            .unwrap()
+        };
+        let workspace = |name: &str| v1alpha::WorkspaceRef {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: name.to_owned(),
+        };
+        let (mine, other) = (workspace("default"), workspace("other"));
+        let done = v1alpha::TransactionResult {
+            transaction: Some(v1alpha::Transaction {
+                name: "transactions/done".to_owned(),
+                state: v1alpha::TransactionState::Succeeded.into(),
+                operation_ids: vec![vec![1, 2, 3]],
+                error: None,
+            }),
+            integration_outcome: v1alpha::IntegrationOutcome::Accepted.into(),
+            ..Default::default()
+        };
+        // "unresolved" was running when jj-daemon stopped.
+        let daemon = new_daemon();
+        daemon.ledger.begin("done", &mine).unwrap();
+        daemon.ledger.finish("done", &mine, done.clone()).1.unwrap();
+        daemon.ledger.begin("unresolved", &mine).unwrap();
+        drop(daemon);
+        let daemon = new_daemon();
+        let is_mismatch = |status: &Status| {
+            status.code() == tonic::Code::InvalidArgument
+                && status.message() == "The transaction belongs to another workspace"
+        };
+
+        for id in ["done", "unresolved"] {
+            let name = format!("transactions/{id}");
+            // A repeated begin from another workspace learns nothing.
+            let known = daemon.ledger.begin(id, &other).unwrap();
+            let status = known_result(known, &other, &name).unwrap_err();
+            assert!(is_mismatch(&status), "{id}: {status:?}");
+            // From the same workspace, it gets the recorded result.
+            let known = daemon.ledger.begin(id, &mine).unwrap();
+            let result = known_result(known, &mine, &name).unwrap().unwrap();
+            if id == "done" {
+                assert_eq!(result, done);
+            } else {
+                assert_eq!(
+                    result.transaction.unwrap().state(),
+                    v1alpha::TransactionState::Unresolved
+                );
+            }
+        }
+
+        // GetTransaction.
+        let services = Services(Arc::new(daemon));
+        let get = |id: &str, workspace: &v1alpha::WorkspaceRef| {
+            services
+                .get_transaction(Request::new(v1alpha::GetTransactionRequest {
+                    name: format!("transactions/{id}"),
+                    workspace: Some(workspace.clone()),
+                }))
+                .block_on()
+        };
+        for id in ["done", "unresolved"] {
+            let status = get(id, &other).unwrap_err();
+            assert!(is_mismatch(&status), "{id}: {status:?}");
+        }
+        assert_eq!(
+            get("done", &mine).unwrap().into_inner(),
+            done.transaction.unwrap()
+        );
+        assert_eq!(
+            get("unresolved", &mine).unwrap().into_inner().state(),
+            v1alpha::TransactionState::Unresolved
+        );
+    }
+
+    #[tokio::test]
+    async fn test_invocation_of_another_workspace() {
+        let served = Served::new();
+        let name = served.invocation_name().await;
+        let other = v1alpha::WorkspaceRef {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: "other".to_owned(),
+        };
+        let daemon = &served.services.0;
+        for workspace in [Some(&other), None] {
+            let err = daemon.invocation(&name, workspace).unwrap_err();
+            assert_eq!(err.reason, reason::WORKSPACE_MISMATCH);
+        }
+        daemon.invocation(&name, Some(&served.workspace)).unwrap();
+    }
+
+    #[test]
     fn test_failed_begin_is_not_found() {
         let temp_dir = tempfile::tempdir().unwrap();
         let daemon = Daemon::new(
@@ -2175,6 +2273,15 @@ mod tests {
 
         /// Resolves an invocation, with only the test's user configuration.
         async fn invocation(&self) -> Arc<Invocation> {
+            let name = self.invocation_name().await;
+            self.services
+                .0
+                .invocation(&name, Some(&self.workspace))
+                .unwrap()
+        }
+
+        /// Resolves an invocation and returns its name.
+        async fn invocation_name(&self) -> String {
             use std::os::unix::ffi::OsStrExt as _;
             let cwd = self.temp_dir.path().join("backing");
             let environment = [
@@ -2199,10 +2306,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_inner();
-            self.services
-                .0
-                .invocation(&wire.name, Some(&self.workspace))
-                .unwrap()
+            wire.name
         }
 
         /// The spec of transaction `id` with `steps`, in `invocation`.
