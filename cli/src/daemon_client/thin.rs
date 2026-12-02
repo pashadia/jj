@@ -25,7 +25,6 @@ use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::time::Duration;
-use std::time::Instant;
 
 use clap::ArgMatches;
 use jj_cli_lib::Client;
@@ -40,6 +39,7 @@ use jj_lib::config::ConfigNamePathBuf;
 use jj_lib::config::ConfigSource;
 use jj_lib::config::StackedConfig;
 use jj_lib::settings::UserSettings;
+use tokio::time::Instant;
 
 use crate::command_error::CommandError;
 use crate::command_error::internal_error;
@@ -414,12 +414,7 @@ pub async fn run(
     let mut backoff = FIRST_BACKOFF;
     let mut state = AttemptState {
         transaction_id: recipes::new_transaction_id(),
-        printed: false,
-        warned: false,
-        sent: false,
-        outcome_unknown: false,
-        deadline: None,
-        edited: None,
+        ..Default::default()
     };
     loop {
         let err = match attempt(ui, workspace, &args, &mut state).await {
@@ -427,29 +422,45 @@ pub async fn run(
             Err(AttemptError::Client(err)) => err,
             Err(AttemptError::Command(err)) => return Err(err),
         };
-        // Once a transaction may have reached jj-daemon and the connection
-        // broke, its outcome stays unknown until jj-daemon reports it, even
-        // if a later attempt fails for another reason.
-        state.outcome_unknown |= state.sent && err.leaves_outcome_unknown();
-        // The budget runs from the first failure, not from the start: a
-        // command may have run for a while (an editor open) before the
-        // connection broke.
-        let deadline = *state
-            .deadline
-            .get_or_insert_with(|| Instant::now() + RETRY_BUDGET);
-        if err.is_retryable() && !state.printed && Instant::now() + backoff < deadline {
-            tracing::debug!(?err, "retrying the command through jj-daemon");
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF);
-            continue;
+        match after_failure(&mut state, err, Instant::now(), backoff) {
+            Ok(err) => {
+                tracing::debug!(?err, "retrying the command through jj-daemon");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            Err(err) => return Err(err),
         }
-        // The transaction may have reached jj-daemon, and jj can't find out
-        // what became of it.
-        if state.outcome_unknown || (state.sent && matches!(err, ClientError::Unavailable { .. })) {
-            return Err(keep_edited(outcome_unknown(err), state.edited.as_deref()));
-        }
-        return Err(super::client_error(err));
     }
+}
+
+/// Decides what follows an attempt that failed with `err` at `now`: `Ok`
+/// to try again after `backoff`, or the error to report.
+fn after_failure(
+    state: &mut AttemptState,
+    err: ClientError,
+    now: Instant,
+    backoff: Duration,
+) -> Result<ClientError, CommandError> {
+    // Once a transaction may have reached jj-daemon and the connection
+    // broke, its outcome stays unknown until jj-daemon reports it, even if a
+    // later attempt fails for another reason.
+    state.outcome_unknown |= state.sent && err.leaves_outcome_unknown();
+    // The budget runs from the first failure, not from the start: a command
+    // may have run for a while (an editor open) before the connection broke.
+    let deadline = *state.deadline.get_or_insert(now + RETRY_BUDGET);
+    if err.is_retryable() && !state.printed && now + backoff < deadline {
+        return Ok(err);
+    }
+    // The transaction may have reached jj-daemon, and jj can't find out what
+    // became of it.
+    let err = if state.outcome_unknown
+        || (state.sent && matches!(err, ClientError::Unavailable { .. }))
+    {
+        outcome_unknown(err)
+    } else {
+        super::client_error(err)
+    };
+    Err(keep_edited(err, state.edited.as_deref()))
 }
 
 /// Answers `jj --version` and `jj version`. clap checks the global flags as
@@ -496,6 +507,7 @@ async fn print_version(
 }
 
 /// What carries over from one attempt to the next.
+#[derive(Default)]
 struct AttemptState {
     /// The id of the command's transaction, the same in every attempt.
     transaction_id: String,
@@ -515,6 +527,9 @@ struct AttemptState {
     /// The text the user last wrote in the editor, kept until jj-daemon
     /// reports that it used it.
     edited: Option<String>,
+    /// The text to open the editor on when the command runs again under a
+    /// new id, because the earlier attempt applied nothing.
+    rerun_text: Option<String>,
 }
 
 fn outcome_unknown(err: ClientError) -> CommandError {
@@ -622,7 +637,7 @@ async fn attempt(
                 .map_err(internal_error)?;
             let editor = TextEditor::from_settings(&settings).map_err(CommandError::from)?;
             state.sent = true;
-            return run_transaction(ui, &client, workspace, spec, &editor, state).await;
+            return run_transaction(ui, &client, &workspace.workspace, spec, &editor, state).await;
         }
     };
     ui.request_pager();
@@ -651,24 +666,63 @@ async fn attempt(
     Ok(())
 }
 
+/// The calls [`run_transaction`] makes, so that tests can script jj-daemon's
+/// answers.
+trait TransactionCalls {
+    async fn execute_transaction(
+        &self,
+        spec: v1alpha::TransactionSpec,
+        on_interaction: impl FnMut(
+            &v1alpha::InteractionRequest,
+        ) -> Result<v1alpha::interaction_result::Result, ClientError>,
+    ) -> Result<v1alpha::TransactionResult, ClientError>;
+
+    async fn get_transaction(
+        &self,
+        transaction_id: &str,
+        workspace: &v1alpha::WorkspaceRef,
+    ) -> Result<v1alpha::Transaction, ClientError>;
+}
+
+impl TransactionCalls for Client {
+    async fn execute_transaction(
+        &self,
+        spec: v1alpha::TransactionSpec,
+        on_interaction: impl FnMut(
+            &v1alpha::InteractionRequest,
+        ) -> Result<v1alpha::interaction_result::Result, ClientError>,
+    ) -> Result<v1alpha::TransactionResult, ClientError> {
+        Self::execute_transaction(self, spec, on_interaction).await
+    }
+
+    async fn get_transaction(
+        &self,
+        transaction_id: &str,
+        workspace: &v1alpha::WorkspaceRef,
+    ) -> Result<v1alpha::Transaction, ClientError> {
+        Self::get_transaction(self, transaction_id, workspace).await
+    }
+}
+
 /// Runs a transaction and prints its report, as stock jj prints it after a
 /// mutating command. If jj-daemon is still running a transaction with this
 /// id (sent by an earlier attempt), waits for it and gets its result.
 async fn run_transaction(
     ui: &mut Ui,
-    client: &Client,
-    workspace: &DaemonWorkspace,
+    client: &impl TransactionCalls,
+    workspace: &v1alpha::WorkspaceRef,
     mut spec: v1alpha::TransactionSpec,
     editor: &TextEditor,
     state: &mut AttemptState,
 ) -> Result<(), AttemptError> {
     loop {
         let mut interaction_error = None;
+        let previous = state.rerun_text.clone();
         let edited = &mut state.edited;
         let result = client
             .execute_transaction(spec.clone(), |request| match &request.kind {
                 Some(v1alpha::interaction_request::Kind::EditText(edit)) => {
-                    match edit_text(editor, edit) {
+                    match edit_text(editor, edit, previous.as_deref()) {
                         Ok(text) => {
                             *edited = Some(text.clone());
                             Ok(v1alpha::interaction_result::Result::Text(text))
@@ -699,6 +753,10 @@ async fn run_transaction(
                     spec.transaction_id = recipes::new_transaction_id();
                     state.transaction_id.clone_from(&spec.transaction_id);
                     state.sent = false;
+                    // The new id hasn't left the client: its outcome is known.
+                    state.outcome_unknown = false;
+                    // The editor opens on what the user already wrote.
+                    state.rerun_text.clone_from(&state.edited);
                     return Err(err.into());
                 }
                 if let Some(report) = &result.report {
@@ -706,11 +764,18 @@ async fn run_transaction(
                         .write_all(&report.rendered)
                         .map_err(internal_error)?;
                 }
-                return transaction_outcome(transaction, state.edited.as_deref())
+                return transaction_outcome(ui, transaction, state.edited.as_deref())
                     .map_err(Into::into);
             }
             Err(err) if err.reason().as_deref() == Some(reason::TRANSACTION_RUNNING) => {
-                wait_while_running(client, workspace, &spec.transaction_id).await?;
+                wait_while_running(client, workspace, &spec.transaction_id)
+                    .await
+                    .map_err(|err| match err {
+                        AttemptError::Command(err) => {
+                            AttemptError::Command(keep_edited(err, state.edited.as_deref()))
+                        }
+                        err => err,
+                    })?;
                 // jj-daemon made progress: a later failure gets a fresh
                 // retry budget.
                 state.deadline = None;
@@ -724,15 +789,13 @@ async fn run_transaction(
 
 /// Waits until jj-daemon has finished running `transaction_id`.
 async fn wait_while_running(
-    client: &Client,
-    workspace: &DaemonWorkspace,
+    client: &impl TransactionCalls,
+    workspace: &v1alpha::WorkspaceRef,
     transaction_id: &str,
 ) -> Result<(), AttemptError> {
     let deadline = Instant::now() + RUNNING_BUDGET;
     loop {
-        let transaction = client
-            .get_transaction(transaction_id, &workspace.workspace)
-            .await?;
+        let transaction = client.get_transaction(transaction_id, workspace).await?;
         if transaction.state() != v1alpha::TransactionState::Running {
             return Ok(());
         }
@@ -764,6 +827,7 @@ fn nothing_published(transaction: &v1alpha::Transaction) -> Option<ClientError> 
 /// user wrote in the editor, if any: it is saved for the user if the
 /// transaction may not have used it.
 fn transaction_outcome(
+    ui: &Ui,
     transaction: v1alpha::Transaction,
     edited: Option<&str>,
 ) -> Result<(), CommandError> {
@@ -773,16 +837,28 @@ fn transaction_outcome(
         .map(jj_cli_lib::transaction_error_status);
     match transaction.state() {
         v1alpha::TransactionState::Succeeded => Ok(()),
+        // The command was applied, and something failed after that (e.g.
+        // updating the working copy, or recording the outcome): a warning
+        // with jj-daemon's details, and success.
+        v1alpha::TransactionState::SucceededWithErrors => {
+            if let Some(status) = status {
+                print_warning(ui, &status).map_err(internal_error)?;
+            }
+            Ok(())
+        }
         v1alpha::TransactionState::Unresolved => {
             let message =
                 "jj-daemon stopped while it ran the command; it may or may not have been applied";
             let err = match status {
-                // What jj-daemon recorded, e.g. the panic that stopped it.
-                Some(status) => crate::command_error::user_error_with_message(
-                    message,
-                    super::remote_error(&status),
-                ),
-                None => user_error(message),
+                // What jj-daemon recorded, e.g. the panic that stopped it,
+                // unless it only repeats the message.
+                Some(status) if status.message() != message => {
+                    crate::command_error::user_error_with_message(
+                        message,
+                        super::remote_error(&status),
+                    )
+                }
+                _ => user_error(message),
             };
             Err(keep_edited(
                 err.hinted("Run `jj op log` to see whether it was."),
@@ -806,52 +882,239 @@ fn transaction_outcome(
     }
 }
 
+/// Prints jj-daemon's error in `status` as a warning, with its causes and
+/// hints.
+fn print_warning(ui: &Ui, status: &tonic::Status) -> std::io::Result<()> {
+    let error = super::remote_error(status);
+    writeln!(ui.warning_default(), "{error}")?;
+    crate::command_error::print_error_sources(ui, std::error::Error::source(&error))?;
+    for hint in jj_cli_lib::error_hints(status) {
+        writeln!(ui.hint_default(), "{hint}")?;
+    }
+    Ok(())
+}
+
 /// Answers `EditText` with the user's editor (`ui.editor`), as stock jj edits
 /// a description: in a temporary `.jjdescription` file, with the cursor on
 /// the first line that isn't a `JJ:` comment. jj-daemon removes the
 /// comments.
-fn edit_text(editor: &TextEditor, edit: &v1alpha::EditText) -> Result<String, CommandError> {
+///
+/// `previous` is what the user wrote in an earlier attempt that applied
+/// nothing: the editor opens on it instead of jj-daemon's text, so the
+/// user's edit isn't lost.
+fn edit_text(
+    editor: &TextEditor,
+    edit: &v1alpha::EditText,
+    previous: Option<&str>,
+) -> Result<String, CommandError> {
+    let initial_text = previous.unwrap_or(&edit.initial_text);
     let suffix = Path::new(&edit.file_name_hint)
         .extension()
         .and_then(|extension| extension.to_str())
         .map(|extension| format!(".{extension}"));
-    let comment_lines = edit
-        .initial_text
+    let comment_lines = initial_text
         .lines()
         .take_while(|line| line.starts_with("JJ:"))
         .count();
     let line =
         LineNumber::new(u32::try_from(comment_lines + 1).unwrap_or(1)).unwrap_or(LineNumber::MIN);
     Ok(editor
-        .edit_str(&edit.initial_text, suffix.as_deref(), line)
+        .edit_str(initial_text, suffix.as_deref(), line)
         .map_err(|err| err.with_name("description"))?)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
     use jj_daemon_api::protos::google::rpc;
     use prost::Message as _;
 
     use super::*;
 
-    /// A transaction in `state` that failed with jj-daemon's `reason`.
-    fn transaction(state: v1alpha::TransactionState, reason: &str) -> v1alpha::Transaction {
+    /// jj-daemon's error with `reason`.
+    fn rpc_status(reason: &str) -> rpc::Status {
         let info = rpc::ErrorInfo {
             reason: reason.to_owned(),
             domain: jj_daemon_api::ERROR_DOMAIN.to_owned(),
             metadata: Default::default(),
         };
+        rpc::Status {
+            code: tonic::Code::FailedPrecondition as i32,
+            message: "message".to_owned(),
+            details: vec![prost_types::Any {
+                type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+                value: info.encode_to_vec(),
+            }],
+        }
+    }
+
+    /// jj-daemon's error with `reason`, as the client gets it.
+    fn client_error(reason: &str) -> ClientError {
+        jj_cli_lib::transaction_error_status(rpc_status(reason)).into()
+    }
+
+    /// A transaction in `state` that failed with jj-daemon's `reason`.
+    fn transaction(state: v1alpha::TransactionState, reason: &str) -> v1alpha::Transaction {
         v1alpha::Transaction {
             state: state.into(),
-            error: Some(rpc::Status {
-                code: tonic::Code::FailedPrecondition as i32,
-                message: "message".to_owned(),
-                details: vec![prost_types::Any {
-                    type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
-                    value: info.encode_to_vec(),
-                }],
-            }),
+            error: Some(rpc_status(reason)),
             ..Default::default()
+        }
+    }
+
+    /// A transaction's result in `state`, failed with `reason` unless it
+    /// succeeded.
+    fn result(state: v1alpha::TransactionState, reason: &str) -> v1alpha::TransactionResult {
+        let mut transaction = transaction(state, reason);
+        if state == v1alpha::TransactionState::Succeeded {
+            transaction.error = None;
+        }
+        v1alpha::TransactionResult {
+            transaction: Some(transaction),
+            ..Default::default()
+        }
+    }
+
+    /// An editor that leaves the text as it is.
+    fn unchanging_editor() -> TextEditor {
+        let mut config = jj_lib::config::StackedConfig::with_defaults();
+        config.add_layer(
+            jj_lib::config::ConfigLayer::parse(
+                jj_lib::config::ConfigSource::User,
+                "ui.editor = 'true'",
+            )
+            .unwrap(),
+        );
+        let settings = UserSettings::from_config_and_home_dir(config, None).unwrap();
+        TextEditor::from_settings(&settings).unwrap()
+    }
+
+    /// One answer to `ExecuteTransaction`: the editor's initial text if it
+    /// asks for the editor first, and the result.
+    type ScriptedExecute = (
+        Option<&'static str>,
+        Result<v1alpha::TransactionResult, ClientError>,
+    );
+
+    /// A jj-daemon that answers with a script.
+    #[derive(Default)]
+    struct Script {
+        /// The answers to `ExecuteTransaction`, in order. An answer may first
+        /// ask for the editor with the text given.
+        executes: RefCell<VecDeque<ScriptedExecute>>,
+        /// The states `GetTransaction` reports, in order; the last one
+        /// repeats.
+        gets: RefCell<VecDeque<v1alpha::TransactionState>>,
+        /// The ids of the transactions sent.
+        sent: RefCell<Vec<String>>,
+        /// The texts the client answered the editor requests with.
+        edited: RefCell<Vec<String>>,
+        get_calls: Cell<usize>,
+    }
+
+    impl TransactionCalls for Script {
+        async fn execute_transaction(
+            &self,
+            spec: v1alpha::TransactionSpec,
+            mut on_interaction: impl FnMut(
+                &v1alpha::InteractionRequest,
+            )
+                -> Result<v1alpha::interaction_result::Result, ClientError>,
+        ) -> Result<v1alpha::TransactionResult, ClientError> {
+            self.sent.borrow_mut().push(spec.transaction_id);
+            let (edit, answer) = self
+                .executes
+                .borrow_mut()
+                .pop_front()
+                .expect("no more ExecuteTransaction answers");
+            if let Some(initial_text) = edit {
+                let request = v1alpha::InteractionRequest {
+                    kind: Some(v1alpha::interaction_request::Kind::EditText(
+                        v1alpha::EditText {
+                            initial_text: initial_text.to_owned(),
+                            file_name_hint: "editor.jjdescription".to_owned(),
+                        },
+                    )),
+                    ..Default::default()
+                };
+                match on_interaction(&request)? {
+                    v1alpha::interaction_result::Result::Text(text) => {
+                        self.edited.borrow_mut().push(text);
+                    }
+                    other => panic!("unexpected answer {other:?}"),
+                }
+            }
+            answer
+        }
+
+        async fn get_transaction(
+            &self,
+            transaction_id: &str,
+            _workspace: &v1alpha::WorkspaceRef,
+        ) -> Result<v1alpha::Transaction, ClientError> {
+            self.get_calls.set(self.get_calls.get() + 1);
+            // Polling without pause would never end: time is paused in the
+            // tests and only advances while the client sleeps.
+            assert!(self.get_calls.get() < 1000, "GetTransaction in a busy loop");
+            let mut gets = self.gets.borrow_mut();
+            let state = if gets.len() > 1 {
+                gets.pop_front().unwrap()
+            } else {
+                *gets.front().expect("no GetTransaction answers")
+            };
+            Ok(v1alpha::Transaction {
+                name: format!("transactions/{transaction_id}"),
+                state: state.into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    impl Script {
+        fn execute(self, answer: Result<v1alpha::TransactionResult, ClientError>) -> Self {
+            self.execute_after_edit(None, answer)
+        }
+
+        fn execute_after_edit(
+            self,
+            edit: Option<&'static str>,
+            answer: Result<v1alpha::TransactionResult, ClientError>,
+        ) -> Self {
+            self.executes.borrow_mut().push_back((edit, answer));
+            self
+        }
+
+        fn get(self, states: &[v1alpha::TransactionState]) -> Self {
+            self.gets.borrow_mut().extend(states);
+            self
+        }
+    }
+
+    /// Runs the transaction of `state` against `script`.
+    async fn run_scripted(script: &Script, state: &mut AttemptState) -> Result<(), AttemptError> {
+        let spec = v1alpha::TransactionSpec {
+            transaction_id: state.transaction_id.clone(),
+            ..Default::default()
+        };
+        run_transaction(
+            &mut Ui::null(),
+            script,
+            &v1alpha::WorkspaceRef::default(),
+            spec,
+            &unchanging_editor(),
+            state,
+        )
+        .await
+    }
+
+    fn command_error(result: Result<(), AttemptError>) -> CommandError {
+        match result {
+            Err(AttemptError::Command(err)) => err,
+            Err(AttemptError::Client(err)) => panic!("client error {err:?}"),
+            Ok(()) => panic!("no error"),
         }
     }
 
@@ -875,18 +1138,55 @@ mod tests {
             (Unresolved, "INTERNAL"),
         ] {
             let err =
-                transaction_outcome(transaction(state, reason), Some("my text\n")).unwrap_err();
+                transaction_outcome(&Ui::null(), transaction(state, reason), Some("my text\n"))
+                    .unwrap_err();
             let path = left_in(&err).unwrap_or_else(|| panic!("no hint for {reason}"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "my text\n");
             std::fs::remove_file(path).unwrap();
         }
         // The command failed for its own reasons, or nothing was edited.
-        let err = transaction_outcome(transaction(Failed, "IMMUTABLE_COMMIT"), Some("my text\n"))
+        let err = transaction_outcome(
+            &Ui::null(),
+            transaction(Failed, "IMMUTABLE_COMMIT"),
+            Some("my text\n"),
+        )
+        .unwrap_err();
+        assert_eq!(left_in(&err), None);
+        let err = transaction_outcome(&Ui::null(), transaction(Unresolved, "INTERNAL"), None)
             .unwrap_err();
         assert_eq!(left_in(&err), None);
-        let err = transaction_outcome(transaction(Unresolved, "INTERNAL"), None).unwrap_err();
-        assert_eq!(left_in(&err), None);
-        assert!(transaction_outcome(transaction(Succeeded, ""), Some("my text\n")).is_ok());
+        assert!(
+            transaction_outcome(&Ui::null(), transaction(Succeeded, ""), Some("my text\n")).is_ok()
+        );
+    }
+
+    #[test]
+    fn test_unresolved_cause_not_repeated() {
+        let message =
+            "jj-daemon stopped while it ran the command; it may or may not have been applied";
+        let mut same = transaction(v1alpha::TransactionState::Unresolved, "INTERNAL");
+        same.error.as_mut().unwrap().message = message.to_owned();
+        let err = transaction_outcome(&Ui::null(), same, None).unwrap_err();
+        assert_eq!(err.error.to_string(), message);
+        assert!(err.error.source().is_none());
+        // jj-daemon recorded something else, e.g. a panic: it is the cause.
+        let other = transaction(v1alpha::TransactionState::Unresolved, "INTERNAL");
+        let err = transaction_outcome(&Ui::null(), other, None).unwrap_err();
+        assert!(err.error.source().is_some());
+    }
+
+    #[test]
+    fn test_edit_text_starts_from_previous_text() {
+        let editor = unchanging_editor();
+        let edit = v1alpha::EditText {
+            initial_text: "from jj-daemon\n".to_owned(),
+            file_name_hint: "editor.jjdescription".to_owned(),
+        };
+        assert_eq!(edit_text(&editor, &edit, None).unwrap(), "from jj-daemon\n");
+        assert_eq!(
+            edit_text(&editor, &edit, Some("written before\n")).unwrap(),
+            "written before\n"
+        );
     }
 
     #[test]
@@ -896,5 +1196,161 @@ mod tests {
         assert!(err.is_retryable());
         assert!(nothing_published(&transaction(Failed, "INTERACTION_CANCELLED")).is_none());
         assert!(nothing_published(&transaction(Unresolved, reason::SERVER_UNAVAILABLE)).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_waits_while_running() {
+        use v1alpha::TransactionState::*;
+        let script = Script::default()
+            .execute(Err(client_error(reason::TRANSACTION_RUNNING)))
+            .execute(Ok(result(Succeeded, "")))
+            .get(&[Running, Running, Succeeded]);
+        let start = Instant::now();
+        let mut state = AttemptState {
+            transaction_id: "t1".to_owned(),
+            deadline: Some(start),
+            ..Default::default()
+        };
+        assert!(run_scripted(&script, &mut state).await.is_ok());
+        // Sent again under the same id once it finished, polling in between.
+        assert_eq!(*script.sent.borrow(), ["t1", "t1"]);
+        assert_eq!(script.get_calls.get(), 3);
+        assert!(start.elapsed() >= 2 * RUNNING_POLL);
+        // jj-daemon made progress: a later failure gets a new budget.
+        assert_eq!(state.deadline, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_running_too_long() {
+        use v1alpha::TransactionState::*;
+        let script = Script::default()
+            .execute(Err(client_error(reason::TRANSACTION_RUNNING)))
+            .get(&[Running]);
+        let start = Instant::now();
+        let mut state = AttemptState {
+            transaction_id: "t1".to_owned(),
+            edited: Some("my text\n".to_owned()),
+            ..Default::default()
+        };
+        let err = command_error(run_scripted(&script, &mut state).await);
+        assert_eq!(
+            err.error.to_string(),
+            "jj-daemon is still running the command after 60 seconds"
+        );
+        assert!(start.elapsed() >= RUNNING_BUDGET - RUNNING_POLL);
+        let path = left_in(&err).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my text\n");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rerun_when_nothing_published() {
+        use v1alpha::TransactionState::*;
+        let script = Script::default()
+            .execute_after_edit(
+                Some("first\n"),
+                Ok(result(Failed, reason::SERVER_UNAVAILABLE)),
+            )
+            .execute_after_edit(Some("second\n"), Ok(result(Succeeded, "")));
+        let mut state = AttemptState {
+            transaction_id: "t1".to_owned(),
+            sent: true,
+            outcome_unknown: true,
+            ..Default::default()
+        };
+        let Err(AttemptError::Client(err)) = run_scripted(&script, &mut state).await else {
+            panic!("expected a client error");
+        };
+        assert!(err.is_retryable());
+        // Nothing was applied: a new id, whose outcome is known.
+        assert_ne!(state.transaction_id, "t1");
+        assert!(!state.sent);
+        assert!(!state.outcome_unknown);
+        // The next attempt opens the editor on what the user wrote.
+        let new_id = state.transaction_id.clone();
+        assert!(run_scripted(&script, &mut state).await.is_ok());
+        assert_eq!(*script.sent.borrow(), ["t1".to_owned(), new_id]);
+        assert_eq!(*script.edited.borrow(), ["first\n", "first\n"]);
+    }
+
+    #[test]
+    fn test_succeeded_with_errors_is_success() {
+        use v1alpha::TransactionState::*;
+        let transaction = transaction(SucceededWithErrors, "INTERNAL");
+        assert!(transaction_outcome(&Ui::null(), transaction, Some("my text\n")).is_ok());
+    }
+
+    #[test]
+    fn test_after_failure() {
+        let now = Instant::now();
+        let backoff = FIRST_BACKOFF;
+        let lost = || ClientError::ConnectionLost("closed".to_owned());
+        let unavailable = || ClientError::Unavailable {
+            socket: "/socket".into(),
+            source: std::io::Error::other("refused"),
+        };
+        let message = |err: CommandError| err.error.to_string();
+        let unknown = "Lost the connection to jj-daemon while it ran the command; it may or may \
+                       not have been applied";
+
+        // A transient failure before anything was printed: try again, within
+        // the budget, which runs from the first failure.
+        let mut state = AttemptState::default();
+        assert!(after_failure(&mut state, lost(), now, backoff).is_ok());
+        assert_eq!(state.deadline, Some(now + RETRY_BUDGET));
+        let late = now + RETRY_BUDGET;
+        let err = after_failure(&mut state, lost(), late, backoff).unwrap_err();
+        assert_eq!(message(err), "Lost the connection to jj-daemon: closed");
+
+        // Never once something was printed.
+        let mut state = AttemptState {
+            printed: true,
+            ..Default::default()
+        };
+        assert!(after_failure(&mut state, lost(), now, backoff).is_err());
+
+        // A transaction that may have reached jj-daemon stays unknown, even
+        // if a later attempt fails for another reason.
+        let mut state = AttemptState {
+            sent: true,
+            ..Default::default()
+        };
+        assert!(after_failure(&mut state, lost(), now, backoff).is_ok());
+        assert!(state.outcome_unknown);
+        let err = after_failure(
+            &mut state,
+            client_error("INVOCATION_NOT_FOUND"),
+            now,
+            backoff,
+        )
+        .unwrap_err();
+        assert_eq!(message(err), unknown);
+
+        // jj-daemon went away after the transaction was sent.
+        let mut state = AttemptState {
+            sent: true,
+            deadline: Some(now),
+            ..Default::default()
+        };
+        let err = after_failure(&mut state, unavailable(), late, backoff).unwrap_err();
+        assert_eq!(message(err), unknown);
+        // Before it was sent, jj-daemon just isn't running.
+        let mut state = AttemptState {
+            deadline: Some(now),
+            ..Default::default()
+        };
+        let err = after_failure(&mut state, unavailable(), late, backoff).unwrap_err();
+        assert!(message(err).starts_with("jj-daemon is not running"));
+
+        // The edited text is kept when jj gives up.
+        let mut state = AttemptState {
+            edited: Some("my text\n".to_owned()),
+            deadline: Some(now),
+            ..Default::default()
+        };
+        let err = after_failure(&mut state, unavailable(), late, backoff).unwrap_err();
+        let path = left_in(&err).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my text\n");
+        std::fs::remove_file(path).unwrap();
     }
 }

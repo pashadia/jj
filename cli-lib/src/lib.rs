@@ -29,6 +29,7 @@ use std::io;
 use std::path::PathBuf;
 
 #[cfg(unix)]
+pub use client::ANSWER_TIMEOUT;
 pub use client::Client;
 use jj_daemon_api::v1alpha;
 use thiserror::Error;
@@ -72,6 +73,9 @@ pub enum ClientError {
     /// The connection to jj-daemon broke in the middle of a request.
     #[error("Lost the connection to jj-daemon: {0}")]
     ConnectionLost(String),
+    /// jj-daemon didn't answer in time: it may be hung, or busy.
+    #[error("jj-daemon didn't answer within {} seconds", .0.as_secs())]
+    NoAnswer(std::time::Duration),
 }
 
 impl ClientError {
@@ -100,7 +104,7 @@ impl ClientError {
     pub fn is_retryable(&self) -> bool {
         use jj_daemon_api::reason;
         match self {
-            Self::Unavailable { .. } | Self::ConnectionLost(_) => true,
+            Self::Unavailable { .. } | Self::ConnectionLost(_) | Self::NoAnswer(_) => true,
             Self::Status(status) => match error_info(status) {
                 Some(info) => [reason::INVOCATION_EXPIRED, reason::SERVER_UNAVAILABLE]
                     .contains(&info.reason.as_str()),
@@ -119,7 +123,8 @@ impl ClientError {
     /// from jj-daemon means it refused the transaction before running it.
     pub fn leaves_outcome_unknown(&self) -> bool {
         match self {
-            Self::ConnectionLost(_) => true,
+            // jj-daemon may have got the request and be running it.
+            Self::ConnectionLost(_) | Self::NoAnswer(_) => true,
             Self::Status(status) => error_info(status).is_none(),
             Self::Unavailable { .. }
             | Self::Untrusted { .. }
@@ -270,6 +275,9 @@ mod tests {
         assert!(ClientError::ConnectionLost("closed".to_owned()).is_retryable());
         // Whether a transaction's outcome is unknown after the error.
         assert!(ClientError::ConnectionLost("closed".to_owned()).leaves_outcome_unknown());
+        let no_answer = ClientError::NoAnswer(std::time::Duration::from_secs(10));
+        assert!(no_answer.is_retryable());
+        assert!(no_answer.leaves_outcome_unknown());
         assert!(ClientError::from(tonic::Status::unavailable("reset")).leaves_outcome_unknown());
         assert!(!expired.leaves_outcome_unknown());
         assert!(
