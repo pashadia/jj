@@ -419,7 +419,9 @@ fn unresolved_result(name: &str) -> v1alpha::TransactionResult {
                 DaemonError {
                     code: tonic::Code::Unknown,
                     reason: reason::TRANSACTION_UNRESOLVED,
-                    message: "jj-daemon stopped while it ran the command; it may or may not have been applied".to_owned(),
+                    message: "jj-daemon stopped while it ran the command; it may or may not have \
+                              been applied"
+                        .to_owned(),
                     sources: vec![],
                     hints: vec![],
                 }
@@ -863,8 +865,8 @@ fn finished_result(
                         code: tonic::Code::Unknown,
                         reason: reason::TRANSACTION_UNRESOLVED,
                         message: format!(
-                            "jj-daemon failed while it published the operation ({join_error}); \
-                             it may or may not have been applied"
+                            "jj-daemon failed while it published the operation ({join_error}); it \
+                             may or may not have been applied"
                         ),
                         ..panicked(&join_error)
                     }));
@@ -882,8 +884,8 @@ fn finished_result(
                     operation_ids,
                     error: Some(error(DaemonError {
                         message: format!(
-                            "The operation was published, but jj-daemon failed after \
-                             publishing it: {join_error}"
+                            "The operation was published, but jj-daemon failed after publishing \
+                             it: {join_error}"
                         ),
                         ..panicked(&join_error)
                     })),
