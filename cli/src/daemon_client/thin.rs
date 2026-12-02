@@ -215,6 +215,8 @@ fn unsupported(command: &str) -> CommandError {
 
 /// A command as jj-daemon runs it.
 enum Request {
+    /// `jj version`: jj's version and jj-daemon's, from the handshake.
+    Version,
     /// A read.
     Query(v1alpha::Query),
     /// A mutating command: one transaction.
@@ -233,6 +235,7 @@ fn translate(
     revisions.extend(raw_strings(sub, "revisions_opt"));
     let paragraphs = raw_strings(sub, "message_paragraphs");
     match name {
+        "version" => Ok(Request::Version),
         "new" => {
             if sub.try_get_raw("insert_after").ok().flatten().is_some()
                 || sub.try_get_raw("insert_before").ok().flatten().is_some()
@@ -393,6 +396,7 @@ pub async fn run(
     ui: &mut Ui,
     workspace: &DaemonWorkspace,
     args: Vec<OsString>,
+    version: &'static str,
 ) -> Result<(), CommandError> {
     let args = args
         .into_iter()
@@ -401,6 +405,14 @@ pub async fn run(
                 .map_err(|arg| user_error(format!("Non-UTF-8 argument: {}", arg.to_string_lossy())))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // `jj --version` needs no repository: answer it here, as stock jj does,
+    // even when jj-daemon is down.
+    let (_, rest) = split_globals(&args);
+    if matches!(rest.first().map(String::as_str), Some("--version" | "-V")) {
+        let app = crate::commands::default_app().version(version);
+        write!(ui.stdout(), "{}", app.render_version()).map_err(internal_error)?;
+        return Ok(());
+    }
     let mut backoff = FIRST_BACKOFF;
     let mut state = AttemptState {
         transaction_id: recipes::new_transaction_id(),
@@ -412,7 +424,7 @@ pub async fn run(
         edited: None,
     };
     loop {
-        let err = match attempt(ui, workspace, &args, &mut state).await {
+        let err = match attempt(ui, workspace, &args, version, &mut state).await {
             Ok(()) => return Ok(()),
             Err(AttemptError::Client(err)) => err,
             Err(AttemptError::Command(err)) => return Err(err),
@@ -502,10 +514,11 @@ async fn attempt(
     ui: &mut Ui,
     workspace: &DaemonWorkspace,
     args: &[String],
+    version: &'static str,
     state: &mut AttemptState,
 ) -> Result<(), AttemptError> {
     let client = Client::connect(&workspace.socket).await?;
-    client.check_compatibility().await?;
+    let compatibility = client.check_compatibility().await?;
     let (globals, rest) = split_globals(args);
     let cwd = env::current_dir().map_err(internal_error)?;
     let invocation = client
@@ -526,7 +539,10 @@ async fn attempt(
     let mut words: Vec<String> = vec!["jj".to_owned()];
     words.extend(globals.words.iter().cloned());
     words.extend(invocation.expanded_args.iter().cloned());
-    let matches = crate::commands::default_app()
+    // With jj's version, so that `--version` answers as in stock jj.
+    let app = crate::commands::default_app().version(version);
+    let matches = app
+        .clone()
         .try_get_matches_from(words)
         .map_err(CommandError::from)?;
 
@@ -562,6 +578,17 @@ async fn attempt(
         state.warned = true;
     }
     let query = match request {
+        Request::Version => {
+            writeln!(
+                ui.stdout(),
+                "{}jj-daemon {} (protocol {})",
+                app.render_version(),
+                compatibility.jj_version,
+                compatibility.protocol_version
+            )
+            .map_err(internal_error)?;
+            return Ok(());
+        }
         Request::Query(query) => query,
         Request::Transaction(mut spec) => {
             spec.transaction_id.clone_from(&state.transaction_id);
