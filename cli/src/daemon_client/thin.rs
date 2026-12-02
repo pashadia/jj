@@ -47,8 +47,10 @@ use jj_lib::settings::UserSettings;
 use crate::command_error::CommandError;
 use crate::command_error::internal_error;
 use crate::command_error::user_error;
+use crate::config::ConfigArgKind;
 use crate::config::config_from_environment;
 use crate::config::default_config_layers;
+use crate::config::parse_config_args;
 use crate::description_util::LineNumber;
 use crate::description_util::TextEditor;
 use crate::ui::Ui;
@@ -77,6 +79,8 @@ const BOOL_FLAGS: &[&str] = &[
 #[derive(Default)]
 struct Globals {
     config: Vec<v1alpha::ConfigOverride>,
+    /// The values of `--config`, as given.
+    config_items: Vec<String>,
     at_operation: Option<String>,
     color: Option<String>,
     ignore_working_copy: bool,
@@ -122,6 +126,7 @@ fn split_globals(args: &[String]) -> (Globals, Vec<String>) {
                 "--at-op" | "--at-operation" => globals.at_operation = Some(value),
                 "--color" => globals.color = Some(value),
                 "--config" => {
+                    globals.config_items.push(value.clone());
                     if let Some((name, value)) = value.split_once('=') {
                         globals.config.push(v1alpha::ConfigOverride {
                             source: Some(v1alpha::config_override::Source::NameValue(
@@ -585,8 +590,18 @@ fn keep_edited(mut err: CommandError, edited: Option<&str>) -> CommandError {
     err
 }
 
-/// Refuses global flags jj-daemon can't honour yet, before jj talks to it.
+/// Checks the global flags before jj talks to jj-daemon: fails on a
+/// malformed `--config`, as stock jj does, and refuses the flags jj-daemon
+/// can't honour yet.
 fn check_globals(globals: &Globals) -> Result<(), CommandError> {
+    // Stock jj reports a malformed --config (no `=`, a bad name or value)
+    // before anything else.
+    let items = globals
+        .config_items
+        .iter()
+        .map(|item| (ConfigArgKind::Item, item.as_str()))
+        .collect::<Vec<_>>();
+    parse_config_args(&items)?;
     if globals.no_integrate_operation {
         // jj-daemon always publishes the operation.
         return Err(unsupported("--no-integrate-operation"));

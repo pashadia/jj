@@ -1109,3 +1109,40 @@ fn test_limit_zero() {
     [exit status: 1]
     ");
 }
+
+#[test]
+fn test_malformed_config() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["--config", "foo", "log"]), @"
+    ------- stderr -------
+    Config error: --config must be specified as NAME=VALUE
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(contract.run(&["--config", "foo", "describe", "-m", "x"]), @"
+    ------- stderr -------
+    Config error: --config must be specified as NAME=VALUE
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(contract.run(&["--config=a b=1", "log"]), @"
+    ------- stderr -------
+    Config error: --config name cannot be parsed
+    Caused by: TOML parse error at line 1, column 3
+      |
+    1 | a b
+      |   ^
+    unexpected content, expected nothing
+
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    // Nothing changed.
+    insta::assert_snapshot!(contract.run(&["log", "-r", "@", "--no-graph", "-T", "description"]), @"
+    second
+    [EOF]
+    ");
+}
