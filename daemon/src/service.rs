@@ -1818,6 +1818,9 @@ fn execute(
             }),
         });
     }
+    // Stock jj resolves the immutable set here (rebase_mutable_descendants),
+    // and fails with a config error if a symbol doesn't resolve.
+    revsets.check_immutable_heads(tx.base_repo().as_ref(), spec.ignore_immutable)?;
     let rebased = tx
         .repo_mut()
         .rebase_descendants()
@@ -1833,7 +1836,7 @@ fn execute(
     // on an immutable commit; start a new one on top of it.
     let mut became_immutable = false;
     if let Some(wc_id) = tx.repo().view().get_wc_commit_id(&ws_name).cloned()
-        && revsets.is_immutable(tx.repo(), &wc_id)?
+        && revsets.became_immutable(tx.repo(), &wc_id, spec.ignore_immutable)?
     {
         let wc = tx
             .repo()
@@ -2567,8 +2570,21 @@ mod tests {
             transaction.operation_ids,
             vec![head.op_id().as_bytes().to_vec()]
         );
-        let message = &transaction.error.as_ref().unwrap().message;
-        assert!(message.contains("was published"), "{message}");
+        let error = transaction.error.as_ref().unwrap();
+        assert!(error.message.contains("was published"), "{}", error.message);
+        // With its details, as a failed transaction's error.
+        let info = error
+            .details
+            .iter()
+            .find(|detail| detail.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+            .map(|detail| {
+                <jj_daemon_api::protos::google::rpc::ErrorInfo as prost::Message>::decode(
+                    detail.value.as_slice(),
+                )
+                .unwrap()
+            })
+            .unwrap();
+        assert_eq!(info.reason, "INTERNAL");
         // The ledger recorded the same.
         assert_eq!(
             served.services.0.ledger.lookup("t1").unwrap(),

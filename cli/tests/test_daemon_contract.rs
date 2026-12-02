@@ -700,6 +700,138 @@ fn find_file(dir: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
+fn test_error_describe_immutable_heads_evaluation() {
+    let contract = contract_with_history();
+    // `immutable_heads()` parses and resolves, but evaluating it reads the
+    // contents of `a.txt` in `first`, and that object is gone.
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        let blob = find_file(env.env_root(), "013625030ba8dba906f756967f9e9ca394464a");
+        std::fs::remove_file(blob).unwrap();
+    }
+    let config = r#"revset-aliases."immutable_heads()"='diff_contains("hello")'"#;
+    let args = ["--config", config, "describe", "-m", "changed"];
+    // Stock jj prints warnings for templates that use the immutable set
+    // before it fails, so only the error and the exit code are compared.
+    let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+    insta::assert_snapshot!(last_lines(&stock_output.to_string(), 4), @"
+    Error: Unexpected error from commit backend
+    Caused by: Object ce013625030ba8dba906f756967f9e9ca394464a of type file not found
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(contract.daemon_env.work_dir("client").run_jj(args), @"
+    ------- stderr -------
+    Error: Unexpected error from commit backend
+    Caused by: Object ce013625030ba8dba906f756967f9e9ca394464a of type file not found
+    [EOF]
+    [exit status: 1]
+    ");
+    // Nothing was rewritten.
+    insta::assert_snapshot!(contract.run(&["log", "--no-graph", "-r", "@", "-T", "description"]), @"
+    second
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_describe_ignore_immutable_heads_evaluation() {
+    let contract = contract_with_history();
+    // As in the test above, the immutable set can't be evaluated. With
+    // --ignore-immutable only root() is immutable, so the command succeeds,
+    // as in stock jj.
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        let blob = find_file(env.env_root(), "013625030ba8dba906f756967f9e9ca394464a");
+        std::fs::remove_file(blob).unwrap();
+    }
+    let config = r#"revset-aliases."immutable_heads()"='diff_contains("hello")'"#;
+    insta::assert_snapshot!(
+        run_ignoring_stock_warnings(&contract, &["--ignore-immutable", "--config", config, "describe", "-m", "changed"]),
+        @r"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz cb5560e4 changed
+    Parent commit (@-)      : qpvuntsm 8466042f first
+    [EOF]
+    ");
+}
+
+/// Runs `jj args` through jj-daemon and as stock jj, and checks that stock
+/// jj's output ends with jj-daemon's. Stock jj prints warnings for templates
+/// that use a broken immutable set first; jj-daemon doesn't yet.
+#[track_caller]
+fn run_ignoring_stock_warnings(contract: &Contract, args: &[&str]) -> CommandOutput {
+    let daemon = contract.daemon_env.work_dir("client").run_jj(args);
+    let stock = contract.stock_env.work_dir("repo").run_jj(args);
+    let daemon_text = daemon.to_string();
+    let body = daemon_text
+        .strip_prefix("------- stderr -------\n")
+        .unwrap_or(&daemon_text);
+    assert!(
+        stock.to_string().ends_with(body),
+        "jj {args:?}: jj-daemon:\n{daemon_text}\nstock jj:\n{stock}"
+    );
+    daemon
+}
+
+#[test]
+fn test_immutable_heads_missing_symbol() {
+    let contract = contract_with_history();
+    let config = r#"revset-aliases."immutable_heads()"="missing""#;
+    // A rewrite fails with stock jj's config error.
+    insta::assert_snapshot!(
+        run_ignoring_stock_warnings(&contract, &["--config", config, "describe", "-m", "changed"]),
+        @r"
+    ------- stderr -------
+    Config error: Invalid `revset-aliases.immutable_heads()`
+    Caused by: Revision `missing` doesn't exist
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    // So does a command that rewrites nothing: stock jj resolves the set at
+    // the end of every transaction.
+    insta::assert_snapshot!(
+        run_ignoring_stock_warnings(&contract, &["--config", config, "new"]),
+        @r"
+    ------- stderr -------
+    Config error: Invalid `revset-aliases.immutable_heads()`
+    Caused by: Revision `missing` doesn't exist
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    // With --ignore-immutable, only root() is immutable: both succeed.
+    insta::assert_snapshot!(
+        run_ignoring_stock_warnings(&contract, &["--ignore-immutable", "--config", config, "new"]),
+        @r"
+    ------- stderr -------
+    Working copy  (@) now at: royxmykx ffb0e25e (empty) (no description set)
+    Parent commit (@-)      : rlvkpnrz e7da1c3c second
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_ignore_immutable_working_copy_stays() {
+    let contract = contract_with_history();
+    // `@` is immutable, but --ignore-immutable rewrites it in place, without
+    // starting a new working-copy commit, as in stock jj.
+    let config = r#"revset-aliases."immutable_heads()"="@""#;
+    insta::assert_snapshot!(
+        contract.run(&["--ignore-immutable", "--config", config, "describe", "-m", "changed"]),
+        @r"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz cb5560e4 changed
+    Parent commit (@-)      : qpvuntsm 8466042f first
+    [EOF]
+    ");
+}
+
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<_> = text.lines().collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
+#[test]
 fn test_status_with_conflict() {
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "base\n")], &["commit", "-m", "base"]);
