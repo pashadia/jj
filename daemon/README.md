@@ -1,0 +1,113 @@
+# jj-daemon
+
+jj-daemon runs jj commands for jj-daemon workspaces. In such a workspace, `jj` parses the command line and sends jj-daemon typed requests (`jj.daemon.v1alpha`, in `daemon-api/`) over a Unix socket. jj-daemon runs jj-lib and renders the output with jj-cli's templater, so the output matches stock jj byte for byte. Everywhere else, `jj` behaves as stock jj.
+
+One jj-daemon per user serves all of the user's workspaces. `jj` never starts it; running it is deployment's job.
+
+The interface is `daemon-api/src/protos/jj/daemon/v1alpha/daemon.proto`.
+
+## Try it
+
+```sh
+cargo build -p jj-cli -p jj-daemon          # target/debug/jj and target/debug/jj-daemon
+export PATH="$PWD/target/debug:$PATH"
+
+jj git init --no-colocate backing           # the repository jj-daemon serves
+jj-daemon serve &                           # listens on the default socket
+jj-daemon workspace add client --backing backing
+(cd client && jj log)                       # runs through jj-daemon
+```
+
+`jj-daemon workspace add` creates the client's `.jj`:
+
+| Entry | Purpose |
+|---|---|
+| `working_copy/type` = `jj_daemon` | Marks the directory as a jj-daemon workspace |
+| `working_copy/workspace` | The workspace's identity: TOML with `repository_id` and `workspace_name` |
+| `daemon.sock` | A link to jj-daemon's socket |
+| `repo/store/type` = `jj_daemon` | Makes stock jj stop with "doesn't support this type of repo" |
+
+`workspace add` also records the workspace in jj-daemon's registry.
+
+The backing repository must not be colocated with Git (`--no-colocate`). jj-daemon doesn't export Git HEAD, so a colocated repository would drift from stock jj.
+
+### Two clients of one repository
+
+Each client needs a jj workspace of its own on jj-daemon's side, as each stock jj workspace has its own `@`:
+
+```sh
+(cd backing && jj workspace add --name b ../backing-b)
+jj-daemon workspace add client-b --backing backing-b --repository-id backing --workspace-name b
+```
+
+A change made in `client-b` shows up in `client`'s `jj log`, and the other way round.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `jj-daemon serve [--socket PATH] [--registry PATH]` | Serve requests in the foreground until interrupted |
+| `jj-daemon workspace add DEST --backing DIR [--repository-id ID] [--workspace-name NAME] [--socket PATH] [--registry PATH]` | Create a jj-daemon workspace |
+| `jj-daemon socket-path` | Print the default socket |
+
+Defaults:
+- **Socket:** `$XDG_RUNTIME_DIR/jj-daemon/daemon.sock`, or `/tmp/jj-daemon-<uid>/daemon.sock`, in a directory with mode 0700. Both sides check the peer's UID.
+- **Registry:** `$XDG_STATE_HOME/jj-daemon/workspaces.toml`, or `~/.local/state/jj-daemon/workspaces.toml`.
+- **Transaction ledger:** `$XDG_STATE_HOME/jj-daemon/transactions`, or `~/.local/state/jj-daemon/transactions`, also with `--registry`. Records are kept for seven days. A re-sent transaction relies on its record, so the ledger must survive restarts: with a wiped ledger, a command re-sent after a broken connection could run twice.
+
+## What runs through jj-daemon
+
+Supported:
+- `jj log` (without paths or `-p`), `jj status`, `jj op log`, `jj file show` (without `-T`);
+- `jj new` (without `-A`/`-B`), `jj describe -m`, and `jj describe` with the editor.
+
+Other commands fail with "not supported in jj-daemon workspaces yet". They never fall back to stock jj.
+
+Some flags of the supported commands are ignored for now instead of refused, for example `jj log --stat`, `--summary` and `--count`, `jj describe --stdin` and `--editor`, and `--no-integrate-operation`.
+
+jj-daemon never scans the client's directory. In Demo 2, the directory holds only `.jj`; from Demo 3 on, jj-vfs reports writes. There are no snapshots, and `jj workspace update-stale` is not needed.
+
+## Code map
+
+| File | Contents |
+|---|---|
+| `src/lib.rs` | `serve()`: the gRPC server on the socket |
+| `src/main.rs` | The command line |
+| `src/service.rs` | The gRPC services: CheckCompatibility, GetDaemonStatus, DrainDaemon, ResolveInvocation, RunQuery, ExecuteTransaction (`execute`), GetTransaction, CancelTransaction |
+| `src/invocation.rs` | ResolveInvocation: registry lookup, the user's config from the request's environment, alias expansion, mapping the client's cwd into the backing workspace |
+| `src/engine.rs` | Loading the workspace and the repository (`WorkspaceCache`), revset evaluation, working-copy update after a transaction |
+| `src/query.rs` | Rendering with jj-cli's templater: log, status, op log, file show, reports |
+| `src/publish.rs` | Publishing a transaction's operation; every successful publish is `ACCEPTED` |
+| `src/ledger.rs` | Transaction outcomes by `transaction_id`, for exactly-once execution and GetTransaction |
+| `src/registry.rs` | `WorkspaceRef` → backing workspace and client root |
+| `src/workspace_add.rs` | `jj-daemon workspace add` |
+| `src/error.rs` | Errors as `google.rpc.Status` with `ErrorInfo` |
+
+On the client side, the client library is in `cli-lib/` and jj's path in a jj-daemon workspace is in `cli/src/daemon_client/`.
+
+## Where a Commit Cloud backend plugs in
+
+Today jj-daemon serves a local jj workspace. Replacing that touches these places; the gRPC interface and the CLI stay as they are.
+
+1. **Stores:** `WorkspaceCache::get` in `src/engine.rs` loads the workspace with `default_workspace_loader_factory()` (which reads a local `.jj/repo`), `default_backend_factories()` and `default_working_copy_factories()`. Pass the Commit Cloud store factories there. The cache key (`load_fingerprint`, `repo_identity`) is built from the device and inode of the local `.jj` and `.jj/repo`, and needs another identity.
+2. **Publishing:** the body of `publish::publish` (see its TODO). Replace it so that it stores the operation as a new head and reports `ACCEPTED`, even if another client published meanwhile. Publishing merges nothing: the next command merges the heads, as in stock jj. Keep the signature and the `Published` fields. Once the store factories are swapped, the current body (`tx.commit()`) may already do this.
+3. **Workspaces:** `src/registry.rs`, if workspaces come from the server instead of a local file.
+4. **Transaction outcomes:** `src/ledger.rs`, if outcomes must outlive the machine.
+5. **Working copy and repository config:** `update_working_copy` in `src/engine.rs` checks out the new commit on local disk after a transaction, and `src/invocation.rs` reads the repository's config from the backing `.jj/repo`. Both assume a local backing workspace.
+
+## Tests
+
+```sh
+cargo test -p jj-daemon -p jj-cli-lib -p jj-daemon-api   # unit tests
+cargo test -p jj-cli --test runner test_daemon            # contract and detection tests
+```
+
+The contract tests (`cli/tests/test_daemon_contract.rs`) run each command in two identical test environments, through jj-daemon in one and as stock jj in the other. stdout, stderr and the exit code must match byte for byte. jj-daemon runs in the test process.
+
+## Known gaps
+
+- Time zone: jj-daemon renders local times in its own time zone, not the client's. The contract tests show UTC.
+- Unix only.
+- `RepositoryService` is in the interface but jj-daemon doesn't implement it.
+- No `jj-daemon workspace remove`: adding a workspace with the same name again fails with "already registered". To start over, pass a fresh `--registry PATH` to both `serve` and `workspace add`, or delete the entry from `workspaces.toml`.
+- Exactly-once execution has no test that drops the connection in the middle of a transaction. That needs jj-daemon in a separate process.
