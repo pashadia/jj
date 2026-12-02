@@ -64,6 +64,9 @@ pub fn publish(
     _workspace: &Workspace,
     _invocation: &Invocation,
 ) -> Result<Published, DaemonError> {
+    // TODO: Commit Cloud replaces this body: store the operation as a new
+    // head and report ACCEPTED. Merging heads is left to the next command,
+    // as in stock jj.
     let repo = tx
         .commit(description)
         .block_on()
