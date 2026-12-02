@@ -54,8 +54,8 @@ use crate::service::Services;
 
 /// Serves requests on `socket_path` for the workspaces registered in
 /// `registry_path`, until `stop` completes or a client drains jj-daemon.
-/// Transaction records go to this user's state directory (see the ledger
-/// module).
+/// Transaction records go to `ledger_dir`, or without it to this user's state
+/// directory (see the ledger module).
 ///
 /// # Errors
 ///
@@ -63,6 +63,7 @@ use crate::service::Services;
 pub async fn serve(
     socket_path: PathBuf,
     registry_path: PathBuf,
+    ledger_dir: Option<PathBuf>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     endpoint::prepare(&socket_path)?;
@@ -76,7 +77,7 @@ pub async fn serve(
     let shutdown = Arc::new(Notify::new());
     let services = Services(Arc::new(Daemon::new(
         shutdown.clone(),
-        ledger::default_dir(),
+        ledger_dir.unwrap_or_else(ledger::default_dir),
         registry_path,
     )));
     let stop = async move {

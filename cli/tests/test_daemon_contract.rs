@@ -36,23 +36,32 @@ use crate::common::TestEnvironment;
 struct Daemon {
     socket: PathBuf,
     registry: PathBuf,
+    /// Where jj-daemon records transactions: in the test's temporary
+    /// directory, never in the user's state directory.
+    ledger: PathBuf,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Daemon {
-    fn start(socket: &Path, registry: &Path) -> Self {
+    fn start(socket: &Path, registry: &Path, ledger: &Path) -> Self {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (socket_path, registry_path) = (socket.to_owned(), registry.to_owned());
+        let ledger_dir = Some(ledger.to_owned());
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             runtime
-                .block_on(jj_daemon::serve(socket_path, registry_path, async {
-                    stopped.await.ok();
-                }))
+                .block_on(jj_daemon::serve(
+                    socket_path,
+                    registry_path,
+                    ledger_dir,
+                    async {
+                        stopped.await.ok();
+                    },
+                ))
                 .unwrap();
         });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -63,6 +72,7 @@ impl Daemon {
         Self {
             socket: socket.to_owned(),
             registry: registry.to_owned(),
+            ledger: ledger.to_owned(),
             stop: Some(stop),
             thread: Some(thread),
         }
@@ -113,7 +123,8 @@ impl Contract {
             .unwrap();
         let socket = socket_dir.path().join("run").join("daemon.sock");
         let registry = daemon_env.env_root().join("workspaces.toml");
-        let daemon = Daemon::start(&socket, &registry);
+        let ledger = daemon_env.env_root().join("transactions");
+        let daemon = Daemon::start(&socket, &registry, &ledger);
         let mut contract = Self {
             daemon_env,
             stock_env,
@@ -419,9 +430,10 @@ fn test_jj_daemon_restart() {
     contract.daemon.stop();
     let socket = contract.daemon.socket.clone();
     let registry = contract.daemon.registry.clone();
+    let ledger = contract.daemon.ledger.clone();
     let restart = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
-        Daemon::start(&socket, &registry)
+        Daemon::start(&socket, &registry, &ledger)
     });
     let output = contract
         .daemon_env
@@ -445,6 +457,48 @@ fn test_jj_daemon_restart() {
     [EOF]
     [exit status: 1]
     ");
+}
+
+#[test]
+fn test_records_stay_in_test_directory() {
+    // The user's state directory, where jj-daemon records transactions
+    // unless told otherwise. Transaction ids are random, so any record this
+    // test leaves there has a name that wasn't there before.
+    let user_ledger = jj_daemon::registry::default_path()
+        .parent()
+        .unwrap()
+        .join("transactions");
+    let user_records = || -> Vec<PathBuf> {
+        match std::fs::read_dir(&user_ledger) {
+            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(err) => panic!("{}: {err}", user_ledger.display()),
+        }
+    };
+    let before = user_records();
+
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.run(&["describe", "-m", "second"]);
+    // Again after a restart, which reads the records back.
+    contract.daemon.stop();
+    contract.daemon = Daemon::start(
+        &contract.daemon.socket.clone(),
+        &contract.daemon.registry.clone(),
+        &contract.daemon.ledger.clone(),
+    );
+    contract.run(&["describe", "-m", "third"]);
+
+    let new: Vec<_> = user_records()
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
+    assert!(
+        new.is_empty(),
+        "records in the user's state directory: {new:?}"
+    );
+    let records = std::fs::read_dir(&contract.daemon.ledger).unwrap().count();
+    assert!(records >= 2, "{records} records in the test's ledger");
 }
 
 /// A repository with two commits, `first` (`@-`, with `a.txt`) and `second`
