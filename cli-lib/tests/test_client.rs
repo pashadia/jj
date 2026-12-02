@@ -300,3 +300,30 @@ async fn test_refuses_socket_in_open_directory() {
     let err = Client::connect(&link).await.unwrap_err();
     assert!(matches!(err, ClientError::Untrusted { .. }), "{err:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_hung_daemon_does_not_hang_the_client() {
+    // Something accepts connections on the socket and never answers, like a
+    // stopped jj-daemon.
+    let temp_dir = tempfile::tempdir().unwrap();
+    let socket = temp_dir.path().join("run/jj-daemon/daemon.sock");
+    endpoint::prepare(&socket).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            accepted.push(stream);
+        }
+    });
+    let link = temp_dir.path().join("daemon.sock");
+    std::os::unix::fs::symlink(&socket, &link).unwrap();
+
+    let start = tokio::time::Instant::now();
+    let err = match Client::connect(&link).await {
+        Ok(client) => client.check_compatibility().await.unwrap_err(),
+        Err(err) => err,
+    };
+    assert!(err.is_retryable(), "{err:?}");
+    assert!(start.elapsed() >= jj_cli_lib::ANSWER_TIMEOUT, "{err:?}");
+    assert_eq!(err.to_string(), "jj-daemon didn't answer within 10 seconds");
+}
