@@ -770,7 +770,8 @@ enum Progress {
 
 /// Runs the transaction `spec`, which the ledger began, on a blocking thread;
 /// records its result in the ledger and returns it. The transaction counts as
-/// active from the call until the work ends.
+/// active from the call until its result is recorded, so that a drain doesn't
+/// stop jj-daemon while the result is being written.
 fn run_transaction(
     daemon: Arc<Daemon>,
     invocation: Arc<Invocation>,
@@ -805,7 +806,6 @@ fn run_transaction(
             }
         };
         let outcome = tokio::task::spawn_blocking(work).await;
-        daemon.active.fetch_sub(1, Ordering::SeqCst);
         let progress = std::mem::take(
             &mut *progress
                 .lock()
@@ -813,6 +813,7 @@ fn run_transaction(
         );
         let result = finished_result(&name, outcome, progress);
         let (result, written) = daemon.ledger.finish(&transaction_id, &workspace, result);
+        daemon.active.fetch_sub(1, Ordering::SeqCst);
         if let Err(err) = written {
             // The client still gets the result, and so does a later
             // GetTransaction to this jj-daemon, but not after a restart.
@@ -2315,6 +2316,47 @@ mod tests {
         assert_ne!(head_op().await, before);
         // GetTransaction answers the same.
         assert_eq!(&served.get("t1").await, transaction);
+    }
+
+    /// A drain while the result is being written reports the transaction as
+    /// active: jj-daemon mustn't stop before the result is recorded.
+    #[tokio::test]
+    async fn test_drain_waits_for_the_recorded_result() {
+        let served = Served::new();
+        let services = served.services.clone();
+        let during_finish = Arc::new(Mutex::new(None));
+        let seen = during_finish.clone();
+        *served.services.0.ledger.pause_finish.lock().unwrap() = Some(Box::new(move || {
+            let drained = services
+                .drain_daemon(Request::new(v1alpha::DrainDaemonRequest::default()))
+                .block_on()
+                .unwrap()
+                .into_inner()
+                .drained;
+            *seen.lock().unwrap() = Some(drained);
+        }));
+        let result = served
+            .run("t1", v1alpha::CommandKind::New, new_commit())
+            .await;
+        assert_eq!(
+            result.transaction.as_ref().unwrap().state(),
+            v1alpha::TransactionState::Succeeded
+        );
+        // While the result was being written, the transaction was active.
+        assert_eq!(*during_finish.lock().unwrap(), Some(false));
+        // Once it is written, jj-daemon drains.
+        assert_eq!(
+            served.services.0.ledger.lookup("t1").unwrap(),
+            Lookup::Done(served.workspace.clone(), Box::new(result))
+        );
+        let drained = served
+            .services
+            .drain_daemon(Request::new(v1alpha::DrainDaemonRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .drained;
+        assert!(drained);
     }
 
     #[tokio::test]

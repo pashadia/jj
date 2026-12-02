@@ -92,6 +92,10 @@ pub struct Ledger {
     /// steps.
     #[cfg(test)]
     pause_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once at the start of the next [`Self::finish`], before the
+    /// result is written.
+    #[cfg(test)]
+    pub(crate) pause_finish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// What the ledger holds in memory.
@@ -151,6 +155,8 @@ impl Ledger {
             state: Mutex::new(State::default()),
             #[cfg(test)]
             pause_lookup: Mutex::new(None),
+            #[cfg(test)]
+            pause_finish: Mutex::new(None),
         }
     }
 
@@ -189,6 +195,13 @@ impl Ledger {
         workspace: &v1alpha::WorkspaceRef,
         result: v1alpha::TransactionResult,
     ) -> (v1alpha::TransactionResult, Result<(), DaemonError>) {
+        #[cfg(test)]
+        {
+            let pause = self.pause_finish.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
         let path = match self.path(id) {
             Ok(path) => path,
             Err(err) => return (result, Err(err)),
