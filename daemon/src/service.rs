@@ -95,8 +95,17 @@ pub struct Daemon {
 impl Daemon {
     /// Creates the daemon state for a jj-daemon that keeps its transaction
     /// records in `ledger_dir`.
-    pub fn new(shutdown: Arc<Notify>, ledger_dir: PathBuf, registry_path: PathBuf) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// The ledger can't be opened: another jj-daemon uses `ledger_dir`, or
+    /// the directory can't be created.
+    pub fn new(
+        shutdown: Arc<Notify>,
+        ledger_dir: PathBuf,
+        registry_path: PathBuf,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
             instance: format!(
                 "{}-{}",
                 std::process::id(),
@@ -107,7 +116,7 @@ impl Daemon {
             next_id: AtomicU64::new(1),
             invocations: Mutex::new(HashMap::new()),
             workspaces: WorkspaceCache::default(),
-            ledger: Ledger::new(ledger_dir),
+            ledger: Ledger::new(ledger_dir)?,
             active: AtomicUsize::new(0),
             shutdown,
             registry_path,
@@ -115,7 +124,7 @@ impl Daemon {
             panic_after_publish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_after_head_update: std::sync::atomic::AtomicBool::new(false),
-        }
+        })
     }
 
     /// The name of this instance's invocation number `id`. It includes the
@@ -1963,11 +1972,13 @@ mod tests {
 
     #[test]
     fn test_unknown_invocation_reasons() {
+        let temp_dir = tempfile::tempdir().unwrap();
         let daemon = Daemon::new(
             Arc::new(Notify::new()),
-            PathBuf::from("/nonexistent/transactions"),
+            temp_dir.path().join("transactions"),
             PathBuf::from("/nonexistent/workspaces.toml"),
-        );
+        )
+        .unwrap();
         let issued = daemon.invocation_name(daemon.next_id.fetch_add(1, Ordering::SeqCst));
         let reason_of = |name: &str| daemon.unknown_invocation(name).reason;
         // Issued by this instance, lease gone: resolve again.
@@ -1987,7 +1998,8 @@ mod tests {
             Arc::new(Notify::new()),
             temp_dir.path().join("transactions"),
             temp_dir.path().join("workspaces.toml"),
-        );
+        )
+        .unwrap();
         let workspace = |name: &str| v1alpha::WorkspaceRef {
             repository_id: "repo-1".to_owned(),
             workspace_name: name.to_owned(),
@@ -2031,7 +2043,8 @@ mod tests {
             Arc::new(Notify::new()),
             temp_dir.path().join("transactions"),
             temp_dir.path().join("workspaces.toml"),
-        );
+        )
+        .unwrap();
         let workspace = v1alpha::WorkspaceRef {
             repository_id: "repo-1".to_owned(),
             workspace_name: "default".to_owned(),
@@ -2099,7 +2112,8 @@ mod tests {
                 Arc::new(Notify::new()),
                 temp_dir.path().join("transactions"),
                 registry_path,
-            );
+            )
+            .unwrap();
             Self {
                 temp_dir,
                 services: Services(Arc::new(daemon)),

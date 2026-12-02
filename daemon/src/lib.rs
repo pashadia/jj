@@ -60,13 +60,22 @@ use crate::service::Services;
 ///
 /// # Errors
 ///
-/// The socket can't be prepared or bound, or the server fails.
+/// Another jj-daemon uses the transaction records directory, the socket
+/// can't be prepared or bound, or the server fails.
 pub async fn serve(
     socket_path: PathBuf,
     registry_path: PathBuf,
     ledger_dir: Option<PathBuf>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let shutdown = Arc::new(Notify::new());
+    // Before the socket: a jj-daemon that may not start mustn't replace
+    // another one's socket.
+    let daemon = Daemon::new(
+        shutdown.clone(),
+        ledger_dir.unwrap_or_else(ledger::default_dir),
+        registry_path,
+    )?;
     endpoint::prepare(&socket_path)?;
     let listener = UnixListener::bind(&socket_path)?;
     let uid = endpoint::euid();
@@ -75,12 +84,7 @@ pub async fn serve(
         Ok(stream) => stream.peer_cred().is_ok_and(|cred| cred.uid() == uid),
         Err(_) => true,
     });
-    let shutdown = Arc::new(Notify::new());
-    let services = Services(Arc::new(Daemon::new(
-        shutdown.clone(),
-        ledger_dir.unwrap_or_else(ledger::default_dir),
-        registry_path,
-    )));
+    let services = Services(Arc::new(daemon));
     let stop = async move {
         tokio::select! {
             () = shutdown.notified() => {},
