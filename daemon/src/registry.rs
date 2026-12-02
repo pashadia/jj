@@ -25,6 +25,7 @@
 //! jj-daemon reads it on every `ResolveInvocation`, so new workspaces are
 //! served without a restart.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -89,12 +90,24 @@ pub enum RegistryError {
 /// The registry file: `$XDG_STATE_HOME/jj-daemon/workspaces.toml`, or
 /// `~/.local/state/jj-daemon/workspaces.toml`.
 pub fn default_path() -> PathBuf {
-    let state_dir = std::env::var_os("XDG_STATE_HOME")
+    state_dir().join("workspaces.toml")
+}
+
+/// jj-daemon's per-user state directory: `$XDG_STATE_HOME/jj-daemon`, or
+/// `~/.local/state/jj-daemon`.
+pub(crate) fn state_dir() -> PathBuf {
+    state_dir_for(std::env::var_os("XDG_STATE_HOME"), std::env::home_dir())
+}
+
+/// [`state_dir`] for the given `XDG_STATE_HOME` and home directory. An empty
+/// `XDG_STATE_HOME` counts as unset.
+pub(crate) fn state_dir_for(xdg_state_home: Option<OsString>, home: Option<PathBuf>) -> PathBuf {
+    let state_home = xdg_state_home
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".local").join("state")))
+        .or_else(|| home.map(|home| home.join(".local").join("state")))
         .unwrap_or_else(|| PathBuf::from("."));
-    state_dir.join("jj-daemon").join("workspaces.toml")
+    state_home.join("jj-daemon")
 }
 
 /// Reads all entries. A missing file is an empty registry.

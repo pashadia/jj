@@ -23,11 +23,13 @@
 //! means jj-daemon stopped in the middle: whether the operation was
 //! published can't be established, so the transaction is `UNRESOLVED`.
 //!
-//! The records live with jj-daemon, in the per-user directory that holds its
-//! socket. By default that is the runtime directory (`$XDG_RUNTIME_DIR`),
-//! usually a tmpfs cleared at logout, so records don't survive a logout or
-//! a reboot. If outcomes must outlive the machine, this module is where they
-//! move to the server.
+//! The records live in jj-daemon's per-user state directory, in
+//! `$XDG_STATE_HOME/jj-daemon/transactions`, or
+//! `~/.local/state/jj-daemon/transactions` without `XDG_STATE_HOME`. That
+//! directory is on disk, so records survive a logout and a reboot, not only
+//! a restart of jj-daemon. They don't live with the socket: the runtime
+//! directory that holds it is usually a tmpfs cleared at logout. If outcomes
+//! must outlive the machine, this module is where they move to the server.
 
 use std::collections::HashMap;
 use std::fs;
@@ -48,9 +50,25 @@ use prost::Message as _;
 use toml_edit::DocumentMut;
 
 use crate::error::DaemonError;
+use crate::registry;
 
 /// How long records are kept.
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The directory records live in by default: `transactions` in jj-daemon's
+/// per-user state directory.
+pub fn default_dir() -> PathBuf {
+    registry::state_dir().join("transactions")
+}
+
+/// [`default_dir`] for the given `XDG_STATE_HOME` and home directory.
+#[cfg(test)]
+pub fn default_dir_for(
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    registry::state_dir_for(xdg_state_home, home).join("transactions")
+}
 
 /// What the ledger knows about a transaction.
 #[derive(Debug, PartialEq)]
@@ -133,12 +151,6 @@ impl Ledger {
             #[cfg(test)]
             pause_lookup: Mutex::new(None),
         }
-    }
-
-    /// The directory the records live in.
-    #[cfg(test)]
-    pub fn dir(&self) -> &Path {
-        &self.dir
     }
 
     /// Starts `id` in `workspace`, unless the ledger knows it already: then
@@ -299,11 +311,7 @@ fn write(
     // Records hold the rendered report, so only this user may read them: the
     // directory is 0700 and each record 0600, whatever the umask.
     let dir = path.parent().expect("records live in a directory");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(DaemonError::internal)?;
+    create_dir(dir).map_err(DaemonError::internal)?;
     // A directory made by an earlier version may be more open.
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(DaemonError::internal)?;
     // Write a sibling and rename it, so that a crash never leaves a partial
@@ -326,6 +334,32 @@ fn write(
     fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(DaemonError::internal)
+}
+
+/// Creates `dir` and its missing parents, mode 0700, and syncs the directory
+/// that holds each directory it created, so that a record written in it
+/// doesn't vanish with its directory in a crash.
+fn create_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|ancestor| !ancestor.as_os_str().is_empty() && !ancestor.exists())
+        .collect();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    // Outermost first: each entry is durable before the one inside it.
+    for created in missing.iter().rev() {
+        let parent = match created.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -440,6 +474,45 @@ mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&dir.join("t1.toml")), 0o600);
+    }
+
+    #[test]
+    fn test_default_dir() {
+        let home = Some(PathBuf::from("/home/u"));
+        assert_eq!(
+            default_dir_for(Some("/state".into()), home.clone()),
+            PathBuf::from("/state/jj-daemon/transactions")
+        );
+        // Without XDG_STATE_HOME, or with an empty one.
+        let fallback = PathBuf::from("/home/u/.local/state/jj-daemon/transactions");
+        assert_eq!(default_dir_for(None, home.clone()), fallback);
+        assert_eq!(default_dir_for(Some("".into()), home), fallback);
+    }
+
+    #[test]
+    fn test_records_in_state_dir() {
+        use std::os::unix::fs::MetadataExt as _;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state_home = temp_dir.path().join("state");
+        let runtime_dir = temp_dir.path().join("runtime");
+        let socket = jj_daemon_api::endpoint::socket_path(Some(runtime_dir.as_os_str()), 1000);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let dir = default_dir_for(Some(state_home.clone().into()), None);
+        let ledger = Ledger::new(dir.clone());
+        ledger.begin("t1", &workspace()).unwrap();
+        ledger.finish("t1", &workspace(), result()).1.unwrap();
+        let record = state_home.join("jj-daemon/transactions/t1.toml");
+        assert_eq!(
+            read(&record).unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
+        );
+        // Nothing in the socket's directory.
+        assert_eq!(fs::read_dir(socket.parent().unwrap()).unwrap().count(), 0);
+        // The state directory and the records directory are created private.
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode(&state_home.join("jj-daemon")), 0o700);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&record), 0o600);
     }
 
     #[test]

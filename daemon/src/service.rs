@@ -86,13 +86,9 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Creates the daemon state for a jj-daemon that listens on
-    /// `socket_path`.
-    pub fn new(
-        shutdown: Arc<Notify>,
-        socket_path: &std::path::Path,
-        registry_path: PathBuf,
-    ) -> Self {
+    /// Creates the daemon state for a jj-daemon that keeps its transaction
+    /// records in `ledger_dir`.
+    pub fn new(shutdown: Arc<Notify>, ledger_dir: PathBuf, registry_path: PathBuf) -> Self {
         Self {
             instance: format!(
                 "{}-{}",
@@ -104,7 +100,7 @@ impl Daemon {
             next_id: AtomicU64::new(1),
             invocations: Mutex::new(HashMap::new()),
             workspaces: WorkspaceCache::default(),
-            ledger: Ledger::new(ledger_dir(socket_path)),
+            ledger: Ledger::new(ledger_dir),
             active: AtomicUsize::new(0),
             shutdown,
             registry_path,
@@ -170,18 +166,6 @@ impl Daemon {
         }
         Ok(invocation)
     }
-}
-
-/// The ledger's directory: in the per-user directory that holds the socket.
-///
-/// By default that is the runtime directory (`$XDG_RUNTIME_DIR`), which is
-/// usually a tmpfs cleared at logout: records don't survive a logout or a
-/// reboot, only a restart of jj-daemon.
-fn ledger_dir(socket_path: &std::path::Path) -> PathBuf {
-    socket_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("transactions")
 }
 
 /// Shared handle used by the tonic services.
@@ -1823,7 +1807,7 @@ mod tests {
     fn test_unknown_invocation_reasons() {
         let daemon = Daemon::new(
             Arc::new(Notify::new()),
-            std::path::Path::new("/nonexistent/daemon.sock"),
+            PathBuf::from("/nonexistent/transactions"),
             PathBuf::from("/nonexistent/workspaces.toml"),
         );
         let issued = daemon.invocation_name(daemon.next_id.fetch_add(1, Ordering::SeqCst));
@@ -1843,7 +1827,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let daemon = Daemon::new(
             Arc::new(Notify::new()),
-            &temp_dir.path().join("daemon.sock"),
+            temp_dir.path().join("transactions"),
             temp_dir.path().join("workspaces.toml"),
         );
         let workspace = |name: &str| v1alpha::WorkspaceRef {
@@ -1880,23 +1864,5 @@ mod tests {
         assert!(is_mismatch(&status), "{status:?}");
         let transaction = get(&mine).unwrap().into_inner();
         assert_eq!(transaction.state(), v1alpha::TransactionState::Running);
-    }
-
-    #[test]
-    fn test_ledger_dir_follows_socket() {
-        let socket = std::path::Path::new("/run/user/1000/jj-daemon/daemon.sock");
-        let ledger_dir = |registry: &str| {
-            Daemon::new(Arc::new(Notify::new()), socket, PathBuf::from(registry))
-                .ledger
-                .dir()
-                .to_owned()
-        };
-        let expected = PathBuf::from("/run/user/1000/jj-daemon/transactions");
-        assert_eq!(
-            ledger_dir("/home/u/.local/state/jj-daemon/workspaces.toml"),
-            expected
-        );
-        // The registry doesn't move it.
-        assert_eq!(ledger_dir("/elsewhere/workspaces.toml"), expected);
     }
 }
