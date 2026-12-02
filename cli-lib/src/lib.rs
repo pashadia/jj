@@ -29,6 +29,7 @@ use std::io;
 use std::path::PathBuf;
 
 #[cfg(unix)]
+pub use client::ANSWER_TIMEOUT;
 pub use client::Client;
 use jj_daemon_api::v1alpha;
 use thiserror::Error;
@@ -69,6 +70,12 @@ pub enum ClientError {
     /// jj-daemon broke the protocol.
     #[error("jj-daemon broke the protocol: {0}")]
     Protocol(String),
+    /// The connection to jj-daemon broke in the middle of a request.
+    #[error("Lost the connection to jj-daemon: {0}")]
+    ConnectionLost(String),
+    /// jj-daemon didn't answer in time: it may be hung, or busy.
+    #[error("jj-daemon didn't answer within {} seconds", .0.as_secs())]
+    NoAnswer(std::time::Duration),
 }
 
 impl ClientError {
@@ -81,23 +88,48 @@ impl ClientError {
         error_info(status).map(|info| info.reason)
     }
 
-    /// Whether running the request again may succeed: jj-daemon isn't
-    /// reachable (it may be restarting), the connection dropped, jj-daemon
-    /// can't reach the server, or the invocation expired (after a restart).
-    /// The caller retries only while it has printed nothing, so that no
-    /// output is repeated, resolving the invocation again.
+    /// Whether running the request again may succeed, because jj-daemon may
+    /// be restarting:
+    ///
+    /// - jj-daemon isn't reachable, or the connection broke: errors that
+    ///   don't come from jj-daemon (no `ErrorInfo`);
+    /// - jj-daemon says the invocation expired (it restarted) or it can't
+    ///   reach the server.
+    ///
+    /// Any other error from jj-daemon is final, whatever its code: retrying
+    /// it would only delay the report. The caller retries only while it has
+    /// printed nothing, resolving the invocation again; a transaction is
+    /// retried with the same `transaction_id`, which jj-daemon runs at most
+    /// once.
     pub fn is_retryable(&self) -> bool {
+        use jj_daemon_api::reason;
         match self {
-            Self::Unavailable { .. } => true,
-            Self::Status(status) => match status.code() {
-                // A refused or dropped connection, or SERVER_UNAVAILABLE.
-                tonic::Code::Unavailable | tonic::Code::Unknown => true,
-                tonic::Code::NotFound => {
-                    self.reason().as_deref() == Some(jj_daemon_api::reason::INVOCATION_EXPIRED)
-                }
-                _ => false,
+            Self::Unavailable { .. } | Self::ConnectionLost(_) | Self::NoAnswer(_) => true,
+            Self::Status(status) => match error_info(status) {
+                Some(info) => [reason::INVOCATION_EXPIRED, reason::SERVER_UNAVAILABLE]
+                    .contains(&info.reason.as_str()),
+                // Not from jj-daemon: the transport failed.
+                None => matches!(
+                    status.code(),
+                    tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::Cancelled
+                ),
             },
             Self::Untrusted { .. } | Self::IncompatibleProtocol { .. } | Self::Protocol(_) => false,
+        }
+    }
+
+    /// Whether this error leaves the outcome of a transaction unknown: the
+    /// connection broke, so jj-daemon may or may not have run it. An error
+    /// from jj-daemon means it refused the transaction before running it.
+    pub fn leaves_outcome_unknown(&self) -> bool {
+        match self {
+            // jj-daemon may have got the request and be running it.
+            Self::ConnectionLost(_) | Self::NoAnswer(_) => true,
+            Self::Status(status) => error_info(status).is_none(),
+            Self::Unavailable { .. }
+            | Self::Untrusted { .. }
+            | Self::IncompatibleProtocol { .. }
+            | Self::Protocol(_) => false,
         }
     }
 }
@@ -143,6 +175,18 @@ pub fn error_hints(status: &tonic::Status) -> Vec<String> {
         .flat_map(|help| help.links)
         .map(|link| link.description)
         .collect()
+}
+
+/// The error that a failed transaction carries (`Transaction.error`), as a
+/// `tonic::Status` with its details, so that `error_sources` and
+/// `error_hints` read it like any other error.
+pub fn transaction_error_status(
+    error: jj_daemon_api::protos::google::rpc::Status,
+) -> tonic::Status {
+    use prost::Message as _;
+    let code = tonic::Code::from_i32(error.code);
+    let message = error.message.clone();
+    tonic::Status::with_details(code, message, error.encode_to_vec().into())
 }
 
 impl From<tonic::Status> for ClientError {
@@ -219,6 +263,26 @@ mod tests {
         assert!(ClientError::from(tonic::Status::unavailable("connection refused")).is_retryable());
         assert!(!status(tonic::Code::NotFound, "INVOCATION_NOT_FOUND").is_retryable());
         assert!(!status(tonic::Code::InvalidArgument, "REVSET_PARSE").is_retryable());
+        // A jj-daemon error is final whatever its code, even UNKNOWN.
+        assert!(!status(tonic::Code::Unknown, "INTERNAL").is_retryable());
+        assert!(!status(tonic::Code::InvalidArgument, "WORKSPACE_MISMATCH").is_retryable());
+        assert!(!status(tonic::Code::Unimplemented, "ACTION_NOT_IMPLEMENTED").is_retryable());
+        // Transport failures (no ErrorInfo) are retried, a bare INTERNAL (a
+        // panic in jj-daemon) is not.
+        assert!(ClientError::from(tonic::Status::unknown("h2 protocol error")).is_retryable());
+        assert!(ClientError::from(tonic::Status::cancelled("stream reset")).is_retryable());
+        assert!(!ClientError::from(tonic::Status::internal("panicked")).is_retryable());
+        assert!(ClientError::ConnectionLost("closed".to_owned()).is_retryable());
+        // Whether a transaction's outcome is unknown after the error.
+        assert!(ClientError::ConnectionLost("closed".to_owned()).leaves_outcome_unknown());
+        let no_answer = ClientError::NoAnswer(std::time::Duration::from_secs(10));
+        assert!(no_answer.is_retryable());
+        assert!(no_answer.leaves_outcome_unknown());
+        assert!(ClientError::from(tonic::Status::unavailable("reset")).leaves_outcome_unknown());
+        assert!(!expired.leaves_outcome_unknown());
+        assert!(
+            !status(tonic::Code::InvalidArgument, "WORKSPACE_MISMATCH").leaves_outcome_unknown()
+        );
         assert_eq!(
             ClientError::from(tonic::Status::internal("x")).reason(),
             None
