@@ -31,6 +31,7 @@ use jj_cli_lib::discovery;
 use jj_cli_lib::discovery::DaemonWorkspace;
 
 use crate::command_error::CommandError;
+use crate::command_error::config_error;
 use crate::command_error::handle_command_result;
 use crate::command_error::internal_error;
 use crate::command_error::user_error;
@@ -136,7 +137,10 @@ fn client_error(err: ClientError) -> CommandError {
 /// come back as stock jj prints them ("Caused by:", "Hint:").
 pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
     let error = remote_error(status);
+    let reason = jj_cli_lib::ClientError::from(status.clone()).reason();
     let mut err = match status.code() {
+        // A config error in stock jj, which prints it as one.
+        _ if reason.as_deref() == Some("INVALID_IMMUTABLE_HEADS") => config_error(error),
         tonic::Code::InvalidArgument
         | tonic::Code::FailedPrecondition
         | tonic::Code::NotFound

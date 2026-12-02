@@ -1759,6 +1759,9 @@ fn execute(
             }),
         });
     }
+    // Stock jj resolves the immutable set here (rebase_mutable_descendants),
+    // and fails with a config error if a symbol doesn't resolve.
+    revsets.check_immutable_heads(tx.base_repo().as_ref(), spec.ignore_immutable)?;
     let rebased = tx
         .repo_mut()
         .rebase_descendants()
@@ -1774,7 +1777,7 @@ fn execute(
     // on an immutable commit; start a new one on top of it.
     let mut became_immutable = false;
     if let Some(wc_id) = tx.repo().view().get_wc_commit_id(&ws_name).cloned()
-        && revsets.is_immutable(tx.repo(), &wc_id)?
+        && revsets.became_immutable(tx.repo(), &wc_id, spec.ignore_immutable)?
     {
         let wc = tx
             .repo()

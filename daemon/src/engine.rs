@@ -423,18 +423,53 @@ impl Revsets {
 
     /// Checks that none of `ids` is immutable (`immutable_heads()`).
     /// Whether `id` is in `immutable_heads()::` (or is the root).
-    pub fn is_immutable(
+    /// Whether `id` is in the immutable set, for WorkingCopyBecameImmutable
+    /// after a transaction. As in stock jj: with `ignore_immutable`, only
+    /// `root()` is immutable; if the set's symbols don't resolve, the check
+    /// is skipped, since it isn't needed for correctness. An evaluation error
+    /// fails.
+    pub fn became_immutable(
         &self,
         repo: &dyn jj_lib::repo::Repo,
         id: &CommitId,
+        ignore_immutable: bool,
     ) -> Result<bool, DaemonError> {
-        match self.check_rewritable(repo, std::slice::from_ref(id)) {
-            Ok(()) => Ok(false),
-            Err(err) if err.reason == "IMMUTABLE_COMMIT" => Ok(true),
-            Err(err) => Err(err),
-        }
+        let Ok(immutable) = self
+            .env
+            .resolve_immutable_expression(repo, ignore_immutable)
+            .block_on()
+        else {
+            return Ok(false);
+        };
+        let empty = immutable
+            .intersection(&RevsetExpression::commit(id.clone()))
+            .evaluate(repo)
+            .map_err(evaluation_error)?
+            .is_empty()
+            .block_on()
+            .map_err(evaluation_error)?;
+        Ok(!empty)
     }
 
+    /// Fails with stock jj's config error if a symbol in the immutable set
+    /// doesn't resolve. Stock jj resolves the set at the end of every
+    /// transaction, when it rebases descendants; with `ignore_immutable`, the
+    /// set is only `root()`.
+    pub fn check_immutable_heads(
+        &self,
+        repo: &dyn jj_lib::repo::Repo,
+        ignore_immutable: bool,
+    ) -> Result<(), DaemonError> {
+        self.env
+            .resolve_immutable_expression(repo, ignore_immutable)
+            .block_on()
+            .map(drop)
+            .map_err(invalid_immutable_heads)
+    }
+
+    /// Refuses to rewrite `ids` if one of them is immutable, as stock jj's
+    /// `check_rewritable` does. The caller skips this with
+    /// `--ignore-immutable`.
     pub fn check_rewritable(
         &self,
         repo: &dyn jj_lib::repo::Repo,
@@ -452,23 +487,20 @@ impl Revsets {
                 ));
             }
         }
-        let immutable = self.env.immutable_expression();
-        let id_prefix_context = self.env.new_id_prefix_context();
-        let candidates = revset::RevsetExpression::commits(ids.to_vec()).intersection(&immutable);
-        let evaluator = RevsetExpressionEvaluator::new(
-            repo,
-            self.extensions.clone(),
-            &id_prefix_context,
-            candidates,
-        );
+        // A symbol in `immutable_heads()` that doesn't resolve is a config
+        // error in stock jj: "Invalid `revset-aliases.immutable_heads()`".
+        let immutable = self
+            .env
+            .resolve_immutable_expression(repo, false)
+            .block_on()
+            .map_err(invalid_immutable_heads)?;
         // Like stock jj, look only at the first hit, and refuse the rewrite
         // if the immutable set can't be evaluated.
-        let first_hit = evaluator
-            .evaluate_to_commit_ids()
-            .block_on()
-            .map_err(|err| {
-                DaemonError::from_command_error("REVSET_RESOLUTION", &CommandError::from(err))
-            })?
+        let first_hit = immutable
+            .intersection(&RevsetExpression::commits(ids.to_vec()))
+            .evaluate(repo)
+            .map_err(evaluation_error)?
+            .stream()
             .next()
             .block_on();
         check_first_immutable_hit(first_hit)
@@ -484,11 +516,19 @@ fn check_first_immutable_hit(
             "IMMUTABLE_COMMIT",
             format!("Commit {} is immutable", &id.hex()[..12]),
         )),
-        Some(Err(err)) => Err(DaemonError::from_command_error(
-            "REVSET_RESOLUTION",
-            &CommandError::from(err),
-        )),
+        Some(Err(err)) => Err(evaluation_error(err)),
     }
+}
+
+/// A symbol in the immutable set that doesn't resolve: a config error in
+/// stock jj.
+fn invalid_immutable_heads(err: jj_frontend::runner::RunnerError) -> DaemonError {
+    DaemonError::from_command_error("INVALID_IMMUTABLE_HEADS", &CommandError::from(err))
+}
+
+/// An error evaluating the immutable set.
+fn evaluation_error(err: revset::RevsetEvaluationError) -> DaemonError {
+    DaemonError::from_command_error("REVSET_EVALUATION", &CommandError::from(err))
 }
 
 /// Restores the portions of a view that `jj undo` restores (relocated from
@@ -655,7 +695,7 @@ mod tests {
         ))))
         .unwrap_err();
         assert_eq!(err.code, tonic::Code::InvalidArgument);
-        assert_eq!(err.reason, "REVSET_RESOLUTION");
+        assert_eq!(err.reason, "REVSET_EVALUATION");
         assert_eq!(err.message, "index is unreadable");
     }
 }
