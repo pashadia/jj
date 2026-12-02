@@ -502,22 +502,6 @@ fn test_write_while_jj_daemon_restarts() {
 
 #[test]
 fn test_records_stay_in_test_directory() {
-    // The user's state directory, where jj-daemon records transactions
-    // unless told otherwise. Transaction ids are random, so any record this
-    // test leaves there has a name that wasn't there before.
-    let user_ledger = jj_daemon::registry::default_path()
-        .parent()
-        .unwrap()
-        .join("transactions");
-    let user_records = || -> Vec<PathBuf> {
-        match std::fs::read_dir(&user_ledger) {
-            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(err) => panic!("{}: {err}", user_ledger.display()),
-        }
-    };
-    let before = user_records();
-
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
     contract.run(&["describe", "-m", "second"]);
@@ -530,16 +514,31 @@ fn test_records_stay_in_test_directory() {
     );
     contract.run(&["describe", "-m", "third"]);
 
-    let new: Vec<_> = user_records()
-        .into_iter()
-        .filter(|path| !before.contains(path))
+    // The test's records are in its own ledger...
+    let records: Vec<_> = std::fs::read_dir(&contract.daemon.ledger)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
         .collect();
     assert!(
-        new.is_empty(),
-        "records in the user's state directory: {new:?}"
+        records.len() >= 2,
+        "records in the test's ledger: {records:?}"
     );
-    let records = std::fs::read_dir(&contract.daemon.ledger).unwrap().count();
-    assert!(records >= 2, "{records} records in the test's ledger");
+    // ...and none of them is in the user's state directory, where jj-daemon
+    // records transactions unless told otherwise. Only this test's records
+    // are looked for: a jj-daemon the user runs writes there too.
+    let user_ledger = jj_daemon::registry::default_path()
+        .parent()
+        .unwrap()
+        .join("transactions");
+    let leaked: Vec<_> = records
+        .iter()
+        .map(|name| user_ledger.join(name))
+        .filter(|path| path.exists())
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "records in the user's state directory: {leaked:?}"
+    );
 }
 
 /// A repository with two commits, `first` (`@-`, with `a.txt`) and `second`
