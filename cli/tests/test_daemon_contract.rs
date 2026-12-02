@@ -461,6 +461,46 @@ fn test_jj_daemon_restart() {
 }
 
 #[test]
+fn test_write_while_jj_daemon_restarts() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+
+    // A mutating command started while jj-daemon is away is sent once it is
+    // back, and applied once: the output and the operation log are stock
+    // jj's.
+    contract.daemon.stop();
+    let socket = contract.daemon.socket.clone();
+    let registry = contract.daemon.registry.clone();
+    let ledger = contract.daemon.ledger.clone();
+    let restart = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        Daemon::start(&socket, &registry, &ledger)
+    });
+    let args = ["describe", "-m", "second"];
+    let output = contract.daemon_env.work_dir("client").run_jj(args);
+    contract.daemon = restart.join().unwrap();
+    let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+    assert_eq!(output.to_string(), stock_output.to_string());
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz df05354a (empty) second
+    Parent commit (@-)      : qpvuntsm 8466042f first
+    [EOF]
+    ");
+    insta::assert_snapshot!(
+        contract.run(&["op", "log", "--no-graph", "-T", "description ++ \"\\n\""]),
+        @r"
+    describe commit 1793df28a8b339d00fe962b517ba8a40b49a6ec9
+    commit f9f80beda0a6d860a87e765b920e9b7a525f35f8
+    snapshot working copy
+    add workspace 'default'
+
+    [EOF]
+    "
+    );
+}
+
+#[test]
 fn test_records_stay_in_test_directory() {
     // The user's state directory, where jj-daemon records transactions
     // unless told otherwise. Transaction ids are random, so any record this

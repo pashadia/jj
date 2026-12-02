@@ -172,6 +172,18 @@ pub fn error_hints(status: &tonic::Status) -> Vec<String> {
         .collect()
 }
 
+/// The error that a failed transaction carries (`Transaction.error`), as a
+/// `tonic::Status` with its details, so that `error_sources` and
+/// `error_hints` read it like any other error.
+pub fn transaction_error_status(
+    error: jj_daemon_api::protos::google::rpc::Status,
+) -> tonic::Status {
+    use prost::Message as _;
+    let code = tonic::Code::from_i32(error.code);
+    let message = error.message.clone();
+    tonic::Status::with_details(code, message, error.encode_to_vec().into())
+}
+
 impl From<tonic::Status> for ClientError {
     fn from(status: tonic::Status) -> Self {
         Self::Status(Box::new(status))

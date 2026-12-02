@@ -184,13 +184,16 @@ impl Client {
     /// interactions (e.g. an editor) on the way; `on_interaction` answers
     /// each one.
     ///
-    /// Never retry this after it was called: jj-daemon may have applied the
-    /// transaction. Ask `GetTransaction` instead.
+    /// jj-daemon runs a transaction at most once per `transaction_id`. If
+    /// this fails after it was called, jj-daemon may have run the
+    /// transaction: call it again with the same spec, under a valid
+    /// invocation, to get the recorded result, or to run it if it never
+    /// arrived.
     ///
     /// # Errors
     ///
     /// jj-daemon's error, the first error `on_interaction` returns, or
-    /// [`ClientError::Protocol`] if the stream ends without a result.
+    /// [`ClientError::ConnectionLost`] if the stream ends without a result.
     pub async fn execute_transaction(
         &self,
         spec: v1alpha::TransactionSpec,

@@ -135,10 +135,7 @@ fn client_error(err: ClientError) -> CommandError {
 /// The error's cause chain (`ErrorSources`) and hints (`google.rpc.Help`)
 /// come back as stock jj prints them ("Caused by:", "Hint:").
 pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
-    let error = RemoteError::new(
-        status.message().to_owned(),
-        jj_cli_lib::error_sources(status),
-    );
+    let error = remote_error(status);
     let mut err = match status.code() {
         tonic::Code::InvalidArgument
         | tonic::Code::FailedPrecondition
@@ -149,6 +146,14 @@ pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
     };
     err.extend_hints(jj_cli_lib::error_hints(status));
     err
+}
+
+/// jj-daemon's error in `status`, with its cause chain.
+fn remote_error(status: &tonic::Status) -> RemoteError {
+    RemoteError::new(
+        status.message().to_owned(),
+        jj_cli_lib::error_sources(status),
+    )
 }
 
 /// jj-daemon's error, rebuilt from its message and cause chain.

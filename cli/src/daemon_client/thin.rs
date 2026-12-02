@@ -401,40 +401,44 @@ pub async fn run(
                 .map_err(|arg| user_error(format!("Non-UTF-8 argument: {}", arg.to_string_lossy())))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // The budget runs from the first failure, not from the start: a command
-    // may have run for a while (an editor open) before the connection broke.
-    let mut deadline = None;
     let mut backoff = FIRST_BACKOFF;
     let mut state = AttemptState {
         transaction_id: recipes::new_transaction_id(),
         printed: false,
+        warned: false,
         sent: false,
+        outcome_unknown: false,
+        deadline: None,
+        edited: None,
     };
     loop {
-        match attempt(ui, workspace, &args, &mut state).await {
+        let err = match attempt(ui, workspace, &args, &mut state).await {
             Ok(()) => return Ok(()),
-            Err(AttemptError::Client(err))
-                if err.is_retryable()
-                    && !state.printed
-                    && Instant::now() + backoff
-                        < *deadline.get_or_insert_with(|| Instant::now() + RETRY_BUDGET) =>
-            {
-                tracing::debug!(?err, "retrying the command through jj-daemon");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-            }
-            // The transaction may have reached jj-daemon, and jj can't find
-            // out what became of it.
-            Err(AttemptError::Client(err))
-                if state.sent
-                    && (err.leaves_outcome_unknown()
-                        || matches!(err, ClientError::Unavailable { .. })) =>
-            {
-                return Err(outcome_unknown(&err));
-            }
-            Err(AttemptError::Client(err)) => return Err(super::client_error(err)),
+            Err(AttemptError::Client(err)) => err,
             Err(AttemptError::Command(err)) => return Err(err),
+        };
+        // Once a transaction may have reached jj-daemon and the connection
+        // broke, its outcome stays unknown until jj-daemon reports it, even
+        // if a later attempt fails for another reason.
+        state.outcome_unknown |= state.sent && err.leaves_outcome_unknown();
+        // The budget runs from the first failure, not from the start: a
+        // command may have run for a while (an editor open) before the
+        // connection broke.
+        let deadline = *state
+            .deadline
+            .get_or_insert_with(|| Instant::now() + RETRY_BUDGET);
+        if err.is_retryable() && !state.printed && Instant::now() + backoff < deadline {
+            tracing::debug!(?err, "retrying the command through jj-daemon");
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
         }
+        // The transaction may have reached jj-daemon, and jj can't find out
+        // what became of it.
+        if state.outcome_unknown || (state.sent && matches!(err, ClientError::Unavailable { .. })) {
+            return Err(keep_edited(outcome_unknown(err), state.edited.as_deref()));
+        }
+        return Err(super::client_error(err));
     }
 }
 
@@ -444,15 +448,53 @@ struct AttemptState {
     transaction_id: String,
     /// Whether output has been printed: then no attempt may follow.
     printed: bool,
+    /// Whether the invocation's warnings have been printed: each attempt
+    /// resolves the invocation again and gets the same warnings.
+    warned: bool,
     /// Whether the transaction may have reached jj-daemon.
     sent: bool,
+    /// Whether the connection broke after the transaction may have reached
+    /// jj-daemon, so that only jj-daemon's report can tell its outcome.
+    outcome_unknown: bool,
+    /// When to stop retrying: set at the first failure, cleared when
+    /// jj-daemon reports progress (a running transaction finished).
+    deadline: Option<Instant>,
+    /// The text the user last wrote in the editor, kept until jj-daemon
+    /// reports that it used it.
+    edited: Option<String>,
 }
 
-fn outcome_unknown(err: &ClientError) -> CommandError {
-    user_error(format!(
-        "Lost the connection to jj-daemon while it ran the command; it may or may not have been applied ({err})"
-    ))
+fn outcome_unknown(err: ClientError) -> CommandError {
+    crate::command_error::user_error_with_message(
+        "Lost the connection to jj-daemon while it ran the command; it may or may not have been \
+         applied",
+        err,
+    )
     .hinted("Run `jj op log` to see whether it was.")
+}
+
+/// Adds stock jj's hint for text the user wrote in the editor that may not
+/// have been used, after saving it to a file, so that it isn't lost.
+fn keep_edited(mut err: CommandError, edited: Option<&str>) -> CommandError {
+    let Some(text) = edited else {
+        return err;
+    };
+    let saved = tempfile::Builder::new()
+        .prefix("editor-")
+        .suffix(".jjdescription")
+        .tempfile()
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.keep().map_err(|err| err.error)
+        });
+    match saved {
+        Ok((_, path)) => err.add_hint(format!(
+            "Edited description is left in {path}",
+            path = path.display()
+        )),
+        Err(io_err) => tracing::warn!(?io_err, "couldn't save the edited description"),
+    }
+    err
 }
 
 /// One attempt at the whole exchange.
@@ -513,8 +555,11 @@ async fn attempt(
         },
     };
     let request = translate(&matches, &mut context)?;
-    for warning in &invocation.warnings {
-        writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;
+    if !state.warned {
+        for warning in &invocation.warnings {
+            writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;
+        }
+        state.warned = true;
     }
     let query = match request {
         Request::Query(query) => query,
@@ -524,7 +569,7 @@ async fn attempt(
                 .map_err(internal_error)?;
             let editor = TextEditor::from_settings(&settings).map_err(CommandError::from)?;
             state.sent = true;
-            return run_transaction(ui, &client, workspace, spec, &editor).await;
+            return run_transaction(ui, &client, workspace, spec, &editor, state).await;
         }
     };
     ui.request_pager();
@@ -560,16 +605,21 @@ async fn run_transaction(
     ui: &mut Ui,
     client: &Client,
     workspace: &DaemonWorkspace,
-    spec: v1alpha::TransactionSpec,
+    mut spec: v1alpha::TransactionSpec,
     editor: &TextEditor,
+    state: &mut AttemptState,
 ) -> Result<(), AttemptError> {
     loop {
         let mut interaction_error = None;
+        let edited = &mut state.edited;
         let result = client
             .execute_transaction(spec.clone(), |request| match &request.kind {
                 Some(v1alpha::interaction_request::Kind::EditText(edit)) => {
                     match edit_text(editor, edit) {
-                        Ok(text) => Ok(v1alpha::interaction_result::Result::Text(text)),
+                        Ok(text) => {
+                            *edited = Some(text.clone());
+                            Ok(v1alpha::interaction_result::Result::Text(text))
+                        }
                         Err(err) => {
                             // Stop the transaction; the error is reported below.
                             interaction_error = Some(err);
@@ -588,16 +638,29 @@ async fn run_transaction(
         }
         match result {
             Ok(result) => {
+                let transaction = result.transaction.unwrap_or_default();
+                if let Some(err) = nothing_published(&transaction) {
+                    // jj-daemon couldn't reach the server and recorded that
+                    // it applied nothing: the command runs again, under a
+                    // new id, since this one's outcome is final.
+                    spec.transaction_id = recipes::new_transaction_id();
+                    state.transaction_id.clone_from(&spec.transaction_id);
+                    state.sent = false;
+                    return Err(err.into());
+                }
                 if let Some(report) = &result.report {
                     ui.stderr()
                         .write_all(&report.rendered)
                         .map_err(internal_error)?;
                 }
-                return transaction_outcome(result.transaction.unwrap_or_default())
+                return transaction_outcome(transaction, state.edited.as_deref())
                     .map_err(Into::into);
             }
             Err(err) if err.reason().as_deref() == Some(reason::TRANSACTION_RUNNING) => {
                 wait_while_running(client, workspace, &spec.transaction_id).await?;
+                // jj-daemon made progress: a later failure gets a fresh
+                // retry budget.
+                state.deadline = None;
                 // Send it again: jj-daemon returns the recorded result.
             }
             // The caller decides: start over with the same id, or report.
@@ -632,20 +695,60 @@ async fn wait_while_running(
     }
 }
 
-/// Turns a finished transaction into jj's outcome.
-fn transaction_outcome(transaction: v1alpha::Transaction) -> Result<(), CommandError> {
+/// The error of a transaction that failed because jj-daemon couldn't reach
+/// the server, which leaves nothing applied, if `transaction` is one.
+fn nothing_published(transaction: &v1alpha::Transaction) -> Option<ClientError> {
+    if transaction.state() != v1alpha::TransactionState::Failed {
+        return None;
+    }
+    let err = ClientError::from(jj_cli_lib::transaction_error_status(
+        transaction.error.clone()?,
+    ));
+    (err.reason().as_deref() == Some(reason::SERVER_UNAVAILABLE)).then_some(err)
+}
+
+/// Turns a finished transaction into jj's outcome. `edited` is the text the
+/// user wrote in the editor, if any: it is saved for the user if the
+/// transaction may not have used it.
+fn transaction_outcome(
+    transaction: v1alpha::Transaction,
+    edited: Option<&str>,
+) -> Result<(), CommandError> {
+    let status = transaction
+        .error
+        .clone()
+        .map(jj_cli_lib::transaction_error_status);
     match transaction.state() {
         v1alpha::TransactionState::Succeeded => Ok(()),
-        v1alpha::TransactionState::Unresolved => Err(user_error(
-            "jj-daemon stopped while it ran the command; it may or may not have been applied",
-        )
-        .hinted("Run `jj op log` to see whether it was.")),
+        v1alpha::TransactionState::Unresolved => {
+            let message =
+                "jj-daemon stopped while it ran the command; it may or may not have been applied";
+            let err = match status {
+                // What jj-daemon recorded, e.g. the panic that stopped it.
+                Some(status) => crate::command_error::user_error_with_message(
+                    message,
+                    super::remote_error(&status),
+                ),
+                None => user_error(message),
+            };
+            Err(keep_edited(
+                err.hinted("Run `jj op log` to see whether it was."),
+                edited,
+            ))
+        }
         _ => {
-            let (code, message) = transaction.error.map_or_else(
-                || (tonic::Code::Internal, "The command failed".to_owned()),
-                |status| (tonic::Code::from_i32(status.code), status.message),
-            );
-            Err(super::status_error(&tonic::Status::new(code, message)))
+            let status = status.unwrap_or_else(|| tonic::Status::internal("The command failed"));
+            let err = super::status_error(&status);
+            // jj-daemon stopped waiting for the editor's text (the
+            // connection broke): it didn't apply the command.
+            let interaction_failed = ClientError::from(status)
+                .reason()
+                .is_some_and(|reason| reason.starts_with("INTERACTION_"));
+            Err(if interaction_failed {
+                keep_edited(err, edited)
+            } else {
+                err
+            })
         }
     }
 }
@@ -669,4 +772,76 @@ fn edit_text(editor: &TextEditor, edit: &v1alpha::EditText) -> Result<String, Co
     Ok(editor
         .edit_str(&edit.initial_text, suffix.as_deref(), line)
         .map_err(|err| err.with_name("description"))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use jj_daemon_api::protos::google::rpc;
+    use prost::Message as _;
+
+    use super::*;
+
+    /// A transaction in `state` that failed with jj-daemon's `reason`.
+    fn transaction(state: v1alpha::TransactionState, reason: &str) -> v1alpha::Transaction {
+        let info = rpc::ErrorInfo {
+            reason: reason.to_owned(),
+            domain: jj_daemon_api::ERROR_DOMAIN.to_owned(),
+            metadata: Default::default(),
+        };
+        v1alpha::Transaction {
+            state: state.into(),
+            error: Some(rpc::Status {
+                code: tonic::Code::FailedPrecondition as i32,
+                message: "message".to_owned(),
+                details: vec![prost_types::Any {
+                    type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+                    value: info.encode_to_vec(),
+                }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The file named by the "Edited description is left in" hint, if any.
+    fn left_in(err: &CommandError) -> Option<std::path::PathBuf> {
+        err.hints.iter().find_map(|hint| match hint {
+            crate::command_error::ErrorHint::PlainText(text) => text
+                .strip_prefix("Edited description is left in ")
+                .map(Into::into),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn test_edited_text_is_kept_when_maybe_unused() {
+        use v1alpha::TransactionState::*;
+        // jj-daemon stopped waiting for the answer, or stopped running.
+        for (state, reason) in [
+            (Failed, "INTERACTION_CANCELLED"),
+            (Failed, "INTERACTION_DEADLINE"),
+            (Unresolved, "INTERNAL"),
+        ] {
+            let err =
+                transaction_outcome(transaction(state, reason), Some("my text\n")).unwrap_err();
+            let path = left_in(&err).unwrap_or_else(|| panic!("no hint for {reason}"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "my text\n");
+            std::fs::remove_file(path).unwrap();
+        }
+        // The command failed for its own reasons, or nothing was edited.
+        let err = transaction_outcome(transaction(Failed, "IMMUTABLE_COMMIT"), Some("my text\n"))
+            .unwrap_err();
+        assert_eq!(left_in(&err), None);
+        let err = transaction_outcome(transaction(Unresolved, "INTERNAL"), None).unwrap_err();
+        assert_eq!(left_in(&err), None);
+        assert!(transaction_outcome(transaction(Succeeded, ""), Some("my text\n")).is_ok());
+    }
+
+    #[test]
+    fn test_nothing_published() {
+        use v1alpha::TransactionState::*;
+        let err = nothing_published(&transaction(Failed, reason::SERVER_UNAVAILABLE)).unwrap();
+        assert!(err.is_retryable());
+        assert!(nothing_published(&transaction(Failed, "INTERACTION_CANCELLED")).is_none());
+        assert!(nothing_published(&transaction(Unresolved, reason::SERVER_UNAVAILABLE)).is_none());
+    }
 }
