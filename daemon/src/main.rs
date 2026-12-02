@@ -69,7 +69,7 @@ async fn serve(
     let stop = async {
         tokio::signal::ctrl_c().await.ok();
     };
-    jj_daemon::serve(socket_path, registry_path, stop).await?;
+    jj_daemon::serve(socket_path, registry_path, None, stop).await?;
     eprintln!("jj-daemon: stopped");
     Ok(())
 }

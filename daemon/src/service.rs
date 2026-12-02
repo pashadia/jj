@@ -51,6 +51,9 @@ use crate::engine::WorkspaceCache;
 use crate::error::DaemonError;
 use crate::invocation;
 use crate::invocation::Invocation;
+use crate::ledger::Ledger;
+use crate::ledger::Lookup;
+use crate::publish;
 use crate::query;
 use crate::query::Render;
 
@@ -59,13 +62,6 @@ const INTERACTION_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// The client's answer to an interaction request, or why there is none.
 type InteractionReply = Result<v1alpha::InteractionResult, DaemonError>;
-
-/// Recorded transaction outcome (in-memory ledger; proposal: SQLite WAL).
-#[derive(Clone)]
-enum Recorded {
-    Running,
-    Done(Box<v1alpha::TransactionResult>),
-}
 
 /// What phase A hands to the rest of a request.
 type PhaseA = (
@@ -82,17 +78,38 @@ pub struct Daemon {
     next_id: AtomicU64,
     invocations: Mutex<HashMap<String, Arc<Invocation>>>,
     pub(crate) workspaces: WorkspaceCache,
-    ledger: Mutex<HashMap<String, Recorded>>,
+    ledger: Ledger,
     active: AtomicUsize,
     pub(crate) shutdown: Arc<Notify>,
     /// The workspace registry file.
     registry_path: PathBuf,
+    /// Makes the next transaction panic right after it publishes.
+    #[cfg(test)]
+    panic_after_publish: std::sync::atomic::AtomicBool,
+    /// Makes the next transaction's publish return an error after the
+    /// operation became a head.
+    #[cfg(test)]
+    fail_after_head_update: std::sync::atomic::AtomicBool,
+    /// Runs once at the start of the next transaction's work, on its
+    /// blocking thread.
+    #[cfg(test)]
+    pause_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Daemon {
-    /// Creates the daemon state.
-    pub fn new(shutdown: Arc<Notify>, registry_path: PathBuf) -> Self {
-        Self {
+    /// Creates the daemon state for a jj-daemon that keeps its transaction
+    /// records in `ledger_dir`.
+    ///
+    /// # Errors
+    ///
+    /// The ledger can't be opened: another jj-daemon uses `ledger_dir`, or
+    /// the directory can't be created.
+    pub fn new(
+        shutdown: Arc<Notify>,
+        ledger_dir: PathBuf,
+        registry_path: PathBuf,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
             instance: format!(
                 "{}-{}",
                 std::process::id(),
@@ -103,11 +120,17 @@ impl Daemon {
             next_id: AtomicU64::new(1),
             invocations: Mutex::new(HashMap::new()),
             workspaces: WorkspaceCache::default(),
-            ledger: Mutex::new(HashMap::new()),
+            ledger: Ledger::new(ledger_dir)?,
             active: AtomicUsize::new(0),
             shutdown,
             registry_path,
-        }
+            #[cfg(test)]
+            panic_after_publish: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_after_head_update: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            pause_work: Mutex::new(None),
+        })
     }
 
     /// The name of this instance's invocation number `id`. It includes the
@@ -358,6 +381,78 @@ impl QueryService for Services {
     }
 }
 
+/// Refuses to tell one workspace about another's transaction.
+fn check_recorded_workspace(
+    recorded: &v1alpha::WorkspaceRef,
+    requested: &v1alpha::WorkspaceRef,
+) -> Result<(), Status> {
+    if recorded == requested {
+        Ok(())
+    } else {
+        Err(DaemonError::invalid(
+            reason::WORKSPACE_MISMATCH,
+            "The transaction belongs to another workspace",
+        )
+        .into())
+    }
+}
+
+/// What a begin of transaction `name` in `workspace` answers when the ledger
+/// already knows the transaction: `None` if it doesn't, and the transaction
+/// runs now.
+fn known_result(
+    known: Lookup,
+    workspace: &v1alpha::WorkspaceRef,
+    name: &str,
+) -> Result<Option<v1alpha::TransactionResult>, Status> {
+    match known {
+        Lookup::Unknown => Ok(None),
+        // Check the workspace first: another workspace mustn't learn whether
+        // the transaction is running.
+        Lookup::Running(recorded) => {
+            check_recorded_workspace(&recorded, workspace)?;
+            Err(DaemonError::new(
+                tonic::Code::Aborted,
+                reason::TRANSACTION_RUNNING,
+                "A transaction with this id is running",
+            )
+            .into())
+        }
+        Lookup::Unresolved(recorded) => {
+            check_recorded_workspace(&recorded, workspace)?;
+            Ok(Some(unresolved_result(name)))
+        }
+        Lookup::Done(recorded, result) => {
+            check_recorded_workspace(&recorded, workspace)?;
+            Ok(Some(*result))
+        }
+    }
+}
+
+/// The result of a transaction that was running when jj-daemon stopped.
+fn unresolved_result(name: &str) -> v1alpha::TransactionResult {
+    v1alpha::TransactionResult {
+        transaction: Some(v1alpha::Transaction {
+            name: name.to_owned(),
+            state: v1alpha::TransactionState::Unresolved.into(),
+            operation_ids: vec![],
+            error: Some(
+                DaemonError {
+                    code: tonic::Code::Unknown,
+                    reason: reason::TRANSACTION_UNRESOLVED,
+                    message: "jj-daemon stopped while it ran the command; it may or may not have \
+                              been applied"
+                        .to_owned(),
+                    sources: vec![],
+                    hints: vec![],
+                }
+                .to_rpc_status(),
+            ),
+        }),
+        ..Default::default()
+    }
+}
+
 fn run_query(
     daemon: &Daemon,
     invocation: &Invocation,
@@ -552,30 +647,24 @@ impl TransactionService for Services {
             .invocation(&spec.invocation, spec.workspace.as_ref())
             .map_err(Status::from)?;
         let name = format!("transactions/{}", spec.transaction_id);
-        let previous: Option<Recorded> = {
-            let mut ledger = daemon.ledger.lock().expect("ledger lock");
-            let previous = ledger.get(&spec.transaction_id).cloned();
-            if previous.is_none() {
-                ledger.insert(spec.transaction_id.clone(), Recorded::Running);
-            }
-            previous
-        };
-        match previous {
-            Some(Recorded::Done(result)) => {
-                let (tx, rx) = tokio::sync::mpsc::channel(1);
-                tx.send(Ok(v1alpha::ExecuteTransactionResponse {
-                    message: Some(v1alpha::execute_transaction_response::Message::Result(
-                        *result,
-                    )),
-                }))
-                .await
-                .ok();
-                return Ok(Response::new(ReceiverStream::new(rx)));
-            }
-            Some(Recorded::Running) => {
-                return Err(Status::aborted("transaction with this id is running"));
-            }
-            None => {}
+        let workspace = invocation.workspace.clone();
+        // A transaction runs at most once: a repeated begin gets what the
+        // ledger knows instead.
+        let known = daemon
+            .ledger
+            .begin(&spec.transaction_id, &workspace)
+            .map_err(Status::from)?;
+        let known_result = known_result(known, &workspace, &name)?;
+        if let Some(result) = known_result {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(Ok(v1alpha::ExecuteTransactionResponse {
+                message: Some(v1alpha::execute_transaction_response::Message::Result(
+                    result,
+                )),
+            }))
+            .await
+            .ok();
+            return Ok(Response::new(ReceiverStream::new(rx)));
         }
         let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
         out_tx
@@ -605,60 +694,16 @@ impl TransactionService for Services {
                 }
             }
         });
-        let root = invocation.workspace_root.clone();
-        let out_for_work = out_tx.clone();
-        let daemon_for_work = daemon.clone();
-        daemon.active.fetch_add(1, Ordering::SeqCst);
+        let running = run_transaction(
+            daemon,
+            invocation,
+            spec,
+            workspace,
+            out_tx.clone(),
+            answer_rx,
+        );
         tokio::spawn(async move {
-            let transaction_id = spec.transaction_id.clone();
-            let outcome = blocking(&daemon_for_work.clone(), Some(root), move || {
-                let mut interact = |request: v1alpha::InteractionRequest| -> InteractionReply {
-                    let message =
-                        v1alpha::execute_transaction_response::Message::Interaction(request);
-                    out_for_work
-                        .blocking_send(Ok(v1alpha::ExecuteTransactionResponse {
-                            message: Some(message),
-                        }))
-                        .map_err(|_| {
-                            DaemonError::precondition("INTERACTION_CANCELLED", "client went away")
-                        })?;
-                    answer_rx.recv_timeout(INTERACTION_TIMEOUT).map_err(|_| {
-                        DaemonError::precondition("INTERACTION_DEADLINE", "no answer from client")
-                    })
-                };
-                execute(&daemon_for_work, &invocation, &spec, &mut interact)
-            })
-            .await;
-            daemon.active.fetch_sub(1, Ordering::SeqCst);
-            let result = match outcome {
-                Ok(mut result) => {
-                    if let Some(transaction) = result.transaction.as_mut() {
-                        transaction.name = name.clone();
-                    }
-                    result
-                }
-                Err(status) => v1alpha::TransactionResult {
-                    // ACCEPTED or MERGED come with compare-and-swap publishing.
-                    integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
-                    transaction: Some(v1alpha::Transaction {
-                        name: name.clone(),
-                        state: v1alpha::TransactionState::Failed.into(),
-                        operation_ids: vec![],
-                        error: Some(jj_daemon_api::protos::google::rpc::Status {
-                            code: status.code() as i32,
-                            message: status.message().to_owned(),
-                            details: vec![],
-                        }),
-                    }),
-                    step_outputs: vec![],
-                    report: None,
-                },
-            };
-            daemon
-                .ledger
-                .lock()
-                .expect("ledger lock")
-                .insert(transaction_id, Recorded::Done(Box::new(result.clone())));
+            let result = running.await;
             out_tx
                 .send(Ok(v1alpha::ExecuteTransactionResponse {
                     message: Some(v1alpha::execute_transaction_response::Message::Result(
@@ -675,23 +720,41 @@ impl TransactionService for Services {
         &self,
         request: Request<v1alpha::GetTransactionRequest>,
     ) -> Result<Response<v1alpha::Transaction>, Status> {
-        let name = request.into_inner().name;
-        let id = name
-            .strip_prefix("transactions/")
-            .unwrap_or(&name)
-            .to_owned();
-        match self.0.ledger.lock().expect("ledger lock").get(&id) {
-            Some(Recorded::Done(result)) => Ok(Response::new(
-                result.transaction.clone().unwrap_or_default(),
-            )),
-            Some(Recorded::Running) => Ok(Response::new(v1alpha::Transaction {
-                name,
-                state: v1alpha::TransactionState::Running.into(),
-                operation_ids: vec![],
-                error: None,
-            })),
-            None => Err(Status::not_found("unknown transaction")),
-        }
+        let request = request.into_inner();
+        let name = request.name;
+        let id = name.strip_prefix("transactions/").unwrap_or(&name);
+        let workspace = request
+            .workspace
+            .ok_or_else(|| Status::invalid_argument("workspace is required"))?;
+        let transaction = match self.0.ledger.lookup(id).map_err(Status::from)? {
+            Lookup::Unknown => {
+                return Err(DaemonError::not_found(
+                    reason::TRANSACTION_NOT_FOUND,
+                    format!("jj-daemon has no record of {name}"),
+                )
+                .into());
+            }
+            // Check the workspace first: another workspace mustn't learn
+            // whether the transaction is running.
+            Lookup::Running(recorded) => {
+                check_recorded_workspace(&recorded, &workspace)?;
+                v1alpha::Transaction {
+                    name,
+                    state: v1alpha::TransactionState::Running.into(),
+                    operation_ids: vec![],
+                    error: None,
+                }
+            }
+            Lookup::Unresolved(recorded) => {
+                check_recorded_workspace(&recorded, &workspace)?;
+                unresolved_result(&name).transaction.unwrap_or_default()
+            }
+            Lookup::Done(recorded, result) => {
+                check_recorded_workspace(&recorded, &workspace)?;
+                result.transaction.unwrap_or_default()
+            }
+        };
+        Ok(Response::new(transaction))
     }
 
     async fn cancel_transaction(
@@ -701,6 +764,174 @@ impl TransactionService for Services {
         Err(Status::unimplemented(
             "cancellation: close the stream instead (demo daemon)",
         ))
+    }
+}
+
+/// How far a transaction got with publishing its operation. If its work
+/// panics, this decides what the result says.
+#[derive(Debug, Default)]
+enum Progress {
+    /// Not published: nothing was applied.
+    #[default]
+    NotPublished,
+    /// Publishing now: the operation may or may not be in the operation log.
+    Publishing,
+    /// Published.
+    Published {
+        operation_ids: Vec<Vec<u8>>,
+        outcome: v1alpha::IntegrationOutcome,
+    },
+}
+
+/// Runs the transaction `spec`, which the ledger began, on a blocking thread;
+/// records its result in the ledger and returns it. The transaction counts as
+/// active from the call until its result is recorded, so that a drain doesn't
+/// stop jj-daemon while the result is being written.
+fn run_transaction(
+    daemon: Arc<Daemon>,
+    invocation: Arc<Invocation>,
+    spec: v1alpha::TransactionSpec,
+    workspace: v1alpha::WorkspaceRef,
+    out: tokio::sync::mpsc::Sender<Result<v1alpha::ExecuteTransactionResponse, Status>>,
+    answers: mpsc::Receiver<v1alpha::InteractionResult>,
+) -> impl Future<Output = v1alpha::TransactionResult> {
+    daemon.active.fetch_add(1, Ordering::SeqCst);
+    async move {
+        let name = format!("transactions/{}", spec.transaction_id);
+        let transaction_id = spec.transaction_id.clone();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let work = {
+            let daemon = daemon.clone();
+            let progress = progress.clone();
+            move || {
+                #[cfg(test)]
+                {
+                    let pause = daemon.pause_work.lock().unwrap().take();
+                    if let Some(pause) = pause {
+                        pause();
+                    }
+                }
+                let mut interact = |request: v1alpha::InteractionRequest| -> InteractionReply {
+                    let message =
+                        v1alpha::execute_transaction_response::Message::Interaction(request);
+                    out.blocking_send(Ok(v1alpha::ExecuteTransactionResponse {
+                        message: Some(message),
+                    }))
+                    .map_err(|_| {
+                        DaemonError::precondition("INTERACTION_CANCELLED", "client went away")
+                    })?;
+                    answers.recv_timeout(INTERACTION_TIMEOUT).map_err(|_| {
+                        DaemonError::precondition("INTERACTION_DEADLINE", "no answer from client")
+                    })
+                };
+                execute(&daemon, &invocation, &spec, &progress, &mut interact)
+            }
+        };
+        let outcome = tokio::task::spawn_blocking(work).await;
+        let progress = std::mem::take(
+            &mut *progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let result = finished_result(&name, outcome, progress);
+        let (result, written) = daemon.ledger.finish(&transaction_id, &workspace, result);
+        daemon.active.fetch_sub(1, Ordering::SeqCst);
+        if let Err(err) = written {
+            // The client still gets the result, and so does a later
+            // GetTransaction to this jj-daemon, but not after a restart.
+            eprintln!("jj-daemon: cannot record transaction {transaction_id}: {err}");
+        }
+        result
+    }
+}
+
+/// The result of transaction `name`, from what its work returned and how far
+/// it got with publishing.
+///
+/// Once the operation is published, nothing may turn the result into a
+/// failure: a client that retried would run the command twice. So a panic
+/// or an error after the publish leaves the transaction
+/// `SUCCEEDED_WITH_ERRORS`, with the operation ids, and a panic or an error
+/// during the publish leaves it `UNRESOLVED`: the operation may already be a
+/// head.
+fn finished_result(
+    name: &str,
+    outcome: Result<Result<v1alpha::TransactionResult, DaemonError>, tokio::task::JoinError>,
+    progress: Progress,
+) -> v1alpha::TransactionResult {
+    let (err, cause) = match outcome {
+        Ok(Ok(mut result)) => {
+            if let Some(transaction) = result.transaction.as_mut() {
+                transaction.name = name.to_owned();
+            }
+            return result;
+        }
+        Ok(Err(err)) => {
+            let cause = err.message.clone();
+            (err, cause)
+        }
+        // A panic while holding a workspace mutex poisons it, and the next
+        // `WorkspaceCache::lock` evicts exactly that entry; other entries stay
+        // valid.
+        Err(join_error) => (
+            DaemonError::internal(format!("request panicked: {join_error}")),
+            join_error.to_string(),
+        ),
+    };
+    match progress {
+        // Nothing was published.
+        Progress::NotPublished => v1alpha::TransactionResult {
+            integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
+            transaction: Some(v1alpha::Transaction {
+                name: name.to_owned(),
+                state: v1alpha::TransactionState::Failed.into(),
+                operation_ids: vec![],
+                error: Some(err.to_rpc_status()),
+            }),
+            step_outputs: vec![],
+            report: None,
+        },
+        Progress::Publishing => {
+            let mut result = unresolved_result(name);
+            if let Some(transaction) = result.transaction.as_mut() {
+                transaction.error = Some(
+                    DaemonError {
+                        code: tonic::Code::Unknown,
+                        reason: reason::TRANSACTION_UNRESOLVED,
+                        message: format!(
+                            "jj-daemon failed while it published the operation ({cause}); it may \
+                             or may not have been applied"
+                        ),
+                        ..err
+                    }
+                    .to_rpc_status(),
+                );
+            }
+            result
+        }
+        Progress::Published {
+            operation_ids,
+            outcome,
+        } => v1alpha::TransactionResult {
+            integration_outcome: outcome.into(),
+            transaction: Some(v1alpha::Transaction {
+                name: name.to_owned(),
+                state: v1alpha::TransactionState::SucceededWithErrors.into(),
+                operation_ids,
+                error: Some(
+                    DaemonError {
+                        message: format!(
+                            "The operation was published, but jj-daemon failed after publishing \
+                             it: {cause}"
+                        ),
+                        ..err
+                    }
+                    .to_rpc_status(),
+                ),
+            }),
+            step_outputs: vec![],
+            report: None,
+        },
     }
 }
 
@@ -855,6 +1086,7 @@ fn execute(
     daemon: &Daemon,
     invocation: &Invocation,
     spec: &v1alpha::TransactionSpec,
+    progress: &Mutex<Progress>,
     interact: &mut dyn FnMut(v1alpha::InteractionRequest) -> InteractionReply,
 ) -> Result<v1alpha::TransactionResult, DaemonError> {
     let kind = spec.command();
@@ -1550,7 +1782,7 @@ fn execute(
             rendered.extend_from_slice(b"Nothing changed.\n");
         }
         return Ok(v1alpha::TransactionResult {
-            // ACCEPTED or MERGED come with compare-and-swap publishing.
+            // Nothing was published, so there is no outcome to report.
             integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
             transaction: Some(v1alpha::Transaction {
                 name: String::new(),
@@ -1599,16 +1831,43 @@ fn execute(
         became_immutable = true;
     }
     let mut workspace = daemon.workspaces.lock(&entry)?;
-    let published = tx
-        .commit(op_description)
-        .block_on()
-        .map_err(DaemonError::internal)?;
-    // Like stock jj: check out the operation we just published. Concurrent
-    // heads stay divergent until the next command reconciles them.
+    let set_progress = |value: Progress| {
+        *progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+    };
+    let published = publish::publish(tx, &op_description, &workspace, invocation, || {
+        set_progress(Progress::Publishing);
+    });
+    // As if updating the operation heads failed after it added the new head.
+    #[cfg(test)]
+    let published = if daemon.fail_after_head_update.swap(false, Ordering::SeqCst) {
+        published.and_then(|_| {
+            Err(DaemonError::internal(
+                "test failure after the operation heads were updated",
+            ))
+        })
+    } else {
+        published
+    };
+    let published = published?;
+    set_progress(Progress::Published {
+        operation_ids: published.operation_ids.clone(),
+        outcome: published.outcome,
+    });
+    #[cfg(test)]
+    if daemon.panic_after_publish.swap(false, Ordering::SeqCst) {
+        panic!("test panic after publish");
+    }
+    // As stock jj prints when it merges concurrent operations.
+    for notice in &published.notices {
+        rendered.extend_from_slice(notice.as_bytes());
+        rendered.push(b'\n');
+    }
     // Stock jj updates and reports the working copy only at the head
     // operation (no `--at-op`, or `--at-op=@`) and without
     // `--ignore-working-copy`.
-    let head = published.clone();
+    let head = published.repo.clone();
     let may_update_working_copy = matches!(invocation.at_operation.as_deref(), None | Some("@"))
         && spec.snapshot_policy() != v1alpha::SnapshotPolicy::Skip;
     let checkout = if may_update_working_copy {
@@ -1681,20 +1940,15 @@ fn execute(
         None => (v1alpha::TransactionState::Succeeded, None),
         Some(err) => (
             v1alpha::TransactionState::SucceededWithErrors,
-            Some(jj_daemon_api::protos::google::rpc::Status {
-                code: err.code as i32,
-                message: err.message,
-                details: vec![],
-            }),
+            Some(err.to_rpc_status()),
         ),
     };
     Ok(v1alpha::TransactionResult {
-        // ACCEPTED or MERGED come with compare-and-swap publishing.
-        integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
+        integration_outcome: published.outcome.into(),
         transaction: Some(v1alpha::Transaction {
             name: String::new(),
             state: state.into(),
-            operation_ids: vec![published.op_id().as_bytes().to_vec()],
+            operation_ids: published.operation_ids.clone(),
             error,
         }),
         step_outputs: outputs
@@ -1731,7 +1985,13 @@ mod tests {
 
     #[test]
     fn test_unknown_invocation_reasons() {
-        let daemon = Daemon::new(Arc::new(Notify::new()), PathBuf::from("/nonexistent"));
+        let temp_dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Notify::new()),
+            temp_dir.path().join("transactions"),
+            PathBuf::from("/nonexistent/workspaces.toml"),
+        )
+        .unwrap();
         let issued = daemon.invocation_name(daemon.next_id.fetch_add(1, Ordering::SeqCst));
         let reason_of = |name: &str| daemon.unknown_invocation(name).reason;
         // Issued by this instance, lease gone: resolve again.
@@ -1742,5 +2002,614 @@ mod tests {
         let future = daemon.invocation_name(1000);
         assert_eq!(reason_of(&future), "INVOCATION_NOT_FOUND");
         assert_eq!(reason_of("garbage"), "INVOCATION_NAME");
+    }
+
+    #[test]
+    fn test_running_transaction_of_another_workspace() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Notify::new()),
+            temp_dir.path().join("transactions"),
+            temp_dir.path().join("workspaces.toml"),
+        )
+        .unwrap();
+        let workspace = |name: &str| v1alpha::WorkspaceRef {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: name.to_owned(),
+        };
+        let (mine, other) = (workspace("default"), workspace("other"));
+        assert_eq!(daemon.ledger.begin("t1", &mine).unwrap(), Lookup::Unknown);
+        let is_mismatch = |status: &Status| {
+            status.code() == tonic::Code::InvalidArgument
+                && status.message() == "The transaction belongs to another workspace"
+        };
+
+        // A repeated begin from another workspace.
+        let known = daemon.ledger.begin("t1", &other).unwrap();
+        let status = known_result(known, &other, "transactions/t1").unwrap_err();
+        assert!(is_mismatch(&status), "{status:?}");
+        // From the same workspace, it is running.
+        let known = daemon.ledger.begin("t1", &mine).unwrap();
+        let status = known_result(known, &mine, "transactions/t1").unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Aborted, "{status:?}");
+        assert_eq!(reason_of(&status), reason::TRANSACTION_RUNNING);
+
+        // GetTransaction.
+        let services = Services(Arc::new(daemon));
+        let get = |workspace: &v1alpha::WorkspaceRef| {
+            services
+                .get_transaction(Request::new(v1alpha::GetTransactionRequest {
+                    name: "transactions/t1".to_owned(),
+                    workspace: Some(workspace.clone()),
+                }))
+                .block_on()
+        };
+        let status = get(&other).unwrap_err();
+        assert!(is_mismatch(&status), "{status:?}");
+        let transaction = get(&mine).unwrap().into_inner();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Running);
+    }
+
+    #[test]
+    fn test_failed_begin_is_not_found() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Notify::new()),
+            temp_dir.path().join("transactions"),
+            temp_dir.path().join("workspaces.toml"),
+        )
+        .unwrap();
+        let workspace = v1alpha::WorkspaceRef {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: "default".to_owned(),
+        };
+        // The record is renamed into place, then the directory sync fails.
+        crate::ledger::FAIL_DIR_SYNC.set(true);
+        assert!(daemon.ledger.begin("t1", &workspace).is_err());
+        let status = Services(Arc::new(daemon))
+            .get_transaction(Request::new(v1alpha::GetTransactionRequest {
+                name: "transactions/t1".to_owned(),
+                workspace: Some(workspace),
+            }))
+            .block_on()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    }
+
+    #[test]
+    fn test_unknown_transaction_has_no_record() {
+        use prost::Message as _;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Notify::new()),
+            temp_dir.path().join("transactions"),
+            temp_dir.path().join("workspaces.toml"),
+        )
+        .unwrap();
+        let status = Services(Arc::new(daemon))
+            .get_transaction(Request::new(v1alpha::GetTransactionRequest {
+                name: "transactions/t1".to_owned(),
+                workspace: Some(v1alpha::WorkspaceRef {
+                    repository_id: "repo-1".to_owned(),
+                    workspace_name: "default".to_owned(),
+                }),
+            }))
+            .block_on()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        // Not "it wasn't applied": a record removed after the retention
+        // period reads the same.
+        assert_eq!(
+            status.message(),
+            "jj-daemon has no record of transactions/t1"
+        );
+        let details = jj_daemon_api::protos::google::rpc::Status::decode(status.details()).unwrap();
+        let info = jj_daemon_api::protos::google::rpc::ErrorInfo::decode(
+            details.details[0].value.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(info.reason, reason::TRANSACTION_NOT_FOUND);
+    }
+
+    /// A jj-daemon serving one workspace, `default` of repository `repo-1`,
+    /// backed by a new repository.
+    struct Served {
+        temp_dir: tempfile::TempDir,
+        services: Services,
+        workspace: v1alpha::WorkspaceRef,
+    }
+
+    impl Served {
+        fn new() -> Self {
+            use jj_lib::config::ConfigLayer;
+            use jj_lib::config::ConfigSource;
+            use jj_lib::config::StackedConfig;
+            use jj_lib::ref_name::WorkspaceName;
+            use jj_lib::settings::UserSettings;
+            use jj_lib::workspace::Workspace;
+
+            let temp_dir = tempfile::tempdir().unwrap();
+            let backing = temp_dir.path().join("backing");
+            std::fs::create_dir(&backing).unwrap();
+            let mut config = StackedConfig::with_defaults();
+            config.add_layer(
+                ConfigLayer::parse(
+                    ConfigSource::User,
+                    r#"
+                    user.name = "Test User"
+                    user.email = "test.user@example.com"
+                    "#,
+                )
+                .unwrap(),
+            );
+            let settings = UserSettings::from_config_and_home_dir(config, None).unwrap();
+            Workspace::init_simple(&settings, &backing, WorkspaceName::DEFAULT)
+                .block_on()
+                .unwrap();
+            let registry_path = temp_dir.path().join("workspaces.toml");
+            crate::registry::add(
+                &registry_path,
+                &crate::registry::Entry {
+                    repository_id: "repo-1".to_owned(),
+                    workspace_name: "default".to_owned(),
+                    backing_root: backing.clone(),
+                    client_root: backing,
+                },
+            )
+            .unwrap();
+            let daemon = Daemon::new(
+                Arc::new(Notify::new()),
+                temp_dir.path().join("transactions"),
+                registry_path,
+            )
+            .unwrap();
+            Self {
+                temp_dir,
+                services: Services(Arc::new(daemon)),
+                workspace: v1alpha::WorkspaceRef {
+                    repository_id: "repo-1".to_owned(),
+                    workspace_name: "default".to_owned(),
+                },
+            }
+        }
+
+        /// Resolves an invocation, with only the test's user configuration.
+        async fn invocation(&self) -> Arc<Invocation> {
+            use std::os::unix::ffi::OsStrExt as _;
+            let cwd = self.temp_dir.path().join("backing");
+            let environment = [
+                ("HOME", self.temp_dir.path().join("home")),
+                ("JJ_CONFIG", self.temp_dir.path().join("config.toml")),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_str().unwrap().to_owned()))
+            .collect();
+            let wire = self
+                .services
+                .resolve_invocation(Request::new(v1alpha::ResolveInvocationRequest {
+                    cwd: Some(v1alpha::NativePath {
+                        encoding: Some(v1alpha::native_path::Encoding::UnixBytes(
+                            cwd.as_os_str().as_bytes().to_vec(),
+                        )),
+                    }),
+                    environment,
+                    workspace: Some(self.workspace.clone()),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            self.services
+                .0
+                .invocation(&wire.name, Some(&self.workspace))
+                .unwrap()
+        }
+
+        /// The spec of transaction `id` with `steps`, in `invocation`.
+        fn spec(
+            &self,
+            invocation: &Arc<Invocation>,
+            id: &str,
+            command: v1alpha::CommandKind,
+            steps: Vec<v1alpha::action::Action>,
+        ) -> v1alpha::TransactionSpec {
+            v1alpha::TransactionSpec {
+                invocation: invocation_name(&self.services.0, invocation),
+                workspace: Some(self.workspace.clone()),
+                transaction_id: id.to_owned(),
+                command: command.into(),
+                integration: v1alpha::IntegrationPolicy::Publish.into(),
+                end: v1alpha::TransactionEnd::Finish.into(),
+                steps: steps
+                    .into_iter()
+                    .map(|action| v1alpha::Step {
+                        label: String::new(),
+                        action: Some(v1alpha::Action {
+                            action: Some(action),
+                        }),
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        }
+
+        /// Begins transaction `id` with `steps` in the ledger, runs it and
+        /// returns its result.
+        async fn run(
+            &self,
+            id: &str,
+            command: v1alpha::CommandKind,
+            steps: Vec<v1alpha::action::Action>,
+        ) -> v1alpha::TransactionResult {
+            let invocation = self.invocation().await;
+            let spec = self.spec(&invocation, id, command, steps);
+            let daemon = &self.services.0;
+            assert_eq!(
+                daemon.ledger.begin(id, &self.workspace).unwrap(),
+                Lookup::Unknown
+            );
+            let (out, _out_rx) = tokio::sync::mpsc::channel(16);
+            let (_answer_tx, answers) = mpsc::channel();
+            run_transaction(
+                daemon.clone(),
+                invocation,
+                spec,
+                self.workspace.clone(),
+                out,
+                answers,
+            )
+            .await
+        }
+
+        /// GetTransaction for `id`, from the served workspace.
+        async fn get(&self, id: &str) -> v1alpha::Transaction {
+            self.services
+                .get_transaction(Request::new(v1alpha::GetTransactionRequest {
+                    name: format!("transactions/{id}"),
+                    workspace: Some(self.workspace.clone()),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+        }
+    }
+
+    /// The reason in the `ErrorInfo` of `status`.
+    fn reason_of(status: &Status) -> String {
+        use jj_daemon_api::protos::google::rpc;
+        use prost::Message as _;
+        let details = rpc::Status::decode(status.details()).unwrap();
+        let info = details
+            .details
+            .iter()
+            .find(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+            .unwrap();
+        rpc::ErrorInfo::decode(info.value.as_slice())
+            .unwrap()
+            .reason
+    }
+
+    /// An ExecuteTransaction request stream that sends `begin` and ends.
+    fn begin_request(
+        spec: v1alpha::TransactionSpec,
+    ) -> Request<Streaming<v1alpha::ExecuteTransactionRequest>> {
+        let messages = tokio_stream::iter([Ok(v1alpha::ExecuteTransactionRequest {
+            message: Some(v1alpha::execute_transaction_request::Message::Begin(spec)),
+        })]);
+        let body = tonic::codec::EncodeBody::new_client(
+            tonic_prost::ProstEncoder::default(),
+            messages,
+            None,
+            None,
+        );
+        Request::new(Streaming::new_request(
+            tonic_prost::ProstDecoder::default(),
+            body,
+            None,
+            None,
+        ))
+    }
+
+    /// The result an ExecuteTransaction response stream ends with.
+    async fn result_of(
+        responses: &mut ReceiverStream<Result<v1alpha::ExecuteTransactionResponse, Status>>,
+    ) -> v1alpha::TransactionResult {
+        while let Some(response) = responses.next().await {
+            if let Some(v1alpha::execute_transaction_response::Message::Result(result)) =
+                response.unwrap().message
+            {
+                return result;
+            }
+        }
+        panic!("the stream ended without a result");
+    }
+
+    /// The name the daemon leases `invocation` under.
+    fn invocation_name(daemon: &Daemon, invocation: &Arc<Invocation>) -> String {
+        let map = daemon.invocations.lock().unwrap();
+        map.iter()
+            .find(|(_, leased)| Arc::ptr_eq(leased, invocation))
+            .map(|(name, _)| name.clone())
+            .unwrap()
+    }
+
+    /// `jj new`: a new commit on `@`.
+    fn new_commit() -> Vec<v1alpha::action::Action> {
+        vec![v1alpha::action::Action::NewCommit(
+            v1alpha::NewCommitAction::default(),
+        )]
+    }
+
+    #[tokio::test]
+    async fn test_panic_after_publish_is_not_failed() {
+        let served = Served::new();
+        served
+            .services
+            .0
+            .panic_after_publish
+            .store(true, Ordering::SeqCst);
+        let result = served
+            .run("t1", v1alpha::CommandKind::New, new_commit())
+            .await;
+        let transaction = result.transaction.as_ref().unwrap();
+        assert_eq!(
+            transaction.state(),
+            v1alpha::TransactionState::SucceededWithErrors
+        );
+        assert_eq!(
+            result.integration_outcome(),
+            v1alpha::IntegrationOutcome::Accepted
+        );
+        // The published operation is the repository's head.
+        let invocation = served.invocation().await;
+        let head = {
+            let workspaces = &served.services.0.workspaces;
+            // The panic poisoned the cached workspace: the first lock evicts
+            // it, and the next get reloads it.
+            let poisoned = workspaces.get(&invocation).unwrap();
+            assert!(workspaces.lock(&poisoned).is_err());
+            let entry = workspaces.get(&invocation).unwrap();
+            let workspace = workspaces.lock(&entry).unwrap();
+            engine::load_repo_reporting(&workspace, &invocation, &mut vec![]).unwrap()
+        };
+        assert_eq!(
+            transaction.operation_ids,
+            vec![head.op_id().as_bytes().to_vec()]
+        );
+        let message = &transaction.error.as_ref().unwrap().message;
+        assert!(message.contains("was published"), "{message}");
+        // The ledger recorded the same.
+        assert_eq!(
+            served.services.0.ledger.lookup("t1").unwrap(),
+            Lookup::Done(served.workspace.clone(), Box::new(result.clone()))
+        );
+        assert_eq!(&served.get("t1").await, transaction);
+    }
+
+    #[tokio::test]
+    async fn test_panic_during_publish_is_unresolved() {
+        let join_error = tokio::spawn(async { panic!("test panic") })
+            .await
+            .unwrap_err();
+        let result = finished_result("transactions/t1", Err(join_error), Progress::Publishing);
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Unresolved);
+        assert!(transaction.operation_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_panic_before_publish_is_failed() {
+        let join_error = tokio::spawn(async { panic!("test panic") })
+            .await
+            .unwrap_err();
+        let result = finished_result("transactions/t1", Err(join_error), Progress::NotPublished);
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
+    }
+
+    #[test]
+    fn test_error_during_publish_is_unresolved() {
+        let err = DaemonError::internal("cannot remove an old operation head");
+        let result = finished_result("transactions/t1", Ok(Err(err)), Progress::Publishing);
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Unresolved);
+        assert!(transaction.operation_ids.is_empty());
+        let message = &transaction.error.as_ref().unwrap().message;
+        assert!(
+            message.contains("cannot remove an old operation head"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_error_before_publish_is_failed() {
+        let err = DaemonError::internal("cannot write the operation");
+        let result = finished_result("transactions/t1", Ok(Err(err)), Progress::NotPublished);
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
+        assert_eq!(
+            transaction.error.unwrap().message,
+            "cannot write the operation"
+        );
+    }
+
+    /// The publish returns an error after the operation became a head, as
+    /// when removing the old heads fails: the transaction is unresolved, not
+    /// failed, so a client doesn't run it again.
+    #[tokio::test]
+    async fn test_failed_head_update_is_unresolved() {
+        let served = Served::new();
+        let head_op = async || {
+            let invocation = served.invocation().await;
+            let workspaces = &served.services.0.workspaces;
+            let entry = workspaces.get(&invocation).unwrap();
+            let workspace = workspaces.lock(&entry).unwrap();
+            engine::load_repo_reporting(&workspace, &invocation, &mut vec![])
+                .unwrap()
+                .op_id()
+                .clone()
+        };
+        let before = head_op().await;
+        served
+            .services
+            .0
+            .fail_after_head_update
+            .store(true, Ordering::SeqCst);
+        let result = served
+            .run("t1", v1alpha::CommandKind::New, new_commit())
+            .await;
+        let transaction = result.transaction.as_ref().unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Unresolved);
+        assert!(transaction.operation_ids.is_empty());
+        // The operation was published all the same.
+        assert_ne!(head_op().await, before);
+        // GetTransaction answers the same.
+        assert_eq!(&served.get("t1").await, transaction);
+    }
+
+    /// A drain while the result is being written reports the transaction as
+    /// active: jj-daemon mustn't stop before the result is recorded.
+    #[tokio::test]
+    async fn test_drain_waits_for_the_recorded_result() {
+        let served = Served::new();
+        let services = served.services.clone();
+        let during_finish = Arc::new(Mutex::new(None));
+        let seen = during_finish.clone();
+        *served.services.0.ledger.pause_finish.lock().unwrap() = Some(Box::new(move || {
+            let drained = services
+                .drain_daemon(Request::new(v1alpha::DrainDaemonRequest::default()))
+                .block_on()
+                .unwrap()
+                .into_inner()
+                .drained;
+            *seen.lock().unwrap() = Some(drained);
+        }));
+        let result = served
+            .run("t1", v1alpha::CommandKind::New, new_commit())
+            .await;
+        assert_eq!(
+            result.transaction.as_ref().unwrap().state(),
+            v1alpha::TransactionState::Succeeded
+        );
+        // While the result was being written, the transaction was active.
+        assert_eq!(*during_finish.lock().unwrap(), Some(false));
+        // Once it is written, jj-daemon drains.
+        assert_eq!(
+            served.services.0.ledger.lookup("t1").unwrap(),
+            Lookup::Done(served.workspace.clone(), Box::new(result))
+        );
+        let drained = served
+            .services
+            .drain_daemon(Request::new(v1alpha::DrainDaemonRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .drained;
+        assert!(drained);
+    }
+
+    /// The same begin, sent again while the transaction runs, is refused
+    /// with TRANSACTION_RUNNING; sent after it finished, it gets the stored
+    /// result. The transaction runs once.
+    #[tokio::test]
+    async fn test_repeated_begin() {
+        let served = Served::new();
+        let services = &served.services;
+        let invocation = served.invocation().await;
+        let spec = served.spec(&invocation, "t1", v1alpha::CommandKind::New, new_commit());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        *services.0.pause_work.lock().unwrap() = Some(Box::new(move || {
+            started_tx.send(()).ok();
+            resume_rx.recv().ok();
+        }));
+
+        let mut first = services
+            .execute_transaction(begin_request(spec.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        started_rx.await.unwrap();
+        // The first is running: the same begin is refused.
+        let status = services
+            .execute_transaction(begin_request(spec.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Aborted, "{status:?}");
+        assert_eq!(reason_of(&status), reason::TRANSACTION_RUNNING);
+
+        resume_tx.send(()).unwrap();
+        let result = result_of(&mut first).await;
+        let transaction = result.transaction.as_ref().unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Succeeded);
+        assert_eq!(transaction.operation_ids.len(), 1);
+        // Finished: the same begin gets the stored result, and nothing runs.
+        let mut again = services
+            .execute_transaction(begin_request(spec))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(result_of(&mut again).await, result);
+        assert_eq!(services.0.active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_stored_failure_keeps_details() {
+        let served = Served::new();
+        // A revset that doesn't parse: the error has a reason, a cause and a
+        // hint.
+        let describe = v1alpha::action::Action::Rewrite(v1alpha::RewriteAction {
+            commits: Some(v1alpha::RevisionSet {
+                selector: Some(v1alpha::revision_set::Selector::Revset("x(".to_owned())),
+            }),
+            ..Default::default()
+        });
+        let result = served
+            .run("t1", v1alpha::CommandKind::Describe, vec![describe])
+            .await;
+        let live = result.transaction.as_ref().unwrap();
+        assert_eq!(live.state(), v1alpha::TransactionState::Failed);
+        let error = live.error.as_ref().unwrap();
+        let type_urls: Vec<&str> = error
+            .details
+            .iter()
+            .map(|any| any.type_url.as_str())
+            .collect();
+        assert_eq!(
+            type_urls,
+            [
+                "type.googleapis.com/google.rpc.ErrorInfo",
+                "type.googleapis.com/jj.daemon.v1alpha.ErrorSources",
+                "type.googleapis.com/google.rpc.Help",
+            ]
+        );
+        // GetTransaction and a repeated begin answer with the same details.
+        assert_eq!(&served.get("t1").await, live);
+        let known = served
+            .services
+            .0
+            .ledger
+            .begin("t1", &served.workspace)
+            .unwrap();
+        assert_eq!(
+            known,
+            Lookup::Done(served.workspace.clone(), Box::new(result))
+        );
+    }
+
+    #[test]
+    fn test_unresolved_result_has_reason() {
+        use prost::Message as _;
+        let error = unresolved_result("transactions/t1")
+            .transaction
+            .unwrap()
+            .error
+            .unwrap();
+        let [info] = &error.details[..] else {
+            panic!("{error:?}");
+        };
+        let info =
+            jj_daemon_api::protos::google::rpc::ErrorInfo::decode(info.value.as_slice()).unwrap();
+        assert_eq!(info.reason, reason::TRANSACTION_UNRESOLVED);
     }
 }

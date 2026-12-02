@@ -40,7 +40,8 @@ pub struct DaemonError {
 }
 
 impl DaemonError {
-    fn new(code: tonic::Code, reason: &'static str, message: impl fmt::Display) -> Self {
+    /// An error with `code`, `reason` and `message`.
+    pub fn new(code: tonic::Code, reason: &'static str, message: impl fmt::Display) -> Self {
         Self {
             code,
             reason,
@@ -139,17 +140,17 @@ impl From<RevsetParseError> for DaemonError {
     }
 }
 
-impl From<DaemonError> for tonic::Status {
-    /// A `google.rpc.Status` with one `google.rpc.ErrorInfo` in domain
-    /// `daemon.jj-vcs.dev` (AIP-193), carried in tonic's status details,
-    /// followed by an `ErrorSources` if the error has a cause chain and a
-    /// `google.rpc.Help` if it has hints.
-    fn from(err: DaemonError) -> Self {
+impl DaemonError {
+    /// The error as a `google.rpc.Status`: one `google.rpc.ErrorInfo` in
+    /// domain `daemon.jj-vcs.dev` (AIP-193), followed by an `ErrorSources` if
+    /// the error has a cause chain and a `google.rpc.Help` if it has hints.
+    /// A transaction's result carries its error in this form.
+    pub fn to_rpc_status(&self) -> jj_daemon_api::protos::google::rpc::Status {
         use jj_daemon_api::protos::google::rpc;
         use jj_daemon_api::v1alpha;
         use prost::Message as _;
         let info = rpc::ErrorInfo {
-            reason: err.reason.to_owned(),
+            reason: self.reason.to_owned(),
             domain: jj_daemon_api::ERROR_DOMAIN.to_owned(),
             metadata: Default::default(),
         };
@@ -157,22 +158,22 @@ impl From<DaemonError> for tonic::Status {
             type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
             value: info.encode_to_vec(),
         }];
-        if !err.sources.is_empty() {
+        if !self.sources.is_empty() {
             let sources = v1alpha::ErrorSources {
-                sources: err.sources,
+                sources: self.sources.clone(),
             };
             details.push(prost_types::Any {
                 type_url: "type.googleapis.com/jj.daemon.v1alpha.ErrorSources".to_owned(),
                 value: sources.encode_to_vec(),
             });
         }
-        if !err.hints.is_empty() {
+        if !self.hints.is_empty() {
             let help = rpc::Help {
-                links: err
+                links: self
                     .hints
-                    .into_iter()
+                    .iter()
                     .map(|description| rpc::help::Link {
-                        description,
+                        description: description.clone(),
                         url: String::new(),
                     })
                     .collect(),
@@ -182,11 +183,20 @@ impl From<DaemonError> for tonic::Status {
                 value: help.encode_to_vec(),
             });
         }
-        let details = rpc::Status {
-            code: err.code as i32,
-            message: err.message.clone(),
+        rpc::Status {
+            code: self.code as i32,
+            message: self.message.clone(),
             details,
-        };
+        }
+    }
+}
+
+impl From<DaemonError> for tonic::Status {
+    /// The status of [`DaemonError::to_rpc_status`], carried in tonic's
+    /// status details.
+    fn from(err: DaemonError) -> Self {
+        use prost::Message as _;
+        let details = err.to_rpc_status();
         Self::with_details(err.code, err.message, details.encode_to_vec().into())
     }
 }

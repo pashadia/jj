@@ -84,8 +84,8 @@ impl ClientError {
     /// Whether running the request again may succeed: jj-daemon isn't
     /// reachable (it may be restarting), the connection dropped, jj-daemon
     /// can't reach the server, or the invocation expired (after a restart).
-    /// The caller retries only while it has printed nothing (the contract
-    /// draft, section 8.2), resolving the invocation again.
+    /// The caller retries only while it has printed nothing, so that no
+    /// output is repeated, resolving the invocation again.
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Unavailable { .. } => true,

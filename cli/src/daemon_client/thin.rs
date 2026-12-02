@@ -372,8 +372,7 @@ impl From<CommandError> for AttemptError {
 
 /// Runs one command in `workspace` through jj-daemon.
 ///
-/// Following the contract draft (section 8.2): while nothing has been
-/// printed, a failure that may be transient (jj-daemon restarting, a dropped
+/// While nothing has been printed, a failure that may be transient (jj-daemon restarting, a dropped
 /// connection, an expired invocation, the server unreachable) starts over
 /// with back-off: connect, check compatibility, resolve the invocation and
 /// run the query again. Once output is printed, a failure is an error.

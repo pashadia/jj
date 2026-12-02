@@ -1,0 +1,799 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The transaction ledger: the outcome of every transaction, by the
+//! `transaction_id` the client chose. A begin with a `transaction_id` that
+//! jj-daemon already knows never runs the transaction again; it answers with
+//! what is known instead. A client whose connection dropped asks what
+//! happened with `GetTransaction`.
+//!
+//! Records are files, one per transaction, so they survive a jj-daemon
+//! restart. A transaction is recorded as running before it starts and with
+//! its result when it ends. A record still marked running after a restart
+//! means jj-daemon stopped in the middle: whether the operation was
+//! published can't be established, so the transaction is `UNRESOLVED`.
+//!
+//! The records live in jj-daemon's per-user state directory, in
+//! `$XDG_STATE_HOME/jj-daemon/transactions`, or
+//! `~/.local/state/jj-daemon/transactions` without `XDG_STATE_HOME`. That
+//! directory is on disk, so records survive a logout and a reboot, not only
+//! a restart of jj-daemon. They don't live with the socket: the runtime
+//! directory that holds it is usually a tmpfs cleared at logout. If outcomes
+//! must outlive the machine, this module is where they move to the server.
+//!
+//! One jj-daemon at a time uses a records directory: it holds an exclusive
+//! lock on the file `lock` in it, and a second jj-daemon refuses to start.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::io::Write as _;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::SystemTime;
+
+use jj_daemon_api::v1alpha;
+use jj_lib::hex_util;
+use prost::Message as _;
+use toml_edit::DocumentMut;
+
+use crate::error::DaemonError;
+use crate::registry;
+
+/// How long records are kept.
+const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The directory records live in by default: `transactions` in jj-daemon's
+/// per-user state directory.
+pub fn default_dir() -> PathBuf {
+    registry::state_dir().join("transactions")
+}
+
+/// [`default_dir`] for the given `XDG_STATE_HOME` and home directory.
+#[cfg(test)]
+pub fn default_dir_for(
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    registry::state_dir_for(xdg_state_home, home).join("transactions")
+}
+
+/// What the ledger knows about a transaction.
+#[derive(Debug, PartialEq)]
+pub enum Lookup {
+    /// No record: jj-daemon never got the transaction, or its record was
+    /// removed after the retention period.
+    Unknown,
+    /// Running now, in this workspace.
+    Running(v1alpha::WorkspaceRef),
+    /// Started before jj-daemon stopped; its effects are unknown.
+    Unresolved(v1alpha::WorkspaceRef),
+    /// Finished with this result.
+    Done(v1alpha::WorkspaceRef, Box<v1alpha::TransactionResult>),
+}
+
+/// The file in the records directory that a jj-daemon holds an exclusive lock
+/// on for as long as it uses the directory.
+const LOCK_FILE: &str = "lock";
+
+/// The ledger.
+pub struct Ledger {
+    dir: PathBuf,
+    /// The lock file, locked: no other jj-daemon uses `dir` while this
+    /// ledger exists. The lock goes with the file when the ledger is
+    /// dropped, or when the process ends.
+    _lock: fs::File,
+    state: Mutex<State>,
+    /// Runs once in the middle of the next [`Self::lookup`], between its
+    /// steps.
+    #[cfg(test)]
+    pause_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once at the start of the next [`Self::finish`], before the
+    /// result is written.
+    #[cfg(test)]
+    pub(crate) pause_finish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// What the ledger holds in memory.
+#[derive(Default)]
+struct State {
+    /// Transactions running in this jj-daemon, with their workspaces.
+    running: HashMap<String, v1alpha::WorkspaceRef>,
+    /// Transactions that finished in this jj-daemon but whose record couldn't
+    /// be written: their results, so that this jj-daemon still answers with
+    /// them.
+    unrecorded: HashMap<String, (v1alpha::WorkspaceRef, v1alpha::TransactionResult)>,
+}
+
+impl State {
+    fn get(&self, id: &str) -> Option<Lookup> {
+        if let Some(workspace) = self.running.get(id) {
+            return Some(Lookup::Running(workspace.clone()));
+        }
+        let (workspace, result) = self.unrecorded.get(id)?;
+        Some(Lookup::Done(workspace.clone(), Box::new(result.clone())))
+    }
+}
+
+impl Ledger {
+    /// A ledger whose records live in `dir`. Records of finished
+    /// transactions older than the retention period are removed. A record
+    /// still marked running is kept whatever its age: it is the only trace
+    /// that the transaction may have been applied.
+    ///
+    /// # Errors
+    ///
+    /// Another jj-daemon uses `dir` (it holds the lock on its lock file), or
+    /// the directory or its lock file can't be created.
+    pub fn new(dir: PathBuf) -> io::Result<Self> {
+        // Two jj-daemons sharing the records would each read the other's
+        // running transactions as interrupted: only one may use them.
+        let lock = lock(&dir)?;
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let now = SystemTime::now();
+            for entry in entries.flatten() {
+                let expired = entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|modified| {
+                        now.duration_since(modified).unwrap_or_default() > RETENTION
+                    });
+                if !expired {
+                    continue;
+                }
+                let path = entry.path();
+                let removable = if path.extension().is_some_and(|ext| ext == "toml") {
+                    matches!(read(&path), Ok(Lookup::Done(..)))
+                } else {
+                    // A temporary file left by an interrupted write.
+                    path.to_str()
+                        .is_some_and(|path| path.ends_with(".toml.tmp"))
+                };
+                if removable {
+                    fs::remove_file(&path).ok();
+                }
+            }
+        }
+        Ok(Self {
+            dir,
+            _lock: lock,
+            state: Mutex::new(State::default()),
+            #[cfg(test)]
+            pause_lookup: Mutex::new(None),
+            #[cfg(test)]
+            pause_finish: Mutex::new(None),
+        })
+    }
+
+    /// Starts `id` in `workspace`, unless the ledger knows it already: then
+    /// returns what it knows, and the caller must not run it.
+    pub fn begin(
+        &self,
+        id: &str,
+        workspace: &v1alpha::WorkspaceRef,
+    ) -> Result<Lookup, DaemonError> {
+        let path = self.path(id)?;
+        let mut state = self.state.lock().expect("ledger lock");
+        if let Some(known) = state.get(id) {
+            return Ok(known);
+        }
+        let known = read(&path)?;
+        if known != Lookup::Unknown {
+            return Ok(known);
+        }
+        if let Err(err) = write(&path, workspace, None) {
+            // The error may come after the rename, from the directory sync:
+            // a record left behind would read as UNRESOLVED although the
+            // transaction never ran. There was no record before this begin.
+            fs::remove_file(&path).ok();
+            return Err(err);
+        }
+        state.running.insert(id.to_owned(), workspace.clone());
+        Ok(Lookup::Unknown)
+    }
+
+    /// Records the result of `id`, which [`Self::begin`] started, and returns
+    /// the result to report, with the error if the record couldn't be
+    /// written.
+    ///
+    /// A record that can't be written doesn't fail the transaction: the
+    /// result is kept in memory, so that this jj-daemon still answers with
+    /// it, and if the transaction published an operation, it is reported as
+    /// `SUCCEEDED_WITH_ERRORS` with a warning that the record is not durable.
+    pub fn finish(
+        &self,
+        id: &str,
+        workspace: &v1alpha::WorkspaceRef,
+        result: v1alpha::TransactionResult,
+    ) -> (v1alpha::TransactionResult, Result<(), DaemonError>) {
+        #[cfg(test)]
+        {
+            let pause = self.pause_finish.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
+        let path = match self.path(id) {
+            Ok(path) => path,
+            Err(err) => return (result, Err(err)),
+        };
+        let written = write(&path, workspace, Some(&result));
+        let mut state = self.state.lock().expect("ledger lock");
+        state.running.remove(id);
+        match written {
+            Ok(()) => (result, Ok(())),
+            Err(err) => {
+                let result = not_durable(result, &err);
+                state
+                    .unrecorded
+                    .insert(id.to_owned(), (workspace.clone(), result.clone()));
+                (result, Err(err))
+            }
+        }
+    }
+
+    /// What the ledger knows about `id`.
+    pub fn lookup(&self, id: &str) -> Result<Lookup, DaemonError> {
+        let path = self.path(id)?;
+        // Decide with the lock held throughout: a begin between the check
+        // and the read would make a running transaction look unresolved.
+        let state = self.state.lock().expect("ledger lock");
+        if let Some(known) = state.get(id) {
+            return Ok(known);
+        }
+        #[cfg(test)]
+        {
+            let pause = self.pause_lookup.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
+        read(&path)
+    }
+
+    fn path(&self, id: &str) -> Result<PathBuf, DaemonError> {
+        // Client-chosen: never let it name another file. Lowercase only: on
+        // a case-insensitive volume, two ids that differ only in case would
+        // share a record.
+        let valid = !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid {
+            return Err(DaemonError::invalid(
+                "TRANSACTION_ID",
+                format!(
+                    "Invalid transaction id {id:?}: use at most 64 lowercase ASCII letters, \
+                     digits and '-'"
+                ),
+            ));
+        }
+        Ok(self.dir.join(format!("{id}.toml")))
+    }
+}
+
+/// Creates the records directory `dir` if needed, and locks its lock file.
+fn lock(dir: &Path) -> io::Result<fs::File> {
+    create_dir(dir)?;
+    // A directory made by an earlier version may be more open.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "Another jj-daemon is using the transaction records in {}; stop it before \
+                 starting this one",
+                dir.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// `result`, of a transaction whose record couldn't be written because of
+/// `err`. If it published an operation, it succeeded, with errors: its record
+/// is not durable.
+fn not_durable(
+    mut result: v1alpha::TransactionResult,
+    err: &DaemonError,
+) -> v1alpha::TransactionResult {
+    let Some(transaction) = result.transaction.as_mut() else {
+        return result;
+    };
+    if transaction.operation_ids.is_empty() {
+        return result;
+    }
+    let warning = format!(
+        "The operation was published, but jj-daemon could not record the transaction durably: \
+         {err}. If jj-daemon restarts, it can no longer report this transaction's outcome."
+    );
+    transaction.state = v1alpha::TransactionState::SucceededWithErrors.into();
+    match &mut transaction.error {
+        Some(status) => status.message = format!("{}\n{warning}", status.message),
+        None => {
+            transaction.error = Some(
+                DaemonError {
+                    message: warning,
+                    ..err.clone()
+                }
+                .to_rpc_status(),
+            );
+        }
+    }
+    result
+}
+
+fn read(path: &Path) -> Result<Lookup, DaemonError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Lookup::Unknown),
+        Err(err) => return Err(DaemonError::internal(err)),
+    };
+    let invalid = || DaemonError::internal(format!("Invalid ledger record {}", path.display()));
+    let doc: DocumentMut = text.parse().map_err(|_| invalid())?;
+    let get = |key: &str| doc.get(key).and_then(|item| item.as_str());
+    let workspace = v1alpha::WorkspaceRef {
+        repository_id: get("repository_id").ok_or_else(invalid)?.to_owned(),
+        workspace_name: get("workspace_name").ok_or_else(invalid)?.to_owned(),
+    };
+    match get("result") {
+        // Recorded as running, but not running in this jj-daemon.
+        None => Ok(Lookup::Unresolved(workspace)),
+        Some(hex) => {
+            let bytes = hex_util::decode_hex(hex).ok_or_else(invalid)?;
+            let result =
+                v1alpha::TransactionResult::decode(bytes.as_slice()).map_err(|_| invalid())?;
+            Ok(Lookup::Done(workspace, Box::new(result)))
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the directory sync of the next [`write`] on this thread fail,
+    /// after the rename.
+    pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn write(
+    path: &Path,
+    workspace: &v1alpha::WorkspaceRef,
+    result: Option<&v1alpha::TransactionResult>,
+) -> Result<(), DaemonError> {
+    let mut doc = DocumentMut::new();
+    doc["repository_id"] = toml_edit::value(&workspace.repository_id);
+    doc["workspace_name"] = toml_edit::value(&workspace.workspace_name);
+    if let Some(result) = result {
+        doc["result"] = toml_edit::value(hex_util::encode_hex(&result.encode_to_vec()));
+    }
+    // Records hold the rendered report, so only this user may read them: the
+    // directory is 0700 and each record 0600, whatever the umask.
+    let dir = path.parent().expect("records live in a directory");
+    create_dir(dir).map_err(DaemonError::internal)?;
+    // A directory made by an earlier version may be more open.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(DaemonError::internal)?;
+    // Write a sibling and rename it, so that a crash never leaves a partial
+    // record.
+    let temp = path.with_extension("toml.tmp");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(DaemonError::internal)?;
+    file.write_all(doc.to_string().as_bytes())
+        .map_err(DaemonError::internal)?;
+    // A record counts as written only once it is on disk: sync its contents
+    // before the rename, and the directory entry after it.
+    file.sync_all().map_err(DaemonError::internal)?;
+    drop(file);
+    fs::rename(&temp, path).map_err(DaemonError::internal)?;
+    #[cfg(test)]
+    if FAIL_DIR_SYNC.take() {
+        return Err(DaemonError::internal("test failure syncing the directory"));
+    }
+    fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(DaemonError::internal)
+}
+
+/// Creates `dir` and its missing parents, mode 0700, and syncs the directory
+/// that holds each directory it created, so that a record written in it
+/// doesn't vanish with its directory in a crash.
+fn create_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|ancestor| !ancestor.as_os_str().is_empty() && !ancestor.exists())
+        .collect();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    // Outermost first: each entry is durable before the one inside it.
+    for created in missing.iter().rev() {
+        let parent = match created.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace() -> v1alpha::WorkspaceRef {
+        v1alpha::WorkspaceRef {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: "default".to_owned(),
+        }
+    }
+
+    fn result() -> v1alpha::TransactionResult {
+        v1alpha::TransactionResult {
+            transaction: Some(v1alpha::Transaction {
+                name: "transactions/t1".to_owned(),
+                state: v1alpha::TransactionState::Succeeded.into(),
+                operation_ids: vec![vec![1, 2, 3]],
+                error: None,
+            }),
+            integration_outcome: v1alpha::IntegrationOutcome::Accepted.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_lifecycle() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(temp_dir.path().join("transactions")).unwrap();
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Unknown);
+        assert_eq!(ledger.begin("t1", &workspace()).unwrap(), Lookup::Unknown);
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Running(workspace()));
+        // A second begin with the same id doesn't run it again.
+        assert_eq!(
+            ledger.begin("t1", &workspace()).unwrap(),
+            Lookup::Running(workspace())
+        );
+        ledger.finish("t1", &workspace(), result()).1.unwrap();
+        let done = Lookup::Done(workspace(), Box::new(result()));
+        assert_eq!(ledger.lookup("t1").unwrap(), done);
+        assert_eq!(ledger.begin("t1", &workspace()).unwrap(), done);
+    }
+
+    #[test]
+    fn test_survives_restart() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone()).unwrap();
+        ledger.begin("done", &workspace()).unwrap();
+        ledger.finish("done", &workspace(), result()).1.unwrap();
+        ledger.begin("interrupted", &workspace()).unwrap();
+        drop(ledger);
+
+        let ledger = Ledger::new(dir).unwrap();
+        assert_eq!(
+            ledger.lookup("done").unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
+        );
+        assert_eq!(
+            ledger.lookup("interrupted").unwrap(),
+            Lookup::Unresolved(workspace())
+        );
+        assert_eq!(
+            ledger.begin("interrupted", &workspace()).unwrap(),
+            Lookup::Unresolved(workspace())
+        );
+    }
+
+    #[test]
+    fn test_write_then_read() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("transactions").join("t1.toml");
+        write(&path, &workspace(), None).unwrap();
+        assert_eq!(read(&path).unwrap(), Lookup::Unresolved(workspace()));
+        write(&path, &workspace(), Some(&result())).unwrap();
+        assert_eq!(
+            read(&path).unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
+        );
+        // No temporary file is left behind.
+        assert!(!path.with_extension("toml.tmp").exists());
+    }
+
+    #[test]
+    fn test_record_found_by_new_instance() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        {
+            let ledger = Ledger::new(dir.clone()).unwrap();
+            ledger.begin("t1", &workspace()).unwrap();
+            ledger.finish("t1", &workspace(), result()).1.unwrap();
+        }
+        let ledger = Ledger::new(dir).unwrap();
+        assert_eq!(
+            ledger.lookup("t1").unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
+        );
+    }
+
+    #[test]
+    fn test_records_are_private() {
+        use std::os::unix::fs::MetadataExt as _;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        // As an earlier version left it: open to others.
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let ledger = Ledger::new(dir.clone()).unwrap();
+        ledger.begin("t1", &workspace()).unwrap();
+        ledger.finish("t1", &workspace(), result()).1.unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("t1.toml")), 0o600);
+    }
+
+    #[test]
+    fn test_default_dir() {
+        let home = Some(PathBuf::from("/home/u"));
+        assert_eq!(
+            default_dir_for(Some("/state".into()), home.clone()),
+            PathBuf::from("/state/jj-daemon/transactions")
+        );
+        // Without XDG_STATE_HOME, or with an empty one.
+        let fallback = PathBuf::from("/home/u/.local/state/jj-daemon/transactions");
+        assert_eq!(default_dir_for(None, home.clone()), fallback);
+        assert_eq!(default_dir_for(Some("".into()), home), fallback);
+    }
+
+    #[test]
+    fn test_records_in_state_dir() {
+        use std::os::unix::fs::MetadataExt as _;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state_home = temp_dir.path().join("state");
+        let runtime_dir = temp_dir.path().join("runtime");
+        let socket = jj_daemon_api::endpoint::socket_path(Some(runtime_dir.as_os_str()), 1000);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let dir = default_dir_for(Some(state_home.clone().into()), None);
+        let ledger = Ledger::new(dir.clone()).unwrap();
+        ledger.begin("t1", &workspace()).unwrap();
+        ledger.finish("t1", &workspace(), result()).1.unwrap();
+        let record = state_home.join("jj-daemon/transactions/t1.toml");
+        assert_eq!(
+            read(&record).unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
+        );
+        // Nothing in the socket's directory.
+        assert_eq!(fs::read_dir(socket.parent().unwrap()).unwrap().count(), 0);
+        // The state directory and the records directory are created private.
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode(&state_home.join("jj-daemon")), 0o700);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&record), 0o600);
+    }
+
+    #[test]
+    fn test_unrecorded_result_is_kept_in_memory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone()).unwrap();
+        assert_eq!(ledger.begin("t1", &workspace()).unwrap(), Lookup::Unknown);
+        // The final write fails: its temporary file can't be created.
+        fs::create_dir(dir.join("t1.toml.tmp")).unwrap();
+        let (reported, written) = ledger.finish("t1", &workspace(), result());
+        assert!(written.is_err());
+        let transaction = reported.transaction.as_ref().unwrap();
+        assert_eq!(
+            transaction.state(),
+            v1alpha::TransactionState::SucceededWithErrors
+        );
+        assert_eq!(transaction.operation_ids, vec![vec![1, 2, 3]]);
+        let message = &transaction.error.as_ref().unwrap().message;
+        assert!(message.contains("could not record"), "{message}");
+        // This jj-daemon still answers with the result it reported.
+        let done = Lookup::Done(workspace(), Box::new(reported));
+        assert_eq!(ledger.lookup("t1").unwrap(), done);
+        assert_eq!(ledger.begin("t1", &workspace()).unwrap(), done);
+    }
+
+    #[test]
+    fn test_unrecorded_failure_stays_failed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone()).unwrap();
+        ledger.begin("t1", &workspace()).unwrap();
+        fs::create_dir(dir.join("t1.toml.tmp")).unwrap();
+        let mut failed = result();
+        let transaction = failed.transaction.as_mut().unwrap();
+        transaction.state = v1alpha::TransactionState::Failed.into();
+        transaction.operation_ids.clear();
+        let (reported, written) = ledger.finish("t1", &workspace(), failed.clone());
+        assert!(written.is_err());
+        // Nothing was published: the result is unchanged.
+        assert_eq!(reported, failed);
+        assert_eq!(
+            ledger.lookup("t1").unwrap(),
+            Lookup::Done(workspace(), Box::new(failed))
+        );
+    }
+
+    #[test]
+    fn test_failed_begin_leaves_no_record() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone()).unwrap();
+        // The record is renamed into place, then the directory sync fails.
+        FAIL_DIR_SYNC.set(true);
+        assert!(ledger.begin("t1", &workspace()).is_err());
+        assert!(!dir.join("t1.toml").exists());
+        // Nothing ran: the id is unknown, now and after a restart.
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Unknown);
+        drop(ledger);
+        let ledger = Ledger::new(dir).unwrap();
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Unknown);
+        // A retry runs it.
+        assert_eq!(ledger.begin("t1", &workspace()).unwrap(), Lookup::Unknown);
+    }
+
+    #[test]
+    fn test_lookup_during_begin() {
+        use std::sync::Arc;
+        use std::sync::Barrier;
+        use std::sync::mpsc;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(temp_dir.path().join("transactions")).unwrap();
+        // The lookup waits at the barrier twice: once to say it is paused,
+        // once to be resumed.
+        let barrier = Arc::new(Barrier::new(2));
+        let pause = barrier.clone();
+        *ledger.pause_lookup.lock().unwrap() = Some(Box::new(move || {
+            pause.wait();
+            pause.wait();
+        }));
+        let ledger = &ledger;
+        std::thread::scope(|scope| {
+            let lookup = scope.spawn(|| ledger.lookup("t1").unwrap());
+            barrier.wait();
+            // The lookup is paused between its steps: run a begin now. If
+            // the lookup doesn't hold the lock, the begin finishes before the
+            // lookup resumes.
+            let (begun_tx, begun_rx) = mpsc::channel();
+            let begin = scope.spawn(move || {
+                let begun = ledger.begin("t1", &workspace()).unwrap();
+                begun_tx.send(()).ok();
+                begun
+            });
+            begun_rx.recv_timeout(Duration::from_millis(500)).ok();
+            barrier.wait();
+            let seen = lookup.join().unwrap();
+            assert_eq!(begin.join().unwrap(), Lookup::Unknown);
+            // Before the begin, or while it runs: never a transaction that
+            // a stopped jj-daemon left behind.
+            assert!(
+                matches!(seen, Lookup::Unknown | Lookup::Running(_)),
+                "{seen:?}"
+            );
+        });
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Running(workspace()));
+    }
+
+    #[test]
+    fn test_cleanup_keeps_running_records() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone()).unwrap();
+        ledger.begin("old-done", &workspace()).unwrap();
+        ledger.finish("old-done", &workspace(), result()).1.unwrap();
+        ledger.begin("new-done", &workspace()).unwrap();
+        ledger.finish("new-done", &workspace(), result()).1.unwrap();
+        ledger.begin("old-running", &workspace()).unwrap();
+        fs::write(dir.join("old-temp.toml.tmp"), "").unwrap();
+        drop(ledger);
+        let old = SystemTime::now() - RETENTION - Duration::from_secs(60);
+        for name in ["old-done.toml", "old-running.toml", "old-temp.toml.tmp"] {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap();
+            file.set_modified(old).unwrap();
+        }
+
+        let ledger = Ledger::new(dir.clone()).unwrap();
+        assert_eq!(ledger.lookup("old-done").unwrap(), Lookup::Unknown);
+        assert!(!dir.join("old-temp.toml.tmp").exists());
+        assert_eq!(
+            ledger.lookup("new-done").unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
+        );
+        assert_eq!(
+            ledger.lookup("old-running").unwrap(),
+            Lookup::Unresolved(workspace())
+        );
+    }
+
+    #[test]
+    fn test_one_jj_daemon_per_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let first = Ledger::new(dir.clone()).unwrap();
+        let Err(err) = Ledger::new(dir.clone()) else {
+            panic!("a second ledger opened the same directory");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Another jj-daemon is using the transaction records in {}; stop it before \
+                 starting this one",
+                dir.display()
+            )
+        );
+        // Another directory is fine.
+        Ledger::new(temp_dir.path().join("other")).unwrap();
+        drop(first);
+        Ledger::new(dir).unwrap();
+    }
+
+    #[test]
+    fn test_invalid_ids() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(temp_dir.path().to_owned()).unwrap();
+        for id in ["", "../escape", "a/b", &"x".repeat(65)] {
+            let err = ledger.lookup(id).unwrap_err();
+            assert_eq!(err.reason, "TRANSACTION_ID", "{id:?}");
+        }
+        // A UUID as clients make them is valid.
+        let uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        assert_eq!(ledger.lookup(uuid).unwrap(), Lookup::Unknown);
+    }
+
+    /// Uppercase is refused, so two ids that differ only in case never share
+    /// a record on a case-insensitive volume.
+    #[test]
+    fn test_uppercase_ids_are_refused() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(temp_dir.path().join("transactions")).unwrap();
+        assert_eq!(
+            ledger.begin("abc-1", &workspace()).unwrap(),
+            Lookup::Unknown
+        );
+        for id in ["ABC-1", "Abc-1", "0F8FAD5B-D9CB-469F-A165-70867728950E"] {
+            let err = ledger.begin(id, &workspace()).unwrap_err();
+            assert_eq!(err.code, tonic::Code::InvalidArgument, "{id:?}");
+            assert_eq!(err.reason, "TRANSACTION_ID", "{id:?}");
+            let err = ledger.lookup(id).unwrap_err();
+            assert_eq!(err.reason, "TRANSACTION_ID", "{id:?}");
+        }
+    }
+}

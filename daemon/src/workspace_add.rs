@@ -14,8 +14,8 @@
 
 //! `jj-daemon workspace add`: creates a jj-daemon workspace for Demo 2.
 //!
-//! The client's directory gets the `.jj` entries of the contract draft
-//! (section 4): the guard, the marker, the identity and the link to the
+//! The client's directory gets the `.jj` entries that make it a jj-daemon
+//! workspace: the guard, the marker, the identity and the link to the
 //! socket. jj-daemon's registry maps the workspace to a backing jj
 //! workspace, where jj-daemon runs its commands. With a mount (Demo 3),
 //! jj-vfs serves these entries instead.

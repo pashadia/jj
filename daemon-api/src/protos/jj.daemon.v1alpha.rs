@@ -999,10 +999,14 @@ pub struct TransactionSpec {
     /// "invocations/{invocation}".
     #[prost(string, tag = "1")]
     pub invocation: ::prost::alloc::string::String,
-    /// Client-assigned ID (AIP-133 style); also the idempotency key. Resending
-    /// `begin` with the same ID returns the recorded outcome, or attaches as a
-    /// read-only observer while it runs; it never executes twice. A reused ID
-    /// with a different spec fails with ALREADY_EXISTS.
+    /// Client-assigned ID (AIP-133 style); also the idempotency key. A
+    /// transaction never executes twice. Resending `begin` with the ID of a
+    /// finished transaction returns its recorded result. Resending it while the
+    /// transaction runs fails with ABORTED and reason TRANSACTION_RUNNING: wait
+    /// with GetTransaction, then send `begin` again. Joining a running
+    /// transaction to follow it is not implemented yet. The spec of a resent
+    /// `begin` is not compared with the recorded one: a reused ID returns the
+    /// earlier transaction's result whatever the new spec says.
     #[prost(string, tag = "2")]
     pub transaction_id: ::prost::alloc::string::String,
     /// Command semantics: operation description, immutability rule, guards.
@@ -3461,9 +3465,13 @@ impl TransactionState {
 pub enum IntegrationOutcome {
     /// No operation was published.
     Unspecified = 0,
-    /// Published on the head the command started from.
+    /// The operation is in the operation log. Every successful publish has
+    /// this outcome, whether or not another operation was published on the
+    /// same head meanwhile: then the next command merges the heads, as in
+    /// stock jj.
     Accepted = 1,
-    /// The head had moved meanwhile; jj-daemon merged the operation with it.
+    /// Reserved for a publish that merges the operation with the head itself.
+    /// No current publish does.
     Merged = 2,
 }
 impl IntegrationOutcome {
