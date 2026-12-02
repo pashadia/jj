@@ -58,8 +58,10 @@ pub mod reason {
     /// `transaction_id` is running. The CLI waits for it (GetTransaction),
     /// then sends the same begin again to get its result.
     pub const TRANSACTION_RUNNING: &str = "TRANSACTION_RUNNING";
-    /// `NOT_FOUND`, on GetTransaction: jj-daemon never got this transaction,
-    /// so it wasn't applied.
+    /// `NOT_FOUND`, on GetTransaction: jj-daemon has no record of this
+    /// transaction. Either it never got the transaction, or the record was
+    /// removed after the retention period, and then whether it was applied
+    /// is not known.
     pub const TRANSACTION_NOT_FOUND: &str = "TRANSACTION_NOT_FOUND";
     /// `UNKNOWN`, the error of a transaction in state `UNRESOLVED`: jj-daemon
     /// stopped or failed while it published the operation, so the
