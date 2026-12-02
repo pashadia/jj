@@ -1094,3 +1094,18 @@ fn test_describe_stdin() {
     [EOF]
     ");
 }
+
+#[test]
+fn test_limit_zero() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["log", "-n", "0"]), @"");
+    insta::assert_snapshot!(contract.run(&["log", "-n", "0", "--no-graph"]), @"");
+    insta::assert_snapshot!(contract.run(&["op", "log", "-n", "0"]), @"");
+    // The revisions are still resolved, as in stock jj.
+    insta::assert_snapshot!(contract.run(&["log", "-n", "0", "-r", "nonexistent"]), @"
+    ------- stderr -------
+    Error: Revision `nonexistent` doesn't exist
+    [EOF]
+    [exit status: 1]
+    ");
+}

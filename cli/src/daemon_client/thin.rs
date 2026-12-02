@@ -259,8 +259,8 @@ fn refuse_diff_formats(command: &str, matches: &ArgMatches) -> Result<(), Comman
 
 /// A command as jj-daemon runs it.
 enum Request {
-    /// A read.
-    Query(v1alpha::Query),
+    /// A read, and whether to print what jj-daemon renders.
+    Query { query: v1alpha::Query, print: bool },
     /// A mutating command: one transaction.
     Transaction(v1alpha::TransactionSpec),
 }
@@ -311,15 +311,34 @@ fn translate(
                 context, &revisions, paragraphs,
             )))
         }
-        _ => translate_query(name, sub, context).map(Request::Query),
+        _ => {
+            let mut print = true;
+            let query = translate_query(name, sub, context, &mut print)?;
+            Ok(Request::Query { query, print })
+        }
     }
 }
 
-/// Translates a parsed read command into a query.
+/// `-n`/`--limit`. jj-daemon reads a limit of 0 as no limit, so `-n 0` asks
+/// for one entry and clears `print`: stock jj prints nothing, but still fails
+/// as it would without `-n 0`, for example on a revision that doesn't exist.
+fn limit_arg(matches: &ArgMatches, print: &mut bool) -> Option<usize> {
+    match usize_arg(matches, "limit") {
+        Some(0) => {
+            *print = false;
+            Some(1)
+        }
+        limit => limit,
+    }
+}
+
+/// Translates a parsed read command into a query. Clears `print` if jj must
+/// not print what jj-daemon renders.
 fn translate_query(
     name: &str,
     sub: &ArgMatches,
     context: &mut recipes::Context,
+    print: &mut bool,
 ) -> Result<v1alpha::Query, CommandError> {
     match name {
         "log" => {
@@ -335,7 +354,7 @@ fn translate_query(
                 context,
                 &raw_strings(sub, "revisions"),
                 template.as_deref(),
-                usize_arg(sub, "limit"),
+                limit_arg(sub, print),
                 flag(sub, "no_graph"),
                 flag(sub, "reversed"),
             ))
@@ -374,7 +393,7 @@ fn translate_query(
                 if let Some(template) = raw_strings(args, "template").into_iter().next() {
                     context.render.template = template;
                 }
-                Ok(recipes::op_log(context, usize_arg(args, "limit")))
+                Ok(recipes::op_log(context, limit_arg(args, print)))
             }
             Some((other, _)) => Err(unsupported(&format!("op {other}"))),
             None => Err(unsupported("op")),
@@ -639,8 +658,8 @@ async fn attempt(
         }
         state.warned = true;
     }
-    let query = match request {
-        Request::Query(query) => query,
+    let (query, print) = match request {
+        Request::Query { query, print } => (query, print),
         Request::Transaction(mut spec) => {
             spec.transaction_id.clone_from(&state.transaction_id);
             let settings = UserSettings::from_config_and_home_dir(config, env::home_dir())
@@ -650,12 +669,14 @@ async fn attempt(
             return run_transaction(ui, &client, workspace, spec, &editor, state).await;
         }
     };
-    ui.request_pager();
+    if print {
+        ui.request_pager();
+    }
     let mut write_error = None;
     let result = client
         .run_query(query, |payload| {
             let result = match payload {
-                Payload::Rendered(bytes) => ui.stdout().write_all(&bytes),
+                Payload::Rendered(bytes) if print => ui.stdout().write_all(&bytes),
                 Payload::Diagnostic(diagnostic) => writeln!(ui.stderr(), "{}", diagnostic.message),
                 _ => return Ok(()),
             };
