@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Contract tests of jj against jj-daemon (the contract draft, section 10).
+//! Contract tests of jj against jj-daemon: jj in a jj-daemon workspace must
+//! behave exactly like stock jj.
 //!
 //! The differential method: the same commands run in two identical test
 //! environments, through jj-daemon in one and as stock jj in the other. The

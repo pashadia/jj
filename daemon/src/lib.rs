@@ -22,8 +22,9 @@
 //! deployment matter.
 //!
 //! Ported from the jj-cli-daemon prototype. Its Git colocation, automatic
-//! start and drain-on-upgrade are left out (see the contract draft, section
-//! 9).
+//! start and drain-on-upgrade are left out: jj-daemon workspaces aren't
+//! colocated with Git, jj never starts jj-daemon, and jj doesn't drain an
+//! older jj-daemon to hand over to a newer one.
 
 pub mod registry;
 pub mod workspace_add;
