@@ -124,6 +124,7 @@ fn client_error(err: ClientError) -> CommandError {
         ),
         ClientError::Untrusted { .. } | ClientError::IncompatibleProtocol { .. } => user_error(err),
         ClientError::Status(status) => status_error(&status),
+        ClientError::ConnectionLost(_) => user_error(err),
         ClientError::Protocol(_) => internal_error(err),
     }
 }

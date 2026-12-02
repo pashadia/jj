@@ -208,7 +208,7 @@ impl Client {
                         message: Some(message),
                     })
                     .await
-                    .map_err(|_| ClientError::Protocol("request stream closed".to_owned()))
+                    .map_err(|_| ClientError::ConnectionLost("request stream closed".to_owned()))
             }
         };
         send(execute_transaction_request::Message::Begin(spec)).await?;
@@ -232,9 +232,34 @@ impl Client {
                 _ => {}
             }
         }
-        Err(ClientError::Protocol(
+        Err(ClientError::ConnectionLost(
             "the transaction stream ended without a result".to_owned(),
         ))
+    }
+}
+
+impl Client {
+    /// `GetTransaction`: what became of transaction `transaction_id` in
+    /// `workspace`, e.g. after the connection dropped while it ran.
+    ///
+    /// # Errors
+    ///
+    /// jj-daemon's error. Reason
+    /// [`TRANSACTION_NOT_FOUND`](jj_daemon_api::reason::TRANSACTION_NOT_FOUND)
+    /// means jj-daemon never got the transaction, so it wasn't applied.
+    pub async fn get_transaction(
+        &self,
+        transaction_id: &str,
+        workspace: &v1alpha::WorkspaceRef,
+    ) -> Result<v1alpha::Transaction, ClientError> {
+        let request = v1alpha::GetTransactionRequest {
+            name: format!("transactions/{transaction_id}"),
+            workspace: Some(workspace.clone()),
+        };
+        Ok(TransactionServiceClient::new(self.channel.clone())
+            .get_transaction(request)
+            .await?
+            .into_inner())
     }
 }
 

@@ -32,6 +32,7 @@ use jj_cli_lib::Client;
 use jj_cli_lib::ClientError;
 use jj_cli_lib::discovery::DaemonWorkspace;
 use jj_cli_lib::recipes;
+use jj_daemon_api::reason;
 use jj_daemon_api::v1alpha;
 use jj_daemon_api::v1alpha::run_query_response::Payload;
 use jj_lib::config::ConfigLayer;
@@ -348,6 +349,11 @@ fn reset_ui(
 /// How long jj keeps retrying while jj-daemon is unreachable (it may be
 /// restarting) and nothing has been printed yet.
 const RETRY_BUDGET: Duration = Duration::from_secs(5);
+/// How long jj waits for a transaction that jj-daemon is still running,
+/// for example after the connection broke and jj reconnected. Publishing
+/// can take longer than reconnecting.
+const RUNNING_BUDGET: Duration = Duration::from_secs(60);
+const RUNNING_POLL: Duration = Duration::from_millis(200);
 const FIRST_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -372,10 +378,17 @@ impl From<CommandError> for AttemptError {
 
 /// Runs one command in `workspace` through jj-daemon.
 ///
-/// While nothing has been printed, a failure that may be transient (jj-daemon restarting, a dropped
-/// connection, an expired invocation, the server unreachable) starts over
-/// with back-off: connect, check compatibility, resolve the invocation and
-/// run the query again. Once output is printed, a failure is an error.
+/// While nothing has been printed, a failure that may be transient
+/// (jj-daemon restarting, a broken connection, an expired invocation, the
+/// server unreachable) starts over with back-off: connect, check
+/// compatibility, resolve the invocation and send the request again. Once
+/// output is printed, a failure is an error.
+///
+/// A mutating command keeps one `transaction_id` across attempts, and
+/// jj-daemon runs a transaction at most once per id: sending it again gets
+/// the recorded result if it already ran. So starting over is safe even
+/// when the connection broke while jj-daemon ran it. If jj gives up then,
+/// it says that the command may or may not have been applied.
 pub async fn run(
     ui: &mut Ui,
     workspace: &DaemonWorkspace,
@@ -388,18 +401,36 @@ pub async fn run(
                 .map_err(|arg| user_error(format!("Non-UTF-8 argument: {}", arg.to_string_lossy())))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let deadline = Instant::now() + RETRY_BUDGET;
+    // The budget runs from the first failure, not from the start: a command
+    // may have run for a while (an editor open) before the connection broke.
+    let mut deadline = None;
     let mut backoff = FIRST_BACKOFF;
-    let mut printed = false;
+    let mut state = AttemptState {
+        transaction_id: recipes::new_transaction_id(),
+        printed: false,
+        sent: false,
+    };
     loop {
-        match attempt(ui, workspace, &args, &mut printed).await {
+        match attempt(ui, workspace, &args, &mut state).await {
             Ok(()) => return Ok(()),
             Err(AttemptError::Client(err))
-                if err.is_retryable() && !printed && Instant::now() + backoff < deadline =>
+                if err.is_retryable()
+                    && !state.printed
+                    && Instant::now() + backoff
+                        < *deadline.get_or_insert_with(|| Instant::now() + RETRY_BUDGET) =>
             {
                 tracing::debug!(?err, "retrying the command through jj-daemon");
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            // The transaction may have reached jj-daemon, and jj can't find
+            // out what became of it.
+            Err(AttemptError::Client(err))
+                if state.sent
+                    && (err.leaves_outcome_unknown()
+                        || matches!(err, ClientError::Unavailable { .. })) =>
+            {
+                return Err(outcome_unknown(&err));
             }
             Err(AttemptError::Client(err)) => return Err(super::client_error(err)),
             Err(AttemptError::Command(err)) => return Err(err),
@@ -407,14 +438,29 @@ pub async fn run(
     }
 }
 
-/// One attempt at the whole exchange. Sets `printed` once any output has
-/// been written or a transaction has been sent, after which the attempt
-/// must not be repeated.
+/// What carries over from one attempt to the next.
+struct AttemptState {
+    /// The id of the command's transaction, the same in every attempt.
+    transaction_id: String,
+    /// Whether output has been printed: then no attempt may follow.
+    printed: bool,
+    /// Whether the transaction may have reached jj-daemon.
+    sent: bool,
+}
+
+fn outcome_unknown(err: &ClientError) -> CommandError {
+    user_error(format!(
+        "Lost the connection to jj-daemon while it ran the command; it may or may not have been applied ({err})"
+    ))
+    .hinted("Run `jj op log` to see whether it was.")
+}
+
+/// One attempt at the whole exchange.
 async fn attempt(
     ui: &mut Ui,
     workspace: &DaemonWorkspace,
     args: &[String],
-    printed: &mut bool,
+    state: &mut AttemptState,
 ) -> Result<(), AttemptError> {
     let client = Client::connect(&workspace.socket).await?;
     client.check_compatibility().await?;
@@ -472,13 +518,13 @@ async fn attempt(
     }
     let query = match request {
         Request::Query(query) => query,
-        Request::Transaction(spec) => {
-            // From here on, jj-daemon may apply the transaction: never retry.
-            *printed = true;
+        Request::Transaction(mut spec) => {
+            spec.transaction_id.clone_from(&state.transaction_id);
             let settings = UserSettings::from_config_and_home_dir(config, env::home_dir())
                 .map_err(internal_error)?;
             let editor = TextEditor::from_settings(&settings).map_err(CommandError::from)?;
-            return run_transaction(ui, &client, spec, &editor).await;
+            state.sent = true;
+            return run_transaction(ui, &client, workspace, spec, &editor).await;
         }
     };
     ui.request_pager();
@@ -490,7 +536,7 @@ async fn attempt(
                 Payload::Diagnostic(diagnostic) => writeln!(ui.stderr(), "{}", diagnostic.message),
                 _ => return Ok(()),
             };
-            *printed = true;
+            state.printed = true;
             if let Err(err) = result {
                 // Stop reading; the error is reported below.
                 write_error = Some(err);
@@ -508,62 +554,98 @@ async fn attempt(
 }
 
 /// Runs a transaction and prints its report, as stock jj prints it after a
-/// mutating command.
+/// mutating command. If jj-daemon is still running a transaction with this
+/// id (sent by an earlier attempt), waits for it and gets its result.
 async fn run_transaction(
     ui: &mut Ui,
     client: &Client,
+    workspace: &DaemonWorkspace,
     spec: v1alpha::TransactionSpec,
     editor: &TextEditor,
 ) -> Result<(), AttemptError> {
-    let mut interaction_error = None;
-    let result = client
-        .execute_transaction(spec, |request| match &request.kind {
-            Some(v1alpha::interaction_request::Kind::EditText(edit)) => {
-                match edit_text(editor, edit) {
-                    Ok(text) => Ok(v1alpha::interaction_result::Result::Text(text)),
-                    Err(err) => {
-                        // Stop the transaction; the error is reported below.
-                        interaction_error = Some(err);
-                        Err(ClientError::Protocol("interaction failed".to_owned()))
+    loop {
+        let mut interaction_error = None;
+        let result = client
+            .execute_transaction(spec.clone(), |request| match &request.kind {
+                Some(v1alpha::interaction_request::Kind::EditText(edit)) => {
+                    match edit_text(editor, edit) {
+                        Ok(text) => Ok(v1alpha::interaction_result::Result::Text(text)),
+                        Err(err) => {
+                            // Stop the transaction; the error is reported below.
+                            interaction_error = Some(err);
+                            Err(ClientError::Protocol("interaction failed".to_owned()))
+                        }
                     }
                 }
-            }
-            // jj-daemon asks only for interactions the client offered.
-            _ => Ok(v1alpha::interaction_result::Result::Cancelled(
-                v1alpha::Selected {},
-            )),
-        })
-        .await;
-    if let Some(err) = interaction_error {
-        return Err(err.into());
-    }
-    let result = result.map_err(|err| {
-        if err.is_retryable() {
-            // The connection dropped: the transaction may or may not
-            // have been applied.
-            user_error(
-                "Lost the connection to jj-daemon while it ran the command; it may or may not \
-                 have been applied",
-            )
-            .hinted("Run `jj op log` to see whether it was.")
-        } else {
-            super::client_error(err)
+                // jj-daemon asks only for interactions the client offered.
+                _ => Ok(v1alpha::interaction_result::Result::Cancelled(
+                    v1alpha::Selected {},
+                )),
+            })
+            .await;
+        if let Some(err) = interaction_error {
+            return Err(err.into());
         }
-    })?;
-    if let Some(report) = &result.report {
-        ui.stderr()
-            .write_all(&report.rendered)
-            .map_err(internal_error)?;
+        match result {
+            Ok(result) => {
+                if let Some(report) = &result.report {
+                    ui.stderr()
+                        .write_all(&report.rendered)
+                        .map_err(internal_error)?;
+                }
+                return transaction_outcome(result.transaction.unwrap_or_default())
+                    .map_err(Into::into);
+            }
+            Err(err) if err.reason().as_deref() == Some(reason::TRANSACTION_RUNNING) => {
+                wait_while_running(client, workspace, &spec.transaction_id).await?;
+                // Send it again: jj-daemon returns the recorded result.
+            }
+            // The caller decides: start over with the same id, or report.
+            Err(err) => return Err(err.into()),
+        }
     }
-    let transaction = result.transaction.unwrap_or_default();
+}
+
+/// Waits until jj-daemon has finished running `transaction_id`.
+async fn wait_while_running(
+    client: &Client,
+    workspace: &DaemonWorkspace,
+    transaction_id: &str,
+) -> Result<(), AttemptError> {
+    let deadline = Instant::now() + RUNNING_BUDGET;
+    loop {
+        let transaction = client
+            .get_transaction(transaction_id, &workspace.workspace)
+            .await?;
+        if transaction.state() != v1alpha::TransactionState::Running {
+            return Ok(());
+        }
+        if Instant::now() + RUNNING_POLL >= deadline {
+            return Err(user_error(format!(
+                "jj-daemon is still running the command after {} seconds",
+                RUNNING_BUDGET.as_secs()
+            ))
+            .hinted("Run `jj op log` later to see whether it was applied.")
+            .into());
+        }
+        tokio::time::sleep(RUNNING_POLL).await;
+    }
+}
+
+/// Turns a finished transaction into jj's outcome.
+fn transaction_outcome(transaction: v1alpha::Transaction) -> Result<(), CommandError> {
     match transaction.state() {
         v1alpha::TransactionState::Succeeded => Ok(()),
+        v1alpha::TransactionState::Unresolved => Err(user_error(
+            "jj-daemon stopped while it ran the command; it may or may not have been applied",
+        )
+        .hinted("Run `jj op log` to see whether it was.")),
         _ => {
             let (code, message) = transaction.error.map_or_else(
                 || (tonic::Code::Internal, "The command failed".to_owned()),
                 |status| (tonic::Code::from_i32(status.code), status.message),
             );
-            Err(super::status_error(&tonic::Status::new(code, message)).into())
+            Err(super::status_error(&tonic::Status::new(code, message)))
         }
     }
 }
