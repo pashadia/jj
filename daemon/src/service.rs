@@ -86,6 +86,10 @@ pub struct Daemon {
     /// Makes the next transaction panic right after it publishes.
     #[cfg(test)]
     panic_after_publish: std::sync::atomic::AtomicBool,
+    /// Makes the next transaction's publish return an error after the
+    /// operation became a head.
+    #[cfg(test)]
+    fail_after_head_update: std::sync::atomic::AtomicBool,
 }
 
 impl Daemon {
@@ -109,6 +113,8 @@ impl Daemon {
             registry_path,
             #[cfg(test)]
             panic_after_publish: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_after_head_update: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -821,78 +827,87 @@ fn run_transaction(
 ///
 /// Once the operation is published, nothing may turn the result into a
 /// failure: a client that retried would run the command twice. So a panic
-/// after the publish leaves the transaction `SUCCEEDED_WITH_ERRORS`, with the
-/// operation ids, and a panic during the publish leaves it `UNRESOLVED`.
+/// or an error after the publish leaves the transaction
+/// `SUCCEEDED_WITH_ERRORS`, with the operation ids, and a panic or an error
+/// during the publish leaves it `UNRESOLVED`: the operation may already be a
+/// head.
 fn finished_result(
     name: &str,
     outcome: Result<Result<v1alpha::TransactionResult, DaemonError>, tokio::task::JoinError>,
     progress: Progress,
 ) -> v1alpha::TransactionResult {
-    let error = |err: DaemonError| err.to_rpc_status();
-    let panicked = |join_error: &tokio::task::JoinError| {
-        // A panic while holding a workspace mutex poisons it, and the next
-        // `WorkspaceCache::lock` evicts exactly that entry; other entries
-        // stay valid.
-        DaemonError::internal(format!("request panicked: {join_error}"))
-    };
-    let failed = |err: DaemonError| v1alpha::TransactionResult {
-        // Nothing was published.
-        integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
-        transaction: Some(v1alpha::Transaction {
-            name: name.to_owned(),
-            state: v1alpha::TransactionState::Failed.into(),
-            operation_ids: vec![],
-            error: Some(error(err)),
-        }),
-        step_outputs: vec![],
-        report: None,
-    };
-    match outcome {
+    let (err, cause) = match outcome {
         Ok(Ok(mut result)) => {
             if let Some(transaction) = result.transaction.as_mut() {
                 transaction.name = name.to_owned();
             }
-            result
+            return result;
         }
-        // The work returns errors only before it publishes.
-        Ok(Err(err)) => failed(err),
-        Err(join_error) => match progress {
-            Progress::NotPublished => failed(panicked(&join_error)),
-            Progress::Publishing => {
-                let mut result = unresolved_result(name);
-                if let Some(transaction) = result.transaction.as_mut() {
-                    transaction.error = Some(error(DaemonError {
+        Ok(Err(err)) => {
+            let cause = err.message.clone();
+            (err, cause)
+        }
+        // A panic while holding a workspace mutex poisons it, and the next
+        // `WorkspaceCache::lock` evicts exactly that entry; other entries stay
+        // valid.
+        Err(join_error) => (
+            DaemonError::internal(format!("request panicked: {join_error}")),
+            join_error.to_string(),
+        ),
+    };
+    match progress {
+        // Nothing was published.
+        Progress::NotPublished => v1alpha::TransactionResult {
+            integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
+            transaction: Some(v1alpha::Transaction {
+                name: name.to_owned(),
+                state: v1alpha::TransactionState::Failed.into(),
+                operation_ids: vec![],
+                error: Some(err.to_rpc_status()),
+            }),
+            step_outputs: vec![],
+            report: None,
+        },
+        Progress::Publishing => {
+            let mut result = unresolved_result(name);
+            if let Some(transaction) = result.transaction.as_mut() {
+                transaction.error = Some(
+                    DaemonError {
                         code: tonic::Code::Unknown,
                         reason: reason::TRANSACTION_UNRESOLVED,
                         message: format!(
-                            "jj-daemon failed while it published the operation ({join_error}); it \
-                             may or may not have been applied"
+                            "jj-daemon failed while it published the operation ({cause}); it may \
+                             or may not have been applied"
                         ),
-                        ..panicked(&join_error)
-                    }));
-                }
-                result
+                        ..err
+                    }
+                    .to_rpc_status(),
+                );
             }
-            Progress::Published {
+            result
+        }
+        Progress::Published {
+            operation_ids,
+            outcome,
+        } => v1alpha::TransactionResult {
+            integration_outcome: outcome.into(),
+            transaction: Some(v1alpha::Transaction {
+                name: name.to_owned(),
+                state: v1alpha::TransactionState::SucceededWithErrors.into(),
                 operation_ids,
-                outcome,
-            } => v1alpha::TransactionResult {
-                integration_outcome: outcome.into(),
-                transaction: Some(v1alpha::Transaction {
-                    name: name.to_owned(),
-                    state: v1alpha::TransactionState::SucceededWithErrors.into(),
-                    operation_ids,
-                    error: Some(error(DaemonError {
+                error: Some(
+                    DaemonError {
                         message: format!(
                             "The operation was published, but jj-daemon failed after publishing \
-                             it: {join_error}"
+                             it: {cause}"
                         ),
-                        ..panicked(&join_error)
-                    })),
-                }),
-                step_outputs: vec![],
-                report: None,
-            },
+                        ..err
+                    }
+                    .to_rpc_status(),
+                ),
+            }),
+            step_outputs: vec![],
+            report: None,
         },
     }
 }
@@ -1798,8 +1813,21 @@ fn execute(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
     };
-    set_progress(Progress::Publishing);
-    let published = publish::publish(tx, &op_description, &workspace, invocation)?;
+    let published = publish::publish(tx, &op_description, &workspace, invocation, || {
+        set_progress(Progress::Publishing);
+    });
+    // As if updating the operation heads failed after it added the new head.
+    #[cfg(test)]
+    let published = if daemon.fail_after_head_update.swap(false, Ordering::SeqCst) {
+        published.and_then(|_| {
+            Err(DaemonError::internal(
+                "test failure after the operation heads were updated",
+            ))
+        })
+    } else {
+        published
+    };
+    let published = published?;
     set_progress(Progress::Published {
         operation_ids: published.operation_ids.clone(),
         outcome: published.outcome,
@@ -2227,6 +2255,66 @@ mod tests {
         let result = finished_result("transactions/t1", Err(join_error), Progress::NotPublished);
         let transaction = result.transaction.unwrap();
         assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
+    }
+
+    #[test]
+    fn test_error_during_publish_is_unresolved() {
+        let err = DaemonError::internal("cannot remove an old operation head");
+        let result = finished_result("transactions/t1", Ok(Err(err)), Progress::Publishing);
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Unresolved);
+        assert!(transaction.operation_ids.is_empty());
+        let message = &transaction.error.as_ref().unwrap().message;
+        assert!(
+            message.contains("cannot remove an old operation head"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_error_before_publish_is_failed() {
+        let err = DaemonError::internal("cannot write the operation");
+        let result = finished_result("transactions/t1", Ok(Err(err)), Progress::NotPublished);
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
+        assert_eq!(
+            transaction.error.unwrap().message,
+            "cannot write the operation"
+        );
+    }
+
+    /// The publish returns an error after the operation became a head, as
+    /// when removing the old heads fails: the transaction is unresolved, not
+    /// failed, so a client doesn't run it again.
+    #[tokio::test]
+    async fn test_failed_head_update_is_unresolved() {
+        let served = Served::new();
+        let head_op = async || {
+            let invocation = served.invocation().await;
+            let workspaces = &served.services.0.workspaces;
+            let entry = workspaces.get(&invocation).unwrap();
+            let workspace = workspaces.lock(&entry).unwrap();
+            engine::load_repo_reporting(&workspace, &invocation, &mut vec![])
+                .unwrap()
+                .op_id()
+                .clone()
+        };
+        let before = head_op().await;
+        served
+            .services
+            .0
+            .fail_after_head_update
+            .store(true, Ordering::SeqCst);
+        let result = served
+            .run("t1", v1alpha::CommandKind::New, new_commit())
+            .await;
+        let transaction = result.transaction.as_ref().unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Unresolved);
+        assert!(transaction.operation_ids.is_empty());
+        // The operation was published all the same.
+        assert_ne!(head_op().await, before);
+        // GetTransaction answers the same.
+        assert_eq!(&served.get("t1").await, transaction);
     }
 
     #[tokio::test]
