@@ -175,6 +175,33 @@ impl Contract {
         });
     }
 
+    /// Adds a second workspace, `b`, of the same repository on both sides:
+    /// a jj workspace `backing-b` next to `backing`, served by jj-daemon to
+    /// the client `client-b`, and a regular workspace `repo-b` next to
+    /// `repo`. Each client of a repository needs a jj workspace of its own on
+    /// jj-daemon's side, as each stock jj workspace has its own `@`.
+    fn add_second_workspace(&mut self) {
+        self.daemon_env
+            .work_dir("backing")
+            .run_jj(["workspace", "add", "--name", "b", "../backing-b"])
+            .success();
+        self.stock_env
+            .work_dir("repo")
+            .run_jj(["workspace", "add", "--name", "b", "../repo-b"])
+            .success();
+        jj_daemon::workspace_add::run(
+            &WorkspaceAddArgs {
+                destination: self.daemon_env.env_root().join("client-b"),
+                backing: self.daemon_env.env_root().join("backing-b"),
+                repository_id: Some("repo-1".to_owned()),
+                workspace_name: Some("b".to_owned()),
+                socket: Some(self.daemon.socket.clone()),
+            },
+            &self.daemon.registry,
+        )
+        .unwrap();
+    }
+
     /// Runs `jj args` as stock jj on both sides, in `backing` and `repo`.
     /// Only for setting up history, like [`Self::write_and_run`].
     fn both_run(&self, args: &[&str]) {
@@ -194,14 +221,32 @@ impl Contract {
     /// first.
     #[track_caller]
     fn run_normalized(&self, args: &[&str], normalize: impl Fn(String) -> String) -> CommandOutput {
+        self.run_in_normalized("client", "repo", args, normalize)
+    }
+
+    /// [`Self::run`] in the workspace `client_dir` on jj-daemon's side and
+    /// `stock_dir` on the stock side.
+    #[track_caller]
+    fn run_in(&self, client_dir: &str, stock_dir: &str, args: &[&str]) -> CommandOutput {
+        self.run_in_normalized(client_dir, stock_dir, args, |text| text)
+    }
+
+    #[track_caller]
+    fn run_in_normalized(
+        &self,
+        client_dir: &str,
+        stock_dir: &str,
+        args: &[&str],
+        normalize: impl Fn(String) -> String,
+    ) -> CommandOutput {
         let daemon_output = self
             .daemon_env
-            .work_dir("client")
+            .work_dir(client_dir)
             .run_jj(args)
             .normalize_stderr_with(&normalize);
         let stock_output = self
             .stock_env
-            .work_dir("repo")
+            .work_dir(stock_dir)
             .run_jj(args)
             .normalize_stderr_with(&normalize);
         assert_eq!(
@@ -406,7 +451,7 @@ fn test_describe_with_editor() {
     let output = contract.run_normalized(&["describe"], |text| {
         let text = regex::Regex::new(r"Editor '[^']*'")
             .unwrap()
-            .replace_all(&text, "Editor '$FAKE_EDITOR'");
+            .replace_all(&text, regex::NoExpand("Editor '$FAKE_EDITOR'"));
         regex::Regex::new(r"editor-\w+\.jjdescription")
             .unwrap()
             .replace_all(&text, "editor-XXXXXX.jjdescription")
@@ -415,7 +460,7 @@ fn test_describe_with_editor() {
     insta::assert_snapshot!(output, @r"
     ------- stderr -------
     Error: Failed to edit description
-    Caused by: Editor '' exited with exit status: 1
+    Caused by: Editor '$FAKE_EDITOR' exited with exit status: 1
     Hint: Edited description is left in $TEST_ENV/tmp/editor-XXXXXX.jjdescription
     [EOF]
     [exit status: 1]
@@ -502,22 +547,6 @@ fn test_write_while_jj_daemon_restarts() {
 
 #[test]
 fn test_records_stay_in_test_directory() {
-    // The user's state directory, where jj-daemon records transactions
-    // unless told otherwise. Transaction ids are random, so any record this
-    // test leaves there has a name that wasn't there before.
-    let user_ledger = jj_daemon::registry::default_path()
-        .parent()
-        .unwrap()
-        .join("transactions");
-    let user_records = || -> Vec<PathBuf> {
-        match std::fs::read_dir(&user_ledger) {
-            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(err) => panic!("{}: {err}", user_ledger.display()),
-        }
-    };
-    let before = user_records();
-
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
     contract.run(&["describe", "-m", "second"]);
@@ -530,16 +559,31 @@ fn test_records_stay_in_test_directory() {
     );
     contract.run(&["describe", "-m", "third"]);
 
-    let new: Vec<_> = user_records()
-        .into_iter()
-        .filter(|path| !before.contains(path))
+    // The test's records are in its own ledger...
+    let records: Vec<_> = std::fs::read_dir(&contract.daemon.ledger)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
         .collect();
     assert!(
-        new.is_empty(),
-        "records in the user's state directory: {new:?}"
+        records.len() >= 2,
+        "records in the test's ledger: {records:?}"
     );
-    let records = std::fs::read_dir(&contract.daemon.ledger).unwrap().count();
-    assert!(records >= 2, "{records} records in the test's ledger");
+    // ...and none of them is in the user's state directory, where jj-daemon
+    // records transactions unless told otherwise. Only this test's records
+    // are looked for: a jj-daemon the user runs writes there too.
+    let user_ledger = jj_daemon::registry::default_path()
+        .parent()
+        .unwrap()
+        .join("transactions");
+    let leaked: Vec<_> = records
+        .iter()
+        .map(|name| user_ledger.join(name))
+        .filter(|path| path.exists())
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "records in the user's state directory: {leaked:?}"
+    );
 }
 
 /// A repository with two commits, `first` (`@-`, with `a.txt`) and `second`
@@ -886,11 +930,19 @@ fn test_transaction_runs_at_most_once() {
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
     let client_root = contract.daemon_env.env_root().join("client");
     let connect = || connect(&client_root);
+    // Counted by stock jj in the backing repository, not through jj-daemon.
     let op_count = |contract: &Contract| {
         contract
             .daemon_env
-            .work_dir("client")
-            .run_jj(["op", "log", "--no-graph", "-T", "\"x\""])
+            .work_dir("backing")
+            .run_jj([
+                "op",
+                "log",
+                "--ignore-working-copy",
+                "--no-graph",
+                "-T",
+                "\"x\"",
+            ])
             .stdout
             .normalized()
             .len()
@@ -931,7 +983,8 @@ fn test_transaction_runs_at_most_once() {
     );
     assert_eq!(recorded, first_transaction);
     let ops_after = op_count(&contract);
-    assert!(ops_after > ops_before);
+    // One command, one operation.
+    assert_eq!(ops_after, ops_before + 1);
 
     // The same transaction again gets the recorded result and runs nothing.
     let again = block_on(async {
@@ -941,7 +994,7 @@ fn test_transaction_runs_at_most_once() {
             .await
             .unwrap()
     });
-    assert_eq!(again.transaction.unwrap(), first_transaction);
+    assert_eq!(again, first);
     assert_eq!(op_count(&contract), ops_after);
 
     // The record survives a jj-daemon restart.
@@ -1046,7 +1099,14 @@ fn test_concurrent_transactions_are_accepted() {
                                         &["@-".to_owned()],
                                         Some(&["from B".to_owned()]),
                                     );
-                                    client.execute_transaction(spec, |_| unreachable!()).await
+                                    // If B waited for A, the test would hang
+                                    // instead of failing.
+                                    tokio::time::timeout(
+                                        Duration::from_secs(30),
+                                        client.execute_transaction(spec, |_| unreachable!()),
+                                    )
+                                    .await
+                                    .expect("B waited for A")
                                 })
                             })
                             .join()
@@ -1088,4 +1148,295 @@ fn test_concurrent_transactions_are_accepted() {
     Rebased 1 descendant commits onto commits rewritten by other operation.
     [EOF]
     ");
+    // Both operations are in the operation log, and the merge after them.
+    let output = contract.daemon_env.work_dir("client").run_jj([
+        "op",
+        "log",
+        "--no-graph",
+        "-T",
+        "description.first_line() ++ \"\\n\"",
+    ]);
+    insta::assert_snapshot!(output, @r"
+    reconcile divergent operations
+    describe commit 8466042fe903b530f4212bc8e000071666926384
+    describe commit 1793df28a8b339d00fe962b517ba8a40b49a6ec9
+    commit f9f80beda0a6d860a87e765b920e9b7a525f35f8
+    snapshot working copy
+    add workspace 'default'
+
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_two_clients() {
+    // Demo 2, step 4: client B makes a change, and client A sees it; then
+    // the other way round.
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.add_second_workspace();
+    // jj-daemon has A's workspace loaded when B changes the repository.
+    contract.run(&["log"]);
+
+    insta::assert_snapshot!(contract.run_in("client-b", "repo-b", &["describe", "-m", "from B"]), @r"
+    ------- stderr -------
+    Working copy  (@) now at: pmmvwywv 3a52a8df (empty) from B
+    Parent commit (@-)      : zzzzzzzz 00000000 (empty) (no description set)
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["log"]), @r"
+    @  rlvkpnrz test.user@example.com 2001-02-02 21:05:08 default@ 1793df28
+    │  (empty) (no description set)
+    ○  qpvuntsm test.user@example.com 2001-02-02 21:05:08 8466042f
+    │  first
+    │ ○  pmmvwywv test.user@example.com 2001-02-02 21:05:11 b@ 3a52a8df
+    ├─╯  (empty) from B
+    ◆  zzzzzzzz root() 00000000
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["new", "-m", "from A"]), @r"
+    ------- stderr -------
+    Working copy  (@) now at: yqosqzyt 0398441e (empty) from A
+    Parent commit (@-)      : rlvkpnrz 1793df28 (empty) (no description set)
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run_in("client-b", "repo-b", &["log"]), @r"
+    @  pmmvwywv test.user@example.com 2001-02-02 21:05:11 b@ 3a52a8df
+    │  (empty) from B
+    │ ○  yqosqzyt test.user@example.com 2001-02-02 21:05:13 default@ 0398441e
+    │ │  (empty) from A
+    │ ○  rlvkpnrz test.user@example.com 2001-02-02 21:05:08 1793df28
+    │ │  (empty) (no description set)
+    │ ○  qpvuntsm test.user@example.com 2001-02-02 21:05:08 8466042f
+    ├─╯  first
+    ◆  zzzzzzzz root() 00000000
+    [EOF]
+    "); // Both clients' operations, in order. Only the descriptions: the
+    // setup's `workspace add` arguments differ between the two sides, and
+    // so do the operation ids.
+    insta::assert_snapshot!(
+        contract.run_in("client-b", "repo-b", &["op", "log", "-T", "description ++ \"\\n\""]),
+        @r"
+    @  new empty commit
+    ○  describe commit 337ba39f440ed5303225529cd74b3ffb790d486b
+    ○  create initial working-copy commit in workspace b
+    ○  add workspace 'b'
+    ○  commit f9f80beda0a6d860a87e765b920e9b7a525f35f8
+    ○  snapshot working copy
+    ○  add workspace 'default'
+    ○
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_version() {
+    let mut contract = Contract::new();
+    let stock_version = contract
+        .stock_env
+        .work_dir("repo")
+        .run_jj(["version"])
+        .stdout
+        .normalized()
+        .to_owned();
+    let flags: [&[&str]; 4] = [
+        &["--version"],
+        &["-V"],
+        &["--no-pager", "--version"],
+        &["--color", "invalid", "--version"],
+    ];
+    for running in [true, false] {
+        // `jj --version` answers as in stock jj, global flags checked, even
+        // with jj-daemon down.
+        for args in flags {
+            contract.run(args);
+        }
+        // `jj version`: jj's own line, as stock jj prints it, then jj-daemon's
+        // from the handshake, or a warning if jj-daemon is down.
+        let output = contract.daemon_env.work_dir("client").run_jj(["version"]);
+        assert!(output.status.success());
+        if running {
+            assert_eq!(
+                output.stdout.normalized(),
+                format!(
+                    "{stock_version}jj-daemon {} (protocol {})\n",
+                    env!("CARGO_PKG_VERSION"),
+                    jj_daemon_api::PROTOCOL_VERSION
+                )
+            );
+            assert_eq!(output.stderr.normalized(), "");
+        } else {
+            assert_eq!(output.stdout.normalized(), stock_version);
+            assert!(
+                output.stderr.normalized().starts_with(
+                    "Warning: Couldn't get jj-daemon's version: jj-daemon is not running"
+                ),
+                "{output}"
+            );
+        }
+        contract.daemon.stop();
+    }
+}
+
+/// A jj-daemon that answers only `CheckCompatibility`, with another build
+/// and protocol version.
+#[derive(Clone)]
+struct OtherVersion {
+    protocol_version: &'static str,
+}
+
+#[tonic::async_trait]
+impl jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleService for OtherVersion {
+    async fn check_compatibility(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::CheckCompatibilityRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::CheckCompatibilityResponse>, tonic::Status>
+    {
+        Ok(tonic::Response::new(
+            jj_daemon_api::v1alpha::CheckCompatibilityResponse {
+                protocol_version: self.protocol_version.to_owned(),
+                jj_version: "9.9.9".to_owned(),
+                ..Default::default()
+            },
+        ))
+    }
+
+    async fn get_daemon_status(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::GetDaemonStatusRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::DaemonStatus>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+
+    async fn drain_daemon(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::DrainDaemonRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::DrainDaemonResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+}
+
+/// Serves `stub` on `socket` while `f` runs.
+fn with_stub<T>(socket: &Path, stub: OtherVersion, f: impl FnOnce() -> T) -> T {
+    use jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleServiceServer;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let socket_path = socket.to_owned();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                jj_daemon_api::endpoint::prepare(&socket_path).unwrap();
+                let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+                let incoming = futures::stream::unfold(listener, |listener| async move {
+                    let accepted = listener.accept().await.map(|(stream, _)| stream);
+                    Some((accepted, listener))
+                });
+                tonic::transport::Server::builder()
+                    .add_service(LifecycleServiceServer::new(stub))
+                    .serve_with_incoming_shutdown(incoming, async {
+                        stopped.await.ok();
+                    })
+                    .await
+                    .unwrap();
+                std::fs::remove_file(&socket_path).ok();
+            });
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "the stub didn't start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = f();
+    stop.send(()).unwrap();
+    thread.join().unwrap();
+    result
+}
+
+#[test]
+fn test_version_of_another_jj_daemon() {
+    let mut contract = Contract::new();
+    let stock_version = contract
+        .stock_env
+        .work_dir("repo")
+        .run_jj(["version"])
+        .stdout
+        .normalized()
+        .to_owned();
+    contract.daemon.stop();
+    let socket = contract.daemon.socket.clone();
+    let client = contract.daemon_env.work_dir("client");
+
+    // Another build of the same protocol: jj-daemon's version is its own.
+    let output = with_stub(
+        &socket,
+        OtherVersion {
+            protocol_version: "v1beta",
+        },
+        || client.run_jj(["version"]),
+    );
+    assert_eq!(
+        output.stdout.normalized(),
+        format!("{stock_version}jj-daemon 9.9.9 (protocol v1beta)\n")
+    );
+    assert_eq!(output.stderr.normalized(), "");
+
+    // Another major protocol version: both versions, and why jj can't use
+    // this jj-daemon.
+    let output = with_stub(
+        &socket,
+        OtherVersion {
+            protocol_version: "v2",
+        },
+        || client.run_jj(["version"]),
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout.normalized(),
+        format!("{stock_version}jj-daemon 9.9.9 (protocol v2)\n")
+    );
+    assert_eq!(
+        output.stderr.normalized(),
+        format!(
+            "Warning: jj speaks protocol {}, but jj-daemon speaks protocol v2\n",
+            jj_daemon_api::PROTOCOL_VERSION
+        )
+    );
+}
+
+#[test]
+fn test_version_only_as_the_command() {
+    // `version` elsewhere is an ordinary word, here a revision.
+    let contract = Contract::new();
+    contract.run(&["log", "-r", "version"]);
+    contract.run(&["log", "-r", "version", "--version"]);
+}
+
+#[test]
+fn test_version_with_hung_jj_daemon() {
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    // Something accepts connections on the socket and never answers, like a
+    // stopped jj-daemon.
+    let socket = contract.daemon.socket.clone();
+    jj_daemon_api::endpoint::prepare(&socket).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let mut accepted = Vec::new();
+        for stream in listener.incoming() {
+            accepted.push(stream);
+        }
+    });
+
+    // jj prints its own version, and warns after the answer timeout.
+    let start = Instant::now();
+    let output = contract.daemon_env.work_dir("client").run_jj(["version"]);
+    assert!(start.elapsed() < jj_cli_lib::ANSWER_TIMEOUT * 2);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stderr.normalized(),
+        "Warning: Couldn't get jj-daemon's version: jj-daemon didn't answer within 10 seconds\n"
+    );
+    std::fs::remove_file(&socket).ok();
 }

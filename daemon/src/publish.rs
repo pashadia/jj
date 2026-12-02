@@ -55,20 +55,34 @@ pub struct Published {
 /// Publishes `tx` with `description` in the workspace `workspace`. The
 /// caller holds the workspace lock.
 ///
+/// `publishing` is called once the operation is written and its publishing
+/// starts: from then on, the operation may be in the operation log even if
+/// this returns an error.
+///
 /// # Errors
 ///
-/// The operation couldn't be published.
+/// The operation couldn't be written, or couldn't be published. An error
+/// before `publishing` is called means nothing was published; an error after
+/// it means the operation may have been published.
 pub fn publish(
     tx: Transaction,
     description: &str,
     _workspace: &Workspace,
     _invocation: &Invocation,
+    publishing: impl FnOnce(),
 ) -> Result<Published, DaemonError> {
     // TODO: Commit Cloud replaces this body: store the operation as a new
     // head and report ACCEPTED. Merging heads is left to the next command,
     // as in stock jj.
-    let repo = tx
-        .commit(description)
+    let unpublished = tx
+        .write(description)
+        .block_on()
+        .map_err(DaemonError::internal)?;
+    publishing();
+    // Updating the operation heads adds the new head before it removes the
+    // old ones, so an error here may come after the operation is a head.
+    let repo = unpublished
+        .publish()
         .block_on()
         .map_err(DaemonError::internal)?;
     let operation_ids = vec![repo.op_id().as_bytes().to_vec()];
@@ -184,8 +198,8 @@ mod tests {
         let mut second = repo.start_transaction();
         new_commit(&mut second);
 
-        let first = publish(first, "first", &workspace, &invocation).unwrap();
-        let second = publish(second, "second", &workspace, &invocation).unwrap();
+        let first = publish(first, "first", &workspace, &invocation, || {}).unwrap();
+        let second = publish(second, "second", &workspace, &invocation, || {}).unwrap();
         for published in [&first, &second] {
             // Each publish reports what the operation log shows, and that
             // is ACCEPTED: its one operation, on the starting operation.
