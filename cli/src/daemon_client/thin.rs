@@ -270,10 +270,12 @@ enum Request {
     Transaction(v1alpha::TransactionSpec),
 }
 
-/// Translates a parsed command into a request.
+/// Translates a parsed command into a request. `stdin` keeps what
+/// `describe --stdin` read, so that a later attempt sends the same text.
 fn translate(
     matches: &ArgMatches,
     context: &mut recipes::Context,
+    stdin: &mut Option<String>,
 ) -> Result<Request, CommandError> {
     let Some((name, sub)) = matches.subcommand() else {
         return Err(unsupported(""));
@@ -304,9 +306,12 @@ fn translate(
             let paragraphs = if flag(sub, "stdin") {
                 // As stock jj: stdin as it is, ending with a newline, which
                 // is how jj-daemon takes a single paragraph.
-                let mut text = String::new();
-                io::stdin().read_to_string(&mut text)?;
-                vec![text]
+                if stdin.is_none() {
+                    let mut text = String::new();
+                    io::stdin().read_to_string(&mut text)?;
+                    *stdin = Some(text);
+                }
+                vec![stdin.clone().unwrap_or_default()]
             } else {
                 paragraphs
             };
@@ -503,6 +508,7 @@ pub async fn run(
         outcome_unknown: false,
         deadline: None,
         edited: None,
+        stdin: None,
     };
     loop {
         let err = match attempt(ui, workspace, &args, &mut state).await {
@@ -555,6 +561,8 @@ struct AttemptState {
     /// The text the user last wrote in the editor, kept until jj-daemon
     /// reports that it used it.
     edited: Option<String>,
+    /// What `describe --stdin` read: stdin can be read only once.
+    stdin: Option<String>,
 }
 
 fn outcome_unknown(err: ClientError) -> CommandError {
@@ -641,6 +649,21 @@ async fn attempt(
     let matches = crate::commands::default_app()
         .try_get_matches_from(words)
         .map_err(CommandError::from)?;
+    // The global flags on the command line are handled above. jj-daemon
+    // expands aliases only after it resolved the configuration, so global
+    // flags that come from an alias (or `ui.default-command`) would be
+    // ignored: refuse them instead.
+    if let Some(flag) = split_globals(&invocation.expanded_args)
+        .0
+        .words
+        .iter()
+        .find(|word| word.starts_with('-'))
+    {
+        return Err(user_error(format!(
+            "Global flags in aliases (`{flag}`) are not supported in jj-daemon workspaces yet"
+        ))
+        .into());
+    }
 
     let mut context = recipes::Context {
         invocation: invocation.name.clone(),
@@ -666,7 +689,7 @@ async fn attempt(
             graph: true,
         },
     };
-    let request = translate(&matches, &mut context)?;
+    let request = translate(&matches, &mut context, &mut state.stdin)?;
     if !state.warned {
         for warning in &invocation.warnings {
             writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;

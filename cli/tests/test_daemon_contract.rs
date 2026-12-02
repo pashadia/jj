@@ -1146,3 +1146,45 @@ fn test_malformed_config() {
     [EOF]
     ");
 }
+
+#[test]
+fn test_quiet_read_after_concurrent_operation() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.run(&["--at-op", "@-", "describe", "-m", "concurrent"]);
+    // The next command merges the two heads; with --quiet, it doesn't say
+    // so, as in stock jj.
+    insta::assert_snapshot!(
+        contract.run(&["--quiet", "log", "--no-graph", "-r", "@", "-T", "description"]),
+        @"");
+}
+
+#[test]
+fn test_global_flag_in_alias() {
+    let contract = Contract::new();
+    contract.daemon_env.add_config(
+        r#"aliases.nio = ["--no-integrate-operation", "new"]
+aliases.qlog = ["log", "--quiet"]"#,
+    );
+    // jj-daemon expands aliases after it resolved the configuration, so it
+    // can't honour global flags from an alias: jj refuses them instead of
+    // ignoring them.
+    let client = contract.daemon_env.work_dir("client");
+    insta::assert_snapshot!(client.run_jj(["nio"]), @r"
+    ------- stderr -------
+    Error: Global flags in aliases (`--no-integrate-operation`) are not supported in jj-daemon workspaces yet
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(client.run_jj(["qlog"]), @r"
+    ------- stderr -------
+    Error: Global flags in aliases (`--quiet`) are not supported in jj-daemon workspaces yet
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(
+        client.run_jj(["op", "log", "-n", "1", "--no-graph", "-T", "description"]),
+        @r"
+    add workspace 'default'[EOF]
+    ");
+}

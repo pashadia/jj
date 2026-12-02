@@ -446,6 +446,11 @@ fn run_query(
     }
     let (_entry, repo, name, revsets, mut notices) =
         phase_a(daemon, invocation, query.snapshot_policy())?;
+    // The snapshot and merge notices are status lines, which stock jj drops
+    // with `--quiet` (`ui.quiet`). Warnings stay.
+    if invocation.settings.get_bool("ui.quiet").unwrap_or(false) {
+        notices.clear();
+    }
     if let Some(v1alpha::query::Kind::File(file)) = &query.kind {
         if !matches!(
             file.operation,
