@@ -197,6 +197,17 @@ impl Contract {
         self.run_configured(args, |cmd| cmd, normalize)
     }
 
+    /// [`Self::run`], with the command configured by `configure` on both
+    /// sides (for example, to give it stdin).
+    #[track_caller]
+    fn run_with(
+        &self,
+        args: &[&str],
+        configure: impl Fn(&mut assert_cmd::Command) -> &mut assert_cmd::Command,
+    ) -> CommandOutput {
+        self.run_configured(args, configure, |text| text)
+    }
+
     /// [`Self::run_normalized`], with the command configured by `configure`
     /// on both sides.
     #[track_caller]
@@ -1005,7 +1016,6 @@ fn test_refused_flags() {
         ),
         (&["describe", "--editor", "-m", "x"], "describe --editor"),
         (&["describe", "--editor", "--stdin"], "describe --editor"),
-        (&["describe", "--stdin"], "describe --stdin"),
         (&["log", "--count"], "log --count"),
         (&["log", "-s"], "log --summary"),
         (&["log", "--stat"], "log --stat"),
@@ -1054,6 +1064,33 @@ fn test_quiet() {
     ○  vruxwmqv test.user@example.com 2001-02-02 21:05:14 c77e2ea6
     │  (empty) (no description set)
     ~
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_describe_stdin() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(
+        contract.run_with(&["describe", "--stdin"], |cmd| cmd.write_stdin("from stdin\n\nbody")),
+        @"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz e42a4dce from stdin
+    Parent commit (@-)      : qpvuntsm 8466042f first
+    [EOF]
+    ");
+    insta::assert_snapshot!(
+        contract.run(&["log", "-r", "@", "--no-graph", "-T", "description"]), @"
+    from stdin
+
+    body
+    [EOF]
+    ");
+    insta::assert_snapshot!(
+        contract.run_with(&["describe", "--stdin"], |cmd| cmd.write_stdin("")), @"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz 46c125a0 (no description set)
+    Parent commit (@-)      : qpvuntsm 8466042f first
     [EOF]
     ");
 }

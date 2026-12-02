@@ -21,6 +21,8 @@
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
+use std::io;
+use std::io::Read as _;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -294,10 +296,16 @@ fn translate(
             if flag(sub, "editor") && (!paragraphs.is_empty() || flag(sub, "stdin")) {
                 return Err(unsupported("describe --editor"));
             }
-            if flag(sub, "stdin") {
-                return Err(unsupported("describe --stdin"));
-            }
-            // Without -m, jj-daemon asks for the editor (EditText).
+            let paragraphs = if flag(sub, "stdin") {
+                // As stock jj: stdin as it is, ending with a newline, which
+                // is how jj-daemon takes a single paragraph.
+                let mut text = String::new();
+                io::stdin().read_to_string(&mut text)?;
+                vec![text]
+            } else {
+                paragraphs
+            };
+            // Without -m or --stdin, jj-daemon asks for the editor (EditText).
             let paragraphs = (!paragraphs.is_empty()).then_some(paragraphs.as_slice());
             Ok(Request::Transaction(recipes::describe(
                 context, &revisions, paragraphs,
