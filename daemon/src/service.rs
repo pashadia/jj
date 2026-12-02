@@ -83,6 +83,9 @@ pub struct Daemon {
     pub(crate) shutdown: Arc<Notify>,
     /// The workspace registry file.
     registry_path: PathBuf,
+    /// Makes the next transaction panic right after it publishes.
+    #[cfg(test)]
+    panic_after_publish: std::sync::atomic::AtomicBool,
 }
 
 impl Daemon {
@@ -104,6 +107,8 @@ impl Daemon {
             active: AtomicUsize::new(0),
             shutdown,
             registry_path,
+            #[cfg(test)]
+            panic_after_publish: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -661,61 +666,16 @@ impl TransactionService for Services {
                 }
             }
         });
-        let root = invocation.workspace_root.clone();
-        let out_for_work = out_tx.clone();
-        let daemon_for_work = daemon.clone();
-        daemon.active.fetch_add(1, Ordering::SeqCst);
+        let running = run_transaction(
+            daemon,
+            invocation,
+            spec,
+            workspace,
+            out_tx.clone(),
+            answer_rx,
+        );
         tokio::spawn(async move {
-            let transaction_id = spec.transaction_id.clone();
-            let outcome = blocking(&daemon_for_work.clone(), Some(root), move || {
-                let mut interact = |request: v1alpha::InteractionRequest| -> InteractionReply {
-                    let message =
-                        v1alpha::execute_transaction_response::Message::Interaction(request);
-                    out_for_work
-                        .blocking_send(Ok(v1alpha::ExecuteTransactionResponse {
-                            message: Some(message),
-                        }))
-                        .map_err(|_| {
-                            DaemonError::precondition("INTERACTION_CANCELLED", "client went away")
-                        })?;
-                    answer_rx.recv_timeout(INTERACTION_TIMEOUT).map_err(|_| {
-                        DaemonError::precondition("INTERACTION_DEADLINE", "no answer from client")
-                    })
-                };
-                execute(&daemon_for_work, &invocation, &spec, &mut interact)
-            })
-            .await;
-            daemon.active.fetch_sub(1, Ordering::SeqCst);
-            let result = match outcome {
-                Ok(mut result) => {
-                    if let Some(transaction) = result.transaction.as_mut() {
-                        transaction.name = name.clone();
-                    }
-                    result
-                }
-                Err(status) => v1alpha::TransactionResult {
-                    // Nothing was published.
-                    integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
-                    transaction: Some(v1alpha::Transaction {
-                        name: name.clone(),
-                        state: v1alpha::TransactionState::Failed.into(),
-                        operation_ids: vec![],
-                        error: Some(jj_daemon_api::protos::google::rpc::Status {
-                            code: status.code() as i32,
-                            message: status.message().to_owned(),
-                            details: vec![],
-                        }),
-                    }),
-                    step_outputs: vec![],
-                    report: None,
-                },
-            };
-            let (result, written) = daemon.ledger.finish(&transaction_id, &workspace, result);
-            if let Err(err) = written {
-                // The client still gets the result, and so does a later
-                // GetTransaction to this jj-daemon, but not after a restart.
-                eprintln!("jj-daemon: cannot record transaction {transaction_id}: {err}");
-            }
+            let result = running.await;
             out_tx
                 .send(Ok(v1alpha::ExecuteTransactionResponse {
                     message: Some(v1alpha::execute_transaction_response::Message::Result(
@@ -776,6 +736,160 @@ impl TransactionService for Services {
         Err(Status::unimplemented(
             "cancellation: close the stream instead (demo daemon)",
         ))
+    }
+}
+
+/// How far a transaction got with publishing its operation. If its work
+/// panics, this decides what the result says.
+#[derive(Debug, Default)]
+enum Progress {
+    /// Not published: nothing was applied.
+    #[default]
+    NotPublished,
+    /// Publishing now: the operation may or may not be in the operation log.
+    Publishing,
+    /// Published.
+    Published {
+        operation_ids: Vec<Vec<u8>>,
+        outcome: v1alpha::IntegrationOutcome,
+    },
+}
+
+/// Runs the transaction `spec`, which the ledger began, on a blocking thread;
+/// records its result in the ledger and returns it. The transaction counts as
+/// active from the call until the work ends.
+fn run_transaction(
+    daemon: Arc<Daemon>,
+    invocation: Arc<Invocation>,
+    spec: v1alpha::TransactionSpec,
+    workspace: v1alpha::WorkspaceRef,
+    out: tokio::sync::mpsc::Sender<Result<v1alpha::ExecuteTransactionResponse, Status>>,
+    answers: mpsc::Receiver<v1alpha::InteractionResult>,
+) -> impl Future<Output = v1alpha::TransactionResult> {
+    daemon.active.fetch_add(1, Ordering::SeqCst);
+    async move {
+        let name = format!("transactions/{}", spec.transaction_id);
+        let transaction_id = spec.transaction_id.clone();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let work = {
+            let daemon = daemon.clone();
+            let progress = progress.clone();
+            move || {
+                let mut interact = |request: v1alpha::InteractionRequest| -> InteractionReply {
+                    let message =
+                        v1alpha::execute_transaction_response::Message::Interaction(request);
+                    out.blocking_send(Ok(v1alpha::ExecuteTransactionResponse {
+                        message: Some(message),
+                    }))
+                    .map_err(|_| {
+                        DaemonError::precondition("INTERACTION_CANCELLED", "client went away")
+                    })?;
+                    answers.recv_timeout(INTERACTION_TIMEOUT).map_err(|_| {
+                        DaemonError::precondition("INTERACTION_DEADLINE", "no answer from client")
+                    })
+                };
+                execute(&daemon, &invocation, &spec, &progress, &mut interact)
+            }
+        };
+        let outcome = tokio::task::spawn_blocking(work).await;
+        daemon.active.fetch_sub(1, Ordering::SeqCst);
+        let progress = std::mem::take(
+            &mut *progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let result = finished_result(&name, outcome, progress);
+        let (result, written) = daemon.ledger.finish(&transaction_id, &workspace, result);
+        if let Err(err) = written {
+            // The client still gets the result, and so does a later
+            // GetTransaction to this jj-daemon, but not after a restart.
+            eprintln!("jj-daemon: cannot record transaction {transaction_id}: {err}");
+        }
+        result
+    }
+}
+
+/// The result of transaction `name`, from what its work returned and how far
+/// it got with publishing.
+///
+/// Once the operation is published, nothing may turn the result into a
+/// failure: a client that retried would run the command twice. So a panic
+/// after the publish leaves the transaction `SUCCEEDED_WITH_ERRORS`, with the
+/// operation ids, and a panic during the publish leaves it `UNRESOLVED`.
+fn finished_result(
+    name: &str,
+    outcome: Result<Result<v1alpha::TransactionResult, DaemonError>, tokio::task::JoinError>,
+    progress: Progress,
+) -> v1alpha::TransactionResult {
+    let error = |err: DaemonError| jj_daemon_api::protos::google::rpc::Status {
+        code: err.code as i32,
+        message: err.message,
+        details: vec![],
+    };
+    let panicked = |join_error: &tokio::task::JoinError| {
+        // A panic while holding a workspace mutex poisons it, and the next
+        // `WorkspaceCache::lock` evicts exactly that entry; other entries
+        // stay valid.
+        DaemonError::internal(format!("request panicked: {join_error}"))
+    };
+    let failed = |err: DaemonError| v1alpha::TransactionResult {
+        // Nothing was published.
+        integration_outcome: v1alpha::IntegrationOutcome::Unspecified.into(),
+        transaction: Some(v1alpha::Transaction {
+            name: name.to_owned(),
+            state: v1alpha::TransactionState::Failed.into(),
+            operation_ids: vec![],
+            error: Some(error(err)),
+        }),
+        step_outputs: vec![],
+        report: None,
+    };
+    match outcome {
+        Ok(Ok(mut result)) => {
+            if let Some(transaction) = result.transaction.as_mut() {
+                transaction.name = name.to_owned();
+            }
+            result
+        }
+        // The work returns errors only before it publishes.
+        Ok(Err(err)) => failed(err),
+        Err(join_error) => match progress {
+            Progress::NotPublished => failed(panicked(&join_error)),
+            Progress::Publishing => {
+                let mut result = unresolved_result(name);
+                if let Some(transaction) = result.transaction.as_mut() {
+                    transaction.error = Some(error(DaemonError {
+                        code: tonic::Code::Unknown,
+                        message: format!(
+                            "jj-daemon failed while it published the operation ({join_error}); \
+                             it may or may not have been applied"
+                        ),
+                        ..panicked(&join_error)
+                    }));
+                }
+                result
+            }
+            Progress::Published {
+                operation_ids,
+                outcome,
+            } => v1alpha::TransactionResult {
+                integration_outcome: outcome.into(),
+                transaction: Some(v1alpha::Transaction {
+                    name: name.to_owned(),
+                    state: v1alpha::TransactionState::SucceededWithErrors.into(),
+                    operation_ids,
+                    error: Some(error(DaemonError {
+                        message: format!(
+                            "The operation was published, but jj-daemon failed after \
+                             publishing it: {join_error}"
+                        ),
+                        ..panicked(&join_error)
+                    })),
+                }),
+                step_outputs: vec![],
+                report: None,
+            },
+        },
     }
 }
 
@@ -930,6 +1044,7 @@ fn execute(
     daemon: &Daemon,
     invocation: &Invocation,
     spec: &v1alpha::TransactionSpec,
+    progress: &Mutex<Progress>,
     interact: &mut dyn FnMut(v1alpha::InteractionRequest) -> InteractionReply,
 ) -> Result<v1alpha::TransactionResult, DaemonError> {
     let kind = spec.command();
@@ -1674,7 +1789,21 @@ fn execute(
         became_immutable = true;
     }
     let mut workspace = daemon.workspaces.lock(&entry)?;
+    let set_progress = |value: Progress| {
+        *progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+    };
+    set_progress(Progress::Publishing);
     let published = publish::publish(tx, &op_description, &workspace, invocation)?;
+    set_progress(Progress::Published {
+        operation_ids: published.operation_ids.clone(),
+        outcome: published.outcome,
+    });
+    #[cfg(test)]
+    if daemon.panic_after_publish.swap(false, Ordering::SeqCst) {
+        panic!("test panic after publish");
+    }
     // As stock jj prints when it merges concurrent operations.
     for notice in &published.notices {
         rendered.extend_from_slice(notice.as_bytes());
@@ -1864,5 +1993,239 @@ mod tests {
         assert!(is_mismatch(&status), "{status:?}");
         let transaction = get(&mine).unwrap().into_inner();
         assert_eq!(transaction.state(), v1alpha::TransactionState::Running);
+    }
+
+    /// A jj-daemon serving one workspace, `default` of repository `repo-1`,
+    /// backed by a new repository.
+    struct Served {
+        temp_dir: tempfile::TempDir,
+        services: Services,
+        workspace: v1alpha::WorkspaceRef,
+    }
+
+    impl Served {
+        fn new() -> Self {
+            use jj_lib::config::ConfigLayer;
+            use jj_lib::config::ConfigSource;
+            use jj_lib::config::StackedConfig;
+            use jj_lib::ref_name::WorkspaceName;
+            use jj_lib::settings::UserSettings;
+            use jj_lib::workspace::Workspace;
+
+            let temp_dir = tempfile::tempdir().unwrap();
+            let backing = temp_dir.path().join("backing");
+            std::fs::create_dir(&backing).unwrap();
+            let mut config = StackedConfig::with_defaults();
+            config.add_layer(
+                ConfigLayer::parse(
+                    ConfigSource::User,
+                    r#"
+                    user.name = "Test User"
+                    user.email = "test.user@example.com"
+                    "#,
+                )
+                .unwrap(),
+            );
+            let settings = UserSettings::from_config_and_home_dir(config, None).unwrap();
+            Workspace::init_simple(&settings, &backing, WorkspaceName::DEFAULT)
+                .block_on()
+                .unwrap();
+            let registry_path = temp_dir.path().join("workspaces.toml");
+            crate::registry::add(
+                &registry_path,
+                &crate::registry::Entry {
+                    repository_id: "repo-1".to_owned(),
+                    workspace_name: "default".to_owned(),
+                    backing_root: backing.clone(),
+                    client_root: backing,
+                },
+            )
+            .unwrap();
+            let daemon = Daemon::new(
+                Arc::new(Notify::new()),
+                temp_dir.path().join("transactions"),
+                registry_path,
+            );
+            Self {
+                temp_dir,
+                services: Services(Arc::new(daemon)),
+                workspace: v1alpha::WorkspaceRef {
+                    repository_id: "repo-1".to_owned(),
+                    workspace_name: "default".to_owned(),
+                },
+            }
+        }
+
+        /// Resolves an invocation, with only the test's user configuration.
+        async fn invocation(&self) -> Arc<Invocation> {
+            use std::os::unix::ffi::OsStrExt as _;
+            let cwd = self.temp_dir.path().join("backing");
+            let environment = [
+                ("HOME", self.temp_dir.path().join("home")),
+                ("JJ_CONFIG", self.temp_dir.path().join("config.toml")),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_str().unwrap().to_owned()))
+            .collect();
+            let wire = self
+                .services
+                .resolve_invocation(Request::new(v1alpha::ResolveInvocationRequest {
+                    cwd: Some(v1alpha::NativePath {
+                        encoding: Some(v1alpha::native_path::Encoding::UnixBytes(
+                            cwd.as_os_str().as_bytes().to_vec(),
+                        )),
+                    }),
+                    environment,
+                    workspace: Some(self.workspace.clone()),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            self.services
+                .0
+                .invocation(&wire.name, Some(&self.workspace))
+                .unwrap()
+        }
+
+        /// Begins transaction `id` with `steps` in the ledger, runs it and
+        /// returns its result.
+        async fn run(
+            &self,
+            id: &str,
+            command: v1alpha::CommandKind,
+            steps: Vec<v1alpha::action::Action>,
+        ) -> v1alpha::TransactionResult {
+            let invocation = self.invocation().await;
+            let spec = v1alpha::TransactionSpec {
+                invocation: invocation_name(&self.services.0, &invocation),
+                workspace: Some(self.workspace.clone()),
+                transaction_id: id.to_owned(),
+                command: command.into(),
+                integration: v1alpha::IntegrationPolicy::Publish.into(),
+                end: v1alpha::TransactionEnd::Finish.into(),
+                steps: steps
+                    .into_iter()
+                    .map(|action| v1alpha::Step {
+                        label: String::new(),
+                        action: Some(v1alpha::Action {
+                            action: Some(action),
+                        }),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let daemon = &self.services.0;
+            assert_eq!(
+                daemon.ledger.begin(id, &self.workspace).unwrap(),
+                Lookup::Unknown
+            );
+            let (out, _out_rx) = tokio::sync::mpsc::channel(16);
+            let (_answer_tx, answers) = mpsc::channel();
+            run_transaction(
+                daemon.clone(),
+                invocation,
+                spec,
+                self.workspace.clone(),
+                out,
+                answers,
+            )
+            .await
+        }
+
+        /// GetTransaction for `id`, from the served workspace.
+        async fn get(&self, id: &str) -> v1alpha::Transaction {
+            self.services
+                .get_transaction(Request::new(v1alpha::GetTransactionRequest {
+                    name: format!("transactions/{id}"),
+                    workspace: Some(self.workspace.clone()),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+        }
+    }
+
+    /// The name the daemon leases `invocation` under.
+    fn invocation_name(daemon: &Daemon, invocation: &Arc<Invocation>) -> String {
+        let map = daemon.invocations.lock().unwrap();
+        map.iter()
+            .find(|(_, leased)| Arc::ptr_eq(leased, invocation))
+            .map(|(name, _)| name.clone())
+            .unwrap()
+    }
+
+    /// `jj new`: a new commit on `@`.
+    fn new_commit() -> Vec<v1alpha::action::Action> {
+        vec![v1alpha::action::Action::NewCommit(
+            v1alpha::NewCommitAction::default(),
+        )]
+    }
+
+    #[tokio::test]
+    async fn test_panic_after_publish_is_not_failed() {
+        let served = Served::new();
+        served
+            .services
+            .0
+            .panic_after_publish
+            .store(true, Ordering::SeqCst);
+        let result = served
+            .run("t1", v1alpha::CommandKind::New, new_commit())
+            .await;
+        let transaction = result.transaction.as_ref().unwrap();
+        assert_eq!(
+            transaction.state(),
+            v1alpha::TransactionState::SucceededWithErrors
+        );
+        assert_eq!(
+            result.integration_outcome(),
+            v1alpha::IntegrationOutcome::Accepted
+        );
+        // The published operation is the repository's head.
+        let invocation = served.invocation().await;
+        let head = {
+            let workspaces = &served.services.0.workspaces;
+            // The panic poisoned the cached workspace: the first lock evicts
+            // it, and the next get reloads it.
+            let poisoned = workspaces.get(&invocation).unwrap();
+            assert!(workspaces.lock(&poisoned).is_err());
+            let entry = workspaces.get(&invocation).unwrap();
+            let workspace = workspaces.lock(&entry).unwrap();
+            engine::load_repo_reporting(&workspace, &invocation, &mut vec![]).unwrap()
+        };
+        assert_eq!(
+            transaction.operation_ids,
+            vec![head.op_id().as_bytes().to_vec()]
+        );
+        let message = &transaction.error.as_ref().unwrap().message;
+        assert!(message.contains("was published"), "{message}");
+        // The ledger recorded the same.
+        assert_eq!(
+            served.services.0.ledger.lookup("t1").unwrap(),
+            Lookup::Done(served.workspace.clone(), Box::new(result.clone()))
+        );
+        assert_eq!(&served.get("t1").await, transaction);
+    }
+
+    #[tokio::test]
+    async fn test_panic_during_publish_is_unresolved() {
+        let join_error = tokio::spawn(async { panic!("test panic") })
+            .await
+            .unwrap_err();
+        let result = finished_result("transactions/t1", Err(join_error), Progress::Publishing);
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Unresolved);
+        assert!(transaction.operation_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_panic_before_publish_is_failed() {
+        let join_error = tokio::spawn(async { panic!("test panic") })
+            .await
+            .unwrap_err();
+        let result = finished_result("transactions/t1", Err(join_error), Progress::NotPublished);
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
     }
 }
