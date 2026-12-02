@@ -410,6 +410,7 @@ pub async fn run(
         outcome_unknown: false,
         deadline: None,
         edited: None,
+        rerun_text: None,
     };
     loop {
         let err = match attempt(ui, workspace, &args, &mut state).await {
@@ -438,7 +439,10 @@ pub async fn run(
         if state.outcome_unknown || (state.sent && matches!(err, ClientError::Unavailable { .. })) {
             return Err(keep_edited(outcome_unknown(err), state.edited.as_deref()));
         }
-        return Err(super::client_error(err));
+        return Err(keep_edited(
+            super::client_error(err),
+            state.edited.as_deref(),
+        ));
     }
 }
 
@@ -462,6 +466,9 @@ struct AttemptState {
     /// The text the user last wrote in the editor, kept until jj-daemon
     /// reports that it used it.
     edited: Option<String>,
+    /// The text to open the editor on when the command runs again under a
+    /// new id, because the earlier attempt applied nothing.
+    rerun_text: Option<String>,
 }
 
 fn outcome_unknown(err: ClientError) -> CommandError {
@@ -611,11 +618,12 @@ async fn run_transaction(
 ) -> Result<(), AttemptError> {
     loop {
         let mut interaction_error = None;
+        let previous = state.rerun_text.clone();
         let edited = &mut state.edited;
         let result = client
             .execute_transaction(spec.clone(), |request| match &request.kind {
                 Some(v1alpha::interaction_request::Kind::EditText(edit)) => {
-                    match edit_text(editor, edit) {
+                    match edit_text(editor, edit, previous.as_deref()) {
                         Ok(text) => {
                             *edited = Some(text.clone());
                             Ok(v1alpha::interaction_result::Result::Text(text))
@@ -646,6 +654,10 @@ async fn run_transaction(
                     spec.transaction_id = recipes::new_transaction_id();
                     state.transaction_id.clone_from(&spec.transaction_id);
                     state.sent = false;
+                    // The new id hasn't left the client: its outcome is known.
+                    state.outcome_unknown = false;
+                    // The editor opens on what the user already wrote.
+                    state.rerun_text.clone_from(&state.edited);
                     return Err(err.into());
                 }
                 if let Some(report) = &result.report {
@@ -657,7 +669,14 @@ async fn run_transaction(
                     .map_err(Into::into);
             }
             Err(err) if err.reason().as_deref() == Some(reason::TRANSACTION_RUNNING) => {
-                wait_while_running(client, workspace, &spec.transaction_id).await?;
+                wait_while_running(client, workspace, &spec.transaction_id)
+                    .await
+                    .map_err(|err| match err {
+                        AttemptError::Command(err) => {
+                            AttemptError::Command(keep_edited(err, state.edited.as_deref()))
+                        }
+                        err => err,
+                    })?;
                 // jj-daemon made progress: a later failure gets a fresh
                 // retry budget.
                 state.deadline = None;
@@ -724,12 +743,15 @@ fn transaction_outcome(
             let message =
                 "jj-daemon stopped while it ran the command; it may or may not have been applied";
             let err = match status {
-                // What jj-daemon recorded, e.g. the panic that stopped it.
-                Some(status) => crate::command_error::user_error_with_message(
-                    message,
-                    super::remote_error(&status),
-                ),
-                None => user_error(message),
+                // What jj-daemon recorded, e.g. the panic that stopped it,
+                // unless it only repeats the message.
+                Some(status) if status.message() != message => {
+                    crate::command_error::user_error_with_message(
+                        message,
+                        super::remote_error(&status),
+                    )
+                }
+                _ => user_error(message),
             };
             Err(keep_edited(
                 err.hinted("Run `jj op log` to see whether it was."),
@@ -757,20 +779,28 @@ fn transaction_outcome(
 /// a description: in a temporary `.jjdescription` file, with the cursor on
 /// the first line that isn't a `JJ:` comment. jj-daemon removes the
 /// comments.
-fn edit_text(editor: &TextEditor, edit: &v1alpha::EditText) -> Result<String, CommandError> {
+///
+/// `previous` is what the user wrote in an earlier attempt that applied
+/// nothing: the editor opens on it instead of jj-daemon's text, so the
+/// user's edit isn't lost.
+fn edit_text(
+    editor: &TextEditor,
+    edit: &v1alpha::EditText,
+    previous: Option<&str>,
+) -> Result<String, CommandError> {
+    let initial_text = previous.unwrap_or(&edit.initial_text);
     let suffix = Path::new(&edit.file_name_hint)
         .extension()
         .and_then(|extension| extension.to_str())
         .map(|extension| format!(".{extension}"));
-    let comment_lines = edit
-        .initial_text
+    let comment_lines = initial_text
         .lines()
         .take_while(|line| line.starts_with("JJ:"))
         .count();
     let line =
         LineNumber::new(u32::try_from(comment_lines + 1).unwrap_or(1)).unwrap_or(LineNumber::MIN);
     Ok(editor
-        .edit_str(&edit.initial_text, suffix.as_deref(), line)
+        .edit_str(initial_text, suffix.as_deref(), line)
         .map_err(|err| err.with_name("description"))?)
 }
 
@@ -834,6 +864,45 @@ mod tests {
         let err = transaction_outcome(transaction(Unresolved, "INTERNAL"), None).unwrap_err();
         assert_eq!(left_in(&err), None);
         assert!(transaction_outcome(transaction(Succeeded, ""), Some("my text\n")).is_ok());
+    }
+
+    #[test]
+    fn test_unresolved_cause_not_repeated() {
+        let message =
+            "jj-daemon stopped while it ran the command; it may or may not have been applied";
+        let mut same = transaction(v1alpha::TransactionState::Unresolved, "INTERNAL");
+        same.error.as_mut().unwrap().message = message.to_owned();
+        let err = transaction_outcome(same, None).unwrap_err();
+        assert_eq!(err.error.to_string(), message);
+        assert!(err.error.source().is_none());
+        // jj-daemon recorded something else, e.g. a panic: it is the cause.
+        let other = transaction(v1alpha::TransactionState::Unresolved, "INTERNAL");
+        let err = transaction_outcome(other, None).unwrap_err();
+        assert!(err.error.source().is_some());
+    }
+
+    #[test]
+    fn test_edit_text_starts_from_previous_text() {
+        let mut config = jj_lib::config::StackedConfig::with_defaults();
+        config.add_layer(
+            jj_lib::config::ConfigLayer::parse(
+                jj_lib::config::ConfigSource::User,
+                "ui.editor = 'true'",
+            )
+            .unwrap(),
+        );
+        let settings = UserSettings::from_config_and_home_dir(config, None).unwrap();
+        // The editor leaves the file as it is.
+        let editor = TextEditor::from_settings(&settings).unwrap();
+        let edit = v1alpha::EditText {
+            initial_text: "from jj-daemon\n".to_owned(),
+            file_name_hint: "editor.jjdescription".to_owned(),
+        };
+        assert_eq!(edit_text(&editor, &edit, None).unwrap(), "from jj-daemon\n");
+        assert_eq!(
+            edit_text(&editor, &edit, Some("written before\n")).unwrap(),
+            "written before\n"
+        );
     }
 
     #[test]
