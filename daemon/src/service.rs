@@ -90,6 +90,10 @@ pub struct Daemon {
     /// operation became a head.
     #[cfg(test)]
     fail_after_head_update: std::sync::atomic::AtomicBool,
+    /// Runs once at the start of the next transaction's work, on its
+    /// blocking thread.
+    #[cfg(test)]
+    pause_work: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Daemon {
@@ -124,6 +128,8 @@ impl Daemon {
             panic_after_publish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_after_head_update: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            pause_work: Mutex::new(None),
         })
     }
 
@@ -798,6 +804,13 @@ fn run_transaction(
             let daemon = daemon.clone();
             let progress = progress.clone();
             move || {
+                #[cfg(test)]
+                {
+                    let pause = daemon.pause_work.lock().unwrap().take();
+                    if let Some(pause) = pause {
+                        pause();
+                    }
+                }
                 let mut interact = |request: v1alpha::InteractionRequest| -> InteractionReply {
                     let message =
                         v1alpha::execute_transaction_response::Message::Interaction(request);
@@ -2019,6 +2032,7 @@ mod tests {
         let known = daemon.ledger.begin("t1", &mine).unwrap();
         let status = known_result(known, &mine, "transactions/t1").unwrap_err();
         assert_eq!(status.code(), tonic::Code::Aborted, "{status:?}");
+        assert_eq!(reason_of(&status), reason::TRANSACTION_RUNNING);
 
         // GetTransaction.
         let services = Services(Arc::new(daemon));
@@ -2191,17 +2205,16 @@ mod tests {
                 .unwrap()
         }
 
-        /// Begins transaction `id` with `steps` in the ledger, runs it and
-        /// returns its result.
-        async fn run(
+        /// The spec of transaction `id` with `steps`, in `invocation`.
+        fn spec(
             &self,
+            invocation: &Arc<Invocation>,
             id: &str,
             command: v1alpha::CommandKind,
             steps: Vec<v1alpha::action::Action>,
-        ) -> v1alpha::TransactionResult {
-            let invocation = self.invocation().await;
-            let spec = v1alpha::TransactionSpec {
-                invocation: invocation_name(&self.services.0, &invocation),
+        ) -> v1alpha::TransactionSpec {
+            v1alpha::TransactionSpec {
+                invocation: invocation_name(&self.services.0, invocation),
                 workspace: Some(self.workspace.clone()),
                 transaction_id: id.to_owned(),
                 command: command.into(),
@@ -2217,7 +2230,19 @@ mod tests {
                     })
                     .collect(),
                 ..Default::default()
-            };
+            }
+        }
+
+        /// Begins transaction `id` with `steps` in the ledger, runs it and
+        /// returns its result.
+        async fn run(
+            &self,
+            id: &str,
+            command: v1alpha::CommandKind,
+            steps: Vec<v1alpha::action::Action>,
+        ) -> v1alpha::TransactionResult {
+            let invocation = self.invocation().await;
+            let spec = self.spec(&invocation, id, command, steps);
             let daemon = &self.services.0;
             assert_eq!(
                 daemon.ledger.begin(id, &self.workspace).unwrap(),
@@ -2247,6 +2272,56 @@ mod tests {
                 .unwrap()
                 .into_inner()
         }
+    }
+
+    /// The reason in the `ErrorInfo` of `status`.
+    fn reason_of(status: &Status) -> String {
+        use jj_daemon_api::protos::google::rpc;
+        use prost::Message as _;
+        let details = rpc::Status::decode(status.details()).unwrap();
+        let info = details
+            .details
+            .iter()
+            .find(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+            .unwrap();
+        rpc::ErrorInfo::decode(info.value.as_slice())
+            .unwrap()
+            .reason
+    }
+
+    /// An ExecuteTransaction request stream that sends `begin` and ends.
+    fn begin_request(
+        spec: v1alpha::TransactionSpec,
+    ) -> Request<Streaming<v1alpha::ExecuteTransactionRequest>> {
+        let messages = tokio_stream::iter([Ok(v1alpha::ExecuteTransactionRequest {
+            message: Some(v1alpha::execute_transaction_request::Message::Begin(spec)),
+        })]);
+        let body = tonic::codec::EncodeBody::new_client(
+            tonic_prost::ProstEncoder::default(),
+            messages,
+            None,
+            None,
+        );
+        Request::new(Streaming::new_request(
+            tonic_prost::ProstDecoder::default(),
+            body,
+            None,
+            None,
+        ))
+    }
+
+    /// The result an ExecuteTransaction response stream ends with.
+    async fn result_of(
+        responses: &mut ReceiverStream<Result<v1alpha::ExecuteTransactionResponse, Status>>,
+    ) -> v1alpha::TransactionResult {
+        while let Some(response) = responses.next().await {
+            if let Some(v1alpha::execute_transaction_response::Message::Result(result)) =
+                response.unwrap().message
+            {
+                return result;
+            }
+        }
+        panic!("the stream ended without a result");
     }
 
     /// The name the daemon leases `invocation` under.
@@ -2431,6 +2506,51 @@ mod tests {
             .into_inner()
             .drained;
         assert!(drained);
+    }
+
+    /// The same begin, sent again while the transaction runs, is refused
+    /// with TRANSACTION_RUNNING; sent after it finished, it gets the stored
+    /// result. The transaction runs once.
+    #[tokio::test]
+    async fn test_repeated_begin() {
+        let served = Served::new();
+        let services = &served.services;
+        let invocation = served.invocation().await;
+        let spec = served.spec(&invocation, "t1", v1alpha::CommandKind::New, new_commit());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        *services.0.pause_work.lock().unwrap() = Some(Box::new(move || {
+            started_tx.send(()).ok();
+            resume_rx.recv().ok();
+        }));
+
+        let mut first = services
+            .execute_transaction(begin_request(spec.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        started_rx.await.unwrap();
+        // The first is running: the same begin is refused.
+        let status = services
+            .execute_transaction(begin_request(spec.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Aborted, "{status:?}");
+        assert_eq!(reason_of(&status), reason::TRANSACTION_RUNNING);
+
+        resume_tx.send(()).unwrap();
+        let result = result_of(&mut first).await;
+        let transaction = result.transaction.as_ref().unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Succeeded);
+        assert_eq!(transaction.operation_ids.len(), 1);
+        // Finished: the same begin gets the stored result, and nothing runs.
+        let mut again = services
+            .execute_transaction(begin_request(spec))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(result_of(&mut again).await, result);
+        assert_eq!(services.0.active.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
