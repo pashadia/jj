@@ -1051,27 +1051,50 @@ fn test_two_clients() {
 
 #[test]
 fn test_version() {
-    let contract = Contract::new();
-    let stock = contract.stock_env.work_dir("repo").run_jj(["version"]);
-    let daemon = contract.daemon_env.work_dir("client").run_jj(["version"]);
-    // jj's own line, as stock jj prints it, then jj-daemon's from the
-    // handshake.
-    assert_eq!(
-        daemon.stdout.normalized(),
-        format!(
-            "{}jj-daemon {} (protocol {})\n",
-            stock.stdout.normalized(),
-            env!("CARGO_PKG_VERSION"),
-            jj_daemon_api::PROTOCOL_VERSION
-        )
-    );
-    assert!(daemon.status.success());
-    // `--version` answers as in stock jj, even with jj-daemon down.
-    let stock = contract.stock_env.work_dir("repo").run_jj(["--version"]);
-    let daemon = contract.daemon_env.work_dir("client").run_jj(["--version"]);
-    assert_eq!(daemon.to_string(), stock.to_string());
-    let mut contract = contract;
-    contract.daemon.stop();
-    let daemon = contract.daemon_env.work_dir("client").run_jj(["--version"]);
-    assert_eq!(daemon.to_string(), stock.to_string());
+    let mut contract = Contract::new();
+    let stock_version = contract
+        .stock_env
+        .work_dir("repo")
+        .run_jj(["version"])
+        .stdout
+        .normalized()
+        .to_owned();
+    let flags: [&[&str]; 4] = [
+        &["--version"],
+        &["-V"],
+        &["--no-pager", "--version"],
+        &["--color", "invalid", "--version"],
+    ];
+    for running in [true, false] {
+        // `jj --version` answers as in stock jj, global flags checked, even
+        // with jj-daemon down.
+        for args in flags {
+            contract.run(args);
+        }
+        // `jj version`: jj's own line, as stock jj prints it, then jj-daemon's
+        // from the handshake, or a warning if jj-daemon is down.
+        let output = contract.daemon_env.work_dir("client").run_jj(["version"]);
+        assert!(output.status.success());
+        if running {
+            assert_eq!(
+                output.stdout.normalized(),
+                format!(
+                    "{stock_version}jj-daemon {} (protocol {})\n",
+                    env!("CARGO_PKG_VERSION"),
+                    jj_daemon_api::PROTOCOL_VERSION
+                )
+            );
+            assert_eq!(output.stderr.normalized(), "");
+        } else {
+            assert_eq!(output.stdout.normalized(), stock_version);
+            assert!(
+                output
+                    .stderr
+                    .normalized()
+                    .starts_with("Warning: jj-daemon didn't answer: "),
+                "{output}"
+            );
+        }
+        contract.daemon.stop();
+    }
 }
