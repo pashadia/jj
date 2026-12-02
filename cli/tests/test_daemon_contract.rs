@@ -1029,3 +1029,31 @@ fn test_refused_flags() {
         );
     }
 }
+
+#[test]
+fn test_quiet() {
+    let contract = contract_with_history();
+    // Stock jj prints the report of a mutating command as a status message,
+    // which --quiet silences.
+    insta::assert_snapshot!(contract.run(&["--quiet", "describe", "-m", "quiet"]), @"");
+    insta::assert_snapshot!(contract.run(&["--quiet", "describe", "-m", "quiet"]), @"");
+    insta::assert_snapshot!(contract.run(&["--quiet", "new"]), @"");
+    insta::assert_snapshot!(contract.run(&["--quiet", "describe", "-m", "quiet", "@-"]), @"");
+    // Warnings are not status messages: --quiet keeps them.
+    insta::assert_snapshot!(contract.run(&[
+        "--quiet",
+        "--config",
+        "revset-aliases.'immutable_heads()'='all()'",
+        "new",
+    ]), @"
+    ------- stderr -------
+    Warning: The working-copy commit became immutable; a new commit has been created on top of it.
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["--quiet", "log", "-r", "@-"]), @"
+    ○  vruxwmqv test.user@example.com 2001-02-02 21:05:14 c77e2ea6
+    │  (empty) (no description set)
+    ~
+    [EOF]
+    ");
+}

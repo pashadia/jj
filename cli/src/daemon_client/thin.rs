@@ -148,6 +148,16 @@ fn split_globals(args: &[String]) -> (Globals, Vec<String>) {
                 "--ignore-immutable" => globals.ignore_immutable = true,
                 "--no-pager" => globals.no_pager = true,
                 "--no-integrate-operation" => globals.no_integrate_operation = true,
+                // As in stock jj, --quiet is `ui.quiet`, which jj-daemon
+                // applies to the report it renders.
+                "--quiet" => globals.config.push(v1alpha::ConfigOverride {
+                    source: Some(v1alpha::config_override::Source::NameValue(
+                        v1alpha::NameValue {
+                            name: "ui.quiet".to_owned(),
+                            value: "true".to_owned(),
+                        },
+                    )),
+                }),
                 _ => {}
             }
             globals.words.push(arg.clone());

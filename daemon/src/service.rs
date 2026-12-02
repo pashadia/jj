@@ -1728,6 +1728,22 @@ fn execute(
         }
     };
     let report_render = render_of(spec.report_render.as_ref());
+    // With `--quiet` (`ui.quiet`), jj prints the warnings of the report but
+    // none of its status messages.
+    let quiet = invocation.settings.get_bool("ui.quiet").unwrap_or(false);
+    let audible = |lines: Vec<query::ReportLine>| -> Vec<query::ReportLine> {
+        if quiet {
+            lines
+                .into_iter()
+                .filter(|line| matches!(line, query::ReportLine::Warning(_)))
+                .collect()
+        } else {
+            lines
+        }
+    };
+    let base_lines = audible(base_lines);
+    let tx_lines = audible(tx_lines);
+    let notices = if quiet { Vec::new() } else { notices };
     let mut rendered: Vec<u8> = notices
         .iter()
         .flat_map(|n| format!("{n}\n").into_bytes())
@@ -1740,7 +1756,7 @@ fn execute(
         &base_lines,
     )?);
     if !tx.repo().has_changes() {
-        if !early_exit {
+        if !early_exit && !quiet {
             rendered.extend_from_slice(b"Nothing changed.\n");
         }
         return Ok(v1alpha::TransactionResult {
@@ -1809,7 +1825,7 @@ fn execute(
         panic!("test panic after publish");
     }
     // As stock jj prints when it merges concurrent operations.
-    for notice in &published.notices {
+    for notice in published.notices.iter().filter(|_| !quiet) {
         rendered.extend_from_slice(notice.as_bytes());
         rendered.push(b'\n');
     }
@@ -1844,6 +1860,9 @@ fn execute(
                         .to_owned(),
                 )],
             )?);
+        }
+        if quiet {
+            return Ok(out);
         }
         if rebased > 0 {
             out.extend_from_slice(format!("Rebased {rebased} descendant commits.\n").as_bytes());
