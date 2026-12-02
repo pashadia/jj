@@ -268,14 +268,21 @@ impl Ledger {
     }
 
     fn path(&self, id: &str) -> Result<PathBuf, DaemonError> {
-        // Client-chosen: never let it name another file.
+        // Client-chosen: never let it name another file. Lowercase only: on
+        // a case-insensitive volume, two ids that differ only in case would
+        // share a record.
         let valid = !id.is_empty()
             && id.len() <= 64
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         if !valid {
             return Err(DaemonError::invalid(
                 "TRANSACTION_ID",
-                format!("Invalid transaction id {id:?}"),
+                format!(
+                    "Invalid transaction id {id:?}: use at most 64 lowercase ASCII letters, \
+                     digits and '-'"
+                ),
             ));
         }
         Ok(self.dir.join(format!("{id}.toml")))
@@ -763,6 +770,28 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::new(temp_dir.path().to_owned()).unwrap();
         for id in ["", "../escape", "a/b", &"x".repeat(65)] {
+            let err = ledger.lookup(id).unwrap_err();
+            assert_eq!(err.reason, "TRANSACTION_ID", "{id:?}");
+        }
+        // A UUID as clients make them is valid.
+        let uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        assert_eq!(ledger.lookup(uuid).unwrap(), Lookup::Unknown);
+    }
+
+    /// Uppercase is refused, so two ids that differ only in case never share
+    /// a record on a case-insensitive volume.
+    #[test]
+    fn test_uppercase_ids_are_refused() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(temp_dir.path().join("transactions")).unwrap();
+        assert_eq!(
+            ledger.begin("abc-1", &workspace()).unwrap(),
+            Lookup::Unknown
+        );
+        for id in ["ABC-1", "Abc-1", "0F8FAD5B-D9CB-469F-A165-70867728950E"] {
+            let err = ledger.begin(id, &workspace()).unwrap_err();
+            assert_eq!(err.code, tonic::Code::InvalidArgument, "{id:?}");
+            assert_eq!(err.reason, "TRANSACTION_ID", "{id:?}");
             let err = ledger.lookup(id).unwrap_err();
             assert_eq!(err.reason, "TRANSACTION_ID", "{id:?}");
         }
