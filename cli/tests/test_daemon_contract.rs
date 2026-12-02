@@ -1136,10 +1136,9 @@ fn test_version() {
         } else {
             assert_eq!(output.stdout.normalized(), stock_version);
             assert!(
-                output
-                    .stderr
-                    .normalized()
-                    .starts_with("Warning: jj-daemon didn't answer: jj-daemon is not running"),
+                output.stderr.normalized().starts_with(
+                    "Warning: Couldn't get jj-daemon's version: jj-daemon is not running"
+                ),
                 "{output}"
             );
         }
@@ -1280,4 +1279,32 @@ fn test_version_only_as_the_command() {
     let contract = Contract::new();
     contract.run(&["log", "-r", "version"]);
     contract.run(&["log", "-r", "version", "--version"]);
+}
+
+#[test]
+fn test_version_with_hung_jj_daemon() {
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    // Something accepts connections on the socket and never answers, like a
+    // stopped jj-daemon.
+    let socket = contract.daemon.socket.clone();
+    jj_daemon_api::endpoint::prepare(&socket).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let mut accepted = Vec::new();
+        for stream in listener.incoming() {
+            accepted.push(stream);
+        }
+    });
+
+    // jj prints its own version, and warns after the answer timeout.
+    let start = Instant::now();
+    let output = contract.daemon_env.work_dir("client").run_jj(["version"]);
+    assert!(start.elapsed() < jj_cli_lib::ANSWER_TIMEOUT * 2);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stderr.normalized(),
+        "Warning: Couldn't get jj-daemon's version: jj-daemon didn't answer within 10 seconds\n"
+    );
+    std::fs::remove_file(&socket).ok();
 }

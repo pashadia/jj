@@ -500,9 +500,11 @@ async fn print_version(
             }
             Ok(())
         }
-        Err(err) => {
-            writeln!(ui.warning_default(), "jj-daemon didn't answer: {err}").map_err(internal_error)
-        }
+        Err(err) => writeln!(
+            ui.warning_default(),
+            "Couldn't get jj-daemon's version: {err}"
+        )
+        .map_err(internal_error),
     }
 }
 
