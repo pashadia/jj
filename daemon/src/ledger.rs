@@ -77,7 +77,8 @@ pub fn default_dir_for(
 /// What the ledger knows about a transaction.
 #[derive(Debug, PartialEq)]
 pub enum Lookup {
-    /// Never seen: it didn't reach jj-daemon, so it wasn't applied.
+    /// No record: jj-daemon never got the transaction, or its record was
+    /// removed after the retention period.
     Unknown,
     /// Running now, in this workspace.
     Running(v1alpha::WorkspaceRef),

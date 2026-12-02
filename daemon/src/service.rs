@@ -724,7 +724,7 @@ impl TransactionService for Services {
             Lookup::Unknown => {
                 return Err(DaemonError::not_found(
                     reason::TRANSACTION_NOT_FOUND,
-                    format!("jj-daemon has no record of {name}: it wasn't applied"),
+                    format!("jj-daemon has no record of {name}"),
                 )
                 .into());
             }
@@ -2060,6 +2060,41 @@ mod tests {
             .block_on()
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    }
+
+    #[test]
+    fn test_unknown_transaction_has_no_record() {
+        use prost::Message as _;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Notify::new()),
+            temp_dir.path().join("transactions"),
+            temp_dir.path().join("workspaces.toml"),
+        )
+        .unwrap();
+        let status = Services(Arc::new(daemon))
+            .get_transaction(Request::new(v1alpha::GetTransactionRequest {
+                name: "transactions/t1".to_owned(),
+                workspace: Some(v1alpha::WorkspaceRef {
+                    repository_id: "repo-1".to_owned(),
+                    workspace_name: "default".to_owned(),
+                }),
+            }))
+            .block_on()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        // Not "it wasn't applied": a record removed after the retention
+        // period reads the same.
+        assert_eq!(
+            status.message(),
+            "jj-daemon has no record of transactions/t1"
+        );
+        let details = jj_daemon_api::protos::google::rpc::Status::decode(status.details()).unwrap();
+        let info = jj_daemon_api::protos::google::rpc::ErrorInfo::decode(
+            details.details[0].value.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(info.reason, reason::TRANSACTION_NOT_FOUND);
     }
 
     /// A jj-daemon serving one workspace, `default` of repository `repo-1`,
