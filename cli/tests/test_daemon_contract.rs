@@ -547,22 +547,6 @@ fn test_write_while_jj_daemon_restarts() {
 
 #[test]
 fn test_records_stay_in_test_directory() {
-    // The user's state directory, where jj-daemon records transactions
-    // unless told otherwise. Transaction ids are random, so any record this
-    // test leaves there has a name that wasn't there before.
-    let user_ledger = jj_daemon::registry::default_path()
-        .parent()
-        .unwrap()
-        .join("transactions");
-    let user_records = || -> Vec<PathBuf> {
-        match std::fs::read_dir(&user_ledger) {
-            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(err) => panic!("{}: {err}", user_ledger.display()),
-        }
-    };
-    let before = user_records();
-
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
     contract.run(&["describe", "-m", "second"]);
@@ -575,16 +559,31 @@ fn test_records_stay_in_test_directory() {
     );
     contract.run(&["describe", "-m", "third"]);
 
-    let new: Vec<_> = user_records()
-        .into_iter()
-        .filter(|path| !before.contains(path))
+    // The test's records are in its own ledger...
+    let records: Vec<_> = std::fs::read_dir(&contract.daemon.ledger)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
         .collect();
     assert!(
-        new.is_empty(),
-        "records in the user's state directory: {new:?}"
+        records.len() >= 2,
+        "records in the test's ledger: {records:?}"
     );
-    let records = std::fs::read_dir(&contract.daemon.ledger).unwrap().count();
-    assert!(records >= 2, "{records} records in the test's ledger");
+    // ...and none of them is in the user's state directory, where jj-daemon
+    // records transactions unless told otherwise. Only this test's records
+    // are looked for: a jj-daemon the user runs writes there too.
+    let user_ledger = jj_daemon::registry::default_path()
+        .parent()
+        .unwrap()
+        .join("transactions");
+    let leaked: Vec<_> = records
+        .iter()
+        .map(|name| user_ledger.join(name))
+        .filter(|path| path.exists())
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "records in the user's state directory: {leaked:?}"
+    );
 }
 
 /// A repository with two commits, `first` (`@-`, with `a.txt`) and `second`
@@ -799,11 +798,19 @@ fn test_transaction_runs_at_most_once() {
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
     let client_root = contract.daemon_env.env_root().join("client");
     let connect = || connect(&client_root);
+    // Counted by stock jj in the backing repository, not through jj-daemon.
     let op_count = |contract: &Contract| {
         contract
             .daemon_env
-            .work_dir("client")
-            .run_jj(["op", "log", "--no-graph", "-T", "\"x\""])
+            .work_dir("backing")
+            .run_jj([
+                "op",
+                "log",
+                "--ignore-working-copy",
+                "--no-graph",
+                "-T",
+                "\"x\"",
+            ])
             .stdout
             .normalized()
             .len()
@@ -844,7 +851,8 @@ fn test_transaction_runs_at_most_once() {
     );
     assert_eq!(recorded, first_transaction);
     let ops_after = op_count(&contract);
-    assert!(ops_after > ops_before);
+    // One command, one operation.
+    assert_eq!(ops_after, ops_before + 1);
 
     // The same transaction again gets the recorded result and runs nothing.
     let again = block_on(async {
@@ -854,7 +862,7 @@ fn test_transaction_runs_at_most_once() {
             .await
             .unwrap()
     });
-    assert_eq!(again.transaction.unwrap(), first_transaction);
+    assert_eq!(again, first);
     assert_eq!(op_count(&contract), ops_after);
 
     // The record survives a jj-daemon restart.
@@ -959,7 +967,14 @@ fn test_concurrent_transactions_are_accepted() {
                                         &["@-".to_owned()],
                                         Some(&["from B".to_owned()]),
                                     );
-                                    client.execute_transaction(spec, |_| unreachable!()).await
+                                    // If B waited for A, the test would hang
+                                    // instead of failing.
+                                    tokio::time::timeout(
+                                        Duration::from_secs(30),
+                                        client.execute_transaction(spec, |_| unreachable!()),
+                                    )
+                                    .await
+                                    .expect("B waited for A")
                                 })
                             })
                             .join()
@@ -999,6 +1014,24 @@ fn test_concurrent_transactions_are_accepted() {
     ------- stderr -------
     Concurrent modification detected, resolving automatically.
     Rebased 1 descendant commits onto commits rewritten by other operation.
+    [EOF]
+    ");
+    // Both operations are in the operation log, and the merge after them.
+    let output = contract.daemon_env.work_dir("client").run_jj([
+        "op",
+        "log",
+        "--no-graph",
+        "-T",
+        "description.first_line() ++ \"\\n\"",
+    ]);
+    insta::assert_snapshot!(output, @r"
+    reconcile divergent operations
+    describe commit 8466042fe903b530f4212bc8e000071666926384
+    describe commit 1793df28a8b339d00fe962b517ba8a40b49a6ec9
+    commit f9f80beda0a6d860a87e765b920e9b7a525f35f8
+    snapshot working copy
+    add workspace 'default'
+
     [EOF]
     ");
 }
