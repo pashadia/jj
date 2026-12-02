@@ -999,10 +999,14 @@ pub struct TransactionSpec {
     /// "invocations/{invocation}".
     #[prost(string, tag = "1")]
     pub invocation: ::prost::alloc::string::String,
-    /// Client-assigned ID (AIP-133 style); also the idempotency key. Resending
-    /// `begin` with the same ID returns the recorded outcome, or attaches as a
-    /// read-only observer while it runs; it never executes twice. A reused ID
-    /// with a different spec fails with ALREADY_EXISTS.
+    /// Client-assigned ID (AIP-133 style); also the idempotency key. A
+    /// transaction never executes twice. Resending `begin` with the ID of a
+    /// finished transaction returns its recorded result. Resending it while the
+    /// transaction runs fails with ABORTED and reason TRANSACTION_RUNNING: wait
+    /// with GetTransaction, then send `begin` again. Joining a running
+    /// transaction to follow it is not implemented yet. The spec of a resent
+    /// `begin` is not compared with the recorded one: a reused ID returns the
+    /// earlier transaction's result whatever the new spec says.
     #[prost(string, tag = "2")]
     pub transaction_id: ::prost::alloc::string::String,
     /// Command semantics: operation description, immutability rule, guards.
