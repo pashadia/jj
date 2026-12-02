@@ -4,17 +4,18 @@ jj-daemon runs jj commands for jj-daemon workspaces. In such a workspace, `jj` p
 
 One jj-daemon per user serves all of the user's workspaces. `jj` never starts it; running it is deployment's job.
 
-The interface is specified by the contract draft v0 (`docs/jj-daemon-cli-contract-v0.md` in gcs-jj-infra). Where this code and the draft disagree, the draft wins.
+The interface is `daemon-api/src/protos/jj/daemon/v1alpha/daemon.proto`.
 
 ## Try it
 
 ```sh
 cargo build -p jj-cli -p jj-daemon          # target/debug/jj and target/debug/jj-daemon
+export PATH="$PWD/target/debug:$PATH"
 
 jj git init --no-colocate backing           # the repository jj-daemon serves
 jj-daemon serve &                           # listens on the default socket
 jj-daemon workspace add client --backing backing
-cd client && jj log                         # runs through jj-daemon
+(cd client && jj log)                       # runs through jj-daemon
 ```
 
 `jj-daemon workspace add` creates the client's `.jj`:
@@ -57,7 +58,7 @@ Defaults:
 ## What runs through jj-daemon
 
 Supported:
-- `jj log`, `jj status`, `jj op log`, `jj file show`;
+- `jj log` (without paths or `-p`), `jj status`, `jj op log`, `jj file show` (without `-T`);
 - `jj new` (without `-A`/`-B`), `jj describe -m`, and `jj describe` with the editor.
 
 Other commands fail with "not supported in jj-daemon workspaces yet". They never fall back to stock jj.
@@ -70,7 +71,7 @@ jj-daemon never scans the client's directory. In Demo 2, the directory holds onl
 |---|---|
 | `src/lib.rs` | `serve()`: the gRPC server on the socket |
 | `src/main.rs` | The command line |
-| `src/service.rs` | The gRPC services: CheckCompatibility, ResolveInvocation, RunQuery, ExecuteTransaction (`execute`), GetTransaction |
+| `src/service.rs` | The gRPC services: CheckCompatibility, GetDaemonStatus, DrainDaemon, ResolveInvocation, RunQuery, ExecuteTransaction (`execute`), GetTransaction, CancelTransaction |
 | `src/invocation.rs` | ResolveInvocation: registry lookup, the user's config from the request's environment, alias expansion, mapping the client's cwd into the backing workspace |
 | `src/engine.rs` | Loading the workspace and the repository (`WorkspaceCache`), revset evaluation, working-copy update after a transaction |
 | `src/query.rs` | Rendering with jj-cli's templater: log, status, op log, file show, reports |
@@ -104,4 +105,5 @@ The contract tests (`cli/tests/test_daemon_contract.rs`) run each command in two
 
 - Time zone: jj-daemon renders local times in its own time zone, not the client's. The contract tests show UTC.
 - Unix only.
+- No `jj-daemon workspace remove`: adding a workspace with the same name again fails with "already registered". To start over, pass a fresh `--registry PATH` to both `serve` and `workspace add`, or delete the entry from `workspaces.toml`.
 - Exactly-once execution has no test that drops the connection in the middle of a transaction. That needs jj-daemon in a separate process.
