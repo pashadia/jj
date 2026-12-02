@@ -262,11 +262,13 @@ fn not_durable(
     match &mut transaction.error {
         Some(status) => status.message = format!("{}\n{warning}", status.message),
         None => {
-            transaction.error = Some(jj_daemon_api::protos::google::rpc::Status {
-                code: err.code as i32,
-                message: warning,
-                details: vec![],
-            });
+            transaction.error = Some(
+                DaemonError {
+                    message: warning,
+                    ..err.clone()
+                }
+                .to_rpc_status(),
+            );
         }
     }
     result

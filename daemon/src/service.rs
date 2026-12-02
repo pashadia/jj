@@ -415,11 +415,16 @@ fn unresolved_result(name: &str) -> v1alpha::TransactionResult {
             name: name.to_owned(),
             state: v1alpha::TransactionState::Unresolved.into(),
             operation_ids: vec![],
-            error: Some(jj_daemon_api::protos::google::rpc::Status {
-                code: tonic::Code::Unknown as i32,
-                message: "jj-daemon stopped while it ran the command; it may or may not have been applied".to_owned(),
-                details: vec![],
-            }),
+            error: Some(
+                DaemonError {
+                    code: tonic::Code::Unknown,
+                    reason: reason::TRANSACTION_UNRESOLVED,
+                    message: "jj-daemon stopped while it ran the command; it may or may not have been applied".to_owned(),
+                    sources: vec![],
+                    hints: vec![],
+                }
+                .to_rpc_status(),
+            ),
         }),
         ..Default::default()
     }
@@ -821,11 +826,7 @@ fn finished_result(
     outcome: Result<Result<v1alpha::TransactionResult, DaemonError>, tokio::task::JoinError>,
     progress: Progress,
 ) -> v1alpha::TransactionResult {
-    let error = |err: DaemonError| jj_daemon_api::protos::google::rpc::Status {
-        code: err.code as i32,
-        message: err.message,
-        details: vec![],
-    };
+    let error = |err: DaemonError| err.to_rpc_status();
     let panicked = |join_error: &tokio::task::JoinError| {
         // A panic while holding a workspace mutex poisons it, and the next
         // `WorkspaceCache::lock` evicts exactly that entry; other entries
@@ -860,6 +861,7 @@ fn finished_result(
                 if let Some(transaction) = result.transaction.as_mut() {
                     transaction.error = Some(error(DaemonError {
                         code: tonic::Code::Unknown,
+                        reason: reason::TRANSACTION_UNRESOLVED,
                         message: format!(
                             "jj-daemon failed while it published the operation ({join_error}); \
                              it may or may not have been applied"
@@ -1885,11 +1887,7 @@ fn execute(
         None => (v1alpha::TransactionState::Succeeded, None),
         Some(err) => (
             v1alpha::TransactionState::SucceededWithErrors,
-            Some(jj_daemon_api::protos::google::rpc::Status {
-                code: err.code as i32,
-                message: err.message,
-                details: vec![],
-            }),
+            Some(err.to_rpc_status()),
         ),
     };
     Ok(v1alpha::TransactionResult {
@@ -2227,5 +2225,65 @@ mod tests {
         let result = finished_result("transactions/t1", Err(join_error), Progress::NotPublished);
         let transaction = result.transaction.unwrap();
         assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
+    }
+
+    #[tokio::test]
+    async fn test_stored_failure_keeps_details() {
+        let served = Served::new();
+        // A revset that doesn't parse: the error has a reason, a cause and a
+        // hint.
+        let describe = v1alpha::action::Action::Rewrite(v1alpha::RewriteAction {
+            commits: Some(v1alpha::RevisionSet {
+                selector: Some(v1alpha::revision_set::Selector::Revset("x(".to_owned())),
+            }),
+            ..Default::default()
+        });
+        let result = served
+            .run("t1", v1alpha::CommandKind::Describe, vec![describe])
+            .await;
+        let live = result.transaction.as_ref().unwrap();
+        assert_eq!(live.state(), v1alpha::TransactionState::Failed);
+        let error = live.error.as_ref().unwrap();
+        let type_urls: Vec<&str> = error
+            .details
+            .iter()
+            .map(|any| any.type_url.as_str())
+            .collect();
+        assert_eq!(
+            type_urls,
+            [
+                "type.googleapis.com/google.rpc.ErrorInfo",
+                "type.googleapis.com/jj.daemon.v1alpha.ErrorSources",
+                "type.googleapis.com/google.rpc.Help",
+            ]
+        );
+        // GetTransaction and a repeated begin answer with the same details.
+        assert_eq!(&served.get("t1").await, live);
+        let known = served
+            .services
+            .0
+            .ledger
+            .begin("t1", &served.workspace)
+            .unwrap();
+        assert_eq!(
+            known,
+            Lookup::Done(served.workspace.clone(), Box::new(result))
+        );
+    }
+
+    #[test]
+    fn test_unresolved_result_has_reason() {
+        use prost::Message as _;
+        let error = unresolved_result("transactions/t1")
+            .transaction
+            .unwrap()
+            .error
+            .unwrap();
+        let [info] = &error.details[..] else {
+            panic!("{error:?}");
+        };
+        let info =
+            jj_daemon_api::protos::google::rpc::ErrorInfo::decode(info.value.as_slice()).unwrap();
+        assert_eq!(info.reason, reason::TRANSACTION_UNRESOLVED);
     }
 }

@@ -61,6 +61,10 @@ pub mod reason {
     /// `NOT_FOUND`, on GetTransaction: jj-daemon never got this transaction,
     /// so it wasn't applied.
     pub const TRANSACTION_NOT_FOUND: &str = "TRANSACTION_NOT_FOUND";
+    /// `UNKNOWN`, the error of a transaction in state `UNRESOLVED`: jj-daemon
+    /// stopped or failed while it published the operation, so the
+    /// transaction may or may not have been applied.
+    pub const TRANSACTION_UNRESOLVED: &str = "TRANSACTION_UNRESOLVED";
 }
 
 /// Environment variables a client may forward in `ResolveInvocation`, plus
