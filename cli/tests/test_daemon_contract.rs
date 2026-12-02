@@ -1046,5 +1046,20 @@ fn test_two_clients() {
     ├─╯  first
     ◆  zzzzzzzz root() 00000000
     [EOF]
+    "); // Both clients' operations, in order. Only the descriptions: the
+    // setup's `workspace add` arguments differ between the two sides, and
+    // so do the operation ids.
+    insta::assert_snapshot!(
+        contract.run_in("client-b", "repo-b", &["op", "log", "-T", "description ++ \"\\n\""]),
+        @r"
+    @  new empty commit
+    ○  describe commit 337ba39f440ed5303225529cd74b3ffb790d486b
+    ○  create initial working-copy commit in workspace b
+    ○  add workspace 'b'
+    ○  commit f9f80beda0a6d860a87e765b920e9b7a525f35f8
+    ○  snapshot working copy
+    ○  add workspace 'default'
+    ○
+    [EOF]
     ");
 }
