@@ -139,6 +139,7 @@ prost = { workspace = true }
 prost-types = { workspace = true }
 test-case = { workspace = true }
 testutils = { workspace = true }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 # https://github.com/rust-lang/cargo/issues/2911#issuecomment-1483256987
 jj-cli = { path = ".", features = ["test-fakes"], default-features = false }
 
