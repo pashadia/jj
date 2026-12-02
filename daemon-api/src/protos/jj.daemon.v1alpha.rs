@@ -3461,9 +3461,13 @@ impl TransactionState {
 pub enum IntegrationOutcome {
     /// No operation was published.
     Unspecified = 0,
-    /// Published on the head the command started from.
+    /// The operation is in the operation log. Every successful publish has
+    /// this outcome, whether or not another operation was published on the
+    /// same head meanwhile: then the next command merges the heads, as in
+    /// stock jj.
     Accepted = 1,
-    /// The head had moved meanwhile; jj-daemon merged the operation with it.
+    /// Reserved for a publish that merges the operation with the head itself.
+    /// No current publish does.
     Merged = 2,
 }
 impl IntegrationOutcome {
