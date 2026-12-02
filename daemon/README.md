@@ -63,6 +63,8 @@ Supported:
 
 Other commands fail with "not supported in jj-daemon workspaces yet". They never fall back to stock jj.
 
+Some flags of the supported commands are ignored for now instead of refused, for example `jj log --stat`, `--summary` and `--count`, `jj describe --stdin` and `--editor`, and `--no-integrate-operation`.
+
 jj-daemon never scans the client's directory. In Demo 2, the directory holds only `.jj`; from Demo 3 on, jj-vfs reports writes. There are no snapshots, and `jj workspace update-stale` is not needed.
 
 ## Code map
@@ -85,17 +87,18 @@ On the client side, the client library is in `cli-lib/` and jj's path in a jj-da
 
 ## Where a Commit Cloud backend plugs in
 
-Today jj-daemon serves a local jj workspace. Replacing that touches four places. The interface, the CLI and the rest of jj-daemon don't depend on them.
+Today jj-daemon serves a local jj workspace. Replacing that touches these places; the gRPC interface and the CLI stay as they are.
 
-1. **Stores:** `WorkspaceCache::get` in `src/engine.rs` loads the workspace with `default_backend_factories()` and `default_working_copy_factories()`. Pass the Commit Cloud store factories there.
-2. **Publishing:** the body of `publish::publish` (see its TODO). Replace it so that it stores the operation as a new head and reports `ACCEPTED`, even if another client published meanwhile. Publishing merges nothing: the next command merges the heads, as in stock jj. Keep the signature and the `Published` fields.
+1. **Stores:** `WorkspaceCache::get` in `src/engine.rs` loads the workspace with `default_workspace_loader_factory()` (which reads a local `.jj/repo`), `default_backend_factories()` and `default_working_copy_factories()`. Pass the Commit Cloud store factories there. The cache key (`load_fingerprint`, `repo_identity`) is built from the device and inode of the local `.jj` and `.jj/repo`, and needs another identity.
+2. **Publishing:** the body of `publish::publish` (see its TODO). Replace it so that it stores the operation as a new head and reports `ACCEPTED`, even if another client published meanwhile. Publishing merges nothing: the next command merges the heads, as in stock jj. Keep the signature and the `Published` fields. Once the store factories are swapped, the current body (`tx.commit()`) may already do this.
 3. **Workspaces:** `src/registry.rs`, if workspaces come from the server instead of a local file.
 4. **Transaction outcomes:** `src/ledger.rs`, if outcomes must outlive the machine.
+5. **Working copy and repository config:** `update_working_copy` in `src/engine.rs` checks out the new commit on local disk after a transaction, and `src/invocation.rs` reads the repository's config from the backing `.jj/repo`. Both assume a local backing workspace.
 
 ## Tests
 
 ```sh
-cargo test -p jj-daemon                                   # unit tests
+cargo test -p jj-daemon -p jj-cli-lib -p jj-daemon-api   # unit tests
 cargo test -p jj-cli --test runner test_daemon            # contract and detection tests
 ```
 
@@ -105,5 +108,6 @@ The contract tests (`cli/tests/test_daemon_contract.rs`) run each command in two
 
 - Time zone: jj-daemon renders local times in its own time zone, not the client's. The contract tests show UTC.
 - Unix only.
+- `RepositoryService` is in the interface but jj-daemon doesn't implement it.
 - No `jj-daemon workspace remove`: adding a workspace with the same name again fails with "already registered". To start over, pass a fresh `--registry PATH` to both `serve` and `workspace add`, or delete the entry from `workspaces.toml`.
 - Exactly-once execution has no test that drops the connection in the middle of a transaction. That needs jj-daemon in a separate process.
