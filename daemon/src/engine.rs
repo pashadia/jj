@@ -461,19 +461,33 @@ impl Revsets {
             &id_prefix_context,
             candidates,
         );
-        let hits: Vec<_> = evaluator
+        // Like stock jj, look only at the first hit, and refuse the rewrite
+        // if the immutable set can't be evaluated.
+        let first_hit = evaluator
             .evaluate_to_commit_ids()
             .block_on()
-            .map_err(|err| DaemonError::internal(format!("{err}")))?
-            .collect::<Vec<_>>()
+            .map_err(|err| {
+                DaemonError::from_command_error("REVSET_RESOLUTION", &CommandError::from(err))
+            })?
+            .next()
             .block_on();
-        if let Some(Ok(id)) = hits.into_iter().next() {
-            return Err(DaemonError::precondition(
-                "IMMUTABLE_COMMIT",
-                format!("Commit {} is immutable", &id.hex()[..12]),
-            ));
-        }
-        Ok(())
+        check_first_immutable_hit(first_hit)
+    }
+}
+
+fn check_first_immutable_hit(
+    hit: Option<Result<CommitId, revset::RevsetEvaluationError>>,
+) -> Result<(), DaemonError> {
+    match hit {
+        None => Ok(()),
+        Some(Ok(id)) => Err(DaemonError::precondition(
+            "IMMUTABLE_COMMIT",
+            format!("Commit {} is immutable", &id.hex()[..12]),
+        )),
+        Some(Err(err)) => Err(DaemonError::from_command_error(
+            "REVSET_RESOLUTION",
+            &CommandError::from(err),
+        )),
     }
 }
 
@@ -618,4 +632,30 @@ pub fn update_working_copy(
         .block_on()
         .map_err(|err| DaemonError::precondition("CHECKOUT_FAILED", err))?;
     Ok(Some(stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use jj_lib::revset::RevsetEvaluationError;
+
+    use super::*;
+
+    #[test]
+    fn test_check_first_immutable_hit() {
+        assert!(check_first_immutable_hit(None).is_ok());
+
+        let id = CommitId::from_hex("0123456789abcdef0123456789abcdef01234567");
+        let err = check_first_immutable_hit(Some(Ok(id))).unwrap_err();
+        assert_eq!(err.reason, "IMMUTABLE_COMMIT");
+        assert_eq!(err.message, "Commit 0123456789ab is immutable");
+
+        // An evaluation error must not let the rewrite through.
+        let err = check_first_immutable_hit(Some(Err(RevsetEvaluationError::Other(
+            "index is unreadable".into(),
+        ))))
+        .unwrap_err();
+        assert_eq!(err.code, tonic::Code::InvalidArgument);
+        assert_eq!(err.reason, "REVSET_RESOLUTION");
+        assert_eq!(err.message, "index is unreadable");
+    }
 }
