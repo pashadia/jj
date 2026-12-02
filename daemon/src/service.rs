@@ -467,6 +467,11 @@ fn run_query(
     }
     let (_entry, repo, name, revsets, mut notices) =
         phase_a(daemon, invocation, query.snapshot_policy())?;
+    // The snapshot and merge notices are status lines, which stock jj drops
+    // with `--quiet` (`ui.quiet`). Warnings stay.
+    if invocation.settings.get_bool("ui.quiet").unwrap_or(false) {
+        notices.clear();
+    }
     if let Some(v1alpha::query::Kind::File(file)) = &query.kind {
         if !matches!(
             file.operation,
@@ -1766,6 +1771,22 @@ fn execute(
         }
     };
     let report_render = render_of(spec.report_render.as_ref());
+    // With `--quiet` (`ui.quiet`), jj prints the warnings of the report but
+    // none of its status messages.
+    let quiet = invocation.settings.get_bool("ui.quiet").unwrap_or(false);
+    let audible = |lines: Vec<query::ReportLine>| -> Vec<query::ReportLine> {
+        if quiet {
+            lines
+                .into_iter()
+                .filter(|line| matches!(line, query::ReportLine::Warning(_)))
+                .collect()
+        } else {
+            lines
+        }
+    };
+    let base_lines = audible(base_lines);
+    let tx_lines = audible(tx_lines);
+    let notices = if quiet { Vec::new() } else { notices };
     let mut rendered: Vec<u8> = notices
         .iter()
         .flat_map(|n| format!("{n}\n").into_bytes())
@@ -1778,7 +1799,7 @@ fn execute(
         &base_lines,
     )?);
     if !tx.repo().has_changes() {
-        if !early_exit {
+        if !early_exit && !quiet {
             rendered.extend_from_slice(b"Nothing changed.\n");
         }
         return Ok(v1alpha::TransactionResult {
@@ -1860,7 +1881,7 @@ fn execute(
         panic!("test panic after publish");
     }
     // As stock jj prints when it merges concurrent operations.
-    for notice in &published.notices {
+    for notice in published.notices.iter().filter(|_| !quiet) {
         rendered.extend_from_slice(notice.as_bytes());
         rendered.push(b'\n');
     }
@@ -1895,6 +1916,9 @@ fn execute(
                         .to_owned(),
                 )],
             )?);
+        }
+        if quiet {
+            return Ok(out);
         }
         if rebased > 0 {
             out.extend_from_slice(format!("Rebased {rebased} descendant commits.\n").as_bytes());
@@ -2438,6 +2462,69 @@ mod tests {
     }
 
     /// `jj new`: a new commit on `@`.
+    /// The report of each transaction: a new commit, a bookmark on it
+    /// (empty, so with a warning), and abandoning it.
+    async fn reports(served: &Served) -> Vec<String> {
+        let bookmark = v1alpha::action::Action::SetRef(v1alpha::SetRefAction {
+            kind: v1alpha::RefKind::Bookmark.into(),
+            names: vec!["b".to_owned()],
+            target: Some(v1alpha::set_ref_action::Target::Commit(
+                v1alpha::CommitSelector {
+                    selector: Some(v1alpha::commit_selector::Selector::Revset("@".to_owned())),
+                },
+            )),
+            ..Default::default()
+        });
+        let abandon = v1alpha::action::Action::Abandon(v1alpha::AbandonAction {
+            commits: Some(v1alpha::RevisionSet {
+                selector: Some(v1alpha::revision_set::Selector::Revset("@".to_owned())),
+            }),
+            ..Default::default()
+        });
+        let mut reports = Vec::new();
+        for (id, command, steps) in [
+            ("t1", v1alpha::CommandKind::New, new_commit()),
+            ("t2", v1alpha::CommandKind::Bookmark, vec![bookmark]),
+            ("t3", v1alpha::CommandKind::Abandon, vec![abandon]),
+        ] {
+            let result = served.run(id, command, steps).await;
+            assert_eq!(
+                result.transaction.as_ref().unwrap().state(),
+                v1alpha::TransactionState::Succeeded,
+                "{result:?}"
+            );
+            reports.push(String::from_utf8(result.report.unwrap_or_default().rendered).unwrap());
+        }
+        reports
+    }
+
+    #[tokio::test]
+    async fn test_quiet_keeps_only_warnings() {
+        let served = Served::new();
+        let loud = reports(&served).await;
+        let served = Served::new();
+        std::fs::write(
+            served.temp_dir.path().join("config.toml"),
+            "ui.quiet = true\n",
+        )
+        .unwrap();
+        let quiet = reports(&served).await;
+        // Without --quiet: the status lines of the transaction and of what it
+        // was based on, and the working-copy report.
+        assert!(
+            loud[1].contains("\nCreated 1 bookmarks pointing to "),
+            "{loud:?}"
+        );
+        assert!(loud[2].starts_with("Abandoned 1 commits:\n"), "{loud:?}");
+        assert!(
+            loud[2].contains("\nRebased 1 descendant commits"),
+            "{loud:?}"
+        );
+        assert!(loud[2].contains("\nWorking copy  (@) now at: "), "{loud:?}");
+        // With it, only the warnings.
+        assert_eq!(quiet, ["", "Warning: Target revision is empty.\n", ""]);
+    }
+
     fn new_commit() -> Vec<v1alpha::action::Action> {
         vec![v1alpha::action::Action::NewCommit(
             v1alpha::NewCommitAction::default(),

@@ -221,33 +221,47 @@ impl Contract {
     /// first.
     #[track_caller]
     fn run_normalized(&self, args: &[&str], normalize: impl Fn(String) -> String) -> CommandOutput {
-        self.run_in_normalized("client", "repo", args, normalize)
+        self.run_in_configured("client", "repo", args, |cmd| cmd, normalize)
+    }
+
+    /// [`Self::run`], with the command configured by `configure` on both
+    /// sides (for example, to give it stdin).
+    #[track_caller]
+    fn run_with(
+        &self,
+        args: &[&str],
+        configure: impl Fn(&mut assert_cmd::Command) -> &mut assert_cmd::Command,
+    ) -> CommandOutput {
+        self.run_in_configured("client", "repo", args, configure, |text| text)
     }
 
     /// [`Self::run`] in the workspace `client_dir` on jj-daemon's side and
     /// `stock_dir` on the stock side.
     #[track_caller]
     fn run_in(&self, client_dir: &str, stock_dir: &str, args: &[&str]) -> CommandOutput {
-        self.run_in_normalized(client_dir, stock_dir, args, |text| text)
+        self.run_in_configured(client_dir, stock_dir, args, |cmd| cmd, |text| text)
     }
 
+    /// [`Self::run_in`], with the command configured by `configure` and
+    /// stderr normalized by `normalize` on both sides.
     #[track_caller]
-    fn run_in_normalized(
+    fn run_in_configured(
         &self,
         client_dir: &str,
         stock_dir: &str,
         args: &[&str],
+        configure: impl Fn(&mut assert_cmd::Command) -> &mut assert_cmd::Command,
         normalize: impl Fn(String) -> String,
     ) -> CommandOutput {
         let daemon_output = self
             .daemon_env
             .work_dir(client_dir)
-            .run_jj(args)
+            .run_jj_with(|cmd| configure(cmd.args(args)))
             .normalize_stderr_with(&normalize);
         let stock_output = self
             .stock_env
             .work_dir(stock_dir)
-            .run_jj(args)
+            .run_jj_with(|cmd| configure(cmd.args(args)))
             .normalize_stderr_with(&normalize);
         assert_eq!(
             daemon_output.to_string(),
@@ -1107,11 +1121,15 @@ fn test_version() {
         .stdout
         .normalized()
         .to_owned();
-    let flags: [&[&str]; 4] = [
+    let flags: [&[&str]; 6] = [
         &["--version"],
         &["-V"],
         &["--no-pager", "--version"],
         &["--color", "invalid", "--version"],
+        // Stock jj reports a malformed --config before the version, and
+        // answers despite flags jj-daemon refuses for other commands.
+        &["--config", "foo", "--version"],
+        &["--no-integrate-operation", "--version"],
     ];
     for running in [true, false] {
         // `jj --version` answers as in stock jj, global flags checked, even
@@ -1307,4 +1325,271 @@ fn test_version_with_hung_jj_daemon() {
         "Warning: Couldn't get jj-daemon's version: jj-daemon didn't answer within 10 seconds\n"
     );
     std::fs::remove_file(&socket).ok();
+}
+
+// Flags jj-daemon can't honour yet: jj refuses the command, before it sends
+// anything to run, instead of ignoring the flag and doing something else
+// than stock jj would.
+
+/// Runs `jj args` through jj-daemon only, for a command it must refuse, and
+/// checks that the repository didn't change.
+#[track_caller]
+fn run_refused(contract: &Contract, args: &[&str]) -> CommandOutput {
+    let backing = contract.daemon_env.work_dir("backing");
+    let before = backing.current_operation_id();
+    let output = contract.daemon_env.work_dir("client").run_jj(args);
+    assert_eq!(
+        backing.current_operation_id(),
+        before,
+        "jj {args:?} changed the repository"
+    );
+    output
+}
+
+#[test]
+fn test_refused_flags() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(run_refused(&contract, &["log", "--stat"]), @r"
+    ------- stderr -------
+    Error: `jj log --stat` is not supported in jj-daemon workspaces yet
+    [EOF]
+    [exit status: 1]
+    ");
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--no-integrate-operation", "describe", "-m", "x"],
+            "--no-integrate-operation",
+        ),
+        (&["describe", "--editor", "-m", "x"], "describe --editor"),
+        (&["describe", "--editor", "--stdin"], "describe --editor"),
+        (&["log", "--count"], "log --count"),
+        (&["log", "-s"], "log --summary"),
+        (&["log", "--stat"], "log --stat"),
+        (&["log", "--git"], "log --git"),
+        (&["log", "--types"], "log --types"),
+        (&["log", "--name-only"], "log --name-only"),
+        (&["log", "--color-words"], "log --color-words"),
+        (&["log", "--context", "5"], "log --context"),
+        (&["log", "--tool", "meld"], "log --tool"),
+        (&["log", "--ignore-all-space"], "log --ignore-all-space"),
+        (
+            &["log", "--ignore-space-change"],
+            "log --ignore-space-change",
+        ),
+        (&["op", "log", "--stat"], "op log --stat"),
+        (&["op", "log", "--summary"], "op log --summary"),
+        (&["op", "log", "--tool", "meld"], "op log --tool"),
+        (
+            &["op", "log", "--ignore-all-space"],
+            "op log --ignore-all-space",
+        ),
+        (&["status", "a.txt"], "status PATHS"),
+    ];
+    for (args, refused) in cases {
+        let output = run_refused(&contract, args);
+        assert_eq!(
+            output.to_string(),
+            format!(
+                "------- stderr -------\nError: `jj {refused}` is not supported in jj-daemon \
+                 workspaces yet\n[EOF]\n[exit status: 1]\n"
+            ),
+            "jj {args:?}"
+        );
+    }
+}
+
+#[test]
+fn test_quiet() {
+    let contract = contract_with_history();
+    // Stock jj prints the report of a mutating command as a status message,
+    // which --quiet silences.
+    insta::assert_snapshot!(contract.run(&["--quiet", "describe", "-m", "quiet"]), @"");
+    insta::assert_snapshot!(contract.run(&["--quiet", "describe", "-m", "quiet"]), @"");
+    insta::assert_snapshot!(contract.run(&["--quiet", "new"]), @"");
+    insta::assert_snapshot!(contract.run(&["--quiet", "describe", "-m", "quiet", "@-"]), @"");
+    // Warnings are not status messages: --quiet keeps them.
+    insta::assert_snapshot!(contract.run(&[
+        "--quiet",
+        "--config",
+        "revset-aliases.'immutable_heads()'='all()'",
+        "new",
+    ]), @"
+    ------- stderr -------
+    Warning: The working-copy commit became immutable; a new commit has been created on top of it.
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["--quiet", "log", "-r", "@-"]), @"
+    ○  vruxwmqv test.user@example.com 2001-02-02 21:05:14 c77e2ea6
+    │  (empty) (no description set)
+    ~
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_describe_stdin() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(
+        contract.run_with(&["describe", "--stdin"], |cmd| cmd.write_stdin("from stdin\n\nbody")),
+        @"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz e42a4dce from stdin
+    Parent commit (@-)      : qpvuntsm 8466042f first
+    [EOF]
+    ");
+    insta::assert_snapshot!(
+        contract.run(&["log", "-r", "@", "--no-graph", "-T", "description"]), @"
+    from stdin
+
+    body
+    [EOF]
+    ");
+    insta::assert_snapshot!(
+        contract.run_with(&["describe", "--stdin"], |cmd| cmd.write_stdin("")), @"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz 46c125a0 (no description set)
+    Parent commit (@-)      : qpvuntsm 8466042f first
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_limit_zero() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["log", "-n", "0"]), @"");
+    insta::assert_snapshot!(contract.run(&["log", "-n", "0", "--no-graph"]), @"");
+    insta::assert_snapshot!(contract.run(&["op", "log", "-n", "0"]), @"");
+    // The revisions are still resolved, as in stock jj.
+    insta::assert_snapshot!(contract.run(&["log", "-n", "0", "-r", "nonexistent"]), @"
+    ------- stderr -------
+    Error: Revision `nonexistent` doesn't exist
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
+fn test_malformed_config() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(contract.run(&["--config", "foo", "log"]), @"
+    ------- stderr -------
+    Config error: --config must be specified as NAME=VALUE
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(contract.run(&["--config", "foo", "describe", "-m", "x"]), @"
+    ------- stderr -------
+    Config error: --config must be specified as NAME=VALUE
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(contract.run(&["--config=a b=1", "log"]), @"
+    ------- stderr -------
+    Config error: --config name cannot be parsed
+    Caused by: TOML parse error at line 1, column 3
+      |
+    1 | a b
+      |   ^
+    unexpected content, expected nothing
+
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(contract.run(&["--config-file", "missing.toml", "describe", "-m", "x"]), @"
+    ------- stderr -------
+    Config error: Failed to read configuration file
+    Caused by:
+    1: Cannot access missing.toml
+    2: No such file or directory (os error 2)
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    std::fs::write(
+        contract
+            .daemon_env
+            .env_root()
+            .join("client")
+            .join("bad.toml"),
+        "a b",
+    )
+    .unwrap();
+    std::fs::write(
+        contract.stock_env.env_root().join("repo").join("bad.toml"),
+        "a b",
+    )
+    .unwrap();
+    insta::assert_snapshot!(contract.run(&["--config-file", "bad.toml", "log"]), @"
+    ------- stderr -------
+    Config error: Configuration cannot be parsed as TOML document
+    Caused by: TOML parse error at line 1, column 3
+      |
+    1 | a b
+      |   ^
+    key with no value, expected `=`
+
+    Hint: Check the config file: bad.toml
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    ");
+    // Nothing changed.
+    insta::assert_snapshot!(contract.run(&["log", "-r", "@", "--no-graph", "-T", "description"]), @"
+    second
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_quiet_read_after_concurrent_operation() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.run(&["--at-op", "@-", "describe", "-m", "concurrent"]);
+    // The next command merges the two heads; with --quiet, it doesn't say
+    // so, as in stock jj.
+    insta::assert_snapshot!(
+        contract.run(&["--quiet", "log", "--no-graph", "-r", "@", "-T", "description"]),
+        @"");
+}
+
+#[test]
+fn test_quiet_write_after_concurrent_operation() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.run(&["--at-op", "@-", "describe", "-m", "concurrent"]);
+    // A write merges the two heads first; with --quiet, it doesn't say so.
+    insta::assert_snapshot!(contract.run(&["--quiet", "describe", "-m", "after"]), @"");
+}
+
+#[test]
+fn test_global_flag_in_alias() {
+    let contract = Contract::new();
+    contract.daemon_env.add_config(
+        r#"aliases.nio = ["--no-integrate-operation", "new"]
+aliases.qlog = ["log", "--quiet"]"#,
+    );
+    // jj-daemon expands aliases after it resolved the configuration, so it
+    // can't honour global flags from an alias: jj refuses them instead of
+    // ignoring them.
+    let client = contract.daemon_env.work_dir("client");
+    insta::assert_snapshot!(client.run_jj(["nio"]), @r"
+    ------- stderr -------
+    Error: Global flags in aliases (`--no-integrate-operation`) are not supported in jj-daemon workspaces yet
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(client.run_jj(["qlog"]), @r"
+    ------- stderr -------
+    Error: Global flags in aliases (`--quiet`) are not supported in jj-daemon workspaces yet
+    [EOF]
+    [exit status: 1]
+    ");
+    insta::assert_snapshot!(
+        client.run_jj(["op", "log", "-n", "1", "--no-graph", "-T", "description"]),
+        @r"
+    add workspace 'default'[EOF]
+    ");
 }

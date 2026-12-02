@@ -21,12 +21,15 @@
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
+use std::io;
+use std::io::Read as _;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::time::Duration;
 
 use clap::ArgMatches;
+use clap::parser::ValueSource;
 use jj_cli_lib::Client;
 use jj_cli_lib::ClientError;
 use jj_cli_lib::discovery::DaemonWorkspace;
@@ -44,8 +47,10 @@ use tokio::time::Instant;
 use crate::command_error::CommandError;
 use crate::command_error::internal_error;
 use crate::command_error::user_error;
+use crate::config::ConfigArgKind;
 use crate::config::config_from_environment;
 use crate::config::default_config_layers;
+use crate::config::parse_config_args;
 use crate::description_util::LineNumber;
 use crate::description_util::TextEditor;
 use crate::ui::Ui;
@@ -68,16 +73,20 @@ const BOOL_FLAGS: &[&str] = &[
     "--no-pager",
     "--quiet",
     "--debug",
+    "--no-integrate-operation",
 ];
 
 #[derive(Default)]
 struct Globals {
     config: Vec<v1alpha::ConfigOverride>,
+    /// The values of `--config` and `--config-file`, as given and in order.
+    config_args: Vec<(ConfigArgKind, String)>,
     at_operation: Option<String>,
     color: Option<String>,
     ignore_working_copy: bool,
     ignore_immutable: bool,
     no_pager: bool,
+    no_integrate_operation: bool,
     /// The global words, put back before parsing.
     words: Vec<String>,
 }
@@ -117,6 +126,9 @@ fn split_globals(args: &[String]) -> (Globals, Vec<String>) {
                 "--at-op" | "--at-operation" => globals.at_operation = Some(value),
                 "--color" => globals.color = Some(value),
                 "--config" => {
+                    globals
+                        .config_args
+                        .push((ConfigArgKind::Item, value.clone()));
                     if let Some((name, value)) = value.split_once('=') {
                         globals.config.push(v1alpha::ConfigOverride {
                             source: Some(v1alpha::config_override::Source::NameValue(
@@ -129,6 +141,9 @@ fn split_globals(args: &[String]) -> (Globals, Vec<String>) {
                     }
                 }
                 _ => {
+                    globals
+                        .config_args
+                        .push((ConfigArgKind::File, value.clone()));
                     // --config-file: relative to the client's cwd.
                     let path = env::current_dir()
                         .map_or_else(|_| value.clone().into(), |cwd| cwd.join(&value));
@@ -144,6 +159,17 @@ fn split_globals(args: &[String]) -> (Globals, Vec<String>) {
                 "--ignore-working-copy" => globals.ignore_working_copy = true,
                 "--ignore-immutable" => globals.ignore_immutable = true,
                 "--no-pager" => globals.no_pager = true,
+                "--no-integrate-operation" => globals.no_integrate_operation = true,
+                // As in stock jj, --quiet is `ui.quiet`, which jj-daemon
+                // applies to the report it renders.
+                "--quiet" => globals.config.push(v1alpha::ConfigOverride {
+                    source: Some(v1alpha::config_override::Source::NameValue(
+                        v1alpha::NameValue {
+                            name: "ui.quiet".to_owned(),
+                            value: "true".to_owned(),
+                        },
+                    )),
+                }),
                 _ => {}
             }
             globals.words.push(arg.clone());
@@ -213,18 +239,48 @@ fn unsupported(command: &str) -> CommandError {
     ))
 }
 
+/// Whether `id` was given on the command line.
+fn given(matches: &ArgMatches, id: &str) -> bool {
+    matches.value_source(id) == Some(ValueSource::CommandLine)
+}
+
+/// The diff-format flags (`DiffFormatArgs`) by argument id. jj-daemon can't
+/// show diffs in `log` or `op log` yet, and each of these flags asks for one.
+const DIFF_FORMAT_FLAGS: &[(&str, &str)] = &[
+    ("summary", "--summary"),
+    ("stat", "--stat"),
+    ("types", "--types"),
+    ("name_only", "--name-only"),
+    ("git", "--git"),
+    ("color_words", "--color-words"),
+    ("tool", "--tool"),
+    ("context", "--context"),
+    ("ignore_all_space", "--ignore-all-space"),
+    ("ignore_space_change", "--ignore-space-change"),
+];
+
+/// Refuses `jj {command}` if any diff-format flag was given.
+fn refuse_diff_formats(command: &str, matches: &ArgMatches) -> Result<(), CommandError> {
+    match DIFF_FORMAT_FLAGS.iter().find(|(id, _)| given(matches, id)) {
+        Some((_, flag)) => Err(unsupported(&format!("{command} {flag}"))),
+        None => Ok(()),
+    }
+}
+
 /// A command as jj-daemon runs it.
 enum Request {
-    /// A read.
-    Query(v1alpha::Query),
+    /// A read, and whether to print what jj-daemon renders.
+    Query { query: v1alpha::Query, print: bool },
     /// A mutating command: one transaction.
     Transaction(v1alpha::TransactionSpec),
 }
 
-/// Translates a parsed command into a request.
+/// Translates a parsed command into a request. `stdin` keeps what
+/// `describe --stdin` read, so that a later attempt sends the same text.
 fn translate(
     matches: &ArgMatches,
     context: &mut recipes::Context,
+    stdin: &mut Option<String>,
 ) -> Result<Request, CommandError> {
     let Some((name, sub)) = matches.subcommand() else {
         return Err(unsupported(""));
@@ -247,38 +303,83 @@ fn translate(
             )))
         }
         "describe" | "desc" => {
-            // Without -m, jj-daemon asks for the editor (EditText).
+            // jj-daemon edits the description either from -m or in the
+            // editor, not one and then the other.
+            if flag(sub, "editor") && (!paragraphs.is_empty() || flag(sub, "stdin")) {
+                return Err(unsupported("describe --editor"));
+            }
+            let paragraphs = if flag(sub, "stdin") {
+                // As stock jj: stdin as it is, ending with a newline, which
+                // is how jj-daemon takes a single paragraph.
+                if stdin.is_none() {
+                    let mut text = String::new();
+                    io::stdin().read_to_string(&mut text)?;
+                    *stdin = Some(text);
+                }
+                vec![stdin.clone().unwrap_or_default()]
+            } else {
+                paragraphs
+            };
+            // Without -m or --stdin, jj-daemon asks for the editor (EditText).
             let paragraphs = (!paragraphs.is_empty()).then_some(paragraphs.as_slice());
             Ok(Request::Transaction(recipes::describe(
                 context, &revisions, paragraphs,
             )))
         }
-        _ => translate_query(name, sub, context).map(Request::Query),
+        _ => {
+            let mut print = true;
+            let query = translate_query(name, sub, context, &mut print)?;
+            Ok(Request::Query { query, print })
+        }
     }
 }
 
-/// Translates a parsed read command into a query.
+/// `-n`/`--limit`. jj-daemon reads a limit of 0 as no limit, so `-n 0` asks
+/// for one entry and clears `print`: stock jj prints nothing, but still fails
+/// as it would without `-n 0`, for example on a revision that doesn't exist.
+fn limit_arg(matches: &ArgMatches, print: &mut bool) -> Option<usize> {
+    match usize_arg(matches, "limit") {
+        Some(0) => {
+            *print = false;
+            Some(1)
+        }
+        limit => limit,
+    }
+}
+
+/// Translates a parsed read command into a query. Clears `print` if jj must
+/// not print what jj-daemon renders.
 fn translate_query(
     name: &str,
     sub: &ArgMatches,
     context: &mut recipes::Context,
+    print: &mut bool,
 ) -> Result<v1alpha::Query, CommandError> {
     match name {
         "log" => {
             if !raw_strings(sub, "paths").is_empty() || flag(sub, "patch") {
                 return Err(unsupported("log PATHS / log -p"));
             }
+            if flag(sub, "count") {
+                return Err(unsupported("log --count"));
+            }
+            refuse_diff_formats("log", sub)?;
             let template = raw_strings(sub, "template").into_iter().next();
             Ok(recipes::log(
                 context,
                 &raw_strings(sub, "revisions"),
                 template.as_deref(),
-                usize_arg(sub, "limit"),
+                limit_arg(sub, print),
                 flag(sub, "no_graph"),
                 flag(sub, "reversed"),
             ))
         }
-        "status" | "st" => Ok(recipes::status(context)),
+        "status" | "st" => {
+            if !raw_strings(sub, "paths").is_empty() {
+                return Err(unsupported("status PATHS"));
+            }
+            Ok(recipes::status(context))
+        }
         "file" => match sub.subcommand() {
             Some(("show", args)) => {
                 if args.try_get_raw("template").ok().flatten().is_some() {
@@ -302,11 +403,12 @@ fn translate_query(
                 if flag(args, "reversed") || flag(args, "op_diff") || flag(args, "patch") {
                     return Err(unsupported("op log --reversed / --op-diff / -p"));
                 }
+                refuse_diff_formats("op log", args)?;
                 context.render.graph = !flag(args, "no_graph");
                 if let Some(template) = raw_strings(args, "template").into_iter().next() {
                     context.render.template = template;
                 }
-                Ok(recipes::op_log(context, usize_arg(args, "limit")))
+                Ok(recipes::op_log(context, limit_arg(args, print)))
             }
             Some((other, _)) => Err(unsupported(&format!("op {other}"))),
             None => Err(unsupported("op")),
@@ -402,15 +504,18 @@ pub async fn run(
                 .map_err(|arg| user_error(format!("Non-UTF-8 argument: {}", arg.to_string_lossy())))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let (globals, rest) = split_globals(&args);
     // `jj --version` and `jj version` need no repository: answer them here,
-    // as stock jj does, even when jj-daemon is down.
-    let (_, rest) = split_globals(&args);
+    // as stock jj does, even when jj-daemon is down. Stock jj still reports a
+    // malformed --config first.
     if matches!(
         rest.first().map(String::as_str),
         Some("--version" | "-V" | "version")
     ) {
+        check_config_args(&globals)?;
         return print_version(ui, workspace, &args, version).await;
     }
+    check_globals(&globals)?;
     let mut backoff = FIRST_BACKOFF;
     let mut state = AttemptState {
         transaction_id: recipes::new_transaction_id(),
@@ -529,6 +634,8 @@ struct AttemptState {
     /// The text the user last wrote in the editor, kept until jj-daemon
     /// reports that it used it.
     edited: Option<String>,
+    /// What `describe --stdin` read: stdin can be read only once.
+    stdin: Option<String>,
     /// The text to open the editor on when the command runs again under a
     /// new id, because the earlier attempt applied nothing.
     rerun_text: Option<String>,
@@ -567,6 +674,30 @@ fn keep_edited(mut err: CommandError, edited: Option<&str>) -> CommandError {
     err
 }
 
+/// Checks the global flags before jj talks to jj-daemon: fails on a
+/// malformed `--config`, as stock jj does, and refuses the flags jj-daemon
+/// can't honour yet.
+fn check_globals(globals: &Globals) -> Result<(), CommandError> {
+    check_config_args(globals)?;
+    if globals.no_integrate_operation {
+        // jj-daemon always publishes the operation.
+        return Err(unsupported("--no-integrate-operation"));
+    }
+    Ok(())
+}
+
+fn check_config_args(globals: &Globals) -> Result<(), CommandError> {
+    // Stock jj reports a malformed --config (no `=`, a bad name or value) or
+    // a --config-file it can't read before anything else.
+    let args = globals
+        .config_args
+        .iter()
+        .map(|(kind, value)| (*kind, value.as_str()))
+        .collect::<Vec<_>>();
+    parse_config_args(&args)?;
+    Ok(())
+}
+
 /// One attempt at the whole exchange.
 async fn attempt(
     ui: &mut Ui,
@@ -599,6 +730,21 @@ async fn attempt(
     let matches = crate::commands::default_app()
         .try_get_matches_from(words)
         .map_err(CommandError::from)?;
+    // The global flags on the command line are handled above. jj-daemon
+    // expands aliases only after it resolved the configuration, so global
+    // flags that come from an alias (or `ui.default-command`) would be
+    // ignored: refuse them instead.
+    if let Some(flag) = split_globals(&invocation.expanded_args)
+        .0
+        .words
+        .iter()
+        .find(|word| word.starts_with('-'))
+    {
+        return Err(user_error(format!(
+            "Global flags in aliases (`{flag}`) are not supported in jj-daemon workspaces yet"
+        ))
+        .into());
+    }
 
     let mut context = recipes::Context {
         invocation: invocation.name.clone(),
@@ -624,15 +770,15 @@ async fn attempt(
             graph: true,
         },
     };
-    let request = translate(&matches, &mut context)?;
+    let request = translate(&matches, &mut context, &mut state.stdin)?;
     if !state.warned {
         for warning in &invocation.warnings {
             writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;
         }
         state.warned = true;
     }
-    let query = match request {
-        Request::Query(query) => query,
+    let (query, print) = match request {
+        Request::Query { query, print } => (query, print),
         Request::Transaction(mut spec) => {
             spec.transaction_id.clone_from(&state.transaction_id);
             let settings = UserSettings::from_config_and_home_dir(config, env::home_dir())
@@ -642,12 +788,14 @@ async fn attempt(
             return run_transaction(ui, &client, &workspace.workspace, spec, &editor, state).await;
         }
     };
-    ui.request_pager();
+    if print {
+        ui.request_pager();
+    }
     let mut write_error = None;
     let result = client
         .run_query(query, |payload| {
             let result = match payload {
-                Payload::Rendered(bytes) => ui.stdout().write_all(&bytes),
+                Payload::Rendered(bytes) if print => ui.stdout().write_all(&bytes),
                 Payload::Diagnostic(diagnostic) => writeln!(ui.stderr(), "{}", diagnostic.message),
                 _ => return Ok(()),
             };
@@ -1198,6 +1346,23 @@ mod tests {
         assert!(err.is_retryable());
         assert!(nothing_published(&transaction(Failed, "INTERACTION_CANCELLED")).is_none());
         assert!(nothing_published(&transaction(Unresolved, reason::SERVER_UNAVAILABLE)).is_none());
+    }
+
+    #[test]
+    fn test_limit_zero_asks_for_one_entry() {
+        let limit = |args: &[&str]| {
+            let matches = crate::commands::default_app()
+                .try_get_matches_from(["jj"].iter().chain(args))
+                .unwrap();
+            let (_, sub) = matches.subcommand().unwrap();
+            let mut print = true;
+            (limit_arg(sub, &mut print), print)
+        };
+        // jj-daemon reads 0 as no limit: jj asks for one entry and prints
+        // nothing.
+        assert_eq!(limit(&["log", "-n", "0"]), (Some(1), false));
+        assert_eq!(limit(&["log", "-n", "3"]), (Some(3), true));
+        assert_eq!(limit(&["log"]), (None, true));
     }
 
     #[tokio::test(start_paused = true)]
