@@ -13,9 +13,10 @@
 // limitations under the License.
 
 //! The transaction ledger: the outcome of every transaction, by the
-//! `transaction_id` the client chose, so that a transaction never runs twice
-//! and a client whose connection dropped can ask what happened (the contract
-//! draft, section 8.2).
+//! `transaction_id` the client chose. A begin with a `transaction_id` that
+//! jj-daemon already knows never runs the transaction again; it answers with
+//! what is known instead. A client whose connection dropped asks what
+//! happened with `GetTransaction`.
 //!
 //! Records are files, one per transaction, so they survive a jj-daemon
 //! restart. A transaction is recorded as running before it starts and with
