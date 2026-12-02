@@ -1096,3 +1096,215 @@ fn test_two_clients() {
     [EOF]
     ");
 }
+
+#[test]
+fn test_version() {
+    let mut contract = Contract::new();
+    let stock_version = contract
+        .stock_env
+        .work_dir("repo")
+        .run_jj(["version"])
+        .stdout
+        .normalized()
+        .to_owned();
+    let flags: [&[&str]; 4] = [
+        &["--version"],
+        &["-V"],
+        &["--no-pager", "--version"],
+        &["--color", "invalid", "--version"],
+    ];
+    for running in [true, false] {
+        // `jj --version` answers as in stock jj, global flags checked, even
+        // with jj-daemon down.
+        for args in flags {
+            contract.run(args);
+        }
+        // `jj version`: jj's own line, as stock jj prints it, then jj-daemon's
+        // from the handshake, or a warning if jj-daemon is down.
+        let output = contract.daemon_env.work_dir("client").run_jj(["version"]);
+        assert!(output.status.success());
+        if running {
+            assert_eq!(
+                output.stdout.normalized(),
+                format!(
+                    "{stock_version}jj-daemon {} (protocol {})\n",
+                    env!("CARGO_PKG_VERSION"),
+                    jj_daemon_api::PROTOCOL_VERSION
+                )
+            );
+            assert_eq!(output.stderr.normalized(), "");
+        } else {
+            assert_eq!(output.stdout.normalized(), stock_version);
+            assert!(
+                output.stderr.normalized().starts_with(
+                    "Warning: Couldn't get jj-daemon's version: jj-daemon is not running"
+                ),
+                "{output}"
+            );
+        }
+        contract.daemon.stop();
+    }
+}
+
+/// A jj-daemon that answers only `CheckCompatibility`, with another build
+/// and protocol version.
+#[derive(Clone)]
+struct OtherVersion {
+    protocol_version: &'static str,
+}
+
+#[tonic::async_trait]
+impl jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleService for OtherVersion {
+    async fn check_compatibility(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::CheckCompatibilityRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::CheckCompatibilityResponse>, tonic::Status>
+    {
+        Ok(tonic::Response::new(
+            jj_daemon_api::v1alpha::CheckCompatibilityResponse {
+                protocol_version: self.protocol_version.to_owned(),
+                jj_version: "9.9.9".to_owned(),
+                ..Default::default()
+            },
+        ))
+    }
+
+    async fn get_daemon_status(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::GetDaemonStatusRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::DaemonStatus>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+
+    async fn drain_daemon(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::DrainDaemonRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::DrainDaemonResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+}
+
+/// Serves `stub` on `socket` while `f` runs.
+fn with_stub<T>(socket: &Path, stub: OtherVersion, f: impl FnOnce() -> T) -> T {
+    use jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleServiceServer;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let socket_path = socket.to_owned();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                jj_daemon_api::endpoint::prepare(&socket_path).unwrap();
+                let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+                let incoming = futures::stream::unfold(listener, |listener| async move {
+                    let accepted = listener.accept().await.map(|(stream, _)| stream);
+                    Some((accepted, listener))
+                });
+                tonic::transport::Server::builder()
+                    .add_service(LifecycleServiceServer::new(stub))
+                    .serve_with_incoming_shutdown(incoming, async {
+                        stopped.await.ok();
+                    })
+                    .await
+                    .unwrap();
+                std::fs::remove_file(&socket_path).ok();
+            });
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "the stub didn't start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = f();
+    stop.send(()).unwrap();
+    thread.join().unwrap();
+    result
+}
+
+#[test]
+fn test_version_of_another_jj_daemon() {
+    let mut contract = Contract::new();
+    let stock_version = contract
+        .stock_env
+        .work_dir("repo")
+        .run_jj(["version"])
+        .stdout
+        .normalized()
+        .to_owned();
+    contract.daemon.stop();
+    let socket = contract.daemon.socket.clone();
+    let client = contract.daemon_env.work_dir("client");
+
+    // Another build of the same protocol: jj-daemon's version is its own.
+    let output = with_stub(
+        &socket,
+        OtherVersion {
+            protocol_version: "v1beta",
+        },
+        || client.run_jj(["version"]),
+    );
+    assert_eq!(
+        output.stdout.normalized(),
+        format!("{stock_version}jj-daemon 9.9.9 (protocol v1beta)\n")
+    );
+    assert_eq!(output.stderr.normalized(), "");
+
+    // Another major protocol version: both versions, and why jj can't use
+    // this jj-daemon.
+    let output = with_stub(
+        &socket,
+        OtherVersion {
+            protocol_version: "v2",
+        },
+        || client.run_jj(["version"]),
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout.normalized(),
+        format!("{stock_version}jj-daemon 9.9.9 (protocol v2)\n")
+    );
+    assert_eq!(
+        output.stderr.normalized(),
+        format!(
+            "Warning: jj speaks protocol {}, but jj-daemon speaks protocol v2\n",
+            jj_daemon_api::PROTOCOL_VERSION
+        )
+    );
+}
+
+#[test]
+fn test_version_only_as_the_command() {
+    // `version` elsewhere is an ordinary word, here a revision.
+    let contract = Contract::new();
+    contract.run(&["log", "-r", "version"]);
+    contract.run(&["log", "-r", "version", "--version"]);
+}
+
+#[test]
+fn test_version_with_hung_jj_daemon() {
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    // Something accepts connections on the socket and never answers, like a
+    // stopped jj-daemon.
+    let socket = contract.daemon.socket.clone();
+    jj_daemon_api::endpoint::prepare(&socket).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let mut accepted = Vec::new();
+        for stream in listener.incoming() {
+            accepted.push(stream);
+        }
+    });
+
+    // jj prints its own version, and warns after the answer timeout.
+    let start = Instant::now();
+    let output = contract.daemon_env.work_dir("client").run_jj(["version"]);
+    assert!(start.elapsed() < jj_cli_lib::ANSWER_TIMEOUT * 2);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stderr.normalized(),
+        "Warning: Couldn't get jj-daemon's version: jj-daemon didn't answer within 10 seconds\n"
+    );
+    std::fs::remove_file(&socket).ok();
+}

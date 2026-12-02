@@ -393,6 +393,7 @@ pub async fn run(
     ui: &mut Ui,
     workspace: &DaemonWorkspace,
     args: Vec<OsString>,
+    version: &'static str,
 ) -> Result<(), CommandError> {
     let args = args
         .into_iter()
@@ -401,6 +402,15 @@ pub async fn run(
                 .map_err(|arg| user_error(format!("Non-UTF-8 argument: {}", arg.to_string_lossy())))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // `jj --version` and `jj version` need no repository: answer them here,
+    // as stock jj does, even when jj-daemon is down.
+    let (_, rest) = split_globals(&args);
+    if matches!(
+        rest.first().map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
+        return print_version(ui, workspace, &args, version).await;
+    }
     let mut backoff = FIRST_BACKOFF;
     let mut state = AttemptState {
         transaction_id: recipes::new_transaction_id(),
@@ -451,6 +461,51 @@ fn after_failure(
         super::client_error(err)
     };
     Err(keep_edited(err, state.edited.as_deref()))
+}
+
+/// Answers `jj --version` and `jj version`. clap checks the global flags as
+/// in stock jj, and answers `--version` with an error that the caller prints.
+/// `jj version` prints jj's line, then jj-daemon's from the handshake, with a
+/// warning if jj-daemon speaks another major protocol version, or a warning
+/// if jj-daemon doesn't answer: stock `jj version` never fails.
+async fn print_version(
+    ui: &mut Ui,
+    workspace: &DaemonWorkspace,
+    args: &[String],
+    version: &'static str,
+) -> Result<(), CommandError> {
+    let mut app = crate::commands::default_app().version(version);
+    let words = std::iter::once("jj").chain(args.iter().map(String::as_str));
+    app.try_get_matches_from_mut(words)
+        .map_err(CommandError::from)?;
+    write!(ui.stdout(), "{}", app.render_version()).map_err(internal_error)?;
+    let compatibility = async {
+        Client::connect(&workspace.socket)
+            .await?
+            .compatibility()
+            .await
+    };
+    match compatibility.await {
+        Ok(compatibility) => {
+            writeln!(
+                ui.stdout(),
+                "jj-daemon {} (protocol {})",
+                compatibility.jj_version,
+                compatibility.protocol_version
+            )
+            .map_err(internal_error)?;
+            // The case where the user most needs both versions.
+            if let Err(err) = jj_cli_lib::check_compatibility_response(&compatibility) {
+                writeln!(ui.warning_default(), "{err}").map_err(internal_error)?;
+            }
+            Ok(())
+        }
+        Err(err) => writeln!(
+            ui.warning_default(),
+            "Couldn't get jj-daemon's version: {err}"
+        )
+        .map_err(internal_error),
+    }
 }
 
 /// What carries over from one attempt to the next.

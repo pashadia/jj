@@ -44,8 +44,9 @@ use crate::ui::Ui;
 ///
 /// The workspace is the one `-R`/`--repository` names, or the nearest
 /// ancestor of the current directory with a `.jj`, as in stock jj. Only its
-/// `.jj/working_copy/type` is read to decide.
-pub fn run_if_daemon_workspace() -> Option<u8> {
+/// `.jj/working_copy/type` is read to decide. `version` is jj's version, as
+/// `jj version` prints it.
+pub fn run_if_daemon_workspace(version: &'static str) -> Option<u8> {
     let scanned = early_args::scan(env::args_os().skip(1));
     let Ok(cwd) = env::current_dir() else {
         // Stock jj reports this.
@@ -71,7 +72,7 @@ pub fn run_if_daemon_workspace() -> Option<u8> {
         .expect("default config should be valid, env vars are stringly typed");
     let result = match detected {
         Ok(None) => Err(not_a_daemon_workspace(&root)),
-        Ok(Some(workspace)) => run(&mut ui, &workspace, scanned.args),
+        Ok(Some(workspace)) => run(&mut ui, &workspace, scanned.args, version),
         Err(err) => Err(user_error(err)),
     };
     // Prints the outcome the way stock jj does.
@@ -96,12 +97,13 @@ fn run(
     ui: &mut Ui,
     workspace: &DaemonWorkspace,
     args: Vec<std::ffi::OsString>,
+    version: &'static str,
 ) -> Result<(), CommandError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(internal_error)?;
-    runtime.block_on(thin::run(ui, workspace, args))
+    runtime.block_on(thin::run(ui, workspace, args, version))
 }
 
 #[cfg(not(unix))]
@@ -109,6 +111,7 @@ fn run(
     _ui: &mut Ui,
     _workspace: &DaemonWorkspace,
     _args: Vec<std::ffi::OsString>,
+    _version: &'static str,
 ) -> Result<(), CommandError> {
     Err(user_error(
         "jj-daemon workspaces are only supported on Unix",

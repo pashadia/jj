@@ -244,7 +244,7 @@ impl LifecycleService for Services {
         }
         Ok(Response::new(v1alpha::CheckCompatibilityResponse {
             protocol_version: jj_daemon_api::PROTOCOL_VERSION.to_owned(),
-            jj_version: "0.47.1".to_owned(),
+            jj_version: env!("CARGO_PKG_VERSION").to_owned(),
             action_catalog_version: jj_daemon_api::ACTION_CATALOG_VERSION,
             daemon_capabilities: vec!["interaction.edit_text".to_owned()],
             daemon_instance: self.0.instance.clone(),
