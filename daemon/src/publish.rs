@@ -84,11 +84,13 @@ pub fn publish(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::time::Instant;
 
     use jj_lib::config::ConfigLayer;
     use jj_lib::config::ConfigSource;
     use jj_lib::config::StackedConfig;
+    use jj_lib::op_store::OperationId;
     use jj_lib::ref_name::WorkspaceName;
     use jj_lib::repo::Repo as _;
     use jj_lib::settings::UserSettings;
@@ -125,6 +127,32 @@ mod tests {
             .unwrap();
     }
 
+    /// The outcome the operation log shows for `published`: `ACCEPTED` if
+    /// its one operation is in the operation log, `MERGED` if it also names a
+    /// merge operation whose parents include it, `UNSPECIFIED` otherwise.
+    fn outcome_in_op_log(
+        repo: &ReadonlyRepo,
+        published: &Published,
+    ) -> v1alpha::IntegrationOutcome {
+        let op_store = repo.loader().op_store();
+        let read = |id: &[u8]| {
+            op_store
+                .read_operation(&OperationId::new(id.to_vec()))
+                .block_on()
+                .ok()
+        };
+        match published.operation_ids.as_slice() {
+            [id] if read(id).is_some() => v1alpha::IntegrationOutcome::Accepted,
+            [id, merge]
+                if read(merge)
+                    .is_some_and(|merge| merge.parents.contains(&OperationId::new(id.clone()))) =>
+            {
+                v1alpha::IntegrationOutcome::Merged
+            }
+            _ => v1alpha::IntegrationOutcome::Unspecified,
+        }
+    }
+
     /// Two transactions start from the same operation and publish one after
     /// the other, as two clients would. Both are ACCEPTED: the second leaves
     /// two operation heads, which the next command merges, and that is not
@@ -154,21 +182,37 @@ mod tests {
         new_commit(&mut second);
 
         let first = publish(first, "first", &workspace, &invocation).unwrap();
-        assert_eq!(first.outcome, v1alpha::IntegrationOutcome::Accepted);
         let second = publish(second, "second", &workspace, &invocation).unwrap();
-        assert_eq!(second.outcome, v1alpha::IntegrationOutcome::Accepted);
-        assert_eq!(
-            second.operation_ids,
-            vec![second.repo.op_id().as_bytes().to_vec()]
-        );
+        for published in [&first, &second] {
+            // Each publish reports what the operation log shows, and that
+            // is ACCEPTED: its one operation, on the starting operation.
+            assert_eq!(published.outcome, outcome_in_op_log(&repo, published));
+            assert_eq!(published.outcome, v1alpha::IntegrationOutcome::Accepted);
+            assert_eq!(
+                published.operation_ids,
+                vec![published.repo.op_id().as_bytes().to_vec()]
+            );
+            assert_eq!(
+                published.repo.operation().parent_ids(),
+                [repo.op_id().clone()]
+            );
+        }
 
-        // The second publish raced the first: both operations are heads.
-        let heads = repo
+        // The second publish raced the first: the heads are exactly the two
+        // operations, unmerged.
+        let heads: HashSet<OperationId> = repo
             .loader()
             .op_heads_store()
             .get_op_heads()
             .block_on()
-            .unwrap();
-        assert_eq!(heads.len(), 2);
+            .unwrap()
+            .into_iter()
+            .collect();
+        let expected: HashSet<OperationId> = [first.repo.op_id(), second.repo.op_id()]
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(heads, expected);
     }
 }
