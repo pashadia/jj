@@ -754,11 +754,19 @@ fn test_transaction_runs_at_most_once() {
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
     let client_root = contract.daemon_env.env_root().join("client");
     let connect = || connect(&client_root);
+    // Counted by stock jj in the backing repository, not through jj-daemon.
     let op_count = |contract: &Contract| {
         contract
             .daemon_env
-            .work_dir("client")
-            .run_jj(["op", "log", "--no-graph", "-T", "\"x\""])
+            .work_dir("backing")
+            .run_jj([
+                "op",
+                "log",
+                "--ignore-working-copy",
+                "--no-graph",
+                "-T",
+                "\"x\"",
+            ])
             .stdout
             .normalized()
             .len()
@@ -799,7 +807,8 @@ fn test_transaction_runs_at_most_once() {
     );
     assert_eq!(recorded, first_transaction);
     let ops_after = op_count(&contract);
-    assert!(ops_after > ops_before);
+    // One command, one operation.
+    assert_eq!(ops_after, ops_before + 1);
 
     // The same transaction again gets the recorded result and runs nothing.
     let again = block_on(async {
@@ -809,7 +818,7 @@ fn test_transaction_runs_at_most_once() {
             .await
             .unwrap()
     });
-    assert_eq!(again.transaction.unwrap(), first_transaction);
+    assert_eq!(again, first);
     assert_eq!(op_count(&contract), ops_after);
 
     // The record survives a jj-daemon restart.
@@ -914,7 +923,14 @@ fn test_concurrent_transactions_are_accepted() {
                                         &["@-".to_owned()],
                                         Some(&["from B".to_owned()]),
                                     );
-                                    client.execute_transaction(spec, |_| unreachable!()).await
+                                    // If B waited for A, the test would hang
+                                    // instead of failing.
+                                    tokio::time::timeout(
+                                        Duration::from_secs(30),
+                                        client.execute_transaction(spec, |_| unreachable!()),
+                                    )
+                                    .await
+                                    .expect("B waited for A")
                                 })
                             })
                             .join()
@@ -954,6 +970,24 @@ fn test_concurrent_transactions_are_accepted() {
     ------- stderr -------
     Concurrent modification detected, resolving automatically.
     Rebased 1 descendant commits onto commits rewritten by other operation.
+    [EOF]
+    ");
+    // Both operations are in the operation log, and the merge after them.
+    let output = contract.daemon_env.work_dir("client").run_jj([
+        "op",
+        "log",
+        "--no-graph",
+        "-T",
+        "description.first_line() ++ \"\\n\"",
+    ]);
+    insta::assert_snapshot!(output, @r"
+    reconcile divergent operations
+    describe commit 8466042fe903b530f4212bc8e000071666926384
+    describe commit 1793df28a8b339d00fe962b517ba8a40b49a6ec9
+    commit f9f80beda0a6d860a87e765b920e9b7a525f35f8
+    snapshot working copy
+    add workspace 'default'
+
     [EOF]
     ");
 }
