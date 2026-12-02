@@ -64,8 +64,6 @@ Supported:
 
 Other commands fail with "not supported in jj-daemon workspaces yet". They never fall back to stock jj.
 
-Some flags of the supported commands are ignored for now instead of refused, for example `jj log --stat`, `--summary` and `--count`, `jj describe --stdin` and `--editor`, and `--no-integrate-operation`.
-
 jj-daemon never scans the client's directory. In Demo 2, the directory holds only `.jj`; from Demo 3 on, jj-vfs reports writes. There are no snapshots, and `jj workspace update-stale` is not needed.
 
 ## Code map
