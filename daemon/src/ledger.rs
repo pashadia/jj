@@ -176,7 +176,13 @@ impl Ledger {
         if known != Lookup::Unknown {
             return Ok(known);
         }
-        write(&path, workspace, None)?;
+        if let Err(err) = write(&path, workspace, None) {
+            // The error may come after the rename, from the directory sync:
+            // a record left behind would read as UNRESOLVED although the
+            // transaction never ran. There was no record before this begin.
+            fs::remove_file(&path).ok();
+            return Err(err);
+        }
         state.running.insert(id.to_owned(), workspace.clone());
         Ok(Lookup::Unknown)
     }
@@ -313,6 +319,13 @@ fn read(path: &Path) -> Result<Lookup, DaemonError> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the directory sync of the next [`write`] on this thread fail,
+    /// after the rename.
+    pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn write(
     path: &Path,
     workspace: &v1alpha::WorkspaceRef,
@@ -347,6 +360,10 @@ fn write(
     file.sync_all().map_err(DaemonError::internal)?;
     drop(file);
     fs::rename(&temp, path).map_err(DaemonError::internal)?;
+    #[cfg(test)]
+    if FAIL_DIR_SYNC.take() {
+        return Err(DaemonError::internal("test failure syncing the directory"));
+    }
     fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(DaemonError::internal)
@@ -574,6 +591,24 @@ mod tests {
             ledger.lookup("t1").unwrap(),
             Lookup::Done(workspace(), Box::new(failed))
         );
+    }
+
+    #[test]
+    fn test_failed_begin_leaves_no_record() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone());
+        // The record is renamed into place, then the directory sync fails.
+        FAIL_DIR_SYNC.set(true);
+        assert!(ledger.begin("t1", &workspace()).is_err());
+        assert!(!dir.join("t1.toml").exists());
+        // Nothing ran: the id is unknown, now and after a restart.
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Unknown);
+        drop(ledger);
+        let ledger = Ledger::new(dir);
+        assert_eq!(ledger.lookup("t1").unwrap(), Lookup::Unknown);
+        // A retry runs it.
+        assert_eq!(ledger.begin("t1", &workspace()).unwrap(), Lookup::Unknown);
     }
 
     #[test]

@@ -2024,6 +2024,31 @@ mod tests {
         assert_eq!(transaction.state(), v1alpha::TransactionState::Running);
     }
 
+    #[test]
+    fn test_failed_begin_is_not_found() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Notify::new()),
+            temp_dir.path().join("transactions"),
+            temp_dir.path().join("workspaces.toml"),
+        );
+        let workspace = v1alpha::WorkspaceRef {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: "default".to_owned(),
+        };
+        // The record is renamed into place, then the directory sync fails.
+        crate::ledger::FAIL_DIR_SYNC.set(true);
+        assert!(daemon.ledger.begin("t1", &workspace).is_err());
+        let status = Services(Arc::new(daemon))
+            .get_transaction(Request::new(v1alpha::GetTransactionRequest {
+                name: "transactions/t1".to_owned(),
+                workspace: Some(workspace),
+            }))
+            .block_on()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    }
+
     /// A jj-daemon serving one workspace, `default` of repository `repo-1`,
     /// backed by a new repository.
     struct Served {
