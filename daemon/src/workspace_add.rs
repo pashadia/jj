@@ -85,16 +85,16 @@ pub fn run(args: &WorkspaceAddArgs, registry_path: &Path) -> Result<(), Box<dyn 
         backing_root,
         client_root,
     };
-    // Register first: a failure then leaves no half-made workspace behind.
-    registry::add(registry_path, &entry)?;
-    write_dot_jj(
-        &dot_jj,
-        &entry,
-        &args
-            .socket
+    // The link must name the socket absolutely: a relative link target is
+    // read from the link's own directory, not from where this ran.
+    let socket = std::path::absolute(
+        args.socket
             .clone()
             .unwrap_or_else(jj_daemon_api::endpoint::default_socket_path),
     )?;
+    // Register first: a failure then leaves no half-made workspace behind.
+    registry::add(registry_path, &entry)?;
+    write_dot_jj(&dot_jj, &entry, &socket)?;
     println!(
         "Created jj-daemon workspace {} of repository {} in {}",
         entry.workspace_name,
@@ -119,4 +119,33 @@ fn write_dot_jj(dot_jj: &Path, entry: &registry::Entry, socket: &Path) -> std::i
     identity["workspace_name"] = toml_edit::value(&entry.workspace_name);
     fs::write(working_copy.join("workspace"), identity.to_string())?;
     std::os::unix::fs::symlink(socket, dot_jj.join("daemon.sock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_socket_link_is_absolute() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backing = temp_dir.path().join("backing");
+        fs::create_dir_all(backing.join(".jj")).unwrap();
+        let destination = temp_dir.path().join("client");
+        let args = WorkspaceAddArgs {
+            destination: destination.clone(),
+            backing,
+            repository_id: Some("repo-1".to_owned()),
+            workspace_name: Some("default".to_owned()),
+            // Relative, as a user may type it.
+            socket: Some(PathBuf::from("run/daemon.sock")),
+        };
+        run(&args, &temp_dir.path().join("workspaces.toml")).unwrap();
+        let target = fs::read_link(destination.join(".jj/daemon.sock")).unwrap();
+        assert!(target.is_absolute(), "{target:?}");
+        assert!(target.ends_with("run/daemon.sock"), "{target:?}");
+        assert_eq!(
+            target,
+            std::env::current_dir().unwrap().join("run/daemon.sock")
+        );
+    }
 }
