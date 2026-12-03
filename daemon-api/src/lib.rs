@@ -23,6 +23,10 @@
 
 #[cfg(unix)]
 pub mod endpoint;
+// The generated docs come from proto comments, which use `<placeholder>`
+// text, such as "clientip:<ip address of client>" in Google's error_details.
+// rustdoc would read that as unclosed HTML tags.
+#[allow(rustdoc::invalid_html_tags)]
 pub mod protos;
 
 pub use protos::jj::daemon::v1alpha;
