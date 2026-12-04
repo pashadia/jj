@@ -70,6 +70,12 @@ Other commands fail with "not supported in jj-daemon workspaces yet". They never
 
 jj-daemon never scans the client's directory. In Demo 2, the directory holds only `.jj`; from Demo 3 on, jj-vfs reports writes. There are no snapshots, and `jj workspace update-stale` is not needed.
 
+## The VFS protocol (Demo 3)
+
+jj-daemon also serves `jjfsd.v1alpha` (crate `jjfsd-proto` from [jj-vfs](https://github.com/jj-vcs/jj-vfs), pinned to a revision in the root `Cargo.toml`) on the same socket, for jjfsd, the FUSE daemon that serves a workspace as a mount. jjfsd finds the socket through the mount's `.jj/daemon.sock`, so jj and jjfsd always reach the same jj-daemon.
+
+- `VfsObjects`: `ListWorkspaces` gives each workspace's working-copy commit tree at head; `ReadTree`, `StatFile`, `ReadFile`, `WriteFile`, `ReadSymlink` and `WriteSymlink` read and write the workspace's store. A conflicted tree is flattened first: conflicted files become plain files with conflict markers, so jjfsd never sees a conflict. No call takes the workspace lock, so jjfsd can call them while jj-daemon waits for jjfsd.
+
 ## Code map
 
 | File | Contents |
@@ -84,6 +90,7 @@ jj-daemon never scans the client's directory. In Demo 2, the directory holds onl
 | `src/ledger.rs` | Transaction outcomes by `transaction_id`, for exactly-once execution and GetTransaction |
 | `src/registry.rs` | `WorkspaceRef` → backing workspace and client root |
 | `src/workspace_add.rs` | `jj-daemon workspace add` |
+| `src/vfs/` | The `jjfsd.v1alpha` services for jjfsd: `objects.rs` (`VfsObjects`), `flatten.rs` (conflict-free trees) |
 | `src/error.rs` | Errors as `google.rpc.Status` with `ErrorInfo` |
 
 On the client side, the client library is in `cli-lib/` and jj's path in a jj-daemon workspace is in `cli/src/daemon_client/`.
