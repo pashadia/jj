@@ -122,3 +122,75 @@ jobs:
       # `config-ci.toml` is upstream's: no debug info, no incremental builds,
       # and mold as the linker. It keeps the build and the cache small.
       - run: cargo +1.97.1 test --config .cargo/config-ci.toml --workspace --no-fail-fast
+
+  # On a push to `main`, after the checks pass: build jj for Linux x86_64 and upload it
+  # to the team's GCS bucket, gs://jj-improvements-dev-binaries:
+  #
+  #   jj/builds/<commit>/jj-linux-x86_64(.sha256)  kept 14 days
+  #   jj/latest/jj-linux-x86_64(.sha256)           the newest build
+  #   jj/latest/COMMIT                             its commit
+  #
+  # Two jobs, so that no compiled code ever runs where a GCP token can be had:
+  # `build-binary` compiles (build.rs, proc macros, crates) without `id-token`;
+  # `upload-binary` compiles nothing and is the only job with `id-token: write`. It runs
+  # in the `gcs-binaries` environment, and GCP accepts the token only from that
+  # environment, in this workflow, for pushes to `main` of this repository (Workload
+  # Identity Federation, set up in gcs-jj-infra's `infra/github.tf`).
+  build-binary:
+    name: build-binary
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [fmt, lockfile, clippy, doc, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.97.1
+      # No build cache: what is uploaded comes from the checkout alone.
+      - run: cargo +1.97.1 build --release --locked --bin jj
+      - run: |
+          mkdir -p out
+          cp target/release/jj out/jj-linux-x86_64
+          out/jj-linux-x86_64 --version
+          (cd out && sha256sum jj-linux-x86_64 > jj-linux-x86_64.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jj-linux-x86_64
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
+
+  upload-binary:
+    name: upload-binary
+    needs: [build-binary]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: gcs-binaries
+    # One upload at a time, so an older build never overwrites `latest/` after a newer one.
+    concurrency:
+      group: upload-binary
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DEST: gs://jj-improvements-dev-binaries/jj
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jj-linux-x86_64
+          path: out
+      - run: cd out && sha256sum --check jj-linux-x86_64.sha256
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/616657947515/locations/global/workloadIdentityPools/github-jj-binaries/providers/github-actions
+      # gcloud is preinstalled on GitHub's Ubuntu runners; the auth step points it at
+      # the credentials.
+      - name: upload
+        run: |
+          echo "$GITHUB_SHA" > out/COMMIT
+          gcloud storage cp out/jj-linux-x86_64 out/jj-linux-x86_64.sha256 "$DEST/builds/$GITHUB_SHA/"
+          gcloud storage cp out/jj-linux-x86_64 out/jj-linux-x86_64.sha256 out/COMMIT "$DEST/latest/"
