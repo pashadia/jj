@@ -54,6 +54,14 @@ enum WorkspaceCommand {
         #[arg(long)]
         registry: Option<PathBuf>,
     },
+    /// Register a workspace that jjfsd serves as a mount (jj-vfs).
+    AddVfs {
+        #[command(flatten)]
+        args: workspace_add::WorkspaceAddVfsArgs,
+        /// Workspace registry, instead of the default.
+        #[arg(long)]
+        registry: Option<PathBuf>,
+    },
 }
 
 async fn serve(
@@ -94,6 +102,10 @@ fn main() -> ExitCode {
             workspace_add::run(&args, &registry.unwrap_or_else(registry::default_path))
                 .map_err(|err| err.to_string().into())
         }
+        Command::Workspace(WorkspaceCommand::AddVfs { args, registry }) => {
+            workspace_add::run_vfs(&args, &registry.unwrap_or_else(registry::default_path))
+                .map_err(|err| err.to_string().into())
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -101,5 +113,34 @@ fn main() -> ExitCode {
             eprintln!("jj-daemon: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_add_vfs_command_line() {
+        let command = Command::try_parse_from([
+            "jj-daemon",
+            "workspace",
+            "add-vfs",
+            "--repository-id",
+            "repo-1",
+            "--workspace-name",
+            "ws",
+            "--mount",
+            "/mnt/ws",
+        ])
+        .unwrap();
+        let Command::Workspace(WorkspaceCommand::AddVfs { args, registry }) = command else {
+            panic!("{command:?}");
+        };
+        assert_eq!(args.repository_id, "repo-1");
+        assert_eq!(args.workspace_name, "ws");
+        assert_eq!(args.mount, PathBuf::from("/mnt/ws"));
+        assert_eq!(args.backing, None);
+        assert_eq!(registry, None);
     }
 }
