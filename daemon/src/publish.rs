@@ -31,6 +31,7 @@ use std::sync::Arc;
 use jj_daemon_api::v1alpha;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
+use jj_lib::operation::Operation;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::RepoLoader;
 use jj_lib::transaction::Transaction;
@@ -58,9 +59,13 @@ pub struct Published {
 /// Publishes `tx` with `description` in the workspace `workspace`. The
 /// caller holds the workspace lock.
 ///
-/// `publishing` is called once the operation is written and its publishing
-/// starts: from then on, the operation may be in the operation log even if
-/// this returns an error.
+/// `before_publish` is called with the written operation before it is
+/// published; a VFS workspace checks the new `@` out on jjfsd there. An
+/// error from it leaves the operation unpublished and is returned. An error
+/// with reason `VFS_CHECKOUT_UNCERTAIN` calls `publishing` first: the
+/// operation may still be published later. Otherwise `publishing` is called
+/// once publishing starts: from then on, the operation may be in the
+/// operation log even if this returns an error.
 ///
 /// # Errors
 ///
@@ -72,12 +77,24 @@ pub fn publish(
     description: &str,
     _workspace: &Workspace,
     _invocation: &Invocation,
+    before_publish: impl FnOnce(&Operation) -> Result<(), DaemonError>,
     publishing: impl FnOnce(),
 ) -> Result<Published, DaemonError> {
     let unpublished = tx
         .write(description)
         .block_on()
         .map_err(DaemonError::internal)?;
+    if let Err(err) = before_publish(unpublished.operation()) {
+        // Kept in the stores, but not published.
+        drop(unpublished.leave_unpublished());
+        if err.reason == crate::vfs::flow::CHECKOUT_UNCERTAIN {
+            // jjfsd may have applied the checkout: the operation is
+            // published when jjfsd attaches again with the new tree. So the
+            // outcome is unknown, as when publishing fails half-way.
+            publishing();
+        }
+        return Err(err);
+    }
     publishing();
     let repo = publish_operation(unpublished)?;
     let operation_ids = vec![repo.op_id().as_bytes().to_vec()];
@@ -230,6 +247,7 @@ mod tests {
             at_operation: None,
             attributes: vec![],
             created: Instant::now(),
+            vfs: false,
         };
 
         let mut first = repo.start_transaction();
@@ -237,8 +255,8 @@ mod tests {
         let mut second = repo.start_transaction();
         new_commit(&mut second);
 
-        let first = publish(first, "first", &workspace, &invocation, || {}).unwrap();
-        let second = publish(second, "second", &workspace, &invocation, || {}).unwrap();
+        let first = publish(first, "first", &workspace, &invocation, |_| Ok(()), || {}).unwrap();
+        let second = publish(second, "second", &workspace, &invocation, |_| Ok(()), || {}).unwrap();
         for published in [&first, &second] {
             // Each publish reports what the operation log shows, and that
             // is ACCEPTED: its one operation, on the starting operation.

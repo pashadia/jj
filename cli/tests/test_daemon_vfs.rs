@@ -1,0 +1,507 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! jj in a VFS workspace: jj-daemon serves the workspace to jjfsd, here a
+//! scripted jjfsd in the test process, and jj commands run in the mount (a
+//! plain directory holding the `.jj` marker that jjfsd would serve).
+//!
+//! The order of a command: snapshot (jjfsd reports its pending changes),
+//! write the commit, check the new tree out on jjfsd, run the command, check
+//! out the new `@` on jjfsd if its tree changed, publish.
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::Instant;
+
+use jj_daemon::workspace_add::WorkspaceAddVfsArgs;
+use jjfsd_proto::v1alpha;
+use jjfsd_proto::v1alpha::changed_entry::Kind;
+use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+use jjfsd_proto::v1alpha::vfs_control_client::VfsControlClient;
+use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
+use tonic::transport::Channel;
+
+use crate::common::TestEnvironment;
+
+/// What the scripted jjfsd holds and has been asked.
+#[derive(Default)]
+struct JjfsdState {
+    /// The root tree it serves.
+    root: Vec<u8>,
+    /// Changed entries no checkout has retired, as (gen, entry).
+    pending: Vec<(u64, v1alpha::ChangedEntry)>,
+    /// The mutation counter.
+    generation: u64,
+    /// Every checkout jj-daemon asked for.
+    checkouts: Vec<v1alpha::CheckoutRequest>,
+    /// Number of snapshots jj-daemon asked for.
+    snapshots: usize,
+    /// A change made right after the next snapshot, during the command.
+    during_command: Option<v1alpha::ChangedEntry>,
+}
+
+/// A jjfsd played by the test: it answers every snapshot with its pending
+/// entries and applies every checkout, refusing a strict one while it has
+/// pending entries, as jjfsd does.
+struct ScriptedJjfsd {
+    state: Arc<Mutex<JjfsdState>>,
+    runtime: tokio::runtime::Runtime,
+    objects: VfsObjectsClient<Channel>,
+    workspace: v1alpha::WorkspaceRef,
+}
+
+impl ScriptedJjfsd {
+    fn start(socket: &Path, workspace: v1alpha::WorkspaceRef) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = Arc::new(Mutex::new(JjfsdState::default()));
+        let (objects, mut control) = runtime.block_on(async {
+            let channel = connect(socket).await;
+            (
+                VfsObjectsClient::new(channel.clone()),
+                VfsControlClient::new(channel),
+            )
+        });
+        let mut objects_for_hello = objects.clone();
+        let root = runtime.block_on(async {
+            objects_for_hello
+                .hello(v1alpha::HelloRequest {
+                    version: Some(jjfsd_proto::PROTOCOL_VERSION),
+                    features: vec![],
+                })
+                .await
+                .unwrap();
+            let workspaces = objects_for_hello
+                .list_workspaces(v1alpha::ListWorkspacesRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .workspaces;
+            workspaces
+                .into_iter()
+                .find(|info| info.workspace.as_ref() == Some(&workspace))
+                .unwrap()
+                .root_tree_id
+        });
+        state.lock().unwrap().root = root.clone();
+        let (outbound, rx) = tokio::sync::mpsc::channel(16);
+        let mut inbound = runtime.block_on(async {
+            outbound
+                .send(v1alpha::ControlFromJjfsd {
+                    msg: Some(FromJjfsd::Attach(v1alpha::ControlAttach {
+                        workspace: Some(workspace.clone()),
+                        root_tree_id: root,
+                    })),
+                })
+                .await
+                .unwrap();
+            control
+                .control(tokio_stream::wrappers::ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner()
+        });
+        let answer_state = state.clone();
+        runtime.spawn(async move {
+            while let Ok(Some(message)) = inbound.message().await {
+                let reply = answer(&answer_state, message.msg.unwrap());
+                outbound
+                    .send(v1alpha::ControlFromJjfsd { msg: Some(reply) })
+                    .await
+                    .unwrap();
+            }
+        });
+        Self {
+            state,
+            runtime,
+            objects,
+            workspace,
+        }
+    }
+
+    /// Writes `content` at `path`, as a write in the mount would.
+    fn write(&self, path: &str, content: &[u8]) {
+        let mut objects = self.objects.clone();
+        let messages = [
+            v1alpha::WriteFileRequest {
+                msg: Some(v1alpha::write_file_request::Msg::Header(
+                    v1alpha::WriteFileHeader {
+                        workspace: Some(self.workspace.clone()),
+                        repo_path: path.to_owned(),
+                    },
+                )),
+            },
+            v1alpha::WriteFileRequest {
+                msg: Some(v1alpha::write_file_request::Msg::Data(content.to_vec())),
+            },
+        ];
+        let file_id = self.runtime.block_on(async {
+            objects
+                .write_file(tokio_stream::iter(messages))
+                .await
+                .unwrap()
+                .into_inner()
+                .file_id
+        });
+        self.change(
+            path,
+            Kind::File(v1alpha::changed_entry::File {
+                file_id,
+                executable: false,
+            }),
+        );
+    }
+
+    /// Records a change at `path`.
+    fn change(&self, path: &str, kind: Kind) {
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        let generation = state.generation;
+        state.pending.push((
+            generation,
+            v1alpha::ChangedEntry {
+                repo_path: path.to_owned(),
+                kind: Some(kind),
+            },
+        ));
+    }
+
+    fn checkouts(&self) -> Vec<v1alpha::CheckoutRequest> {
+        self.state.lock().unwrap().checkouts.clone()
+    }
+
+    fn snapshots(&self) -> usize {
+        self.state.lock().unwrap().snapshots
+    }
+
+    /// The root tree of the workspace's `@` at head, from jj-daemon.
+    fn daemon_root(&self) -> Vec<u8> {
+        let mut objects = self.objects.clone();
+        self.runtime.block_on(async {
+            objects
+                .list_workspaces(v1alpha::ListWorkspacesRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .workspaces
+                .into_iter()
+                .find(|info| info.workspace.as_ref() == Some(&self.workspace))
+                .unwrap()
+                .root_tree_id
+        })
+    }
+
+    /// The root tree it serves.
+    fn root(&self) -> Vec<u8> {
+        self.state.lock().unwrap().root.clone()
+    }
+}
+
+/// jjfsd's answer to a request.
+fn answer(state: &Mutex<JjfsdState>, request: ToJjfsd) -> FromJjfsd {
+    let mut state = state.lock().unwrap();
+    match request {
+        ToJjfsd::SnapshotRequest(request) => {
+            state.snapshots += 1;
+            let result = v1alpha::SnapshotResult {
+                request_id: request.request_id,
+                snapshot_gen: state.generation,
+                entries: state
+                    .pending
+                    .iter()
+                    .map(|(_, entry)| entry.clone())
+                    .collect(),
+                base_root_tree_id: state.root.clone(),
+            };
+            if let Some(entry) = state.during_command.take() {
+                state.generation += 1;
+                let generation = state.generation;
+                state.pending.push((generation, entry));
+            }
+            FromJjfsd::SnapshotResult(result)
+        }
+        ToJjfsd::CheckoutRequest(request) => {
+            state.checkouts.push(request.clone());
+            match request.keep_entries_after_gen {
+                Some(keep) => state.pending.retain(|(generation, _)| *generation > keep),
+                None if !state.pending.is_empty() => {
+                    return FromJjfsd::Error(v1alpha::ControlError {
+                        request_id: request.request_id,
+                        code: v1alpha::ControlErrorCode::Dirty.into(),
+                        message: "dirty entries".to_owned(),
+                    });
+                }
+                None => {}
+            }
+            state.root = request.root_tree_id;
+            FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+                request_id: request.request_id,
+            })
+        }
+    }
+}
+
+async fn connect(socket: &Path) -> Channel {
+    let socket = socket.to_owned();
+    tonic::transport::Endpoint::from_static("http://jj-daemon.invalid")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let socket = socket.clone();
+            async move {
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                    tokio::net::UnixStream::connect(socket).await?,
+                ))
+            }
+        }))
+        .await
+        .unwrap()
+}
+
+/// A jj-daemon in a thread of the test process, serving one VFS workspace,
+/// `repo-1/default`, whose mount is `mount` and whose backing workspace is
+/// `backing`, with a scripted jjfsd attached.
+struct VfsTest {
+    env: TestEnvironment,
+    jjfsd: ScriptedJjfsd,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+    _socket_dir: tempfile::TempDir,
+}
+
+impl VfsTest {
+    /// Sets up `backing` with `files` in `@-` and an empty `@`.
+    fn new(files: &[(&str, &str)]) -> Self {
+        let env = TestEnvironment::default();
+        env.run_jj_in(".", ["git", "init", "backing"]).success();
+        let backing = env.work_dir("backing");
+        for (path, content) in files {
+            backing.write_file(path, content);
+        }
+        backing.run_jj(["commit", "-m", "base"]).success();
+        let socket_dir = tempfile::Builder::new()
+            .prefix("jjd-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = socket_dir.path().join("run").join("daemon.sock");
+        let registry = env.env_root().join("workspaces.toml");
+        let mount = env.env_root().join("mount");
+        jj_daemon::workspace_add::run_vfs(
+            &WorkspaceAddVfsArgs {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "default".to_owned(),
+                mount: mount.clone(),
+                backing: Some(env.env_root().join("backing")),
+            },
+            &registry,
+        )
+        .unwrap();
+        write_marker(&mount, &socket);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let ledger = env.env_root().join("transactions");
+        let thread = {
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(jj_daemon::serve(socket, registry, Some(ledger), async {
+                        stopped.await.ok();
+                    }))
+                    .unwrap();
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "jj-daemon didn't start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let jjfsd = ScriptedJjfsd::start(
+            &socket,
+            v1alpha::WorkspaceRef {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "default".to_owned(),
+            },
+        );
+        Self {
+            env,
+            jjfsd,
+            stop: Some(stop),
+            thread: Some(thread),
+            _socket_dir: socket_dir,
+        }
+    }
+
+    /// Runs jj in the mount.
+    fn jj(&self, args: &[&str]) -> crate::common::CommandOutput {
+        self.env.work_dir("mount").run_jj(args)
+    }
+
+    /// The operation log's descriptions, newest first, without a snapshot.
+    fn op_descriptions(&self) -> Vec<String> {
+        self.jj(&[
+            "op",
+            "log",
+            "--ignore-working-copy",
+            "--no-graph",
+            "-T",
+            r#"description.first_line() ++ "\n""#,
+        ])
+        .success()
+        .stdout
+        .into_raw()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+    }
+}
+
+impl Drop for VfsTest {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
+
+/// Writes the `.jj` marker jjfsd serves at the mount root.
+fn write_marker(mount: &Path, socket: &Path) {
+    let dot_jj = mount.join(".jj");
+    std::fs::create_dir_all(dot_jj.join("repo/store")).unwrap();
+    std::fs::create_dir_all(dot_jj.join("working_copy")).unwrap();
+    std::fs::write(dot_jj.join("repo/store/type"), "jj_daemon").unwrap();
+    std::fs::write(dot_jj.join("working_copy/type"), "jj_daemon").unwrap();
+    std::fs::write(
+        dot_jj.join("working_copy/workspace"),
+        "repository_id = \"repo-1\"\nworkspace_name = \"default\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(PathBuf::from(socket), dot_jj.join("daemon.sock")).unwrap();
+}
+
+/// `jj status` shows jjfsd's pending changes: the command snapshots first.
+#[test]
+fn test_daemon_vfs_status_shows_pending_changes() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    test.jjfsd.write("new.txt", b"new\n");
+    test.jjfsd
+        .change("a.txt", Kind::Deleted(v1alpha::changed_entry::Deleted {}));
+    let output = test.jj(&["status"]).success();
+    let stdout = output.stdout.into_raw();
+    assert!(stdout.contains("A new.txt"), "{stdout}");
+    assert!(stdout.contains("D a.txt"), "{stdout}");
+    assert_eq!(test.jjfsd.snapshots(), 1);
+    // The snapshot's checkout retired the entries the snapshot saw.
+    let checkouts = test.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert_eq!(checkouts[0].keep_entries_after_gen, Some(2));
+    assert_eq!(checkouts[0].root_tree_id, test.jjfsd.daemon_root());
+    assert_eq!(test.op_descriptions()[0], "snapshot working copy");
+
+    // Nothing pending: no new snapshot commit.
+    let ops = test.op_descriptions();
+    test.jj(&["status"]).success();
+    assert_eq!(test.op_descriptions(), ops);
+}
+
+/// `jj describe` describes a commit that includes the pending changes.
+#[test]
+fn test_daemon_vfs_describe_includes_pending_changes() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    test.jjfsd.write("new.txt", b"new content\n");
+    test.jj(&["describe", "-m", "work in the mount"]).success();
+    let output = test.jj(&["file", "show", "-r", "@", "new.txt"]).success();
+    assert_eq!(output.stdout.into_raw(), "new content\n");
+    let output = test
+        .jj(&["log", "--no-graph", "-r", "@", "-T", "description"])
+        .success();
+    assert_eq!(output.stdout.into_raw(), "work in the mount\n");
+    let ops = test.op_descriptions();
+    assert!(ops[0].starts_with("describe commit"), "{ops:?}");
+    assert_eq!(ops[1], "snapshot working copy", "{ops:?}");
+    // describe keeps @'s tree: no checkout beyond the snapshot's.
+    let checkouts = test.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert!(checkouts[0].keep_entries_after_gen.is_some());
+}
+
+/// `jj new` on another commit checks its tree out on jjfsd, strictly, before
+/// the operation is published.
+#[test]
+fn test_daemon_vfs_new_checks_out() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    test.jjfsd.write("new.txt", b"new\n");
+    test.jj(&["new", "root()"]).success();
+    let checkouts = test.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 2, "{checkouts:?}");
+    // The snapshot's checkout, then the command's.
+    assert!(checkouts[0].keep_entries_after_gen.is_some());
+    assert_eq!(checkouts[1].keep_entries_after_gen, None);
+    assert_eq!(checkouts[1].root_tree_id, test.jjfsd.daemon_root());
+    assert_eq!(test.jjfsd.root(), test.jjfsd.daemon_root());
+    assert_ne!(checkouts[0].root_tree_id, checkouts[1].root_tree_id);
+    let output = test.jj(&["status"]).success();
+    assert!(
+        output
+            .stdout
+            .raw()
+            .contains("The working copy has no changes"),
+        "{output}"
+    );
+
+    // `jj new` with the same tree needs no checkout.
+    test.jj(&["new"]).success();
+    assert_eq!(test.jjfsd.checkouts().len(), 2);
+}
+
+/// Files changed during the command: jjfsd refuses the strict checkout,
+/// the command fails, and its operation is not published. The next command
+/// snapshots the change.
+#[test]
+fn test_daemon_vfs_files_changed_during_the_command() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let ops = test.op_descriptions();
+    test.jjfsd.state.lock().unwrap().during_command = Some(v1alpha::ChangedEntry {
+        repo_path: "a.txt".to_owned(),
+        kind: Some(Kind::Deleted(v1alpha::changed_entry::Deleted {})),
+    });
+    let output = test.jj(&["new", "root()"]);
+    assert!(!output.status.success(), "{output}");
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("files changed during the command; retry"),
+        "{output}"
+    );
+    // Nothing was published: the snapshot had no changes, and `jj new` was
+    // refused.
+    assert_eq!(test.op_descriptions(), ops);
+    let checkouts = test.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert_eq!(checkouts[0].keep_entries_after_gen, None);
+
+    let output = test.jj(&["status"]).success();
+    assert!(output.stdout.raw().contains("D a.txt"), "{output}");
+}

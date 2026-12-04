@@ -20,6 +20,7 @@
 use std::sync::Arc;
 
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::operation::Operation;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::working_copy::LockedWorkingCopy as _;
@@ -35,6 +36,7 @@ use super::working_copy::ApplyError;
 use super::working_copy::LockedVfsWorkingCopy;
 use super::working_copy::Pending;
 use super::working_copy::VFS_WORKING_COPY_TYPE;
+use super::working_copy::VfsWorkingCopy;
 use crate::engine;
 use crate::error::DaemonError;
 use crate::invocation::Invocation;
@@ -120,6 +122,9 @@ pub(crate) fn reconcile_attach(
         .map_err(|status| DaemonError::precondition("VFS_NOT_SERVED", status.message()))?;
     let invocation = super::background_invocation(daemon, &entry)?;
     let workspace_key = super::key_of(workspace);
+    // Not during a command: a command may be about to publish.
+    let lock = daemon.vfs.command_lock_of(&workspace_key);
+    let _command = super::lock_command(&lock);
     let cached = daemon.workspaces.get(&invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
     let repo = engine::load_repo_reporting(&workspace, &invocation, &mut vec![])?;
@@ -304,6 +309,63 @@ pub(crate) fn snapshot(
         .block_on()
         .map_err(backend)?;
     Ok(repo)
+}
+
+/// Before a command's operation is published: checks the new `@` out on
+/// jjfsd, if its tree differs from the one jjfsd serves. The checkout is
+/// strict: if jjfsd holds changes that the command's snapshot didn't see,
+/// it refuses, and the command fails with "files changed during the
+/// command; retry" without publishing.
+///
+/// Does nothing outside VFS workspaces, or when the command doesn't update
+/// the working copy (`--at-operation`, `--ignore-working-copy`).
+pub(crate) fn check_out_before_publish(
+    daemon: &Daemon,
+    workspace: &Workspace,
+    invocation: &Invocation,
+    may_update_working_copy: bool,
+    operation: &Operation,
+) -> Result<(), DaemonError> {
+    if !may_update_working_copy || !is_vfs(workspace) {
+        return Ok(());
+    }
+    let view = operation.view().block_on().map_err(backend)?;
+    let Some(wc_id) = view.get_wc_commit_id(workspace.workspace_name()) else {
+        return Ok(());
+    };
+    let store = workspace.repo_loader().store();
+    let tree = store.get_commit(wc_id).map_err(backend)?.tree();
+    let root = flatten(&tree).block_on().map_err(backend)?.to_bytes();
+    let key = key_of_invocation(invocation);
+    let served = match daemon.vfs.sessions.served_root(&key) {
+        Some(served) => served,
+        None => {
+            let current = workspace.working_copy().tree().map_err(backend)?;
+            flatten(current).block_on().map_err(backend)?.to_bytes()
+        }
+    };
+    if served == root {
+        return Ok(());
+    }
+    let wc = workspace
+        .working_copy()
+        .downcast_ref::<VfsWorkingCopy>()
+        .expect("a VFS workspace has a VFS working copy");
+    // Recorded first, as for a snapshot: a re-attach settles a lost answer.
+    wc.record_pending(Pending {
+        operation_id: Some(operation.id().clone()),
+        root: root.clone(),
+        tree,
+    })
+    .map_err(backend)?;
+    match control::checkout(daemon, &key, root, None) {
+        Ok(()) => Ok(()),
+        Err(err) if err.is_uncertain() => Err(uncertain_checkout(err)),
+        Err(err) => {
+            wc.clear_pending().map_err(backend)?;
+            Err(control_error(err))
+        }
+    }
 }
 
 #[cfg(test)]

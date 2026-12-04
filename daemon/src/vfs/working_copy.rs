@@ -220,6 +220,20 @@ impl VfsWorkingCopy {
         self.state.pending.as_ref()
     }
 
+    /// Records a checkout about to be sent to jjfsd, in the state on disk.
+    pub(crate) fn record_pending(&self, pending: Pending) -> Result<(), WorkingCopyStateError> {
+        let mut state = State::read(&self.store, &self.state_path)?;
+        state.pending = Some(pending);
+        state.write(&self.state_path)
+    }
+
+    /// Forgets a checkout that jjfsd certainly didn't apply.
+    pub(crate) fn clear_pending(&self) -> Result<(), WorkingCopyStateError> {
+        let mut state = State::read(&self.store, &self.state_path)?;
+        state.pending = None;
+        state.write(&self.state_path)
+    }
+
     /// Records that jjfsd serves `tree` at `operation_id`, and makes the
     /// working copy in `state_path` a VFS working copy.
     pub(crate) fn init(
