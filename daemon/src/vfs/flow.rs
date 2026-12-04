@@ -368,5 +368,23 @@ pub(crate) fn check_out_before_publish(
     }
 }
 
+/// A snapshot that jjfsd's `WorkspaceDirty` causes: under the workspace's
+/// command lock, with the configuration of a command there. Call from a
+/// blocking thread.
+pub(crate) fn background_snapshot(daemon: &Daemon, key: &WorkspaceKey) -> Result<(), DaemonError> {
+    let workspace = jjfsd_proto::v1alpha::WorkspaceRef {
+        repository_id: key.0.clone(),
+        workspace_name: key.1.clone(),
+    };
+    let entry = super::registry_entry(daemon, &workspace)
+        .map_err(|status| DaemonError::precondition("VFS_NOT_SERVED", status.message()))?;
+    let invocation = super::background_invocation(daemon, &entry)?;
+    let lock = daemon.vfs.command_lock_of(key);
+    let _command = super::lock_command(&lock);
+    let cached = daemon.workspaces.get(&invocation)?;
+    let mut locked = daemon.workspaces.lock(&cached)?;
+    snapshot(daemon, &mut locked, &invocation, &mut vec![]).map(drop)
+}
+
 #[cfg(test)]
 mod tests;
