@@ -119,12 +119,15 @@ The following functions are defined.
 * `json(value: Serialize) -> String`: Serialize `value` in JSON format. To
   serialize multiple values as a JSON object, use `json({key => value, ..})`.
   For example, `json({"commit_id" => commit_id, "tags" => tags})`.
-* `if(condition: Boolean, then: Any, [else: Any]) -> Any`:
-  Conditionally evaluates to `then` / `else` content.
-* `try(expr: Any, fallback: Any...) -> Any`: Evaluates each expression in order
-  and returns the first successful result. Suppresses preceding runtime errors,
-  but lets parsing errors (such as type errors) pass through.
-* `with(values..., |names...| body) -> Any`: Binds each value expression to its
+* `if(condition: Boolean, then, [else])`: Conditionally evaluates to `then` or
+  `else`. If `then` and `else` share the same type, the expression evaluates to
+  that type. Otherwise, the returned type is `Any`.
+* `try(expr, fallback...)`: Evaluates each expression in order and returns the
+  first successful result. Suppresses preceding runtime errors, but lets parsing
+  errors (such as type errors) pass through. If all arguments share the same
+  type, the expression evaluates to that type. Otherwise, the returned type is
+  `Any`.
+* `with(values..., |names...| body)`: Binds each value expression to its
   respective lambda parameter, returning the lambda evaluated with the new name
   bindings. The expressions are re-evaluated at every use of bound names, so
   this is effectively the same as defining temporary template aliases with local
@@ -164,6 +167,9 @@ The following methods are defined.
 * `.original_line_number() -> Integer`: 1-based line number in the original commit.
 * `.first_line_in_hunk() -> Boolean`: False when the directly preceding line
   references the same commit.
+* `.hunk_index() -> Integer`: 0-based hunk index, incremented whenever the
+  directly preceding line references a different commit. Useful for things like
+  alternating colors per hunk using `hunk_index % 2 == 0`.
 
 ### `Any` type
 
@@ -906,6 +912,14 @@ jj op log -T 'self.id().short()' --color=debug
 This can be useful if you are trying to figure out whether or not a label is
 present or which labels you should define or override colors for to get the
 output that you want.
+
+When a function returns a value from one of its arguments, the selected value
+can retain that argument's automatic labels. For example, `if(condition,
+author.name(), committer.name())` retains the labels of the selected branch.
+Calling a method on the returned value drops those labels and adds the new
+method's label. For example, `if(condition, author.name(),
+committer.name()).upper()` has the "upper" label, but not the selected branch's
+"author name" or "committer name" labels.
 
 Additionally, you can **manually** insert arbitrary labels using the
 `label(label, content)` function. For example,

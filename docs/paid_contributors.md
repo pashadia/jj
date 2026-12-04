@@ -15,7 +15,6 @@ See [contribution docs](contributing.md#code-reviews) for details on this policy
 * ConnerPetzold
 * davidbarsky
 * ilyagr
-* martinvonz
 * steveklabnik
 * thoughtpolice
 
@@ -31,6 +30,7 @@ See [contribution docs](contributing.md#code-reviews) for details on this policy
 * aspotashev
 * axelrasmussen
 * brychanrobot
+* Capstan
 * daehyeok
 * drieber
 * durin42
@@ -47,6 +47,7 @@ See [contribution docs](contributing.md#code-reviews) for details on this policy
 * kevincliao
 * kiranani
 * lukegb
+* martinvonz
 * matts1
 * matttproud
 * michaelchirico
