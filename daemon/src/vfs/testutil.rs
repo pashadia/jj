@@ -45,7 +45,6 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
-use crate::registry;
 use crate::service::Daemon;
 use crate::service::Services;
 
@@ -74,6 +73,8 @@ pub(crate) enum Content<'a> {
 pub(crate) struct Harness {
     pub services: Services,
     pub socket: PathBuf,
+    /// The backing workspace, canonical.
+    pub backing: PathBuf,
     _temp_dir: tempfile::TempDir,
     pub workspace: v1alpha::WorkspaceRef,
     /// One loader, so that every tree the test writes is in the same `Store`.
@@ -98,14 +99,14 @@ impl Harness {
             .unwrap();
         let repo_loader = workspace.repo_loader().clone();
         let registry_path = temp_dir.path().join("workspaces.toml");
-        registry::add(
-            &registry_path,
-            &registry::Entry {
+        crate::workspace_add::run_vfs(
+            &crate::workspace_add::WorkspaceAddVfsArgs {
                 repository_id: "repo-1".to_owned(),
                 workspace_name: "default".to_owned(),
-                backing_root: dunce::canonicalize(&backing).unwrap(),
-                client_root: dunce::canonicalize(&mount).unwrap(),
+                mount: mount.clone(),
+                backing: Some(backing.clone()),
             },
+            &registry_path,
         )
         .unwrap();
         let daemon = Daemon::new(
@@ -142,6 +143,7 @@ impl Harness {
             },
         ));
         Self {
+            backing: dunce::canonicalize(&backing).unwrap(),
             _temp_dir: temp_dir,
             services,
             socket,

@@ -61,7 +61,7 @@ pub fn run(args: &WorkspaceAddArgs, registry_path: &Path) -> Result<(), Box<dyn 
     if !backing_root.join(".jj").is_dir() {
         return Err(format!("{} is not a jj workspace", backing_root.display()).into());
     }
-    fs::create_dir_all(&args.destination)?;
+    let created = create_dir(&args.destination)?;
     let client_root = dunce::canonicalize(&args.destination)?;
     let dot_jj = client_root.join(".jj");
     if dot_jj.exists() {
@@ -84,6 +84,7 @@ pub fn run(args: &WorkspaceAddArgs, registry_path: &Path) -> Result<(), Box<dyn 
         },
         backing_root,
         client_root,
+        kind: registry::Kind::Local,
     };
     // The link must name the socket absolutely: a relative link target is
     // read from the link's own directory, not from where this ran.
@@ -93,7 +94,10 @@ pub fn run(args: &WorkspaceAddArgs, registry_path: &Path) -> Result<(), Box<dyn 
             .unwrap_or_else(jj_daemon_api::endpoint::default_socket_path),
     )?;
     // Register first: a failure then leaves no half-made workspace behind.
-    registry::add(registry_path, &entry)?;
+    if let Err(err) = registry::add(registry_path, &entry) {
+        remove_created(&args.destination, created.as_deref());
+        return Err(err.into());
+    }
     write_dot_jj(&dot_jj, &entry, &socket)?;
     println!(
         "Created jj-daemon workspace {} of repository {} in {}",
@@ -102,6 +106,98 @@ pub fn run(args: &WorkspaceAddArgs, registry_path: &Path) -> Result<(), Box<dyn 
         entry.client_root.display()
     );
     Ok(())
+}
+
+/// Arguments of `jj-daemon workspace add-vfs`.
+#[derive(clap::Args, Debug)]
+pub struct WorkspaceAddVfsArgs {
+    /// Repository id, as jjfsd's `--workspace <repository_id>/<name>` names
+    /// it.
+    #[arg(long)]
+    pub repository_id: String,
+    /// Workspace name, as jjfsd's `--workspace <repository_id>/<name>` names
+    /// it.
+    #[arg(long)]
+    pub workspace_name: String,
+    /// The directory jjfsd mounts the workspace on. Created if missing;
+    /// nothing is written into it.
+    #[arg(long)]
+    pub mount: PathBuf,
+    /// The local jj workspace jj-daemon runs this workspace's commands in.
+    /// Required until jj-daemon loads workspaces from jj-server.
+    #[arg(long)]
+    pub backing: Option<PathBuf>,
+}
+
+/// Registers a VFS workspace: jjfsd serves it on `mount`, and jj-daemon
+/// runs its commands in the backing workspace. Writes nothing into the
+/// mount.
+pub fn run_vfs(args: &WorkspaceAddVfsArgs, registry_path: &Path) -> Result<(), Box<dyn Error>> {
+    let backing = args
+        .backing
+        .as_ref()
+        .ok_or("--backing is required until jj-daemon loads workspaces from jj-server")?;
+    let backing_root = dunce::canonicalize(backing).map_err(|err| {
+        format!(
+            "Cannot use {} as backing workspace: {err}",
+            backing.display()
+        )
+    })?;
+    if !backing_root.join(".jj").is_dir() {
+        return Err(format!("{} is not a jj workspace", backing_root.display()).into());
+    }
+    // The mount point itself may be created; jjfsd serves what is in it.
+    let created = create_dir(&args.mount)?;
+    let client_root = dunce::canonicalize(&args.mount)?;
+    let entry = registry::Entry {
+        repository_id: args.repository_id.clone(),
+        workspace_name: args.workspace_name.clone(),
+        backing_root,
+        client_root,
+        kind: registry::Kind::Vfs,
+    };
+    if let Err(err) = registry::add(registry_path, &entry) {
+        remove_created(&args.mount, created.as_deref());
+        return Err(err.into());
+    }
+    println!(
+        "Registered VFS workspace {} of repository {} on {}",
+        entry.workspace_name,
+        entry.repository_id,
+        entry.client_root.display()
+    );
+    println!(
+        "Serve it with: jjfsd --workspace {}/{} --mount {} --daemon-socket <jj-daemon's socket>",
+        entry.repository_id,
+        entry.workspace_name,
+        entry.client_root.display()
+    );
+    Ok(())
+}
+
+/// Creates `dir` and its missing parents. Returns the outermost directory
+/// it created, if any.
+fn create_dir(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let outermost = dir
+        .ancestors()
+        .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+        .last()
+        .map(Path::to_owned);
+    fs::create_dir_all(dir)?;
+    Ok(outermost)
+}
+
+/// Removes `dir` and its parents up to `outermost`, the directories
+/// [`create_dir`] created, while they are empty.
+fn remove_created(dir: &Path, outermost: Option<&Path>) {
+    let Some(outermost) = outermost else {
+        return;
+    };
+    for dir in dir.ancestors() {
+        if fs::remove_dir(dir).is_err() || dir == outermost {
+            break;
+        }
+    }
 }
 
 /// Writes the `.jj` entries of a jj-daemon workspace.
@@ -143,5 +239,162 @@ mod tests {
         let target = fs::read_link(destination.join(".jj/daemon.sock")).unwrap();
         assert!(target.is_absolute(), "{target:?}");
         assert!(target.ends_with("run/daemon.sock"), "{target:?}");
+    }
+
+    fn vfs_args(temp_dir: &Path, backing: Option<PathBuf>) -> WorkspaceAddVfsArgs {
+        WorkspaceAddVfsArgs {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: "ws".to_owned(),
+            mount: temp_dir.join("mnt"),
+            backing,
+        }
+    }
+
+    #[test]
+    fn test_add_vfs_registers_the_mount() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backing = temp_dir.path().join("backing");
+        fs::create_dir_all(backing.join(".jj")).unwrap();
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        run_vfs(
+            &vfs_args(temp_dir.path(), Some(backing.clone())),
+            &registry_path,
+        )
+        .unwrap();
+        let mount = temp_dir.path().join("mnt");
+        assert_eq!(
+            registry::load(&registry_path).unwrap(),
+            vec![registry::Entry {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "ws".to_owned(),
+                backing_root: dunce::canonicalize(&backing).unwrap(),
+                client_root: dunce::canonicalize(&mount).unwrap(),
+                kind: registry::Kind::Vfs,
+            }]
+        );
+        // jjfsd serves the mount's `.jj`: nothing is written into it.
+        assert_eq!(fs::read_dir(&mount).unwrap().count(), 0);
+        // Registered once only.
+        let err = run_vfs(&vfs_args(temp_dir.path(), Some(backing)), &registry_path).unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+    }
+
+    #[test]
+    fn test_add_vfs_refuses_a_shared_backing_workspace() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backing = temp_dir.path().join("backing");
+        fs::create_dir_all(backing.join(".jj")).unwrap();
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        run_vfs(
+            &vfs_args(temp_dir.path(), Some(backing.clone())),
+            &registry_path,
+        )
+        .unwrap();
+        // Another mount through a symlink to the same backing workspace: both
+        // mounts would share one `@`.
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(&backing, &link).unwrap();
+        let other = WorkspaceAddVfsArgs {
+            workspace_name: "other".to_owned(),
+            mount: temp_dir.path().join("mnt-other"),
+            ..vfs_args(temp_dir.path(), Some(link.join("")))
+        };
+        let err = run_vfs(&other, &registry_path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("already serves workspace ws of repository repo-1"),
+            "{err}"
+        );
+        assert_eq!(registry::load(&registry_path).unwrap().len(), 1);
+        // A refused add leaves nothing behind.
+        assert!(!temp_dir.path().join("mnt-other").exists());
+    }
+
+    #[test]
+    fn test_add_vfs_refuses_a_registered_mount() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        for name in ["backing", "backing-other"] {
+            fs::create_dir_all(temp_dir.path().join(name).join(".jj")).unwrap();
+        }
+        run_vfs(
+            &vfs_args(temp_dir.path(), Some(temp_dir.path().join("backing"))),
+            &registry_path,
+        )
+        .unwrap();
+        let other = WorkspaceAddVfsArgs {
+            workspace_name: "other".to_owned(),
+            ..vfs_args(temp_dir.path(), Some(temp_dir.path().join("backing-other")))
+        };
+        let err = run_vfs(&other, &registry_path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("already holds workspace ws of repository repo-1"),
+            "{err}"
+        );
+        assert_eq!(registry::load(&registry_path).unwrap().len(), 1);
+        // The mount was there before: it stays.
+        assert!(temp_dir.path().join("mnt").is_dir());
+    }
+
+    fn local_args(temp_dir: &Path, destination: &str, name: &str) -> WorkspaceAddArgs {
+        WorkspaceAddArgs {
+            destination: temp_dir.join(destination),
+            backing: temp_dir.join("backing"),
+            repository_id: Some("repo-1".to_owned()),
+            workspace_name: Some(name.to_owned()),
+            socket: Some(temp_dir.join("daemon.sock")),
+        }
+    }
+
+    #[test]
+    fn test_add_refuses_a_registered_backing_workspace() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp_dir.path().join("backing").join(".jj")).unwrap();
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        run(&local_args(temp_dir.path(), "client", "a"), &registry_path).unwrap();
+        let err = run(
+            &local_args(temp_dir.path(), "new/client-b", "b"),
+            &registry_path,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("already serves workspace a of repository repo-1"),
+            "{err}"
+        );
+        assert_eq!(registry::load(&registry_path).unwrap().len(), 1);
+        // A refused add removes the directories it created.
+        assert!(!temp_dir.path().join("new").exists());
+    }
+
+    #[test]
+    fn test_add_vfs_refuses_the_backing_workspace_of_a_local_workspace() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backing = temp_dir.path().join("backing");
+        fs::create_dir_all(backing.join(".jj")).unwrap();
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        run(&local_args(temp_dir.path(), "client", "a"), &registry_path).unwrap();
+        let err = run_vfs(&vfs_args(temp_dir.path(), Some(backing)), &registry_path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("already serves workspace a of repository repo-1"),
+            "{err}"
+        );
+        assert_eq!(registry::load(&registry_path).unwrap().len(), 1);
+        assert!(!temp_dir.path().join("mnt").exists());
+    }
+
+    #[test]
+    fn test_add_vfs_needs_a_backing_workspace() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        let err = run_vfs(&vfs_args(temp_dir.path(), None), &registry_path).unwrap_err();
+        assert!(err.to_string().contains("--backing"), "{err}");
+        let not_jj = temp_dir.path().join("plain");
+        fs::create_dir_all(&not_jj).unwrap();
+        let err = run_vfs(&vfs_args(temp_dir.path(), Some(not_jj)), &registry_path).unwrap_err();
+        assert!(err.to_string().contains("is not a jj workspace"), "{err}");
+        assert_eq!(registry::load(&registry_path).unwrap(), vec![]);
     }
 }
