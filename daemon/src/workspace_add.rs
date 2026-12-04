@@ -154,6 +154,7 @@ pub fn run_vfs(args: &WorkspaceAddVfsArgs, registry_path: &Path) -> Result<(), B
         kind: registry::Kind::Vfs,
     };
     registry::add(registry_path, &entry)?;
+    crate::vfs::make_vfs_working_copy(&entry.backing_root)?;
     println!(
         "Registered VFS workspace {} of repository {} on {}",
         entry.workspace_name,
@@ -223,7 +224,18 @@ mod tests {
     fn test_add_vfs_registers_the_mount() {
         let temp_dir = tempfile::tempdir().unwrap();
         let backing = temp_dir.path().join("backing");
-        fs::create_dir_all(backing.join(".jj")).unwrap();
+        fs::create_dir_all(&backing).unwrap();
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
+        pollster::FutureExt::block_on(jj_lib::workspace::Workspace::init_simple(
+            &settings,
+            &backing,
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+        ))
+        .unwrap();
         let registry_path = temp_dir.path().join("workspaces.toml");
         run_vfs(
             &vfs_args(temp_dir.path(), Some(backing.clone())),
@@ -243,6 +255,11 @@ mod tests {
         );
         // jjfsd serves the mount's `.jj`: nothing is written into it.
         assert_eq!(fs::read_dir(&mount).unwrap().count(), 0);
+        // The backing workspace's working copy is now jjfsd's.
+        assert_eq!(
+            fs::read_to_string(backing.join(".jj/working_copy/type")).unwrap(),
+            "jj_vfs"
+        );
         // Registered once only.
         let err = run_vfs(&vfs_args(temp_dir.path(), Some(backing)), &registry_path).unwrap_err();
         assert!(err.to_string().contains("already registered"), "{err}");
