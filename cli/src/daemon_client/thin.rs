@@ -774,6 +774,7 @@ async fn attempt(
     if !state.warned {
         for warning in &invocation.warnings {
             writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;
+            print_hints(ui, warning).map_err(internal_error)?;
         }
         state.warned = true;
     }
@@ -796,7 +797,8 @@ async fn attempt(
         .run_query(query, |payload| {
             let result = match payload {
                 Payload::Rendered(bytes) if print => ui.stdout().write_all(&bytes),
-                Payload::Diagnostic(diagnostic) => writeln!(ui.stderr(), "{}", diagnostic.message),
+                Payload::Diagnostic(diagnostic) => writeln!(ui.stderr(), "{}", diagnostic.message)
+                    .and_then(|()| print_hints(ui, &diagnostic)),
                 _ => return Ok(()),
             };
             state.printed = true;
@@ -1030,6 +1032,15 @@ fn transaction_outcome(
             })
         }
     }
+}
+
+/// Prints the hints that follow jj-daemon's `diagnostic`, as stock jj prints
+/// hints after a warning.
+fn print_hints(ui: &Ui, diagnostic: &v1alpha::Diagnostic) -> std::io::Result<()> {
+    for hint in &diagnostic.hints {
+        writeln!(ui.hint_default(), "{hint}")?;
+    }
+    Ok(())
 }
 
 /// Prints jj-daemon's error in `status` as a warning, with its causes and
