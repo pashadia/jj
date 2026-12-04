@@ -8,6 +8,10 @@ The interface is `daemon-api/src/protos/jj/daemon/v1alpha/daemon.proto`.
 
 ## Try it
 
+The quickest way is `bin/jj-daemon-demo` in [gcs-jj-infra](https://github.com/pashadia/gcs-jj-infra) (a private repository: ask for access). It fetches and builds this repository, then runs the guided Demo 2 (`bin/jj-daemon-demo`) or opens a shell with two clients to try jj in (`bin/jj-daemon-demo playground`). What the demo shows is in its `docs/demo-2-jj-daemon.md`.
+
+By hand:
+
 ```sh
 cargo build -p jj-cli -p jj-daemon          # target/debug/jj and target/debug/jj-daemon
 export PATH="$PWD/target/debug:$PATH"
