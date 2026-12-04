@@ -86,6 +86,9 @@ insta = { version = "1.47.2", features = ["filters"] }
 interim = { version = "0.2.3", features = ["jiff_1"] }
 itertools = "0.15.0"
 jiff = { version = "1.0.3", features = ["serde"] }
+# The jjfsd.v1alpha protocol between jjfsd (jj-vfs) and jj-daemon, pinned to a
+# revision and moved deliberately when the protocol changes.
+jjfsd-proto = { git = "https://github.com/jj-vcs/jj-vfs", rev = "dfc245b7287b40b05b41ae221179c2bcd0db0806" }
 jsonschema = { version = "0.61.0", default-features = false }
 libc = { version = "0.2.186" }
 maplit = "1.0.2"

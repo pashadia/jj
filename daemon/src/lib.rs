@@ -36,6 +36,7 @@ mod ledger;
 mod publish;
 mod query;
 mod service;
+mod vfs;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,7 +96,9 @@ pub async fn serve(
         .add_service(LifecycleServiceServer::new(services.clone()))
         .add_service(InvocationServiceServer::new(services.clone()))
         .add_service(QueryServiceServer::new(services.clone()))
-        .add_service(TransactionServiceServer::new(services))
+        .add_service(TransactionServiceServer::new(services.clone()))
+        // jjfsd.v1alpha, for jjfsd.
+        .add_service(vfs::objects::server(services))
         .serve_with_incoming_shutdown(incoming, stop)
         .await?;
     std::fs::remove_file(&socket_path).ok();
