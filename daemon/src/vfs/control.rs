@@ -110,6 +110,9 @@ pub(crate) struct Session {
     one_at_a_time: tokio::sync::Mutex<()>,
     /// Becomes true when jj-daemon drops the session: its stream ends.
     closed: tokio::sync::watch::Sender<bool>,
+    /// The root tree jjfsd serves: from its attach, then from each checkout
+    /// it applied.
+    root: Mutex<Vec<u8>>,
 }
 
 impl Session {
@@ -171,6 +174,7 @@ impl Sessions {
         &self,
         key: WorkspaceKey,
         outbound: mpsc::Sender<Result<v1alpha::ControlFromDaemon, Status>>,
+        root: Vec<u8>,
     ) -> Arc<Session> {
         let session = Arc::new(Session {
             id: self.next_session.fetch_add(1, Ordering::SeqCst),
@@ -178,6 +182,7 @@ impl Sessions {
             pending: Mutex::new(None),
             one_at_a_time: tokio::sync::Mutex::new(()),
             closed: tokio::sync::watch::Sender::new(false),
+            root: Mutex::new(root),
         });
         // A new attach replaces the old stream.
         let old = self
@@ -215,6 +220,12 @@ impl Sessions {
         }
         drop(sessions);
         Self::close_session(session);
+    }
+
+    /// The root tree the workspace's jjfsd serves, if one is attached.
+    pub(crate) fn served_root(&self, key: &WorkspaceKey) -> Option<Vec<u8>> {
+        let session = self.session(key).ok()?;
+        Some(session.root.lock().expect("root lock").clone())
     }
 
     fn session(&self, key: &WorkspaceKey) -> Result<Arc<Session>, ControlFailure> {
@@ -291,12 +302,15 @@ pub(crate) fn checkout(
     let message = ToJjfsd::CheckoutRequest(v1alpha::CheckoutRequest {
         request_id,
         workspace: Some(workspace_ref(key)),
-        root_tree_id,
+        root_tree_id: root_tree_id.clone(),
         keep_entries_after_gen,
     });
     let timeout = sessions.checkout_timeout();
     let result = match block_on(session.request(request_id, message, timeout)) {
-        Ok(Answer::CheckoutDone) => Ok(()),
+        Ok(Answer::CheckoutDone) => {
+            *session.root.lock().expect("root lock") = root_tree_id;
+            Ok(())
+        }
         Ok(Answer::Error(error)) if error.code() == v1alpha::ControlErrorCode::Dirty => {
             Err(ControlFailure::Dirty(error.message))
         }
@@ -373,7 +387,10 @@ impl VfsControl for Services {
             .await?;
         }
         let (outbound, rx) = mpsc::channel(16);
-        let session = daemon.vfs.sessions.attach(key.clone(), outbound);
+        let session = daemon
+            .vfs
+            .sessions
+            .attach(key.clone(), outbound, attach.root_tree_id);
         let mut reader_closed = session.closed.subscribe();
         let session_closed = session.closed.subscribe();
         let mut reader_stopping = daemon.vfs.stopping.subscribe();

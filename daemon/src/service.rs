@@ -306,9 +306,11 @@ impl InvocationService for Services {
             invocation::resolve(&request, name, &registry_path)
         })
         .await?;
-        // jj-daemon's own work for jjfsd uses the latest client's
-        // environment: one jj-daemon serves one user.
-        daemon.vfs.set_environment(environment);
+        // jj-daemon's own work for jjfsd uses the environment of the latest
+        // command in a VFS workspace: one jj-daemon serves one user.
+        if invocation.vfs {
+            daemon.vfs.set_environment(environment);
+        }
         let mut map = daemon.invocations.lock().expect("map lock");
         // Leases: drop invocations older than 10 minutes.
         map.retain(|_, inv| inv.created.elapsed() < Duration::from_secs(600));
@@ -472,6 +474,9 @@ fn run_query(
             "jj-daemon workspaces are never stale; `jj workspace update-stale` is not needed",
         ));
     }
+    // A VFS workspace runs one command or snapshot at a time.
+    let command_lock = crate::vfs::command_lock(daemon, invocation);
+    let _command = command_lock.as_deref().map(crate::vfs::lock_command);
     let (_entry, repo, name, revsets, mut notices) =
         phase_a(daemon, invocation, query.snapshot_policy())?;
     // The snapshot and merge notices are status lines, which stock jj drops
@@ -1112,6 +1117,10 @@ fn execute(
             "custom description uses a reserved prefix",
         ));
     }
+    // A VFS workspace runs one command or snapshot at a time, from the
+    // snapshot to the publish.
+    let command_lock = crate::vfs::command_lock(daemon, invocation);
+    let _command = command_lock.as_deref().map(crate::vfs::lock_command);
     // Phase A.
     let (entry, base, ws_name, revsets, notices) =
         phase_a(daemon, invocation, spec.snapshot_policy())?;
@@ -1867,9 +1876,30 @@ fn execute(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
     };
-    let published = publish::publish(tx, &op_description, &workspace, invocation, || {
-        set_progress(Progress::Publishing);
-    });
+    // Stock jj updates and reports the working copy only at the head
+    // operation (no `--at-op`, or `--at-op=@`) and without
+    // `--ignore-working-copy`.
+    let may_update_working_copy = matches!(invocation.at_operation.as_deref(), None | Some("@"))
+        && spec.snapshot_policy() != v1alpha::SnapshotPolicy::Skip;
+    let published = publish::publish(
+        tx,
+        &op_description,
+        &workspace,
+        invocation,
+        // A VFS workspace checks the new `@` out on jjfsd before publishing.
+        |operation| {
+            crate::vfs::flow::check_out_before_publish(
+                daemon,
+                &workspace,
+                invocation,
+                may_update_working_copy,
+                operation,
+            )
+        },
+        || {
+            set_progress(Progress::Publishing);
+        },
+    );
     // As if updating the operation heads failed after it added the new head.
     #[cfg(test)]
     let published = if daemon.fail_after_head_update.swap(false, Ordering::SeqCst) {
@@ -1895,12 +1925,7 @@ fn execute(
         rendered.extend_from_slice(notice.as_bytes());
         rendered.push(b'\n');
     }
-    // Stock jj updates and reports the working copy only at the head
-    // operation (no `--at-op`, or `--at-op=@`) and without
-    // `--ignore-working-copy`.
     let head = published.repo.clone();
-    let may_update_working_copy = matches!(invocation.at_operation.as_deref(), None | Some("@"))
-        && spec.snapshot_policy() != v1alpha::SnapshotPolicy::Skip;
     let checkout = if may_update_working_copy {
         engine::update_working_copy(&mut workspace, &base, &head)
     } else {
