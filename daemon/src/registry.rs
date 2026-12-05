@@ -45,8 +45,22 @@ pub struct Entry {
     /// The jj workspace jj-daemon runs commands in.
     pub backing_root: PathBuf,
     /// The client's workspace root (the directory holding the client's
-    /// `.jj`).
+    /// `.jj`). For a VFS workspace, the mount.
     pub client_root: PathBuf,
+    /// How the client's files are served.
+    pub kind: Kind,
+}
+
+/// How a workspace's files reach the client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// The client's directory holds only `.jj` (Demo 2): `jj-daemon
+    /// workspace add`.
+    #[default]
+    Local,
+    /// jjfsd serves the workspace as a mount (Demo 3): `jj-daemon workspace
+    /// add-vfs`. Stored as `kind = "vfs"`.
+    Vfs,
 }
 
 impl Entry {
@@ -145,11 +159,17 @@ pub fn load(path: &Path) -> Result<Vec<Entry>, RegistryError> {
                     .map(str::to_owned)
                     .ok_or_else(|| invalid(format!("workspace {index} has no {key}")))
             };
+            let kind = match table.get("kind").map(|item| item.as_str()) {
+                None => Kind::Local,
+                Some(Some("vfs")) => Kind::Vfs,
+                Some(_) => return Err(invalid(format!("workspace {index} has an unknown kind"))),
+            };
             Ok(Entry {
                 repository_id: get("repository_id")?,
                 workspace_name: get("workspace_name")?,
                 backing_root: get("backing_root")?.into(),
                 client_root: get("client_root")?.into(),
+                kind,
             })
         })
         .collect()
@@ -191,6 +211,9 @@ pub fn add(path: &Path, entry: &Entry) -> Result<(), RegistryError> {
     table["workspace_name"] = toml_edit::value(&entry.workspace_name);
     table["backing_root"] = toml_edit::value(path_str(&entry.backing_root)?);
     table["client_root"] = toml_edit::value(path_str(&entry.client_root)?);
+    if entry.kind == Kind::Vfs {
+        table["kind"] = toml_edit::value("vfs");
+    }
     doc.entry("workspace")
         .or_insert_with(|| toml_edit::ArrayOfTables::new().into())
         .as_array_of_tables_mut()
@@ -223,6 +246,7 @@ mod tests {
             workspace_name: name.to_owned(),
             backing_root: PathBuf::from("/srv/backing"),
             client_root: PathBuf::from(format!("/home/user/{name}")),
+            kind: Kind::Local,
         }
     }
 
@@ -241,6 +265,21 @@ mod tests {
         assert_eq!(find(&path, &workspace).unwrap(), Some(entry("b")));
         let err = add(&path, &entry("a")).unwrap_err();
         assert!(matches!(err, RegistryError::Duplicate { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn test_vfs_kind_round_trips() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("workspaces.toml");
+        let vfs = Entry {
+            kind: Kind::Vfs,
+            ..entry("mounted")
+        };
+        add(&path, &entry("local")).unwrap();
+        add(&path, &vfs).unwrap();
+        assert_eq!(load(&path).unwrap(), vec![entry("local"), vfs]);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("kind = \"vfs\"").count(), 1, "{text}");
     }
 
     #[test]

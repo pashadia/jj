@@ -194,7 +194,10 @@ impl VfsObjects for Services {
             let entries = registry::load(&daemon.registry_path)
                 .map_err(|err| Status::internal(err.to_string()))?;
             let mut workspaces = vec![];
-            for entry in &entries {
+            for entry in entries
+                .iter()
+                .filter(|entry| entry.kind == registry::Kind::Vfs)
+            {
                 match workspace_info(&daemon, entry) {
                     Ok(info) => workspaces.push(info),
                     // One broken workspace mustn't hide the others.

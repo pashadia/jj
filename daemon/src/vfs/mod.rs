@@ -128,7 +128,8 @@ pub(crate) fn registry_entry(
         .map_err(|err| Status::internal(err.to_string()))?
         .into_iter()
         .find(|entry| {
-            entry.repository_id == workspace.repository_id
+            entry.kind == registry::Kind::Vfs
+                && entry.repository_id == workspace.repository_id
                 && entry.workspace_name == workspace.workspace_name
         })
         .ok_or_else(|| {

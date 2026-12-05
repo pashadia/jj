@@ -52,6 +52,7 @@ A change made in `client-b` shows up in `client`'s `jj log`, and the other way r
 |---|---|
 | `jj-daemon serve [--socket PATH] [--registry PATH]` | Serve requests in the foreground until interrupted |
 | `jj-daemon workspace add DEST --backing DIR [--repository-id ID] [--workspace-name NAME] [--socket PATH] [--registry PATH]` | Create a jj-daemon workspace |
+| `jj-daemon workspace add-vfs --repository-id ID --workspace-name NAME --mount DIR [--backing DIR] [--registry PATH]` | Register a workspace that jjfsd serves on the mount `DIR` (see "The VFS protocol") |
 | `jj-daemon socket-path` | Print the default socket |
 
 Defaults:
@@ -73,6 +74,8 @@ jj-daemon never scans the client's directory. In Demo 2, the directory holds onl
 ## The VFS protocol (Demo 3)
 
 jj-daemon also serves `jjfsd.v1alpha` (crate `jjfsd-proto` from [jj-vfs](https://github.com/jj-vcs/jj-vfs), pinned to a revision in the root `Cargo.toml`) on the same socket, for jjfsd, the FUSE daemon that serves a workspace as a mount. jjfsd finds the socket through the mount's `.jj/daemon.sock`, so jj and jjfsd always reach the same jj-daemon.
+
+A VFS workspace is registered with `jj-daemon workspace add-vfs`. Its registry entry has `kind = "vfs"` and `client_root` = the mount; nothing is written into the mount, whose `.jj` jjfsd serves. `--backing` names the local jj workspace jj-daemon runs the commands in; it is required until jj-daemon loads workspaces from jj-server. Only VFS workspaces are listed to and served for jjfsd.
 
 - `VfsObjects`: `ListWorkspaces` gives each workspace's working-copy commit tree at head; `ReadTree`, `StatFile`, `ReadFile`, `WriteFile`, `ReadSymlink` and `WriteSymlink` read and write the workspace's store. A conflicted tree is flattened first: conflicted files become plain files with conflict markers, so jjfsd never sees a conflict. No call takes the workspace lock, so jjfsd can call them while jj-daemon waits for jjfsd.
 
