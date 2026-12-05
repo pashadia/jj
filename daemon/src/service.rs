@@ -1134,6 +1134,53 @@ fn description(
     }))
 }
 
+/// Whether the description comes from the editor.
+fn is_editor(spec: Option<&v1alpha::DescriptionSpec>) -> bool {
+    matches!(
+        spec.and_then(|s| s.source.as_ref()),
+        Some(v1alpha::description_spec::Source::Editor(_))
+    )
+}
+
+/// The description a step sets without the editor (`-m` or exact text).
+fn preset_description(spec: Option<&v1alpha::DescriptionSpec>) -> Option<String> {
+    match spec.and_then(|s| s.source.as_ref())? {
+        v1alpha::description_spec::Source::MessageParagraphs(p) => {
+            Some(join_paragraphs(&p.paragraphs))
+        }
+        v1alpha::description_spec::Source::Exact(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// Adds the trailers of `templates.commit_trailers` to the description
+/// `builder` holds, as stock jj commit, describe and new do: if `spec` asks
+/// for them, and the description isn't empty or the editor opens next (the
+/// first trailer would become the subject, and an undescribed commit can be
+/// discarded).
+fn add_trailers(
+    base: &jj_lib::repo::ReadonlyRepo,
+    revsets: &Revsets,
+    config: &jj_lib::config::StackedConfig,
+    spec: Option<&v1alpha::DescriptionSpec>,
+    builder: &mut jj_lib::commit_builder::DetachedCommitBuilder,
+) -> Result<(), DaemonError> {
+    let Some(spec) = spec.filter(|spec| spec.add_trailers) else {
+        return Ok(());
+    };
+    if !is_editor(Some(spec)) && builder.description().is_empty() {
+        return Ok(());
+    }
+    let temp = builder
+        .write_hidden()
+        .block_on()
+        .map_err(DaemonError::internal)?;
+    if let Some(text) = query::add_trailers(base, revsets, config, &temp)? {
+        builder.set_description(text);
+    }
+    Ok(())
+}
+
 fn names_symbol(names: &[String]) -> String {
     names.join(", ")
 }
@@ -1178,6 +1225,19 @@ fn execute(
         });
     }
     let old_wc: Option<CommitId> = base.view().get_wc_commit_id(&ws_name).cloned();
+    if kind == v1alpha::CommandKind::Commit && old_wc.is_none() {
+        return Err(DaemonError::precondition(
+            "NO_WORKING_COPY",
+            "This command requires a working copy",
+        ));
+    }
+    // Stock jj commit reads `experimental-advance-branches` before it opens
+    // the editor, so an invalid pattern fails first.
+    let commit_advance_matcher = if kind == v1alpha::CommandKind::Commit {
+        Some(engine::advance_bookmarks_matcher(&invocation.settings)?)
+    } else {
+        None
+    };
     // Phase B.
     let mut tx = engine::start_transaction(&base, invocation, &ws_name);
     let mut outputs: Vec<StepValue> = Vec::with_capacity(spec.steps.len());
@@ -1222,30 +1282,62 @@ fn execute(
                     )?;
                 }
                 let mut value = StepValue::default();
+                let spec_description = rewrite.description.as_ref();
+                let from_editor = is_editor(spec_description);
                 for commit in &commits {
                     description_subject.push(commit.id().clone());
+                    // As stock jj describe and commit: the new description,
+                    // then the trailers, then the editor, which opens on a
+                    // hidden commit with that description.
+                    let mut builder = tx.repo_mut().rewrite_commit(commit).block_on().detach();
+                    if let Some(text) = preset_description(spec_description) {
+                        builder.set_description(text);
+                    }
+                    add_trailers(
+                        &base,
+                        &revsets,
+                        &invocation.config,
+                        spec_description,
+                        &mut builder,
+                    )?;
                     let draft = || {
-                        query::render_draft_description(&base, &revsets, &invocation.config, commit)
+                        let temp = builder
+                            .write_hidden()
+                            .block_on()
+                            .map_err(DaemonError::internal)?;
+                        query::render_draft_description(&base, &revsets, &invocation.config, &temp)
                     };
-                    let new_description =
-                        description(rewrite.description.as_ref(), &draft, step_index, interact)?;
+                    let edited = description(spec_description, &draft, step_index, interact)?;
+                    let new_description = if from_editor {
+                        edited.unwrap_or_default()
+                    } else {
+                        builder.description().to_owned()
+                    };
+                    // As stock jj commit, after the editor.
+                    if kind == v1alpha::CommandKind::Commit
+                        && from_editor
+                        && new_description.is_empty()
+                    {
+                        base_lines.push(query::ReportLine::Hint(
+                            "The commit message was left empty.\nIf this was not intentional, run \
+                             `jj undo` to restore the previous state.\nOr run `jj desc @-` to add \
+                             a description to the parent commit."
+                                .to_owned(),
+                        ));
+                    }
                     // As stock jj describe: a commit whose description doesn't
                     // change isn't rewritten (descriptions are all this step
                     // changes so far).
-                    if !rewrite.force_rewrite
-                        && new_description
-                            .as_deref()
-                            .is_none_or(|text| text == commit.description())
-                    {
+                    if !rewrite.force_rewrite && new_description == commit.description() {
                         value.commits.push(commit.id().clone());
                         value.commit.get_or_insert(commit.id().clone());
                         continue;
                     }
-                    let mut builder = tx.repo_mut().rewrite_commit(commit).block_on();
-                    if let Some(text) = new_description {
-                        builder = builder.set_description(text);
-                    }
-                    let new_commit = builder.write().block_on().map_err(DaemonError::internal)?;
+                    builder.set_description(new_description);
+                    let new_commit = builder
+                        .write(tx.repo_mut())
+                        .block_on()
+                        .map_err(DaemonError::internal)?;
                     value.commits.push(new_commit.id().clone());
                     value.commit.get_or_insert(new_commit.id().clone());
                 }
@@ -1291,18 +1383,52 @@ fn execute(
                             .to_owned(),
                     )
                 };
-                let text = description(
-                    new_commit.description.as_ref(),
-                    &draft,
-                    step_index,
-                    interact,
-                )?
-                .unwrap_or_default();
-                let commit = tx
+                let spec_description = new_commit.description.as_ref();
+                // One builder, as in stock jj new: the trailers see the
+                // change id the commit gets.
+                let mut builder = tx
                     .repo_mut()
                     .new_commit(parents.iter().map(|p| p.id().clone()).collect(), tree)
-                    .set_description(text)
-                    .write()
+                    .detach();
+                if let Some(text) = preset_description(spec_description) {
+                    builder.set_description(text);
+                }
+                add_trailers(
+                    &base,
+                    &revsets,
+                    &invocation.config,
+                    spec_description,
+                    &mut builder,
+                )?;
+                let edited = description(spec_description, &draft, step_index, interact)?;
+                if is_editor(spec_description) {
+                    builder.set_description(edited.unwrap_or_default());
+                }
+                // As stock jj new without -m: `templates.new_description`,
+                // then the trailers.
+                if kind == v1alpha::CommandKind::New && spec_description.is_none() {
+                    let temp = builder
+                        .write_hidden()
+                        .block_on()
+                        .map_err(DaemonError::internal)?;
+                    if let Some(text) =
+                        query::render_new_description(&base, &revsets, &invocation.config, &temp)?
+                    {
+                        builder.set_description(text);
+                        add_trailers(
+                            &base,
+                            &revsets,
+                            &invocation.config,
+                            Some(&v1alpha::DescriptionSpec {
+                                add_trailers: true,
+                                ..Default::default()
+                            }),
+                            &mut builder,
+                        )?;
+                    }
+                }
+                let commit = builder
+                    .write(tx.repo_mut())
                     .block_on()
                     .map_err(DaemonError::internal)?;
                 StepValue {
@@ -1476,7 +1602,41 @@ fn execute(
                 }
                 StepValue::default()
             }
-            v1alpha::action::Action::AdvanceBookmarks(_) => StepValue::default(),
+            v1alpha::action::Action::AdvanceBookmarks(advance) => {
+                // jj-cli's get_advanceable_bookmarks and advance_bookmarks:
+                // the bookmarks `experimental-advance-branches` enables, on
+                // the `from` commits before the transaction.
+                let loaded;
+                let matcher = match &commit_advance_matcher {
+                    Some(matcher) => matcher.as_ref(),
+                    None => {
+                        loaded = engine::advance_bookmarks_matcher(&invocation.settings)?;
+                        loaded.as_ref()
+                    }
+                };
+                if let Some(matcher) = matcher {
+                    let to = context.commit(advance.to.as_ref())?;
+                    let mut advanceable = Vec::new();
+                    for from in context.commits(advance.from.as_ref())? {
+                        for (name, _) in base.view().local_bookmarks_for_commit(from.id()) {
+                            if matcher.is_match(name.as_str()) {
+                                advanceable.push((name.to_owned(), from.id().clone()));
+                            }
+                        }
+                    }
+                    for (name, old) in advanceable {
+                        tx.repo_mut()
+                            .merge_local_bookmark(
+                                &name,
+                                &jj_lib::op_store::RefTarget::normal(old),
+                                &jj_lib::op_store::RefTarget::normal(to.id().clone()),
+                            )
+                            .block_on()
+                            .map_err(DaemonError::internal)?;
+                    }
+                }
+                StepValue::default()
+            }
             v1alpha::action::Action::Abandon(abandon) => {
                 let commits = context.commits(abandon.commits.as_ref())?;
                 if !spec.ignore_immutable {
@@ -1773,8 +1933,8 @@ fn execute(
                                 "Undoing a push operation often leads to conflicted bookmarks."
                                     .to_owned(),
                             ));
-                            base_lines.push(query::ReportLine::Text(
-                                "Hint: To avoid this, run `jj redo` now.".to_owned(),
+                            base_lines.push(query::ReportLine::Hint(
+                                "To avoid this, run `jj redo` now.".to_owned(),
                             ));
                         }
                         if target
@@ -1787,9 +1947,9 @@ fn execute(
                                  restore the workspace directory."
                                     .to_owned(),
                             ));
-                            base_lines.push(query::ReportLine::Text(
-                                "Hint: Run `jj workspace forget` then `jj workspace add` to \
-                                 recreate the directory."
+                            base_lines.push(query::ReportLine::Hint(
+                                "Run `jj workspace forget` then `jj workspace add` to recreate \
+                                 the directory."
                                     .to_owned(),
                             ));
                         }

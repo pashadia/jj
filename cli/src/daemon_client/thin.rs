@@ -311,6 +311,26 @@ fn translate(
             };
             Ok(Request::Transaction(recipes::edit(context, revision)))
         }
+        "commit" => {
+            // A partial commit needs a tree computed from filesets, which
+            // jj-daemon can't do yet.
+            if !raw_strings(sub, "paths").is_empty() {
+                return Err(unsupported("commit PATHS"));
+            }
+            if flag(sub, "interactive") {
+                return Err(unsupported("commit --interactive"));
+            }
+            if given(sub, "tool") {
+                return Err(unsupported("commit --tool"));
+            }
+            // As for describe: -m or the editor, not one and then the other.
+            if flag(sub, "editor") && !paragraphs.is_empty() {
+                return Err(unsupported("commit --editor"));
+            }
+            // Without -m, jj-daemon asks for the editor (EditText).
+            let paragraphs = (!paragraphs.is_empty()).then_some(paragraphs.as_slice());
+            Ok(Request::Transaction(recipes::commit(context, paragraphs)))
+        }
         "describe" | "desc" => {
             // jj-daemon edits the description either from -m or in the
             // editor, not one and then the other.

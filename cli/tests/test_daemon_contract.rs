@@ -457,6 +457,326 @@ fn test_new_keeps_argument_order() {
 }
 
 #[test]
+fn test_commit() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["describe", "-m", "draft"]);
+    contract.both_run(&["bookmark", "create", "b", "-r", "@"]);
+    // -m replaces the description; the bookmark stays where it was.
+    contract.run(&["commit", "-m", "first"]);
+    contract.run(&["log"]);
+    contract.run(&["status"]);
+    contract.run(&["op", "log", "-n", "1"]);
+    // The same description: @ is rewritten all the same.
+    contract.run(&["describe", "-m", "second"]);
+    contract.run(&["commit", "-m", "second"]);
+    // Several paragraphs, on an empty @.
+    contract.run(&["commit", "-m", "third", "-m", "body"]);
+    contract.run(&["log"]);
+    // A child of @ that isn't @'s new child is rebased onto the commit.
+    contract.both_run(&["new", "-m", "side", "--no-edit"]);
+    contract.run(&["commit", "-m", "fourth"]);
+    contract.run(&["log"]);
+}
+
+/// `jj commit` moves every workspace that edits `@` to the new commit, as
+/// stock jj does.
+#[test]
+fn test_commit_moves_other_workspaces() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.add_second_workspace();
+    contract.run_in("client-b", "repo-b", &["edit", "default@"]);
+    contract.run(&["commit", "-m", "shared"]);
+    contract.run(&["log"]);
+}
+
+#[test]
+fn test_commit_with_editor() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["describe", "-m", "old"]);
+    let scripts = [
+        contract.daemon_env.set_up_fake_editor(),
+        contract.stock_env.set_up_fake_editor(),
+    ];
+    for (script, env) in scripts
+        .iter()
+        .zip([&contract.daemon_env, &contract.stock_env])
+    {
+        let dump = env.env_root().join("editor0");
+        std::fs::write(
+            script,
+            [
+                &format!("dump {}", dump.display()),
+                "write\nnew description\n\nJJ: ignored",
+            ]
+            .join("\0"),
+        )
+        .unwrap();
+    }
+    contract.run(&["commit"]);
+    let seen =
+        |env: &TestEnvironment| std::fs::read_to_string(env.env_root().join("editor0")).unwrap();
+    assert_eq!(seen(&contract.daemon_env), seen(&contract.stock_env));
+    contract.run(&["log"]);
+    // An empty message: a hint, as in stock jj.
+    for script in &scripts {
+        std::fs::write(script, "write\n").unwrap();
+    }
+    contract.write_and_run(&[("b.txt", "world\n")], &["status"]);
+    contract.run(&["commit"]);
+    contract.run(&["log"]);
+    // The hint in colour, and not at all with --quiet.
+    contract.write_and_run(&[("c.txt", "c\n")], &["status"]);
+    contract.run(&["--color=always", "commit"]);
+    contract.write_and_run(&[("d.txt", "d\n")], &["status"]);
+    insta::assert_snapshot!(contract.run(&["--quiet", "commit"]), @"");
+    // --editor without -m is the editor too.
+    for script in &scripts {
+        std::fs::write(script, "write\nwith --editor\n").unwrap();
+    }
+    contract.run(&["commit", "--editor"]);
+    contract.run(&["log", "-r", "@-", "--no-graph", "-T", "description"]);
+    // A failing editor fails the command, and nothing is committed.
+    for script in &scripts {
+        std::fs::write(script, "fail").unwrap();
+    }
+    let output = contract.run_normalized(&["commit"], |text| {
+        let text = regex::Regex::new(r"Editor '[^']*'")
+            .unwrap()
+            .replace_all(&text, regex::NoExpand("Editor '$FAKE_EDITOR'"));
+        regex::Regex::new(r"editor-\w+\.jjdescription")
+            .unwrap()
+            .replace_all(&text, "editor-XXXXXX.jjdescription")
+            .into_owned()
+    });
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: Failed to edit description
+    Caused by: Editor '$FAKE_EDITOR' exited with exit status: 1
+    Hint: Edited description is left in $TEST_ENV/tmp/editor-XXXXXX.jjdescription
+    [EOF]
+    [exit status: 1]
+    ");
+    contract.run(&["op", "log", "-n", "1"]);
+}
+
+/// Other forms of `jj commit` that behave as in stock jj.
+#[test]
+fn test_commit_forms() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["describe", "-m", "draft"]);
+    // An empty message.
+    contract.run(&["commit", "-m", ""]);
+    contract.run(&["log"]);
+    // The default alias.
+    contract.write_and_run(&[("b.txt", "b\n")], &["status"]);
+    contract.run(&["ci", "-m", "via alias"]);
+    contract.run(&["log", "-r", "@-", "--no-graph", "-T", "description"]);
+    // An immutable @: stock jj commits it all the same.
+    contract.write_and_run(&[("c.txt", "c\n")], &["status"]);
+    contract.run(&[
+        "--config",
+        "revset-aliases.'immutable_heads()'='@'",
+        "commit",
+        "-m",
+        "immutable",
+    ]);
+    contract.run(&["log"]);
+}
+
+/// `templates.commit_trailers` adds trailers on `jj commit`, `jj describe`
+/// and `jj new -m`, as in stock jj, and not to an empty description.
+#[test]
+fn test_commit_trailers() {
+    let mut contract = Contract::new();
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        env.add_config(
+            r#"templates.commit_trailers = '"Reviewed-by: " ++ author.email() ++ "\n"'"#,
+        );
+    }
+    contract.write_and_run(&[("a.txt", "hello\n")], &["status"]);
+    let descriptions = ["log", "--no-graph", "-T", r#"description ++ "--\n""#];
+    contract.run(&["commit", "-m", "first"]);
+    contract.run(&["commit", "-m", ""]);
+    contract.run(&["describe", "-m", "described"]);
+    contract.run(&["new", "-m", "new"]);
+    // The trailer is not added twice.
+    contract.run(&[
+        "describe",
+        "-m",
+        "again\n\nReviewed-by: test.user@example.com",
+    ]);
+    insta::assert_snapshot!(contract.run(&descriptions), @r"
+    again
+
+    Reviewed-by: test.user@example.com
+    --
+    described
+
+    Reviewed-by: test.user@example.com
+    --
+    --
+    first
+
+    Reviewed-by: test.user@example.com
+    --
+    --
+    [EOF]
+    ");
+    // With the editor, the trailer is in the text the editor opens with.
+    let scripts = [
+        contract.daemon_env.set_up_fake_editor(),
+        contract.stock_env.set_up_fake_editor(),
+    ];
+    for (script, env) in scripts
+        .iter()
+        .zip([&contract.daemon_env, &contract.stock_env])
+    {
+        let dump = env.env_root().join("editor0");
+        std::fs::write(script, format!("dump {}", dump.display())).unwrap();
+    }
+    contract.run(&["commit"]);
+    let seen =
+        |env: &TestEnvironment| std::fs::read_to_string(env.env_root().join("editor0")).unwrap();
+    assert_eq!(seen(&contract.daemon_env), seen(&contract.stock_env));
+    contract.run(&["describe"]);
+    assert_eq!(seen(&contract.daemon_env), seen(&contract.stock_env));
+    insta::assert_snapshot!(seen(&contract.daemon_env), @r#"
+
+
+    Reviewed-by: test.user@example.com
+
+    JJ: Change ID: yostqsxw
+    JJ:
+    JJ: Lines starting with "JJ:" (like this one) will be removed.
+    "#);
+}
+
+/// `experimental-advance-branches`: `jj commit` moves the enabled bookmarks
+/// of `@-` to the commit, as in stock jj.
+#[test]
+fn test_commit_advances_bookmarks() {
+    let mut contract = Contract::new();
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        env.add_config(
+            r#"
+            [experimental-advance-branches]
+            enabled-branches = ["*"]
+            disabled-branches = ["stay"]
+            "#,
+        );
+    }
+    contract.write_and_run(&[("a.txt", "a\n")], &["commit", "-m", "first"]);
+    contract.both_run(&["bookmark", "create", "-r", "@-", "move", "stay"]);
+    contract.write_and_run(&[("b.txt", "b\n")], &["status"]);
+    contract.run(&["commit", "-m", "second"]);
+    contract.run(&["log"]);
+}
+
+/// An invalid `experimental-advance-branches` pattern fails `jj commit`
+/// before the editor opens, as in stock jj, whether or not a bookmark is
+/// enabled.
+#[test]
+fn test_commit_invalid_advance_branches_pattern() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "a\n")], &["describe", "-m", "draft"]);
+    let scripts = [
+        contract.daemon_env.set_up_fake_editor(),
+        contract.stock_env.set_up_fake_editor(),
+    ];
+    for (script, env) in scripts
+        .iter()
+        .zip([&contract.daemon_env, &contract.stock_env])
+    {
+        let dump = env.env_root().join("editor0");
+        std::fs::write(script, format!("dump {}", dump.display())).unwrap();
+    }
+    for config in [
+        "experimental-advance-branches.enabled-branches=['bad:x']",
+        "experimental-advance-branches.disabled-branches=['bad:x']",
+    ] {
+        let output = contract.run(&["--config", config, "commit"]);
+        assert!(!output.status.success(), "{output}");
+        for env in [&contract.daemon_env, &contract.stock_env] {
+            assert!(!env.env_root().join("editor0").exists());
+        }
+    }
+}
+
+/// `templates.new_description` describes the commit of `jj new` without
+/// `-m`, as in stock jj, and then trailers are added.
+#[test]
+fn test_new_description_template() {
+    let contract = Contract::new();
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        env.add_config(r#"templates.new_description = '"Started as " ++ change_id.short()'"#);
+    }
+    let descriptions = ["log", "--no-graph", "-T", r#"description ++ "--\n""#];
+    contract.run(&["new"]);
+    contract.run(&["new", "-m", "given"]);
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        env.add_config(
+            r#"templates.commit_trailers = '"Reviewed-by: " ++ author.email() ++ "\n"'"#,
+        );
+    }
+    contract.run(&["new"]);
+    insta::assert_snapshot!(contract.run(&descriptions), @r"
+    Started as zsuskulnrvyr
+
+    Reviewed-by: test.user@example.com
+    --
+    given
+    --
+    Started as rlvkpnrzqnoo
+    --
+    --
+    --
+    [EOF]
+    ");
+}
+
+/// Without a working-copy commit, `jj commit` fails as in stock jj.
+#[test]
+fn test_commit_without_working_copy() {
+    let mut contract = Contract::new();
+    contract.add_second_workspace();
+    for (env, dir) in [
+        (&contract.daemon_env, "backing-b"),
+        (&contract.stock_env, "repo-b"),
+    ] {
+        env.work_dir(dir)
+            .run_jj(["workspace", "forget", "default"])
+            .success();
+    }
+    contract.run(&["commit", "-m", "x"]);
+}
+
+/// The forms of `jj commit` jj-daemon doesn't run yet fail clearly, and
+/// change nothing.
+#[test]
+fn test_commit_refused_forms() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["describe", "-m", "draft"]);
+    let cases: &[(&[&str], &str)] = &[
+        (&["commit", "-m", "x", "a.txt"], "commit PATHS"),
+        (&["commit", "-i", "-m", "x"], "commit --interactive"),
+        (&["commit", "--tool", "meld", "-m", "x"], "commit --tool"),
+        (&["commit", "--editor", "-m", "x"], "commit --editor"),
+    ];
+    for (args, refused) in cases {
+        let output = run_refused(&contract, args);
+        assert_eq!(
+            output.to_string(),
+            format!(
+                "------- stderr -------\nError: `jj {refused}` is not supported in jj-daemon \
+                 workspaces yet\n[EOF]\n[exit status: 1]\n"
+            ),
+            "jj {args:?}"
+        );
+    }
+}
+
+#[test]
 fn test_writes() {
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);

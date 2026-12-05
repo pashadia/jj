@@ -475,6 +475,77 @@ fn test_daemon_vfs_new_checks_out() {
     assert_eq!(test.jjfsd.checkouts().len(), 2);
 }
 
+/// `jj commit` commits the pending changes and starts an empty `@` on top.
+/// The new `@` has the same tree, so jjfsd needs no checkout beyond the
+/// snapshot's.
+#[test]
+fn test_daemon_vfs_commit() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    test.jjfsd.write("new.txt", b"new\n");
+    test.jj(&["commit", "-m", "work in the mount"]).success();
+    let output = test
+        .jj(&["log", "--no-graph", "-r", "@-", "-T", "description"])
+        .success();
+    assert_eq!(output.stdout.into_raw(), "work in the mount\n");
+    let output = test.jj(&["file", "show", "-r", "@-", "new.txt"]).success();
+    assert_eq!(output.stdout.into_raw(), "new\n");
+    let output = test.jj(&["status"]).success();
+    assert!(
+        output
+            .stdout
+            .raw()
+            .contains("The working copy has no changes"),
+        "{output}"
+    );
+    let ops = test.op_descriptions();
+    assert!(ops[0].starts_with("commit "), "{ops:?}");
+    assert_eq!(ops[1], "snapshot working copy", "{ops:?}");
+    let checkouts = test.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert!(checkouts[0].keep_entries_after_gen.is_some());
+    assert_eq!(test.jjfsd.root(), test.jjfsd.daemon_root());
+
+    // A write after the commit lands in the new `@`.
+    test.jjfsd.write("later.txt", b"later\n");
+    test.jj(&["commit", "-m", "more"]).success();
+    let output = test
+        .jj(&["log", "--no-graph", "-r", "@-", "-T", "description"])
+        .success();
+    assert_eq!(output.stdout.into_raw(), "more\n");
+    let output = test
+        .jj(&["file", "show", "-r", "@-", "later.txt"])
+        .success();
+    assert_eq!(output.stdout.into_raw(), "later\n");
+    assert_eq!(test.jjfsd.root(), test.jjfsd.daemon_root());
+}
+
+/// A write made while `jj commit` runs (say, while its editor is open)
+/// isn't in the commit: jjfsd keeps it, as the new `@` needs no checkout,
+/// and the next snapshot puts it in the new `@`.
+#[test]
+fn test_daemon_vfs_commit_with_a_write_during_the_command() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    test.jjfsd.write("new.txt", b"new\n");
+    test.jjfsd.state.lock().unwrap().during_command = Some(v1alpha::ChangedEntry {
+        repo_path: "a.txt".to_owned(),
+        kind: Some(Kind::Deleted(v1alpha::changed_entry::Deleted {})),
+    });
+    test.jj(&["commit", "-m", "committed"]).success();
+    let checkouts = test.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    let output = test
+        .jj(&["log", "--no-graph", "-r", "@-", "-T", "description"])
+        .success();
+    assert_eq!(output.stdout.into_raw(), "committed\n");
+    // a.txt is still in the commit, and its deletion is in the new @.
+    let output = test.jj(&["file", "show", "-r", "@-", "a.txt"]).success();
+    assert_eq!(output.stdout.into_raw(), "a\n");
+    let output = test.jj(&["status"]).success();
+    let stdout = output.stdout.into_raw();
+    assert!(stdout.contains("D a.txt"), "{stdout}");
+    assert!(!stdout.contains("new.txt"), "{stdout}");
+}
+
 /// Files changed during the command: jjfsd refuses the strict checkout,
 /// the command fails, and its operation is not published. The next command
 /// snapshots the change.
