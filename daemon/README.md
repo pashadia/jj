@@ -68,6 +68,8 @@ Supported:
 - `jj version` (jj's version, then jj-daemon's) and `jj --version`, also with jj-daemon down.
 - `jj workspace fetch`, in VFS workspaces only (see "The VFS protocol"). Stock jj has no such command. Of the global flags it honours `-R`/`--repository` (which workspace) and `--quiet`, ignores `--color`, `--no-pager` and `--debug`, and refuses the rest. It resolves no configuration, so `ui.quiet = true` in a config file is ignored. Neither `jj help workspace fetch` nor `jj workspace --help` lists it, and it is recognised only as the literal words `workspace fetch`: an alias for `workspace` doesn't reach it.
 
+After upgrading, restart jj-daemon together with the client: the protocol (`v1alpha`) grows without a version bump. For example, `jj new A B` sends its parents as an ordered `Revsets` list, which a jj-daemon older than the client rejects with "revision set required".
+
 Other commands fail with "not supported in jj-daemon workspaces yet". They never fall back to stock jj.
 
 jj-daemon never scans the client's directory, and `jj workspace update-stale` is not needed. In a workspace made with `workspace add` (Demo 2), the directory holds only `.jj` and there are no snapshots. In a VFS workspace (Demo 3), jjfsd reports the writes in the mount when jj-daemon asks for a snapshot (see "The VFS protocol").

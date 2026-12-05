@@ -396,6 +396,66 @@ fn test_edit() {
     // for every command that takes one revision.
 }
 
+/// `jj new` onto revisions that resolve to nothing fails as in stock jj.
+#[test]
+fn test_revisions_that_resolve_to_nothing() {
+    let contract = Contract::new();
+    insta::assert_snapshot!(contract.run(&["new", "none()"]), @r"
+    ------- stderr -------
+    Error: No revisions found to use as parent
+    [EOF]
+    [exit status: 1]
+    ");
+    // Nothing changed, and one revision that resolves is enough.
+    contract.run(&["op", "log", "-n", "1"]);
+    contract.run(&["new", "none()", "root()"]);
+    contract.run(&["log"]);
+    // The other commands that take a revision fail as stock jj does too.
+    contract.run(&["edit", "none()"]);
+    contract.run(&["describe", "-m", "x", "none()"]);
+}
+
+/// `jj new A B` keeps the parents in the order of the arguments, as stock
+/// jj does, whatever their order in the graph.
+#[test]
+fn test_new_keeps_argument_order() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "a\n")], &["commit", "-m", "older"]);
+    contract.write_and_run(&[("b.txt", "b\n")], &["commit", "-m", "newer"]);
+    let parents = [
+        "log",
+        "-r",
+        "@",
+        "--no-graph",
+        "-T",
+        r#"parents.map(|c| c.description().first_line()).join(",") ++ "\n""#,
+    ];
+    contract.run(&["new", "description(exact:'older\n')", "@-"]);
+    insta::assert_snapshot!(contract.run(&parents), @r"
+    older,newer
+    [EOF]
+    ");
+    contract.run(&[
+        "new",
+        "description(exact:'newer\n')",
+        "description(exact:'older\n')",
+    ]);
+    insta::assert_snapshot!(contract.run(&parents), @r"
+    newer,older
+    [EOF]
+    ");
+    // A commit given twice is a parent once, where it first appears.
+    contract.run(&[
+        "new",
+        "description(exact:'older\n')",
+        "description(exact:'newer\n')",
+        "description(exact:'older\n')",
+    ]);
+    contract.run(&parents);
+    // An error in a later revision names that revision.
+    contract.run(&["new", "@-", "nonexistent"]);
+}
+
 #[test]
 fn test_writes() {
     let mut contract = Contract::new();

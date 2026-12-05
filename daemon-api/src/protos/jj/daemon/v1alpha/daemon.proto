@@ -415,7 +415,17 @@ message RevisionSet {
     CommitIds commit_ids = 2;
     // Output of an earlier step.
     StepOutputRef step_output = 3;
+    // Revset expressions, one per argument, evaluated in turn: the set
+    // keeps the order of the arguments and each commit once, as jj-cli's
+    // `resolve_revsets_ordered` (`jj new A B` makes A the first parent).
+    Revsets revsets = 4;
   }
+}
+
+// Revset expressions in the order given.
+message Revsets {
+  // The expressions.
+  repeated string revsets = 1;
 }
 
 // A list of full commit IDs.

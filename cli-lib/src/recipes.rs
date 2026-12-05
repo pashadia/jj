@@ -72,6 +72,17 @@ fn union(revisions: &[String]) -> String {
     }
 }
 
+/// Revisions given as arguments, evaluated one by one in their order, as
+/// jj-cli's `resolve_revsets_ordered` does: for new parents, whose order
+/// matters.
+fn ordered(revisions: &[String]) -> v1alpha::RevisionSet {
+    v1alpha::RevisionSet {
+        selector: Some(v1alpha::revision_set::Selector::Revsets(v1alpha::Revsets {
+            revsets: revisions.to_vec(),
+        })),
+    }
+}
+
 /// `-m` paragraphs, or the editor when none were given.
 fn description(paragraphs: Option<&[String]>) -> v1alpha::DescriptionSpec {
     let source = match paragraphs {
@@ -214,15 +225,15 @@ pub fn new_commit(
     no_edit: bool,
 ) -> v1alpha::TransactionSpec {
     let parents = if revisions.is_empty() {
-        "@".to_owned()
+        revset("@")
     } else {
-        union(revisions)
+        ordered(revisions)
     };
     let mut steps = vec![step(
         "new",
         A::NewCommit(v1alpha::NewCommitAction {
             location: Some(v1alpha::Location {
-                onto: Some(revset(&parents)),
+                onto: Some(parents),
                 ..Default::default()
             }),
             tree: None,
@@ -504,7 +515,7 @@ pub fn rebase(
         A::MoveCommits(v1alpha::MoveCommitsAction {
             target,
             location: Some(v1alpha::Location {
-                onto: Some(revset(&union(onto))),
+                onto: Some(ordered(onto)),
                 insert_after: None,
                 insert_before: None,
             }),
