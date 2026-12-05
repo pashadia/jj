@@ -42,6 +42,7 @@ pub(crate) mod flow;
 pub(crate) mod objects;
 #[cfg(test)]
 pub(crate) mod testutil;
+pub(crate) mod throttle;
 pub(crate) mod working_copy;
 
 use std::collections::HashMap;
@@ -97,6 +98,8 @@ pub(crate) struct VfsState {
     command_locks: Mutex<HashMap<WorkspaceKey, Arc<Mutex<()>>>>,
     /// The attached jjfsd of every workspace.
     pub(crate) sessions: control::Sessions,
+    /// Snapshots on `WorkspaceDirty`, throttled.
+    pub(crate) throttle: throttle::Throttle,
     /// Becomes true when jj-daemon stops: the `Control` streams end, so
     /// that the server's graceful shutdown doesn't wait for jjfsd.
     pub(crate) stopping: tokio::sync::watch::Sender<bool>,
@@ -127,10 +130,14 @@ impl VfsState {
     }
 
     /// jjfsd reports that the workspace has changes no snapshot has seen.
-    pub(crate) fn workspace_dirty(&self, _daemon: &std::sync::Arc<Daemon>, _key: &WorkspaceKey) {}
+    pub(crate) fn workspace_dirty(&self, daemon: &std::sync::Arc<Daemon>, key: &WorkspaceKey) {
+        self.throttle.workspace_dirty(daemon, key);
+    }
 
     /// A snapshot of the workspace starts now.
-    pub(crate) fn snapshot_started(&self, _key: &WorkspaceKey) {}
+    pub(crate) fn snapshot_started(&self, key: &WorkspaceKey) {
+        self.throttle.snapshot_started(key);
+    }
 
     /// The cached size of `id`.
     pub(crate) fn cached_size(&self, id: &FileId) -> Option<u64> {
