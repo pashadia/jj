@@ -58,6 +58,8 @@ pub struct Invocation {
     pub attributes: Vec<(String, String)>,
     /// When the lease was created.
     pub created: Instant,
+    /// Whether jjfsd serves the workspace as a mount (`workspace add-vfs`).
+    pub vfs: bool,
 }
 
 fn native_path(path: Option<&v1alpha::NativePath>) -> Option<PathBuf> {
@@ -352,6 +354,7 @@ pub fn resolve(
             at_operation,
             attributes,
             created: Instant::now(),
+            vfs: entry.kind == registry::Kind::Vfs,
         },
         wire,
     ))

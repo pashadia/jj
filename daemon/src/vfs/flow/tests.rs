@@ -706,3 +706,80 @@ async fn test_restarting_jjfsd_recovers_a_stale_working_copy() {
     snapshot.await.unwrap();
     assert_eq!(harness.wc_files(), ["b", "c"]);
 }
+
+/// A command's strict checkout whose answer is lost: the command's
+/// operation is left unpublished and its result is uncertain (the publish
+/// started); the re-attach with the new tree publishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_command_checkout_answer_lost_is_published_on_reattach() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let daemon = harness.daemon().clone();
+    let workspace_ref = harness.workspace.clone();
+    let command = tokio::task::spawn_blocking(move || {
+        let entry = crate::vfs::registry_entry(&daemon, &workspace_ref).unwrap();
+        let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
+        let cached = daemon.workspaces.get(&invocation).unwrap();
+        let workspace = daemon.workspaces.lock(&cached).unwrap();
+        let repo = workspace
+            .repo_loader()
+            .load_at_head(None)
+            .block_on()
+            .unwrap();
+        let name = workspace.workspace_name().to_owned();
+        let mut tx = repo.start_transaction();
+        let root_commit = repo.store().root_commit_id().clone();
+        let new = tx
+            .repo_mut()
+            .new_commit(vec![root_commit], repo.store().empty_merged_tree())
+            .set_description("new")
+            .write()
+            .block_on()
+            .unwrap();
+        tx.repo_mut().set_wc_commit(name, new.id().clone()).unwrap();
+        tx.repo_mut().rebase_descendants().block_on().unwrap();
+        let mut publishing = false;
+        let result = crate::publish::publish(
+            tx,
+            "new empty commit",
+            &workspace,
+            &invocation,
+            |operation| {
+                super::check_out_before_publish(&daemon, &workspace, &invocation, true, operation)
+            },
+            || publishing = true,
+        );
+        (result.map(drop), publishing)
+    });
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    assert_eq!(request.keep_entries_after_gen, None);
+    drop(jjfsd);
+    let (result, publishing) = command.await.unwrap();
+    let err = result.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    assert!(
+        publishing,
+        "an uncertain checkout makes the result unresolved"
+    );
+    assert_eq!(harness.repo().op_id(), &before);
+    assert_eq!(pending_root(&harness), Some(request.root_tree_id.clone()));
+
+    let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone())
+        .await
+        .unwrap();
+    let repo = harness.repo();
+    assert_eq!(repo.operation().metadata().description, "new empty commit");
+    assert_eq!(harness.wc_files(), Vec::<String>::new());
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(
+        harness
+            .load_backing_workspace()
+            .working_copy()
+            .operation_id(),
+        repo.op_id()
+    );
+}
