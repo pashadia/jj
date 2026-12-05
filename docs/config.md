@@ -1858,22 +1858,23 @@ key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGj+J6N6SO+4P8dOZqfR1oiay2yxhhHnagH52
 git-sign-on-push = "~signed() & mine()"
 ```
 
-With this setup, commits are not signed when they are created or rewritten. At
-push time, `revsets.git-sign-on-push` is evaluated and all matching mutable
-commits to be pushed will be signed beforehand.
+With this setup, commits are not signed when they are created or rewritten.
+Both `jj git push` and `jj gerrit upload` evaluate `revsets.git-sign-on-push`
+against local commits and sign matching mutable commits before pushing.
 
 This is useful when the signing backend requires user interaction or is slow,
 because the signing work is deferred to push time. If `signing.behavior` is set
 to `own` or `force`, commits may already be signed when written, and
 `revsets.git-sign-on-push` would have little or nothing left to sign.
 
-The commits are signed in their own transaction which is committed before
-the push starts. If the push fails, the commits stay signed and retrying
-does not have to sign them again. If nothing needs signing, no extra
-transaction is created.
+`jj git push` saves the signed commits locally before pushing, in a separate
+transaction. They remain signed if the push fails or is undone. If nothing needs
+signing, no extra transaction is created. Because signing and pushing are separate
+operations, `jj undo` of the push operation would not undo the commit signatures.
 
-Because signing and pushing are separate operations, `jj undo` of the push
-operation would not undo the commit signatures.
+`jj gerrit upload` signs the upload versions after adding Gerrit trailers and
+updating parents, leaving local commits unchanged. Each upload attempt signs
+the selected commits again, including retries after a failure.
 
 ## Commit Signature Verification
 
@@ -2663,6 +2664,16 @@ jj config edit --file ~/.config/jj/conf.d/work.toml
   The same concerns about the path as for `--when.repositories` applies.
 
   Use `jj root` to see the workspace root directory.
+
+* `--when.commit-backends`: List of commit backend names to match.
+
+  Names are compared case-sensitively and must match the repository's commit
+  backend name exactly (the output of `jj util backend name`). Outside of a
+  repository, this condition never matches.
+
+  ```toml
+  --when.commit-backends = ["git"]  # matches repos using the Git backend
+  ```
 
 * `--when.hostnames`: List of hostnames to match against the `operation.hostname`
   config setting.

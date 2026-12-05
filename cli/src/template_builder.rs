@@ -20,6 +20,7 @@ use std::iter;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use bstr::BString;
 use bstr::ByteSlice as _;
@@ -50,26 +51,27 @@ use jj_lib::time_util::DatePattern;
 
 use crate::formatter::FormatRecorder;
 use crate::formatter::Formatter;
+use crate::template_value::AnyTemplateTypeOps;
 use crate::template_value::OpaqueTemplateValue;
 use crate::template_value::TemplateTypeRegistry;
 use crate::template_value::TemplateValue;
 use crate::template_value::TemplateValueExtractionError;
+use crate::template_value::TemplateValueList;
 use crate::template_value::TemplateValueRepr;
 use crate::template_value::TemplateValueType;
-use crate::templater::AnyTemplateProperty;
-use crate::templater::BoxedAnyProperty;
+use crate::template_value::TemplateValueTypeSpec;
 use crate::templater::BoxedSerializeProperty;
 use crate::templater::BoxedTemplateProperty;
 use crate::templater::CoalesceTemplate;
 use crate::templater::ConcatTemplate;
-use crate::templater::ConditionalProperty;
+use crate::templater::ConditionalTemplate;
 use crate::templater::ConfigValueWrapper;
 use crate::templater::Email;
 use crate::templater::HyperlinkTemplate;
 use crate::templater::JoinTemplate;
 use crate::templater::LabelTemplate;
-use crate::templater::ListMapProperty;
 use crate::templater::ListPropertyTemplate;
+use crate::templater::ListTemplate;
 use crate::templater::Literal;
 use crate::templater::NoTemplateBooleanCast;
 use crate::templater::OptionalTemplateValue;
@@ -103,7 +105,7 @@ pub trait TemplateLanguage<'a> {
     /// Returns the working directory for filesystem path template methods.
     fn current_dir(&self) -> &Path;
 
-    fn type_registry(&self) -> &TemplateTypeRegistry;
+    fn type_registry(&self) -> &Rc<TemplateTypeRegistry>;
     fn symbol_table(&self) -> &TemplateSymbolTable<'a, Self>;
 }
 
@@ -126,88 +128,85 @@ impl NoTemplateBooleanCast for Timestamp {}
 impl NoTemplateBooleanCast for TimestampRange {}
 
 pub struct ValueProperty<'a> {
-    ty: TemplateValueType,
+    ty_spec: TemplateValueTypeSpec,
     property: BoxedTemplateProperty<'a, TemplateValueRepr>,
 }
 
 impl<'a> ValueProperty<'a> {
     fn new<O: TemplateValue>(property: impl TemplateProperty<Output = O> + 'a) -> Self {
         ValueProperty {
-            ty: O::value_type(),
+            ty_spec: TemplateValueTypeSpec::Type(O::value_type()),
             property: property.map(O::into_repr).into_dyn(),
         }
-    }
-
-    fn type_name(&self, registry: &TemplateTypeRegistry) -> &'static str {
-        registry.get_type_name(&self.ty).expect("registered type")
     }
 
     fn try_into_byte_string(
         self,
         registry: &TemplateTypeRegistry,
     ) -> Result<BoxedTemplateProperty<'a, BString>, Self> {
-        let Self { ty, property } = self;
-        try_unwrap_value_property_or_default::<BString>(&ty, property, registry)
-            .map_err(|property| Self { ty, property })
+        let Self { ty_spec, property } = self;
+        try_unwrap_value_property_or_default::<BString>(&ty_spec, property, registry)
+            .map_err(|property| Self { ty_spec, property })
     }
 
     fn try_into_string(
         self,
         registry: &TemplateTypeRegistry,
     ) -> Result<BoxedTemplateProperty<'a, String>, Self> {
-        let Self { ty, property } = self;
-        try_unwrap_value_property_or_default::<String>(&ty, property, registry)
-            .map_err(|property| Self { ty, property })
+        let Self { ty_spec, property } = self;
+        try_unwrap_value_property_or_default::<String>(&ty_spec, property, registry)
+            .map_err(|property| Self { ty_spec, property })
     }
 
     fn try_into_boolean(
         self,
-        registry: &TemplateTypeRegistry,
+        registry: &Rc<TemplateTypeRegistry>,
     ) -> Result<BoxedTemplateProperty<'a, bool>, Self> {
-        let Some(cast) = registry.get_to_condition_fn(&self.ty) else {
-            return Err(self);
-        };
-        let out_property = self
-            .property
-            .map(move |repr| cast(repr).expect("valid type"));
-        Ok(out_property.into_dyn())
+        match &self.ty_spec {
+            TemplateValueTypeSpec::Type(ty)
+                if let Some(cast) = registry.get_to_condition_fn(ty) =>
+            {
+                let out_property = self
+                    .property
+                    .map(move |repr| cast(repr).expect("valid type"));
+                Ok(out_property.into_dyn())
+            }
+            _ => Err(self),
+        }
     }
 
     fn try_into_integer(
         self,
         registry: &TemplateTypeRegistry,
     ) -> Result<BoxedTemplateProperty<'a, i64>, Self> {
-        let Self { ty, property } = self;
-        try_unwrap_value_property::<i64>(&ty, property, registry)
-            .map_err(|property| Self { ty, property })
+        let Self { ty_spec, property } = self;
+        try_unwrap_value_property::<i64>(&ty_spec, property, registry)
+            .map_err(|property| Self { ty_spec, property })
     }
 
     fn try_into_timestamp(
         self,
         registry: &TemplateTypeRegistry,
     ) -> Result<BoxedTemplateProperty<'a, Timestamp>, Self> {
-        let Self { ty, property } = self;
-        try_unwrap_value_property::<Timestamp>(&ty, property, registry)
-            .map_err(|property| Self { ty, property })
+        let Self { ty_spec, property } = self;
+        try_unwrap_value_property::<Timestamp>(&ty_spec, property, registry)
+            .map_err(|property| Self { ty_spec, property })
     }
 
     fn try_into_serialize(
         self,
-        registry: &TemplateTypeRegistry,
+        registry: &Rc<TemplateTypeRegistry>,
     ) -> Option<BoxedSerializeProperty<'a>> {
-        let cast = registry.get_to_serialize_fn(&self.ty)?;
-        let out_property = self
-            .property
-            .map(move |repr| cast(repr).expect("valid type"));
-        Some(out_property.into_dyn())
+        let serialize = try_make_value_serialize_fn(&self.ty_spec, registry)?;
+        Some(self.property.map(serialize).into_dyn())
     }
 
-    fn try_into_template(self, registry: &TemplateTypeRegistry) -> Option<Box<dyn Template + 'a>> {
-        let cast = registry.get_to_template_fn(&self.ty)?;
-        let out_property = self
-            .property
-            .map(move |repr| cast(repr).expect("valid type"));
-        Some(out_property.into_template())
+    fn try_into_template(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<Box<dyn Template + 'a>> {
+        let format = try_make_value_template_fn(&self.ty_spec, registry)?;
+        Some(self.property.map(format).into_template())
     }
 
     fn try_into_eq(
@@ -218,11 +217,11 @@ impl<'a> ValueProperty<'a> {
         match (self, other) {
             (
                 Self {
-                    ty: lty,
+                    ty_spec: TemplateValueTypeSpec::Type(lty),
                     property: lhs,
                 },
                 Self {
-                    ty: rty,
+                    ty_spec: TemplateValueTypeSpec::Type(rty),
                     property: rhs,
                 },
             ) if let Some(eq) = registry.get_eq_fn(&lty, &rty) => {
@@ -235,11 +234,11 @@ impl<'a> ValueProperty<'a> {
             // different types wrapped in Option.
             (
                 Self {
-                    ty: lty @ TemplateValueType::Scalar(_),
+                    ty_spec: TemplateValueTypeSpec::Type(lty @ TemplateValueType::Scalar(_)),
                     property: lhs,
                 },
                 Self {
-                    ty: TemplateValueType::Option(rid),
+                    ty_spec: TemplateValueTypeSpec::Type(TemplateValueType::Option(rid)),
                     property: rhs,
                 },
             ) if let Some(eq) = registry.get_eq_fn(&lty, &TemplateValueType::Scalar(rid)) => {
@@ -248,11 +247,11 @@ impl<'a> ValueProperty<'a> {
             }
             (
                 Self {
-                    ty: TemplateValueType::Option(lid),
+                    ty_spec: TemplateValueTypeSpec::Type(TemplateValueType::Option(lid)),
                     property: lhs,
                 },
                 Self {
-                    ty: rty @ TemplateValueType::Scalar(_),
+                    ty_spec: TemplateValueTypeSpec::Type(rty @ TemplateValueType::Scalar(_)),
                     property: rhs,
                 },
             ) if let Some(eq) = registry.get_eq_fn(&TemplateValueType::Scalar(lid), &rty) => {
@@ -271,11 +270,11 @@ impl<'a> ValueProperty<'a> {
         match (self, other) {
             (
                 Self {
-                    ty: lty,
+                    ty_spec: TemplateValueTypeSpec::Type(lty),
                     property: lhs,
                 },
                 Self {
-                    ty: rty,
+                    ty_spec: TemplateValueTypeSpec::Type(rty),
                     property: rhs,
                 },
             ) if let Some(cmp) = registry.get_cmp_fn(&lty, &rty) => {
@@ -286,11 +285,11 @@ impl<'a> ValueProperty<'a> {
             // for now since we only support total ordering.
             (
                 Self {
-                    ty: TemplateValueType::Scalar(lid),
+                    ty_spec: TemplateValueTypeSpec::Type(TemplateValueType::Scalar(lid)),
                     property: lhs,
                 },
                 Self {
-                    ty: rty @ TemplateValueType::Option(_),
+                    ty_spec: TemplateValueTypeSpec::Type(rty @ TemplateValueType::Option(_)),
                     property: rhs,
                 },
             ) if let Some(cmp) = registry.get_cmp_fn(&TemplateValueType::Option(lid), &rty) => {
@@ -299,11 +298,11 @@ impl<'a> ValueProperty<'a> {
             }
             (
                 Self {
-                    ty: lty @ TemplateValueType::Option(_),
+                    ty_spec: TemplateValueTypeSpec::Type(lty @ TemplateValueType::Option(_)),
                     property: lhs,
                 },
                 Self {
-                    ty: TemplateValueType::Scalar(rid),
+                    ty_spec: TemplateValueTypeSpec::Type(TemplateValueType::Scalar(rid)),
                     property: rhs,
                 },
             ) if let Some(cmp) = registry.get_cmp_fn(&lty, &TemplateValueType::Option(rid)) => {
@@ -329,8 +328,7 @@ pub enum TemplatePropertyKind<'a> {
     // wrapped in a TemplateProperty. Another reason is that the outermost
     // caller expects a Template, not a TemplateProperty of Template output.
     Template(Box<dyn Template + 'a>),
-    Any(BoxedAnyProperty<'a>),
-    AnyList(BoxedAnyProperty<'a>),
+    ListTemplate(Box<dyn ListTemplate + 'a>),
 }
 
 impl<'a> TemplatePropertyKind<'a> {
@@ -344,21 +342,15 @@ impl<'a> TemplatePropertyKind<'a> {
         Self::Template(template)
     }
 
-    pub fn wrap_any(property: BoxedAnyProperty<'a>) -> Self {
-        Self::Any(property)
-    }
-
-    pub fn wrap_any_list(property: BoxedAnyProperty<'a>) -> Self {
-        Self::AnyList(property)
-    }
-
     /// Type name of the property output.
     pub fn type_name(&self, registry: &TemplateTypeRegistry) -> &'static str {
         match self {
-            Self::Value(value) => value.type_name(registry),
+            Self::Value(value) => value_type_name(&value.ty_spec, registry),
             Self::Template(_) => "Template",
-            Self::Any(_) => "Any",
-            Self::AnyList(_) => "AnyList",
+            // The type name isn't changed to "ListTemplate" because List.map()
+            // can return either List<T> or ListTemplate, so it is still
+            // documented as returning "AnyList".
+            Self::ListTemplate(_) => "AnyList",
         }
     }
 
@@ -386,16 +378,15 @@ impl<'a> TemplatePropertyKind<'a> {
 
     fn try_into_boolean(
         self,
-        registry: &TemplateTypeRegistry,
+        registry: &Rc<TemplateTypeRegistry>,
     ) -> Result<BoxedTemplateProperty<'a, bool>, Self> {
         match self {
             Self::Value(value) => value.try_into_boolean(registry).map_err(Self::Value),
-            // Template and AnyList types could also be evaluated to boolean,
-            // but it's less likely to apply label() or .map() and use the
-            // result as conditional.
+            // Template types could also be evaluated to boolean, but it's less
+            // likely to apply label() or .map() and use the result as
+            // conditional.
             Self::Template(_) => Err(self),
-            Self::Any(_) => Err(self),
-            Self::AnyList(_) => Err(self),
+            Self::ListTemplate(_) => Err(self),
         }
     }
 
@@ -421,22 +412,23 @@ impl<'a> TemplatePropertyKind<'a> {
 
     fn try_into_serialize(
         self,
-        registry: &TemplateTypeRegistry,
+        registry: &Rc<TemplateTypeRegistry>,
     ) -> Option<BoxedSerializeProperty<'a>> {
         match self {
             Self::Value(value) => value.try_into_serialize(registry),
             Self::Template(_) => None,
-            Self::Any(property) => property.try_into_serialize(registry),
-            Self::AnyList(property) => property.try_into_serialize(registry),
+            Self::ListTemplate(_) => None,
         }
     }
 
-    fn try_into_template(self, registry: &TemplateTypeRegistry) -> Option<Box<dyn Template + 'a>> {
+    fn try_into_template(
+        self,
+        registry: &Rc<TemplateTypeRegistry>,
+    ) -> Option<Box<dyn Template + 'a>> {
         match self {
             Self::Value(value) => value.try_into_template(registry),
             Self::Template(template) => Some(template),
-            Self::Any(property) => property.try_into_template(registry),
-            Self::AnyList(property) => property.try_into_template(registry),
+            Self::ListTemplate(template) => Some(template),
         }
     }
 
@@ -449,8 +441,7 @@ impl<'a> TemplatePropertyKind<'a> {
             (Self::Value(lhs), Self::Value(rhs)) => lhs.try_into_eq(rhs, registry),
             (Self::Value(_), _) => None,
             (Self::Template(_), _) => None,
-            (Self::Any(_), _) => None,
-            (Self::AnyList(_), _) => None,
+            (Self::ListTemplate(_), _) => None,
         }
     }
 
@@ -463,8 +454,7 @@ impl<'a> TemplatePropertyKind<'a> {
             (Self::Value(lhs), Self::Value(rhs)) => lhs.try_into_cmp(rhs, registry),
             (Self::Value(_), _) => None,
             (Self::Template(_), _) => None,
-            (Self::Any(_), _) => None,
-            (Self::AnyList(_), _) => None,
+            (Self::ListTemplate(_), _) => None,
         }
     }
 }
@@ -575,6 +565,7 @@ where
     register_regex_captures_methods(table);
     register_timestamp_methods(table);
     register_timestamp_range_methods(table);
+    register_value_list_methods(table);
 }
 
 /// Function that translates global function call node.
@@ -598,11 +589,8 @@ type BuildMethodFn<'a, L, T> = fn(
     &FunctionCallNode,
 ) -> TemplateParseResult<TemplatePropertyKind<'a>>;
 
-/// Function that translates method call node of `Template`.
-type BuildTemplateMethodFn<'a, L> = BuildMethodFn<'a, L, Box<dyn Template + 'a>>;
-
-/// Function that translates method call node of `Any*`.
-type BuildAnyMethodFn<'a, L> = BuildMethodFn<'a, L, BoxedAnyProperty<'a>>;
+/// Function that translates method call node of `ListTemplate`.
+type BuildListTemplateMethodFn<'a, L> = BuildMethodFn<'a, L, Box<dyn ListTemplate + 'a>>;
 
 /// Table of functions that translate global function call node.
 type BuildFunctionFnMap<'a, L> = HashMap<&'static str, Box<BuildFunctionFn<'a, L>>>;
@@ -658,19 +646,43 @@ where
     }
 }
 
-/// Table of functions that translate method call node of `Template`.
-type BuildTemplateMethodFnMap<'a, L> = HashMap<&'static str, BuildTemplateMethodFn<'a, L>>;
+/// Translates a method call node on dynamic `List<T>`.
+type BuildValueListMethodFn<'a, L> = fn(
+    &L,
+    &mut TemplateDiagnostics,
+    &BuildContext<'a, '_>,
+    &TemplateValueTypeSpec,
+    BoxedTemplateProperty<'a, TemplateValueRepr>,
+    &FunctionCallNode,
+) -> TemplateParseResult<TemplatePropertyKind<'a>>;
 
-/// Table of functions that translate method call node of `Any*`.
-type BuildAnyMethodFnMap<'a, L> = HashMap<&'static str, BuildAnyMethodFn<'a, L>>;
+/// Table of functions that translate method call node of dynamic `List<T>`.
+type BuildValueListMethodFnMap<'a, L> = HashMap<&'static str, BuildValueListMethodFn<'a, L>>;
+
+/// Table of functions that translate method call node of `ListTemplate`.
+type BuildListTemplateMethodFnMap<'a, L> = HashMap<&'static str, BuildListTemplateMethodFn<'a, L>>;
 
 /// Symbol table of functions and methods.
 pub struct TemplateSymbolTable<'a, L: ?Sized> {
     functions: BuildFunctionFnMap<'a, L>,
     methods: HashMap<TemplateValueType, BuildValueMethodMap<'a, L>>,
-    template_methods: BuildTemplateMethodFnMap<'a, L>,
-    any_methods: BuildAnyMethodFnMap<'a, L>,
-    any_list_methods: BuildAnyMethodFnMap<'a, L>,
+    value_list_methods: BuildValueListMethodFnMap<'a, L>,
+    list_template_methods: BuildListTemplateMethodFnMap<'a, L>,
+}
+
+fn value_type_name(
+    ty_spec: &TemplateValueTypeSpec,
+    registry: &TemplateTypeRegistry,
+) -> &'static str {
+    match ty_spec {
+        TemplateValueTypeSpec::Type(ty) => match ty {
+            TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                registry.get_type_name(ty).expect("registered type")
+            }
+            TemplateValueType::List(_) => "AnyList", // TODO: "List<{item_ty_spec}>"
+        },
+        TemplateValueTypeSpec::Any(_) => "Any",
+    }
 }
 
 /// Converts a type-erased property back to the concrete type.
@@ -686,11 +698,11 @@ fn cast_value_property<'a, T: TemplateValue>(
 /// Coerces a type-erased property of type `ty` to `T` if its inner type
 /// matches.
 fn try_unwrap_value_property<'a, T: TemplateValue>(
-    ty: &TemplateValueType,
+    ty_spec: &TemplateValueTypeSpec,
     property: BoxedTemplateProperty<'a, TemplateValueRepr>,
     registry: &TemplateTypeRegistry,
 ) -> Result<BoxedTemplateProperty<'a, T>, BoxedTemplateProperty<'a, TemplateValueRepr>> {
-    try_unwrap_value_property_with(ty, property, registry, reject_missing_value)
+    try_unwrap_value_property_with(ty_spec, property, registry, reject_missing_value)
 }
 
 /// Coerces a type-erased property of type `ty` to `T` if its inner type
@@ -698,15 +710,17 @@ fn try_unwrap_value_property<'a, T: TemplateValue>(
 ///
 /// For example, a `None` value of a string newtype can be converted to `""`.
 fn try_unwrap_value_property_or_default<'a, T: Default + TemplateValue>(
-    ty: &TemplateValueType,
+    ty_spec: &TemplateValueTypeSpec,
     property: BoxedTemplateProperty<'a, TemplateValueRepr>,
     registry: &TemplateTypeRegistry,
 ) -> Result<BoxedTemplateProperty<'a, T>, BoxedTemplateProperty<'a, TemplateValueRepr>> {
-    try_unwrap_value_property_with(ty, property, registry, |r, _| Ok(ignore_missing_value(r)))
+    try_unwrap_value_property_with(ty_spec, property, registry, |r, _| {
+        Ok(ignore_missing_value(r))
+    })
 }
 
 fn try_unwrap_value_property_with<'a, T, F>(
-    ty: &TemplateValueType,
+    ty_spec: &TemplateValueTypeSpec,
     property: BoxedTemplateProperty<'a, TemplateValueRepr>,
     registry: &TemplateTypeRegistry,
     process: F,
@@ -715,9 +729,14 @@ where
     T: TemplateValue,
     F: Fn(Result<T, TemplateValueExtractionError>, &str) -> Result<T, TemplatePropertyError> + 'a,
 {
+    let ty = match ty_spec {
+        TemplateValueTypeSpec::Type(ty) => ty,
+        TemplateValueTypeSpec::Any(_) => return Err(property),
+    };
     let unwrapped_ty = match ty {
         TemplateValueType::Scalar(_) => ty,
         TemplateValueType::Option(id) => &TemplateValueType::Scalar(*id),
+        TemplateValueType::List(_) => return Err(property),
     };
     let type_name = registry
         .get_type_name(unwrapped_ty)
@@ -758,14 +777,132 @@ fn ignore_missing_value<T: Default>(result: Result<T, TemplateValueExtractionErr
     })
 }
 
+type ValueSerializeFn = dyn Fn(TemplateValueRepr) -> Box<dyn erased_serde::Serialize>;
+type ValueTemplateFn = dyn Fn(TemplateValueRepr) -> Box<dyn Template>;
+
+fn try_make_value_serialize_fn(
+    ty_spec: &TemplateValueTypeSpec,
+    registry: &Rc<TemplateTypeRegistry>,
+) -> Option<Box<ValueSerializeFn>> {
+    fn serialize_list(
+        repr: TemplateValueRepr,
+        serialize_item: &ValueSerializeFn,
+    ) -> Box<dyn erased_serde::Serialize> {
+        let list = TemplateValueList::try_from_repr(repr).expect("list type");
+        Box::new(list.items.into_iter().map(serialize_item).collect_vec())
+    }
+    match ty_spec {
+        TemplateValueTypeSpec::Type(ty) => match ty {
+            TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                let cast = registry.get_to_serialize_fn(ty)?;
+                Some(Box::new(move |repr| cast(repr).expect("valid type")))
+            }
+            TemplateValueType::List(item_ty_spec) => {
+                let serialize_item = try_make_value_serialize_fn(item_ty_spec, registry)?;
+                Some(Box::new(move |repr| serialize_list(repr, &serialize_item)))
+            }
+        },
+        TemplateValueTypeSpec::Any(ops) if ops.serialize => {
+            let registry = registry.clone();
+            Some(Box::new(move |repr| {
+                let ty = repr.actual_value_type();
+                match &ty {
+                    TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                        let cast =
+                            try_this_or_scalar_ty(&ty, |ty| registry.get_to_serialize_fn(ty))
+                                .expect("supported type");
+                        cast(repr).expect("valid type")
+                    }
+                    TemplateValueType::List(item_ty_spec) => {
+                        let serialize_item = try_make_value_serialize_fn(item_ty_spec, &registry)
+                            .expect("supported type");
+                        serialize_list(repr, &serialize_item)
+                    }
+                }
+            }))
+        }
+        TemplateValueTypeSpec::Any(_) => None,
+    }
+}
+
+fn try_make_value_template_fn(
+    ty_spec: &TemplateValueTypeSpec,
+    registry: &Rc<TemplateTypeRegistry>,
+) -> Option<Box<ValueTemplateFn>> {
+    fn format_list(repr: TemplateValueRepr, format_item: &ValueTemplateFn) -> Box<dyn Template> {
+        let list = TemplateValueList::try_from_repr(repr).expect("list type");
+        let contents = list.items.into_iter().map(format_item).collect();
+        Box::new(JoinTemplate::new(Literal(" "), contents))
+    }
+    fn maybe_labeled(template: Box<dyn Template>, labels: Vec<String>) -> Box<dyn Template> {
+        match &labels[..] {
+            &[] => template,
+            _ => Box::new(LabelTemplate::new(template, Literal(labels))),
+        }
+    }
+    match ty_spec {
+        TemplateValueTypeSpec::Type(ty) => match ty {
+            TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                let cast = registry.get_to_template_fn(ty)?;
+                Some(Box::new(move |repr| {
+                    let labeled = repr.flatten_labels();
+                    maybe_labeled(cast(labeled.repr).expect("valid type"), labeled.labels)
+                }))
+            }
+            TemplateValueType::List(item_ty_spec) => {
+                let format_item = try_make_value_template_fn(item_ty_spec, registry)?;
+                Some(Box::new(move |repr| {
+                    let labeled = repr.flatten_labels();
+                    maybe_labeled(format_list(labeled.repr, &format_item), labeled.labels)
+                }))
+            }
+        },
+        TemplateValueTypeSpec::Any(ops) if ops.template => {
+            let registry = registry.clone();
+            Some(Box::new(move |repr| {
+                let labeled = repr.flatten_labels();
+                let ty = labeled.repr.actual_value_type();
+                let template = match &ty {
+                    TemplateValueType::Scalar(_) | TemplateValueType::Option(_) => {
+                        let cast = try_this_or_scalar_ty(&ty, |ty| registry.get_to_template_fn(ty))
+                            .expect("supported type");
+                        cast(labeled.repr).expect("valid type")
+                    }
+                    TemplateValueType::List(item_ty_spec) => {
+                        let format_item = try_make_value_template_fn(item_ty_spec, &registry)
+                            .expect("supported type");
+                        format_list(labeled.repr, &format_item)
+                    }
+                };
+                maybe_labeled(template, labeled.labels)
+            }))
+        }
+        TemplateValueTypeSpec::Any(_) => None,
+    }
+}
+
+/// Looks up an operation for the runtime type, falling back to the scalar type.
+///
+/// See [`TemplateValueRepr::actual_value_type()`] for why a scalar value can
+/// have an optional runtime type.
+fn try_this_or_scalar_ty<T>(
+    ty: &TemplateValueType,
+    f: impl Fn(&TemplateValueType) -> Option<T>,
+) -> Option<T> {
+    f(ty).or_else(|| match ty {
+        TemplateValueType::Scalar(_) => None,
+        TemplateValueType::Option(id) => f(&TemplateValueType::Scalar(*id)),
+        TemplateValueType::List(_) => None,
+    })
+}
+
 impl<L: ?Sized> TemplateSymbolTable<'_, L> {
     pub fn empty() -> Self {
         Self {
             functions: HashMap::new(),
             methods: HashMap::new(),
-            template_methods: HashMap::new(),
-            any_methods: HashMap::new(),
-            any_list_methods: HashMap::new(),
+            value_list_methods: HashMap::new(),
+            list_template_methods: HashMap::new(),
         }
     }
 }
@@ -779,9 +916,8 @@ where
         let mut table = Self {
             functions: HashMap::new(),
             methods: HashMap::new(),
-            template_methods: HashMap::new(),
-            any_methods: HashMap::new(),
-            any_list_methods: builtin_any_list_methods(),
+            value_list_methods: HashMap::new(),
+            list_template_methods: builtin_list_template_methods(),
         };
         register_symbols(&mut table);
         table
@@ -835,24 +971,30 @@ where
         function: &FunctionCallNode,
     ) -> TemplateParseResult<TemplatePropertyKind<'a>> {
         let type_name = property.type_name(language.type_registry());
+        let no_method_err = || {
+            TemplateParseError::with_span(
+                TemplateParseErrorKind::NoSuchMethod {
+                    type_name: type_name.to_owned(),
+                    name: function.name.to_owned(),
+                    candidates: vec![],
+                },
+                function.name_span,
+            )
+        };
         match property {
-            TemplatePropertyKind::Value(ValueProperty { ty, property }) => {
-                self.build_value_method(language, diagnostics, build_ctx, ty, property, function)
-            }
-            TemplatePropertyKind::Template(template) => {
-                let table = &self.template_methods;
+            TemplatePropertyKind::Value(ValueProperty {
+                ty_spec: TemplateValueTypeSpec::Type(ty),
+                property,
+            }) => self.build_value_method(language, diagnostics, build_ctx, ty, property, function),
+            TemplatePropertyKind::Value(ValueProperty {
+                ty_spec: TemplateValueTypeSpec::Any(_),
+                ..
+            }) => Err(no_method_err()),
+            TemplatePropertyKind::Template(_) => Err(no_method_err()),
+            TemplatePropertyKind::ListTemplate(template) => {
+                let table = &self.list_template_methods;
                 let build = template_parser::lookup_method(type_name, table, function)?;
                 build(language, diagnostics, build_ctx, template, function)
-            }
-            TemplatePropertyKind::Any(property) => {
-                let table = &self.any_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
-            }
-            TemplatePropertyKind::AnyList(property) => {
-                let table = &self.any_list_methods;
-                let build = template_parser::lookup_method(type_name, table, function)?;
-                build(language, diagnostics, build_ctx, property, function)
             }
         }
     }
@@ -870,6 +1012,12 @@ where
         let unwrapped_ty = match ty {
             TemplateValueType::Scalar(_) => ty,
             TemplateValueType::Option(id) => TemplateValueType::Scalar(id),
+            TemplateValueType::List(spec) => {
+                let type_name = "AnyList"; // TODO: "List<{spec}>"
+                let table = &self.value_list_methods;
+                let build = template_parser::lookup_method(type_name, table, function)?;
+                return build(language, diagnostics, build_ctx, &spec, property, function);
+            }
         };
         let type_name = registry
             .get_type_name(&unwrapped_ty)
@@ -977,7 +1125,7 @@ impl<'a> Expression<'a> {
     // TODO: rename try_into_boolean() because it isn't a pure extraction fn?
     pub fn try_into_boolean(
         self,
-        registry: &TemplateTypeRegistry,
+        registry: &Rc<TemplateTypeRegistry>,
     ) -> Option<BoxedTemplateProperty<'a, bool>> {
         self.property.try_into_boolean(registry).ok()
     }
@@ -1000,7 +1148,7 @@ impl<'a> Expression<'a> {
     /// needed.
     pub fn try_into_byte_stringify(
         self,
-        registry: &TemplateTypeRegistry,
+        registry: &Rc<TemplateTypeRegistry>,
     ) -> Option<BoxedTemplateProperty<'a, BString>> {
         let property = match self.property.try_into_byte_string(registry) {
             Ok(bytes_property) => return Some(bytes_property),
@@ -1017,7 +1165,7 @@ impl<'a> Expression<'a> {
     /// Transforms into a string property by formatting the value if needed.
     pub fn try_into_stringify(
         self,
-        registry: &TemplateTypeRegistry,
+        registry: &Rc<TemplateTypeRegistry>,
     ) -> Option<BoxedTemplateProperty<'a, String>> {
         let from_bytes =
             |s: BString| Ok(String::from_utf8(s.into()).map_err(|err| err.utf8_error())?);
@@ -1037,16 +1185,32 @@ impl<'a> Expression<'a> {
         )
     }
 
+    fn into_value_wrapper(self) -> MaybeLegacyExpression<'a> {
+        match self.property {
+            TemplatePropertyKind::Value(value) if self.labels.is_empty() => {
+                MaybeLegacy::Value(value)
+            }
+            TemplatePropertyKind::Value(ValueProperty { ty_spec, property }) => {
+                let labels = self.labels;
+                let property = property
+                    .map(move |repr| repr.labeled(labels.clone()))
+                    .into_dyn();
+                MaybeLegacy::Value(ValueProperty { ty_spec, property })
+            }
+            _ => MaybeLegacy::Legacy(self),
+        }
+    }
+
     pub fn try_into_serialize(
         self,
-        registry: &TemplateTypeRegistry,
+        registry: &Rc<TemplateTypeRegistry>,
     ) -> Option<BoxedSerializeProperty<'a>> {
         self.property.try_into_serialize(registry)
     }
 
     pub fn try_into_template(
         self,
-        registry: &TemplateTypeRegistry,
+        registry: &Rc<TemplateTypeRegistry>,
     ) -> Option<Box<dyn Template + 'a>> {
         let template = self.property.try_into_template(registry)?;
         if self.labels.is_empty() {
@@ -1074,28 +1238,54 @@ impl<'a> Expression<'a> {
     }
 }
 
-impl<'a> AnyTemplateProperty<'a> for Expression<'a> {
-    fn try_into_serialize(
-        self: Box<Self>,
-        registry: &TemplateTypeRegistry,
-    ) -> Option<BoxedSerializeProperty<'a>> {
-        (*self).try_into_serialize(registry)
-    }
+/// Represents either a value property or a legacy opaque object.
+enum MaybeLegacy<V, L> {
+    /// `TemplateProperty<'a, Output = T<'static>>`
+    Value(V),
+    /// `T<'a>`
+    Legacy(L),
+}
 
-    fn try_into_template(
-        self: Box<Self>,
-        registry: &TemplateTypeRegistry,
-    ) -> Option<Box<dyn Template + 'a>> {
-        (*self).try_into_template(registry)
-    }
+type MaybeLegacyExpression<'a> = MaybeLegacy<ValueProperty<'a>, Expression<'a>>;
+type MaybeLegacyExpressionVec<'a> = MaybeLegacy<Vec<ValueProperty<'a>>, Vec<Expression<'a>>>;
 
-    fn try_join(
-        self: Box<Self>,
-        _: Box<dyn Template + 'a>,
-        _: &TemplateTypeRegistry,
-    ) -> Option<Box<dyn Template + 'a>> {
-        None
+impl<'a> MaybeLegacyExpression<'a> {
+    fn into_legacy(self) -> Expression<'a> {
+        match self {
+            Self::Value(value) => {
+                let property = TemplatePropertyKind::Value(value);
+                Expression::unlabeled(property)
+            }
+            Self::Legacy(expression) => expression,
+        }
     }
+}
+
+impl<'a> FromIterator<MaybeLegacyExpression<'a>> for MaybeLegacyExpressionVec<'a> {
+    fn from_iter<I: IntoIterator<Item = MaybeLegacyExpression<'a>>>(iter: I) -> Self {
+        collect_maybe_legacy(iter, MaybeLegacyExpression::into_legacy)
+    }
+}
+
+fn collect_maybe_legacy<V, L>(
+    iter: impl IntoIterator<Item = MaybeLegacy<V, L>>,
+    into_legacy: impl FnMut(MaybeLegacy<V, L>) -> L,
+) -> MaybeLegacy<Vec<V>, Vec<L>> {
+    let mut values = Vec::new();
+    let mut iter = iter.into_iter();
+    while let Some(item) = iter.next() {
+        match item {
+            MaybeLegacy::Value(v) => values.push(v),
+            MaybeLegacy::Legacy(_) => {
+                let objects =
+                    itertools::chain!(values.into_iter().map(MaybeLegacy::Value), [item], iter)
+                        .map(into_legacy)
+                        .collect();
+                return MaybeLegacy::Legacy(objects);
+            }
+        }
+    }
+    MaybeLegacy::Value(values)
 }
 
 /// Environment (locals and self) in a stack frame.
@@ -2172,10 +2362,11 @@ where
     );
 }
 
-fn builtin_any_list_methods<'a, L: TemplateLanguage<'a> + ?Sized>() -> BuildAnyMethodFnMap<'a, L> {
+fn builtin_list_template_methods<'a, L: TemplateLanguage<'a> + ?Sized>()
+-> BuildListTemplateMethodFnMap<'a, L> {
     // Not using maplit::hashmap!{} or custom declarative macro here because
     // code completion inside macro is quite restricted.
-    let mut map = BuildAnyMethodFnMap::<L>::new();
+    let mut map = BuildListTemplateMethodFnMap::<L>::new();
     map.insert(
         "join",
         |language, diagnostics, build_ctx, self_template, function| {
@@ -2183,17 +2374,42 @@ fn builtin_any_list_methods<'a, L: TemplateLanguage<'a> + ?Sized>() -> BuildAnyM
             let separator =
                 expect_template_expression(language, diagnostics, build_ctx, separator_node)?;
             Ok(TemplatePropertyKind::wrap_template(
-                self_template
-                    .try_join(separator, language.type_registry())
-                    .ok_or_else(|| {
-                        // FIXME: This error should probably be reported on the type
-                        // within the AnyListTemplateProperty.
-                        TemplateParseError::expected_type("Template", "AnyList", function.name_span)
-                    })?,
+                self_template.join(separator),
             ))
         },
     );
     map
+}
+
+/// Registers methods for dynamically typed lists.
+fn register_value_list_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
+where
+    L: TemplateLanguage<'a> + ?Sized,
+{
+    let methods = &mut table.value_list_methods;
+    methods.insert(
+        "join",
+        |language, diagnostics, build_ctx, item_ty_spec, self_property, function| {
+            let registry = language.type_registry();
+            let [separator_node] = function.expect_exact_arguments()?;
+            let separator =
+                expect_template_expression(language, diagnostics, build_ctx, separator_node)?;
+            let format_item =
+                try_make_value_template_fn(item_ty_spec, registry).ok_or_else(|| {
+                    let actual = value_type_name(item_ty_spec, registry);
+                    TemplateParseError::expected_type("Template", actual, function.name_span)
+                })?;
+            let list_property = self_property.map(|repr| {
+                let list = TemplateValueList::try_from_repr(repr).expect("list type");
+                list.items
+            });
+            let template =
+                ListPropertyTemplate::new(list_property, separator, move |formatter, repr| {
+                    format_item(repr).format(formatter)
+                });
+            Ok(TemplatePropertyKind::wrap_template(Box::new(template)))
+        },
+    );
 }
 
 /// Registers list methods for formattable values.
@@ -2250,9 +2466,7 @@ where
     methods.insert(
         "map",
         |language, diagnostics, build_ctx, self_property, function| {
-            let map_result =
-                build_map_operation(language, diagnostics, build_ctx, self_property, function)?;
-            Ok(P::wrap_any_list(map_result))
+            build_map_operation(language, diagnostics, build_ctx, self_property, function)
         },
     );
     methods.insert(
@@ -2381,7 +2595,7 @@ fn build_map_operation<'a, L, O, P>(
     build_ctx: &BuildContext<'a, '_>,
     self_property: P,
     function: &FunctionCallNode,
-) -> TemplateParseResult<BoxedAnyProperty<'a>>
+) -> TemplateParseResult<TemplatePropertyKind<'a>>
 where
     L: TemplateLanguage<'a> + ?Sized,
     O: TemplateValue + Clone,
@@ -2397,11 +2611,41 @@ where
                 build_ctx,
                 lambda,
                 &[&|| Expression::unlabeled(item_placeholder.clone().into_dyn_wrapped())],
-                |build_ctx, body| expect_any_expression(language, diagnostics, build_ctx, body),
+                |build_ctx, body| {
+                    expect_value_wrapper_expression(language, diagnostics, build_ctx, body)
+                },
             )
         })?;
-    let mapped_list = ListMapProperty::new(self_property, item_placeholder, mapped_item);
-    Ok(Box::new(mapped_list))
+    match mapped_item {
+        MaybeLegacy::Value(mapped_value) => {
+            let list = TemplateValueList::empty(mapped_value.ty_spec.into());
+            let ty_spec = TemplateValueTypeSpec::Type(list.value_type());
+            let mapped = mapped_value.property;
+            let property = self_property
+                .and_then(move |values| {
+                    let items = values
+                        .into_iter()
+                        .map(|v| item_placeholder.with_value(v, || mapped.extract()))
+                        .try_collect()?;
+                    Ok(list.with_items(items).into_repr())
+                })
+                .into_dyn();
+            let value = ValueProperty { ty_spec, property };
+            Ok(TemplatePropertyKind::Value(value))
+        }
+        MaybeLegacy::Legacy(mapped_item) => {
+            let mapped =
+                expect_legacy_template(mapped_item, language.type_registry(), lambda_node.span)?;
+            let mapped_list = ListPropertyTemplate::new(
+                self_property,
+                Literal(" "), // separator
+                move |formatter, item| {
+                    item_placeholder.with_value(item, || mapped.format(formatter))
+                },
+            );
+            Ok(TemplatePropertyKind::ListTemplate(Box::new(mapped_list)))
+        }
+    }
 }
 
 /// Builds expression that checks if any item in the list satisfies the
@@ -2696,21 +2940,83 @@ where
     });
     functions.insert("if", |language, diagnostics, build_ctx, function| {
         let ([condition_node, true_node], [false_node]) = function.expect_arguments()?;
+        let registry = language.type_registry();
         let condition =
             expect_boolean_expression(language, diagnostics, build_ctx, condition_node)?;
-        let true_any = expect_any_expression(language, diagnostics, build_ctx, true_node)?;
-        let false_any = false_node
-            .map(|node| expect_any_expression(language, diagnostics, build_ctx, node))
+        let true_exp =
+            expect_value_wrapper_expression(language, diagnostics, build_ctx, true_node)?;
+        let false_exp = false_node
+            .map(|node| expect_value_wrapper_expression(language, diagnostics, build_ctx, node))
             .transpose()?;
-        let property = ConditionalProperty::new(condition, true_any, false_any);
-        Ok(P::wrap_any(Box::new(property)))
+        match (true_exp, false_exp) {
+            (MaybeLegacy::Value(then_arm), Some(MaybeLegacy::Value(else_arm))) => {
+                let ty_spec = then_arm.ty_spec.and(else_arm.ty_spec, registry);
+                let property = condition
+                    .and_then(move |condition| match condition {
+                        true => then_arm.property.extract(),
+                        false => else_arm.property.extract(),
+                    })
+                    .into_dyn();
+                let value = ValueProperty { ty_spec, property };
+                Ok(TemplatePropertyKind::Value(value))
+            }
+            (MaybeLegacy::Value(then_arm), None) => {
+                let ty_spec = TemplateValueTypeSpec::Any(AnyTemplateTypeOps {
+                    serialize: false,
+                    template: then_arm.ty_spec.to_any_ops(registry).template,
+                });
+                let property = condition
+                    .and_then(move |condition| match condition {
+                        true => then_arm.property.extract(),
+                        // TODO: Represent the missing branch as None of the then-arm type.
+                        // Until then, the empty string is only a placeholder for rendering.
+                        // It must not imply that the result has String capabilities.
+                        false => Ok(String::new().into_repr()),
+                    })
+                    .into_dyn();
+                let value = ValueProperty { ty_spec, property };
+                Ok(TemplatePropertyKind::Value(value))
+            }
+            (true_exp, false_exp) => {
+                let true_template =
+                    expect_legacy_template(true_exp.into_legacy(), registry, true_node.span)?;
+                let false_template = false_exp
+                    .map(|any| {
+                        let node = false_node.unwrap();
+                        expect_legacy_template(any.into_legacy(), registry, node.span)
+                    })
+                    .transpose()?;
+                let template = ConditionalTemplate::new(condition, true_template, false_template);
+                Ok(P::wrap_template(Box::new(template)))
+            }
+        }
     });
     functions.insert("try", |language, diagnostics, build_ctx, function| {
         let ([node], nodes) = function.expect_some_arguments()?;
-        let properties = itertools::chain([node], nodes)
-            .map(|node| expect_any_expression(language, diagnostics, build_ctx, node))
+        let registry = language.type_registry();
+        let properties: MaybeLegacyExpressionVec = itertools::chain([node], nodes)
+            .map(|node| expect_value_wrapper_expression(language, diagnostics, build_ctx, node))
             .try_collect()?;
-        Ok(P::wrap_any(Box::new(TryList::new(properties))))
+        match properties {
+            MaybeLegacy::Value(values) => {
+                let ty_spec = values
+                    .iter()
+                    .map(|v| &v.ty_spec)
+                    .cloned()
+                    .reduce(|lty, rty| lty.and(rty, registry))
+                    .expect("non-empty");
+                let contents = values.into_iter().map(|v| v.property).collect();
+                let property = TryList::new(contents).into_dyn();
+                let value = ValueProperty { ty_spec, property };
+                Ok(TemplatePropertyKind::Value(value))
+            }
+            MaybeLegacy::Legacy(properties) => {
+                let contents = itertools::zip_eq(properties, itertools::chain([node], nodes))
+                    .map(|(x, node)| expect_legacy_template(x, registry, node.span))
+                    .try_collect()?;
+                Ok(P::wrap_template(Box::new(TryList::new(contents))))
+            }
+        }
     });
     functions.insert("with", |language, diagnostics, build_ctx, function| {
         let ([_, _], _) = function.expect_some_arguments()?;
@@ -2752,10 +3058,17 @@ where
             template_parser::catch_aliases(diagnostics, lambda_node, |diagnostics, node| {
                 let lambda = template_parser::expect_lambda(node)?;
                 build_lambda_expression(build_ctx, lambda, &arg_fns, |build_ctx, body| {
-                    expect_any_expression(language, diagnostics, build_ctx, body)
+                    expect_value_wrapper_expression(language, diagnostics, build_ctx, body)
                 })
             })?;
-        Ok(P::wrap_any(body))
+        match body {
+            MaybeLegacy::Value(body) => Ok(TemplatePropertyKind::Value(body)),
+            MaybeLegacy::Legacy(body) => {
+                let registry = language.type_registry();
+                let template = expect_legacy_template(body, registry, lambda_node.span)?;
+                Ok(P::wrap_template(template))
+            }
+        }
     });
     functions.insert("coalesce", |language, diagnostics, build_ctx, function| {
         let ([], content_nodes) = function.expect_some_arguments()?;
@@ -3254,17 +3567,15 @@ pub fn expect_template_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     )
 }
 
-pub fn expect_any_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
+fn expect_value_wrapper_expression<'a, L: TemplateLanguage<'a> + ?Sized>(
     language: &L,
     diagnostics: &mut TemplateDiagnostics,
     build_ctx: &BuildContext<'a, '_>,
     node: &ExpressionNode,
-) -> TemplateParseResult<BoxedAnyProperty<'a>> {
+) -> TemplateParseResult<MaybeLegacyExpression<'a>> {
     template_parser::catch_aliases(diagnostics, node, |diagnostics, node| {
-        Ok(
-            Box::new(build_expression(language, diagnostics, build_ctx, node)?)
-                as BoxedAnyProperty<'a>,
-        )
+        let expression = build_expression(language, diagnostics, build_ctx, node)?;
+        Ok(expression.into_value_wrapper())
     })
 }
 
@@ -3284,6 +3595,17 @@ fn expect_expression_of_type<'a, L: TemplateLanguage<'a> + ?Sized, T>(
     })
 }
 
+fn expect_legacy_template<'a>(
+    expression: Expression<'a>,
+    registry: &Rc<TemplateTypeRegistry>,
+    span: pest::Span<'_>,
+) -> TemplateParseResult<Box<dyn Template + 'a>> {
+    let actual_type = expression.type_name(registry);
+    expression
+        .try_into_template(registry)
+        .ok_or_else(|| TemplateParseError::expected_type("Template", actual_type, span))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Component;
@@ -3299,7 +3621,7 @@ mod tests {
     struct TestTemplateLanguage {
         settings: UserSettings,
         current_dir: PathBuf,
-        type_registry: TemplateTypeRegistry,
+        type_registry: Rc<TemplateTypeRegistry>,
         symbol_table: TemplateSymbolTable<'static, Self>,
     }
 
@@ -3312,7 +3634,7 @@ mod tests {
             &self.current_dir
         }
 
-        fn type_registry(&self) -> &TemplateTypeRegistry {
+        fn type_registry(&self) -> &Rc<TemplateTypeRegistry> {
             &self.type_registry
         }
 
@@ -3396,7 +3718,7 @@ mod tests {
                     name,
                     move |_language, _diagnostics, _build_ctx, self_property, function| {
                         function.expect_no_arguments()?;
-                        let ty = ty.clone();
+                        let ty_spec = TemplateValueTypeSpec::Type(ty.clone());
                         let property = match value.clone() {
                             TestKeywordValue::Static(repr) => Literal(repr).into_dyn(),
                             TestKeywordValue::Dynamic(repr) => {
@@ -3408,14 +3730,15 @@ mod tests {
                                 })
                                 .into_dyn(),
                         };
-                        Ok(TemplatePropertyKind::Value(ValueProperty { ty, property }))
+                        let value = ValueProperty { ty_spec, property };
+                        Ok(TemplatePropertyKind::Value(value))
                     },
                 );
             }
             TestTemplateLanguage {
                 settings: self.settings.clone(),
                 current_dir: self.current_dir.clone(),
-                type_registry,
+                type_registry: Rc::new(type_registry),
                 symbol_table,
             }
         }
@@ -5724,6 +6047,9 @@ mod tests {
         // Any is serializable if the inner types are.
         insta::assert_snapshot!(env.render_ok(r#"json(if(true, email, timestamp))"#), @r#""foo@bar""#);
         insta::assert_snapshot!(env.render_ok(r#"json(if(true, size_hint, config_value_table))"#), @"[5,null]");
+        // Any Option is serializable as well.
+        insta::assert_snapshot!(env.render_ok("json(if(true, some_cfgval, none_fs_path))"), @"1");
+        insta::assert_snapshot!(env.render_ok("json(if(false, some_cfgval, none_fs_path))"), @"null");
 
         // The else case missing does prevents the resulting Any expression
         // from being serializable.
@@ -5774,6 +6100,40 @@ mod tests {
         insta::assert_snapshot!(
             env.render_labels("if(true, foo.first_line(), bar)"), @"<<foo first_line::Foo>>");
         insta::assert_snapshot!(env.render_labels("if(false, foo, bar)"), @"<<bar::Bar>>");
+        insta::assert_snapshot!(
+            env.render_labels("if(true, if(true, foo, bar), bar)"), @"<<foo::Foo>>");
+
+        // Method labels are stripped on method call
+        insta::assert_snapshot!(env.render_labels("if(true, foo, bar).upper()"), @"<<upper::FOO>>");
+        insta::assert_snapshot!(
+            env.render_labels("if(true, if(true, foo, bar).upper(), bar)"), @"<<upper::FOO>>");
+        insta::assert_snapshot!(
+            env.render_labels("if(true, if(true, foo, bar).upper(), bar).lower()"), @"<<lower::foo>>");
+
+        insta::assert_snapshot!(env.parse_err("if(true, '0').upper()"), @"
+         --> 1:15
+          |
+        1 | if(true, '0').upper()
+          |               ^---^
+          |
+          = Method `upper` doesn't exist for type `Any`
+        ");
+        insta::assert_snapshot!(env.parse_err("if(false, 0, 1).upper()"), @"
+         --> 1:17
+          |
+        1 | if(false, 0, 1).upper()
+          |                 ^---^
+          |
+          = Method `upper` doesn't exist for type `Integer`
+        ");
+        insta::assert_snapshot!(env.parse_err("if(false, 0, 'a').upper()"), @"
+         --> 1:19
+          |
+        1 | if(false, 0, 'a').upper()
+          |                   ^---^
+          |
+          = Method `upper` doesn't exist for type `Any`
+        ");
     }
 
     #[test]
@@ -5808,6 +6168,7 @@ mod tests {
         insta::assert_snapshot!(
             env.render_labels("try(foo.first_line(), bad_string)"), @"<<foo first_line::Foo>>");
         insta::assert_snapshot!(env.render_labels("try(bad_i64, foo, foo)"), @"<<foo::Foo>>");
+        insta::assert_snapshot!(env.render_labels("try(bad_string, foo).upper()"), @"<<upper::FOO>>");
 
         // Serialize
         insta::assert_snapshot!(env.render_ok("json(try(bad_string, 'foo'))"), @r#""foo""#);
@@ -5841,7 +6202,7 @@ mod tests {
         1 | json(try('foo' ++ bad_string, ''))
           |      ^--------------------------^
           |
-          = Expected expression of type `Serialize`, but actual type is `Any`
+          = Expected expression of type `Serialize`, but actual type is `Template`
         ");
         insta::assert_snapshot!(env.parse_err("try(bad_size_hint, '')"), @"
          --> 1:1
@@ -6252,28 +6613,28 @@ mod tests {
         // If one of the cases does not support Template/Serialize, fail even if
         // that case isn't selected.
         insta::assert_snapshot!(env.parse_err(r#"if(true, label("red", "a"), size_hint)"#), @r#"
-         --> 1:1
+         --> 1:29
           |
         1 | if(true, label("red", "a"), size_hint)
-          | ^------------------------------------^
+          |                             ^-------^
           |
-          = Expected expression of type `Template`, but actual type is `Any`
+          = Expected expression of type `Template`, but actual type is `SizeHint`
         "#);
         insta::assert_snapshot!(env.parse_err(r#"json(if(true, size_hint, label("red", "a")))"#), @r#"
-         --> 1:6
+         --> 1:15
           |
         1 | json(if(true, size_hint, label("red", "a")))
-          |      ^------------------------------------^
+          |               ^-------^
           |
-          = Expected expression of type `Serialize`, but actual type is `Any`
+          = Expected expression of type `Template`, but actual type is `SizeHint`
         "#);
 
         // The `join` method should not be available on `Any`.
-        insta::assert_snapshot!(env.parse_err(r#"if(true,words,words).join(", ")"#), @r#"
-         --> 1:22
+        insta::assert_snapshot!(env.parse_err(r#"if(true,words,size_hint).join(", ")"#), @r#"
+         --> 1:26
           |
-        1 | if(true,words,words).join(", ")
-          |                      ^--^
+        1 | if(true,words,size_hint).join(", ")
+          |                          ^--^
           |
           = Method `join` doesn't exist for type `Any`
         "#);
@@ -6284,6 +6645,10 @@ mod tests {
         let mut env = TestTemplateEnv::new();
         env.add_literal("words", vec!["foo".to_owned(), "bar".to_owned()]);
         env.add_literal("size_hint", (10, None));
+        env.add_literal(
+            "unserializable",
+            RegexCaptures::new(vec![], vec![], HashMap::new()),
+        );
         env.add_color("red", crossterm::style::Color::Red);
 
         // Map items are not required to implement both Template and Serialize.
@@ -6296,6 +6661,30 @@ mod tests {
         insta::assert_snapshot!(env.render_ok(
             r#"json(words.map(|x| size_hint))"#),
             @"[[10,null],[10,null]]");
+
+        // Method labels in map-joined items.
+        insta::assert_snapshot!(env.render_labels(
+            "words.map(|x| x.upper()).join(',')"),
+            @"<<words map join upper::FOO>><<words map join::,>><<words map join upper::BAR>>");
+        insta::assert_snapshot!(env.render_labels(
+            "if(true, words.map(|x| x.upper()), words.map(|x| x.lower())).join(',')"),
+            @"<<join upper::FOO>><<join::,>><<join upper::BAR>>");
+
+        // Any type can still be formatted and serialized with its item type.
+        insta::assert_snapshot!(env.render_labels(
+            "if(true, words.map(|x| x.upper()), words.map(|x| x == 'foo'))"),
+            @"<<words map upper::FOO>><<words map:: >><<words map upper::BAR>>");
+        insta::assert_snapshot!(env.render_ok(
+            "json(if(false, words.map(|x| size_hint), words.map(|x| x == 'foo')))"),
+            @"[true,false]");
+
+        // Nested list.
+        insta::assert_snapshot!(env.render_ok(
+            r#"json("a\nb".lines().map(|l| stringify(l ++ "\n" ++ l.upper()).lines().map(|l| l.lines())))"#),
+            @r#"[[["a"],["A"]],[["b"],["B"]]]"#);
+        insta::assert_snapshot!(env.render_ok(
+            r#"json("a\nb".lines().map(|l| l.lines().map(|l| if(l == "a", l, l.len()))))"#),
+            @r#"[["a"],[1]]"#);
 
         // You cannot use the result if when the trait is not implemented.
         insta::assert_snapshot!(env.parse_err(r#"words.map(|x| size_hint)"#), @"
@@ -6312,7 +6701,7 @@ mod tests {
         1 | words.map(|x| size_hint).join(",")
           |                          ^--^
           |
-          = Expected expression of type `Template`, but actual type is `AnyList`
+          = Expected expression of type `Template`, but actual type is `SizeHint`
         "#);
         insta::assert_snapshot!(env.parse_err(r#"json(words.map(|x| label("red", x)))"#), @r#"
          --> 1:6
@@ -6322,6 +6711,14 @@ mod tests {
           |
           = Expected expression of type `Serialize`, but actual type is `AnyList`
         "#);
+        insta::assert_snapshot!(env.parse_err("json(words.map(|x| unserializable))"), @"
+         --> 1:6
+          |
+        1 | json(words.map(|x| unserializable))
+          |      ^---------------------------^
+          |
+          = Expected expression of type `Serialize`, but actual type is `AnyList`
+        ");
     }
 
     #[test]
@@ -6364,6 +6761,11 @@ mod tests {
         [38;5;12m<<author email local::author>>[38;5;14m<<author email::@>><<author email domain::example.com>>[39m
         [38;5;13m<<committer email local::committer>><<committer email::@>><<committer email domain::example.com>>[39m
         ");
+
+        // Method call on output.
+        insta::assert_snapshot!(
+            env.render_labels("with(author, |a| a.email()).local()"),
+            @"<<local::author>>");
 
         // Nested `with`.
         insta::assert_snapshot!(

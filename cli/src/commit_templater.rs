@@ -147,7 +147,7 @@ pub struct CommitTemplateLanguage<'repo> {
     id_prefix_context: &'repo IdPrefixContext,
     immutable_expression: Arc<UserRevsetExpression>,
     conflict_marker_style: ConflictMarkerStyle,
-    type_registry: TemplateTypeRegistry,
+    type_registry: Rc<TemplateTypeRegistry>,
     symbol_table: TemplateSymbolTable<'repo, Self>,
     keyword_cache: CommitKeywordCache,
     cache_extensions: ExtensionsMap,
@@ -189,7 +189,7 @@ impl<'repo> CommitTemplateLanguage<'repo> {
             id_prefix_context,
             immutable_expression,
             conflict_marker_style,
-            type_registry,
+            type_registry: Rc::new(type_registry),
             symbol_table,
             keyword_cache: CommitKeywordCache::default(),
             cache_extensions,
@@ -222,7 +222,7 @@ impl<'repo> TemplateLanguage<'repo> for CommitTemplateLanguage<'repo> {
         cwd
     }
 
-    fn type_registry(&self) -> &TemplateTypeRegistry {
+    fn type_registry(&self) -> &Rc<TemplateTypeRegistry> {
         &self.type_registry
     }
 
@@ -2555,6 +2555,7 @@ pub struct AnnotationLine {
     pub line_number: usize,
     pub original_line_number: usize,
     pub first_line_in_hunk: bool,
+    pub hunk_index: usize,
 }
 
 fn register_annotation_line_methods(table: &mut CommitTemplateSymbolTable<'_>) {
@@ -2597,6 +2598,14 @@ fn register_annotation_line_methods(table: &mut CommitTemplateSymbolTable<'_>) {
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
             let out_property = self_property.map(|line| line.first_line_in_hunk);
+            Ok(out_property.into_dyn_wrapped())
+        },
+    );
+    methods.insert(
+        "hunk_index",
+        |_language, _diagnostics, _build_ctx, self_property, function| {
+            function.expect_no_arguments()?;
+            let out_property = self_property.and_then(|line| Ok(i64::try_from(line.hunk_index)?));
             Ok(out_property.into_dyn_wrapped())
         },
     );
