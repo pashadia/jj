@@ -271,3 +271,49 @@ fn test_tree_entry_with_reserved_names_is_refused() {
         }
     }
 }
+
+/// On the Git backend, a file id is checked from the object's header, not
+/// its content: a loose object cut short after its header still passes,
+/// where reading the file fails.
+#[test]
+fn test_git_file_id_is_checked_without_its_content() {
+    let (_dir, store) = stores().remove(0);
+    let base = write_tree(&store, &[("a", Content::File(b"a\n"))]);
+    // Content zlib can't shrink much, so the loose object is large.
+    let mut state = 1u32;
+    let content: Vec<u8> = (0..1 << 20)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 24) as u8
+        })
+        .collect();
+    let id = file_id(&store, &content);
+    let hex = jj_lib::hex_util::encode_hex(&id);
+    let backend = store
+        .backend_impl::<jj_lib::git_backend::GitBackend>()
+        .unwrap();
+    let object = backend
+        .git_repo_path()
+        .join("objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    // Git writes loose objects read-only.
+    let mut permissions = std::fs::metadata(&object).unwrap().permissions();
+    #[expect(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&object, permissions).unwrap();
+    let loose = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&object)
+        .unwrap();
+    assert!(loose.metadata().unwrap().len() > 1 << 19);
+    loose.set_len(1024).unwrap();
+    let path = jj_lib::repo_path::RepoPath::from_internal_string("b").unwrap();
+    let id_value = jj_lib::backend::FileId::new(id.clone());
+    assert!(
+        store.read_file(path, &id_value).block_on().is_err(),
+        "the content is cut short"
+    );
+    let result = apply(&base, &[changed("b", file(id))]).unwrap();
+    assert_eq!(files(&result), ["a", "b"]);
+}

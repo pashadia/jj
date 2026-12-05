@@ -18,6 +18,8 @@
 //! No call takes the workspace lock: the stores come from [`super::loaded`].
 
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use futures::AsyncReadExt as _;
 use jj_lib::backend::BackendError;
@@ -25,10 +27,13 @@ use jj_lib::backend::FileId;
 use jj_lib::backend::SymlinkId;
 use jj_lib::backend::TreeId;
 use jj_lib::backend::TreeValue;
-use jj_lib::object_id::ObjectId as _;
+use jj_lib::git_backend::GitBackend;
+use jj_lib::object_id::ObjectId;
 use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::store::Store;
+use jj_lib::tree::Tree;
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjects;
 use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjectsServer;
@@ -131,39 +136,196 @@ fn workspace_info(
     })
 }
 
-/// Reads the size of a file by reading it, and caches it.
-fn file_size(
-    daemon: &Daemon,
-    store: &Store,
-    path: &RepoPathBuf,
-    id: &FileId,
-) -> Result<u64, Status> {
-    if let Some(size) = daemon.vfs.cached_size(id) {
-        return Ok(size);
-    }
-    let size = async {
-        let mut reader = store.read_file(path, id).await?;
-        let mut buffer = vec![0; 64 << 10];
-        let mut size = 0u64;
-        loop {
-            let read = reader
-                .read(&mut buffer)
-                .await
-                .map_err(|err| BackendError::ReadFile {
-                    path: path.clone(),
-                    id: id.clone(),
-                    source: err.into(),
-                })?;
-            if read == 0 {
-                break Ok::<_, BackendError>(size);
-            }
-            size += read as u64;
+/// File sizes, without reading the files where the backend allows it.
+///
+/// On the Git backend a size comes from the object's header (a pack index
+/// entry, or the first bytes of a loose object), never from its content.
+/// Other backends store no sizes: there a size is read once and cached.
+struct Sizes<'a> {
+    daemon: &'a Daemon,
+    store: &'a Store,
+    /// The Git repository, if the store is on the Git backend.
+    git_repo: Option<gix::Repository>,
+}
+
+impl<'a> Sizes<'a> {
+    fn new(daemon: &'a Daemon, store: &'a Store) -> Self {
+        let git_repo = store
+            .backend_impl::<GitBackend>()
+            .map(|backend| backend.git_repo());
+        Self {
+            daemon,
+            store,
+            git_repo,
         }
     }
-    .block_on()
-    .map_err(backend_status)?;
-    daemon.vfs.cache_size(id.clone(), size);
-    Ok(size)
+
+    /// The size of `id`, if it is known without reading the file.
+    fn known(&self, id: &FileId) -> Result<Option<u64>, BackendError> {
+        if let Some(size) = self.daemon.vfs.cached_size(id) {
+            return Ok(Some(size));
+        }
+        self.git_blob_size(id)
+    }
+
+    /// The size of the blob `id` from its header, on the Git backend.
+    fn git_blob_size(&self, id: &impl ObjectId) -> Result<Option<u64>, BackendError> {
+        let Some(repo) = &self.git_repo else {
+            return Ok(None);
+        };
+        git_object_size(repo, id, gix::object::Kind::Blob).map(Some)
+    }
+
+    /// The target of the symlink `id`, if it is at most
+    /// [`MAX_INLINE_TARGET_BYTES`] long. On the Git backend, a longer one is
+    /// never read.
+    fn short_target(
+        &self,
+        path: &RepoPath,
+        id: &SymlinkId,
+    ) -> Result<Option<String>, BackendError> {
+        if self
+            .git_blob_size(id)?
+            .is_some_and(|size| size > MAX_INLINE_TARGET_BYTES as u64)
+        {
+            return Ok(None);
+        }
+        let target = self.store.read_symlink(path, id).block_on()?;
+        Ok((target.len() <= MAX_INLINE_TARGET_BYTES).then_some(target))
+    }
+
+    /// The size of `id`, read from the file if it isn't known otherwise.
+    fn get(&self, path: &RepoPathBuf, id: &FileId) -> Result<u64, BackendError> {
+        if let Some(size) = self.known(id)? {
+            return Ok(size);
+        }
+        let size = async {
+            let mut reader = self.store.read_file(path, id).await?;
+            let mut buffer = vec![0; 64 << 10];
+            let mut size = 0u64;
+            loop {
+                let read =
+                    reader
+                        .read(&mut buffer)
+                        .await
+                        .map_err(|err| BackendError::ReadFile {
+                            path: path.clone(),
+                            id: id.clone(),
+                            source: err.into(),
+                        })?;
+                if read == 0 {
+                    break Ok::<_, BackendError>(size);
+                }
+                size += read as u64;
+            }
+        }
+        .block_on()?;
+        self.daemon.vfs.cache_size(id.clone(), size);
+        Ok(size)
+    }
+}
+
+/// How long `ReadTree` looks sizes and symlink targets up, per tree. On a
+/// cold disk, a large directory of loose objects could otherwise outlast
+/// jjfsd's deadline for the whole call.
+const READ_TREE_LOOKUP_BUDGET: Duration = Duration::from_millis(1500);
+
+/// The longest symlink target `ReadTree` inlines.
+const MAX_INLINE_TARGET_BYTES: usize = 4096;
+
+/// The size of the object `id` of `kind` in `repo`, from the object's
+/// header (a pack index entry, or the first bytes of a loose object), never
+/// from its content.
+pub(super) fn git_object_size(
+    repo: &gix::Repository,
+    id: &impl ObjectId,
+    kind: gix::object::Kind,
+) -> Result<u64, BackendError> {
+    let oid = match gix::ObjectId::try_from(id.as_bytes()) {
+        Ok(oid) if oid.kind() == repo.object_hash() => oid,
+        _ => {
+            return Err(BackendError::InvalidHashLength {
+                expected: repo.object_hash().len_in_bytes(),
+                actual: id.as_bytes().len(),
+                object_type: id.object_type(),
+                hash: id.hex(),
+            });
+        }
+    };
+    let read_error = |source: Box<dyn std::error::Error + Send + Sync>| BackendError::ReadObject {
+        object_type: id.object_type(),
+        hash: id.hex(),
+        source,
+    };
+    let header = repo
+        .try_find_header(oid)
+        .map_err(|err| read_error(err.into()))?
+        .ok_or_else(|| BackendError::ObjectNotFound {
+            object_type: id.object_type(),
+            hash: id.hex(),
+            source: None,
+        })?;
+    if header.kind() != kind {
+        return Err(read_error(
+            format!("expected a {kind}, found a {}", header.kind()).into(),
+        ));
+    }
+    Ok(header.size())
+}
+
+/// The protocol's entries of `tree`, with the sizes and symlink targets
+/// that can be looked up while `in_budget` says there is time left. After
+/// that, entries carry only sizes jj-daemon has cached, and jjfsd asks for
+/// the rest with `StatFile` and `ReadSymlink`, as the proto allows.
+pub(super) fn tree_entries(
+    daemon: &Daemon,
+    store: &Store,
+    tree: &Tree,
+    mut in_budget: impl FnMut() -> bool,
+) -> Vec<v1alpha::TreeEntry> {
+    let sizes = Sizes::new(daemon, store);
+    // A jj tree's entries are sorted by name, in byte order.
+    let mut entries = vec![];
+    for entry in tree.entries_non_recursive() {
+        let kind = match entry.value() {
+            TreeValue::File { id, executable, .. } => {
+                v1alpha::tree_entry::Kind::File(v1alpha::FileEntry {
+                    file_id: id.to_bytes(),
+                    executable: *executable,
+                    // A size that can't be looked up is left out:
+                    // StatFile then reports the error, for this file
+                    // only.
+                    size: if in_budget() {
+                        sizes.known(id).ok().flatten()
+                    } else {
+                        daemon.vfs.cached_size(id)
+                    },
+                })
+            }
+            TreeValue::Symlink(id) => {
+                let path = tree.dir().join(entry.name());
+                v1alpha::tree_entry::Kind::Symlink(v1alpha::SymlinkEntry {
+                    symlink_id: id.to_bytes(),
+                    // Likewise, ReadSymlink reports a failed read.
+                    target: if in_budget() {
+                        sizes.short_target(&path, id).ok().flatten()
+                    } else {
+                        None
+                    },
+                })
+            }
+            TreeValue::Tree(id) => v1alpha::tree_entry::Kind::Tree(v1alpha::TreeRef {
+                tree_id: id.to_bytes(),
+            }),
+            // Omitted in v1alpha.
+            TreeValue::GitSubmodule(_) => continue,
+        };
+        entries.push(v1alpha::TreeEntry {
+            name: entry.name().as_internal_str().to_owned(),
+            kind: Some(kind),
+        });
+    }
+    entries
 }
 
 #[tonic::async_trait]
@@ -260,36 +422,8 @@ impl VfsObjects for Services {
                 .get_tree(path, &tree_id)
                 .block_on()
                 .map_err(backend_status)?;
-            // A jj tree's entries are sorted by name, in byte order.
-            let entries = tree
-                .entries_non_recursive()
-                .filter_map(|entry| {
-                    let kind = match entry.value() {
-                        TreeValue::File { id, executable, .. } => {
-                            v1alpha::tree_entry::Kind::File(v1alpha::FileEntry {
-                                file_id: id.to_bytes(),
-                                executable: *executable,
-                                size: daemon.vfs.cached_size(id),
-                            })
-                        }
-                        TreeValue::Symlink(id) => {
-                            v1alpha::tree_entry::Kind::Symlink(v1alpha::SymlinkEntry {
-                                symlink_id: id.to_bytes(),
-                                target: None,
-                            })
-                        }
-                        TreeValue::Tree(id) => v1alpha::tree_entry::Kind::Tree(v1alpha::TreeRef {
-                            tree_id: id.to_bytes(),
-                        }),
-                        // Omitted in v1alpha.
-                        TreeValue::GitSubmodule(_) => return None,
-                    };
-                    Some(v1alpha::TreeEntry {
-                        name: entry.name().as_internal_str().to_owned(),
-                        kind: Some(kind),
-                    })
-                })
-                .collect();
+            let deadline = Instant::now() + READ_TREE_LOOKUP_BUDGET;
+            let entries = tree_entries(&daemon, &store, &tree, || Instant::now() < deadline);
             Ok(entries)
         })
         .await?;
@@ -309,7 +443,9 @@ impl VfsObjects for Services {
             let path = parse_repo_path(&request.repo_path)?;
             let id = FileId::new(required_id(request.file_id, "file_id")?);
             let store = store_of(&daemon, request.workspace.as_ref())?;
-            file_size(&daemon, &store, &path, &id)
+            Sizes::new(&daemon, &store)
+                .get(&path, &id)
+                .map_err(backend_status)
         })
         .await?;
         Ok(Response::new(v1alpha::StatFileResponse { size }))

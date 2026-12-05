@@ -241,10 +241,9 @@ async fn test_read_tree() {
     assert_eq!(names, ["B-upper", "a-exec", "b-file", "c-link", "dir"]);
     assert!(file_of(&entries[1]).executable);
     assert!(!file_of(&entries[2]).executable);
-    let Some(Kind::Symlink(link)) = &entries[3].kind else {
-        panic!("{:?}", entries[3]);
-    };
+    let link = symlink_of(&entries[3]);
     assert!(!link.symlink_id.is_empty());
+    assert_eq!(link.target.as_deref(), Some("b-file"));
     let Some(Kind::Tree(dir)) = &entries[4].kind else {
         panic!("{:?}", entries[4]);
     };
@@ -293,8 +292,9 @@ async fn test_read_tree_refuses_unknown_page_token() {
     assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
 }
 
-/// `StatFile` gives the size, and `ReadTree` then reports it too: the size
-/// is cached by file id.
+/// On a backend without sizes (here jj's simple backend), `StatFile` reads
+/// the size, and `ReadTree` then reports it too: the size is cached by file
+/// id.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_stat_file_and_size_cache() {
     let harness = Harness::new().await;
@@ -317,6 +317,291 @@ async fn test_stat_file_and_size_cache() {
     assert_eq!(size, 5);
     let entries = read_tree(&harness, &mut client, "", &root).await;
     assert_eq!(file_of(&entries[0]).size, Some(5));
+}
+
+async fn stat_file(
+    harness: &Harness,
+    client: &mut VfsObjectsClient<Channel>,
+    repo_path: &str,
+    file_id: &[u8],
+) -> Result<u64, tonic::Status> {
+    client
+        .stat_file(v1alpha::StatFileRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: repo_path.to_owned(),
+            file_id: file_id.to_vec(),
+        })
+        .await
+        .map(|response| response.into_inner().size)
+}
+
+fn symlink_of(entry: &v1alpha::TreeEntry) -> &v1alpha::SymlinkEntry {
+    match &entry.kind {
+        Some(Kind::Symlink(link)) => link,
+        other => panic!("{} is not a symlink: {other:?}", entry.name),
+    }
+}
+
+/// Bytes that don't compress, so that a loose object holds about as many
+/// bytes as the file.
+fn incompressible(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+/// On the Git backend, `ReadTree` gives every file's size and every
+/// symlink's target, so jjfsd needs no `StatFile` or `ReadSymlink` to list a
+/// directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_tree_fills_sizes_and_targets_on_git() {
+    let harness = Harness::new_git().await;
+    let big = incompressible(300_000);
+    harness.set_wc_files(&[
+        ("big", Content::File(&big)),
+        ("empty", Content::File(b"")),
+        ("exec", Content::Executable(b"#!/bin/sh\n")),
+        ("link", Content::Symlink("dir/nested")),
+        ("dir/nested", Content::File(b"nested\n")),
+    ]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["big", "dir", "empty", "exec", "link"]);
+    assert_eq!(file_of(&entries[0]).size, Some(300_000));
+    assert_eq!(file_of(&entries[2]).size, Some(0));
+    assert_eq!(file_of(&entries[3]).size, Some(10));
+    assert_eq!(
+        symlink_of(&entries[4]).target.as_deref(),
+        Some("dir/nested")
+    );
+    let Some(Kind::Tree(dir)) = &entries[1].kind else {
+        panic!("{:?}", entries[1]);
+    };
+    let nested = read_tree(&harness, &mut client, "dir", &dir.tree_id).await;
+    assert_eq!(file_of(&nested[0]).size, Some(7));
+    // StatFile agrees with the content.
+    for (name, entry) in [("big", &entries[0]), ("empty", &entries[2])] {
+        let file = file_of(entry);
+        let content = read_file(&harness, &mut client, &file.file_id, 0, None)
+            .await
+            .concat();
+        let size = stat_file(&harness, &mut client, name, &file.file_id)
+            .await
+            .unwrap();
+        assert_eq!(size, content.len() as u64, "{name}");
+        assert_eq!(file.size, Some(size), "{name}");
+    }
+}
+
+/// On the Git backend, `StatFile` and `ReadTree` read the object's header,
+/// never its content: they still answer when everything after the header is
+/// gone, which reading the file would not survive.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_git_sizes_come_from_the_object_header() {
+    let harness = Harness::new_git().await;
+    let big = incompressible(1 << 20);
+    harness.set_wc_files(&[("big", Content::File(&big))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+
+    // Cut the loose object down to its first bytes: the zlib stream still
+    // starts with the header "blob 1048576\0", and the content is lost.
+    let repo = harness.repo();
+    let git_backend = repo
+        .store()
+        .backend_impl::<jj_lib::git_backend::GitBackend>()
+        .unwrap();
+    let hex = jj_lib::hex_util::encode_hex(&file_id);
+    let object_path = git_backend
+        .git_repo_path()
+        .join("objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    let object = std::fs::read(&object_path).unwrap();
+    assert!(object.len() > 1 << 19, "{} bytes", object.len());
+    // Loose objects are read-only: replace the file.
+    std::fs::remove_file(&object_path).unwrap();
+    std::fs::write(&object_path, &object[..256]).unwrap();
+    let status = client
+        .read_file(v1alpha::ReadFileRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: "big".to_owned(),
+            file_id: file_id.clone(),
+            offset: 0,
+            length: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Internal, "{status:?}");
+
+    let size = stat_file(&harness, &mut client, "big", &file_id)
+        .await
+        .unwrap();
+    assert_eq!(size, 1 << 20);
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    assert_eq!(file_of(&entries[0]).size, Some(1 << 20));
+}
+
+/// `ReadTree` stops looking sizes and targets up when its time budget runs
+/// out: the remaining entries carry none, and jjfsd asks for them with
+/// `StatFile` and `ReadSymlink`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_tree_lookups_stop_when_the_budget_runs_out() {
+    let harness = Harness::new_git().await;
+    harness.set_wc_files(&[
+        ("a", Content::File(b"a\n")),
+        ("b", Content::File(b"bb\n")),
+        ("c", Content::File(b"ccc\n")),
+        ("link", Content::Symlink("a")),
+    ]);
+    let repo = harness.repo();
+    let store = repo.store().clone();
+    let tree = harness.wc_commit().tree();
+    let tree_id = tree.tree_ids().as_resolved().unwrap().clone();
+    let tree = store
+        .get_tree(jj_lib::repo_path::RepoPathBuf::root(), &tree_id)
+        .await
+        .unwrap();
+    let daemon = harness.daemon().clone();
+    let entries = tokio::task::spawn_blocking(move || {
+        // Time for two lookups.
+        let mut lookups = 0;
+        super::tree_entries(&daemon, &store, &tree, || {
+            lookups += 1;
+            lookups <= 2
+        })
+    })
+    .await
+    .unwrap();
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c", "link"]);
+    assert_eq!(file_of(&entries[0]).size, Some(2));
+    assert_eq!(file_of(&entries[1]).size, Some(3));
+    assert_eq!(file_of(&entries[2]).size, None);
+    assert_eq!(symlink_of(&entries[3]).target, None);
+    assert!(!symlink_of(&entries[3]).symlink_id.is_empty());
+}
+
+/// A symlink target is inlined only up to 4096 bytes; on the Git backend a
+/// longer one is never read, only its header.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_tree_inlines_short_symlink_targets_only() {
+    for harness in [Harness::new().await, Harness::new_git().await] {
+        let short = "s".repeat(4096);
+        let long = "l".repeat(4097);
+        harness.set_wc_files(&[
+            ("long", Content::Symlink(&long)),
+            ("short", Content::Symlink(&short)),
+        ]);
+        let mut client = harness.objects().await;
+        let root = root_tree(&mut client).await;
+        let entries = read_tree(&harness, &mut client, "", &root).await;
+        assert_eq!(symlink_of(&entries[0]).target, None);
+        assert_eq!(symlink_of(&entries[1]).target.as_deref(), Some(&*short));
+        // ReadSymlink still gives the long one.
+        let target = client
+            .read_symlink(v1alpha::ReadSymlinkRequest {
+                workspace: Some(harness.workspace.clone()),
+                repo_path: "long".to_owned(),
+                symlink_id: symlink_of(&entries[0]).symlink_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .target;
+        assert_eq!(target, long);
+    }
+}
+
+/// Sizes of packed objects, deltas included, are those of the content.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_git_sizes_of_packed_deltas() {
+    let harness = Harness::new_git().await;
+    let base = incompressible(100_000);
+    let mut similar = base.clone();
+    similar[50_000..50_010].copy_from_slice(b"0123456789");
+    similar.extend_from_slice(b"and a tail");
+    harness.set_wc_files(&[
+        ("base", Content::File(&base)),
+        ("similar", Content::File(&similar)),
+    ]);
+    let repo = harness.repo();
+    let git_backend = repo
+        .store()
+        .backend_impl::<jj_lib::git_backend::GitBackend>()
+        .unwrap();
+    let git_dir = git_backend.git_repo_path().to_owned();
+    for args in [
+        &["repack", "-a", "-d", "-f", "--window=10", "--depth=10"][..],
+        &["prune-packed"],
+    ] {
+        let output = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&git_dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let git_repo = git_backend.git_repo();
+    let mut deltas = 0;
+    for entry in &entries {
+        let file = file_of(entry);
+        let header = git_repo
+            .find_header(gix::ObjectId::try_from(file.file_id.as_slice()).unwrap())
+            .unwrap();
+        let gix::odb::find::Header::Packed(packed) = header else {
+            panic!("{} is not packed: {header:?}", entry.name);
+        };
+        deltas += packed.num_deltas;
+        let content = read_file(&harness, &mut client, &file.file_id, 0, None)
+            .await
+            .concat();
+        assert_eq!(file.size, Some(content.len() as u64), "{}", entry.name);
+        let size = stat_file(&harness, &mut client, &entry.name, &file.file_id)
+            .await
+            .unwrap();
+        assert_eq!(size, content.len() as u64, "{}", entry.name);
+    }
+    assert!(deltas > 0, "neither blob is a delta");
+}
+
+/// A conflicted working-copy commit, flattened, still gets sizes: those of
+/// the files with conflict markers that jjfsd serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_tree_sizes_of_a_flattened_conflict_on_git() {
+    let harness = Harness::new_git().await;
+    harness.set_conflicted_wc();
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["conflicted", "same"]);
+    for entry in &entries {
+        let file = file_of(entry);
+        let content = read_file(&harness, &mut client, &file.file_id, 0, None)
+            .await
+            .concat();
+        assert_eq!(file.size, Some(content.len() as u64), "{}", entry.name);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

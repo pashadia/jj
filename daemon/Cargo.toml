@@ -28,6 +28,7 @@ async-trait = { workspace = true }
 clap = { workspace = true }
 dunce = { workspace = true }
 futures = { workspace = true }
+gix = { workspace = true }
 indexmap = { workspace = true }
 jj-cli = { workspace = true, default-features = false, features = ["git"] }
 jj-daemon-api = { workspace = true }
