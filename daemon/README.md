@@ -69,7 +69,7 @@ Supported:
 
 Other commands fail with "not supported in jj-daemon workspaces yet". They never fall back to stock jj.
 
-jj-daemon never scans the client's directory. In Demo 2, the directory holds only `.jj`; from Demo 3 on, jj-vfs reports writes. There are no snapshots, and `jj workspace update-stale` is not needed.
+jj-daemon never scans the client's directory, and `jj workspace update-stale` is not needed. In a workspace made with `workspace add` (Demo 2), the directory holds only `.jj` and there are no snapshots. In a VFS workspace (Demo 3), jjfsd reports the writes in the mount when jj-daemon asks for a snapshot (see "The VFS protocol").
 
 ## The VFS protocol (Demo 3)
 
@@ -77,6 +77,11 @@ jj-daemon also serves `jjfsd.v1alpha` (crate `jjfsd-proto` from [jj-vfs](https:/
 
 A VFS workspace is registered with `jj-daemon workspace add-vfs`. Its registry entry has `kind = "vfs"` and `client_root` = the mount; nothing is written into the mount, whose `.jj` jjfsd serves. `--backing` names the local jj workspace jj-daemon runs the commands in; it is required until jj-daemon loads workspaces from jj-server. Only VFS workspaces are listed to and served for jjfsd.
 
+- `VfsControl`: jjfsd opens one `Control` stream per workspace and attaches it with `ControlAttach`; a later attach replaces an earlier one. jj-daemon sends one request at a time.
+- Snapshots: `add-vfs` turns the backing workspace's working copy into a VFS working copy (type `jj_vfs`, state in `.jj/working_copy/vfs_state.toml`): it records the tree jjfsd serves, and the files on the backing workspace's disk are no longer used. A snapshot sends `SnapshotRequest`, applies the changed entries to the recorded tree (in order: deletes are recursive, an entry replaces whatever is at its path, a `Tree` entry is a moved subtree), writes the "snapshot working copy" commit and operation, sends `CheckoutRequest(new tree, keep_entries_after_gen = snapshot_gen)` so that jjfsd retires what the snapshot saw, and only then publishes. No changed entries: nothing is written and nothing is sent. If jjfsd isn't attached or fails, the command fails.
+  - A changed `File` entry at a conflicted path resolves the conflict: the file jjfsd serves there holds conflict markers, and whatever jjfsd uploads, markers included, becomes the resolved content. Conflicted paths that no entry touches stay conflicted.
+  - Lost answers: before it sends a `CheckoutRequest`, jj-daemon records the checkout as pending in `vfs_state.toml` (the operation to publish and the root jjfsd then serves). If the answer is lost (the stream breaks, jjfsd doesn't answer in time, or answers with the wrong message), the command fails, jj-daemon drops the stream, and the operation stays unpublished. When jjfsd attaches again, jj-daemon compares the root it serves: the pending root means the checkout was applied, and the operation is published; the working copy's root means it wasn't, and the record is dropped; `@`'s root at head (a restarted jjfsd) resets the working copy to `@` and drops the record; anything else is refused. A dropped record's operation id is logged: if jjfsd reported writes in that snapshot and then restarted, those writes are only in that unpublished operation, and `jj op show`/`jj op restore` can recover them by hand. jjfsd must not apply a `CheckoutRequest` from its old stream after it attaches again (jjfsd's client voids requests in flight on a broken stream).
+  - Recovery: when jjfsd and the working copy disagree (`VFS_BASE_MISMATCH`, `VFS_STALE`, or a refused attach), restart jjfsd. It attaches with the root `ListWorkspaces` gives, `@` at head, and jj-daemon resets the working copy to it. Writes jjfsd hadn't reported in a snapshot are lost; writes it reported in a snapshot whose checkout answer was lost are left in an unpublished operation whose id jj-daemon logs. `jj workspace update-stale` is not supported in jj-daemon workspaces yet.
 - `VfsObjects`: `ListWorkspaces` gives each workspace's working-copy commit tree at head; `ReadTree`, `StatFile`, `ReadFile`, `WriteFile`, `ReadSymlink` and `WriteSymlink` read and write the workspace's store. A conflicted tree is flattened first: conflicted files become plain files with conflict markers, so jjfsd never sees a conflict. No call takes the workspace lock, so jjfsd can call them while jj-daemon waits for jjfsd.
 
 ## Code map
@@ -93,7 +98,7 @@ A VFS workspace is registered with `jj-daemon workspace add-vfs`. Its registry e
 | `src/ledger.rs` | Transaction outcomes by `transaction_id`, for exactly-once execution and GetTransaction |
 | `src/registry.rs` | `WorkspaceRef` → backing workspace and client root |
 | `src/workspace_add.rs` | `jj-daemon workspace add` |
-| `src/vfs/` | The `jjfsd.v1alpha` services for jjfsd: `objects.rs` (`VfsObjects`), `flatten.rs` (conflict-free trees) |
+| `src/vfs/` | The `jjfsd.v1alpha` services for jjfsd: `objects.rs` (`VfsObjects`), `control.rs` (`VfsControl`), `working_copy.rs` (the VFS working copy), `flow.rs` (snapshots), `flatten.rs` (conflict-free trees) |
 | `src/error.rs` | Errors as `google.rpc.Status` with `ErrorInfo` |
 
 On the client side, the client library is in `cli-lib/` and jj's path in a jj-daemon workspace is in `cli/src/daemon_client/`.

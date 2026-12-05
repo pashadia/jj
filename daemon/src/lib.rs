@@ -86,11 +86,15 @@ pub async fn serve(
         Err(_) => true,
     });
     let services = Services(Arc::new(daemon));
+    let stopping = services.0.clone();
     let stop = async move {
         tokio::select! {
             () = shutdown.notified() => {},
             () = stop => {},
         }
+        // End jjfsd's long-lived `Control` streams, which a graceful
+        // shutdown would otherwise wait for.
+        stopping.vfs.stopping.send_replace(true);
     };
     tonic::transport::Server::builder()
         .add_service(LifecycleServiceServer::new(services.clone()))
@@ -98,7 +102,8 @@ pub async fn serve(
         .add_service(QueryServiceServer::new(services.clone()))
         .add_service(TransactionServiceServer::new(services.clone()))
         // jjfsd.v1alpha, for jjfsd.
-        .add_service(vfs::objects::server(services))
+        .add_service(vfs::objects::server(services.clone()))
+        .add_service(vfs::control::server(services))
         .serve_with_incoming_shutdown(incoming, stop)
         .await?;
     std::fs::remove_file(&socket_path).ok();

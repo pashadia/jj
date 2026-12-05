@@ -135,7 +135,8 @@ impl Harness {
         let listener = UnixListener::bind(&socket).unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let router = tonic::transport::Server::builder()
-            .add_service(super::objects::server(services.clone()));
+            .add_service(super::objects::server(services.clone()))
+            .add_service(super::control::server(services.clone()));
         tokio::spawn(router.serve_with_incoming_shutdown(
             UnixListenerStream::new(listener),
             async {
@@ -201,6 +202,22 @@ impl Harness {
     /// Writes `tree` as the tree of `default`'s working-copy commit, as a
     /// published operation of its own.
     pub fn set_wc_tree(&self, tree: MergedTree) -> Commit {
+        let commit = self.set_wc_tree_behind_jjfsd(tree);
+        // As if jjfsd had checked the new tree out.
+        super::working_copy::VfsWorkingCopy::init(
+            self.repo().store().clone(),
+            self.backing.join(".jj").join("working_copy"),
+            WorkspaceName::DEFAULT.to_owned(),
+            self.repo().op_id().clone(),
+            commit.tree(),
+        )
+        .unwrap();
+        commit
+    }
+
+    /// Writes `tree` as the tree of `default`'s working-copy commit, without
+    /// telling jj-daemon's working copy: it becomes stale.
+    pub fn set_wc_tree_behind_jjfsd(&self, tree: MergedTree) -> Commit {
         let repo = self.repo();
         let wc = self.wc_commit();
         let mut tx = repo.start_transaction();
@@ -219,6 +236,76 @@ impl Harness {
             .block_on()
             .unwrap();
         commit
+    }
+
+    /// Makes `default`'s working-copy commit conflicted: `conflicted` has
+    /// conflicting changes, `same` doesn't.
+    pub fn set_conflicted_wc(&self) -> Commit {
+        let store = self.repo().store().clone();
+        let tree = |content: &[u8]| {
+            write_tree(
+                &store,
+                &[
+                    ("conflicted", Content::File(content)),
+                    ("same", Content::File(b"same\n")),
+                ],
+            )
+            .tree_ids()
+            .as_resolved()
+            .unwrap()
+            .clone()
+        };
+        let conflicted = MergedTree::new(
+            store.clone(),
+            jj_lib::merge::Merge::from_vec(vec![
+                tree(b"left\n"),
+                tree(b"base\n"),
+                tree(b"right\n"),
+            ]),
+            jj_lib::conflict_labels::ConflictLabels::unlabeled(),
+        );
+        self.set_wc_tree(conflicted)
+    }
+
+    /// The paths of the files in `default`'s working-copy commit.
+    pub fn wc_files(&self) -> Vec<String> {
+        use futures::StreamExt as _;
+        let tree = self.wc_commit().tree();
+        tree.entries()
+            .map(|(path, _)| path.as_internal_file_string().to_owned())
+            .collect::<Vec<_>>()
+            .block_on()
+    }
+
+    /// The backing workspace, loaded independently of jj-daemon.
+    pub fn load_backing_workspace(&self) -> Workspace {
+        jj_lib::default_backend_factories::default_workspace_loader_factory()
+            .create(&self.backing)
+            .unwrap()
+            .load(
+                &settings(),
+                &jj_lib::default_backend_factories::default_backend_factories(),
+                &super::working_copy_factories(),
+            )
+            .unwrap()
+    }
+
+    /// Snapshots the workspace as a command would, on a blocking thread.
+    pub fn snapshot(
+        &self,
+    ) -> impl Future<Output = Result<Arc<ReadonlyRepo>, crate::error::DaemonError>> + use<> {
+        let daemon = self.daemon().clone();
+        let workspace = self.workspace.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let entry = super::registry_entry(&daemon, &workspace).unwrap();
+            let invocation = super::background_invocation(&daemon, &entry)?;
+            let cached = daemon.workspaces.get(&invocation)?;
+            let mut locked = daemon.workspaces.lock(&cached)?;
+            let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
+            crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets)
+                .map(|(repo, _)| repo)
+        });
+        async move { handle.await.unwrap() }
     }
 
     /// Writes `files` as the tree of `default`'s working-copy commit.
@@ -280,4 +367,162 @@ pub(crate) fn write_tree(store: &Arc<Store>, files: &[(&str, Content<'_>)]) -> M
         builder.write_tree().await.unwrap()
     }
     .block_on()
+}
+
+/// A changed entry.
+pub(crate) fn changed(path: &str, kind: v1alpha::changed_entry::Kind) -> v1alpha::ChangedEntry {
+    v1alpha::ChangedEntry {
+        repo_path: path.to_owned(),
+        kind: Some(kind),
+    }
+}
+
+/// A jjfsd played by the test: it attaches a `Control` stream and answers
+/// what the test tells it to.
+pub(crate) struct ScriptedJjfsd {
+    /// The workspace it serves.
+    pub workspace: v1alpha::WorkspaceRef,
+    /// The root tree it serves: from `ListWorkspaces`, then from the
+    /// checkouts the test answers.
+    pub root: Vec<u8>,
+    objects: VfsObjectsClient<Channel>,
+    outbound: tokio::sync::mpsc::Sender<v1alpha::ControlFromJjfsd>,
+    inbound: tonic::Streaming<v1alpha::ControlFromDaemon>,
+}
+
+impl ScriptedJjfsd {
+    /// Connects and attaches to the harness's workspace, at the root tree
+    /// `ListWorkspaces` gives.
+    pub async fn attach(harness: &Harness) -> Self {
+        let root = Self::listed_root(harness).await;
+        Self::try_attach_at(harness, root).await.unwrap()
+    }
+
+    /// The root tree `ListWorkspaces` gives for the harness's workspace.
+    pub async fn listed_root(harness: &Harness) -> Vec<u8> {
+        let mut objects = harness.objects().await;
+        objects
+            .list_workspaces(v1alpha::ListWorkspacesRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .workspaces
+            .into_iter()
+            .find(|info| info.workspace.as_ref() == Some(&harness.workspace))
+            .unwrap()
+            .root_tree_id
+    }
+
+    /// Connects and attaches, saying it serves `root`.
+    pub async fn try_attach_at(harness: &Harness, root: Vec<u8>) -> Result<Self, tonic::Status> {
+        let objects = harness.objects().await;
+        let attach = v1alpha::control_from_jjfsd::Msg::Attach(v1alpha::ControlAttach {
+            workspace: Some(harness.workspace.clone()),
+            root_tree_id: root.clone(),
+        });
+        let (outbound, inbound) = Self::open(harness, attach).await?;
+        Ok(Self {
+            workspace: harness.workspace.clone(),
+            root,
+            objects,
+            outbound,
+            inbound,
+        })
+    }
+
+    /// Whether jj-daemon ended the stream, within a few seconds.
+    pub async fn stream_ended(&mut self) -> bool {
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.inbound.message()).await,
+            Ok(Ok(None) | Err(_))
+        )
+    }
+
+    /// Opens a `Control` stream whose first message is `first`.
+    pub async fn try_open(
+        harness: &Harness,
+        first: v1alpha::control_from_jjfsd::Msg,
+    ) -> Result<(), tonic::Status> {
+        Self::open(harness, first).await.map(drop)
+    }
+
+    async fn open(
+        harness: &Harness,
+        first: v1alpha::control_from_jjfsd::Msg,
+    ) -> Result<
+        (
+            tokio::sync::mpsc::Sender<v1alpha::ControlFromJjfsd>,
+            tonic::Streaming<v1alpha::ControlFromDaemon>,
+        ),
+        tonic::Status,
+    > {
+        let mut client = jjfsd_proto::v1alpha::vfs_control_client::VfsControlClient::new(
+            harness.channel().await,
+        )
+        .max_decoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES);
+        let (outbound, rx) = tokio::sync::mpsc::channel(16);
+        outbound
+            .send(v1alpha::ControlFromJjfsd { msg: Some(first) })
+            .await
+            .unwrap();
+        let inbound = client
+            .control(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await?
+            .into_inner();
+        Ok((outbound, inbound))
+    }
+
+    /// Sends a message to jj-daemon.
+    pub async fn send(&self, message: v1alpha::control_from_jjfsd::Msg) {
+        self.outbound
+            .send(v1alpha::ControlFromJjfsd { msg: Some(message) })
+            .await
+            .unwrap();
+    }
+
+    /// The next request from jj-daemon.
+    pub async fn next_request(&mut self) -> v1alpha::control_from_daemon::Msg {
+        tokio::time::timeout(std::time::Duration::from_secs(20), self.inbound.message())
+            .await
+            .expect("no request from jj-daemon")
+            .unwrap()
+            .expect("the stream ended")
+            .msg
+            .unwrap()
+    }
+
+    /// Checks that jj-daemon sends no request for a while.
+    pub async fn expect_no_request(&mut self) {
+        let next = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            self.inbound.message(),
+        )
+        .await;
+        if let Ok(Ok(Some(message))) = next {
+            panic!("unexpected request: {message:?}");
+        }
+    }
+
+    /// Uploads a file and returns its id.
+    pub async fn write_file(&mut self, content: &[u8]) -> Vec<u8> {
+        let messages = [
+            v1alpha::WriteFileRequest {
+                msg: Some(v1alpha::write_file_request::Msg::Header(
+                    v1alpha::WriteFileHeader {
+                        workspace: Some(self.workspace.clone()),
+                        repo_path: "upload".to_owned(),
+                    },
+                )),
+            },
+            v1alpha::WriteFileRequest {
+                msg: Some(v1alpha::write_file_request::Msg::Data(content.to_vec())),
+            },
+        ];
+        self.objects
+            .write_file(tokio_stream::iter(messages))
+            .await
+            .unwrap()
+            .into_inner()
+            .file_id
+    }
 }

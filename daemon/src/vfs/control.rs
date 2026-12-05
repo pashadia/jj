@@ -1,0 +1,421 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The `VfsControl` service: the `Control` stream jjfsd opens once per
+//! workspace, over which jj-daemon asks it to snapshot and to check out.
+//!
+//! jj-daemon tracks the attached jjfsd of each workspace (a later attach
+//! replaces an earlier one) and sends it one request at a time.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use jjfsd_proto::v1alpha;
+use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+use jjfsd_proto::v1alpha::vfs_control_server::VfsControl;
+use jjfsd_proto::v1alpha::vfs_control_server::VfsControlServer;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Request;
+use tonic::Response;
+use tonic::Status;
+use tonic::Streaming;
+
+use super::WorkspaceKey;
+use super::blocking;
+use super::key_of;
+use super::registry_entry;
+use super::required_workspace;
+use crate::service::Daemon;
+use crate::service::Services;
+
+/// How long jj-daemon waits for a `SnapshotResult`: jjfsd uploads every
+/// dirty file before it answers.
+pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long jj-daemon waits for `CheckoutDone`.
+pub(crate) const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The `VfsControl` server, with the protocol's message size limit.
+pub(crate) fn server(services: Services) -> VfsControlServer<Services> {
+    VfsControlServer::new(services)
+        .max_decoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES)
+}
+
+/// jjfsd's answer to a request.
+#[derive(Debug)]
+enum Answer {
+    Snapshot(v1alpha::SnapshotResult),
+    CheckoutDone,
+    Error(v1alpha::ControlError),
+}
+
+/// Why a request to jjfsd failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ControlFailure {
+    /// No jjfsd is attached to the workspace.
+    #[error("jjfsd is not attached to this workspace; is its mount running?")]
+    NotAttached,
+    /// jjfsd holds changes newer than a checkout allows.
+    #[error("files changed during the command; retry ({0})")]
+    Dirty(String),
+    /// jjfsd answered with an error.
+    #[error("jjfsd failed: {0}")]
+    Failed(String),
+    /// The stream broke before jjfsd answered.
+    #[error("the connection to jjfsd broke before it answered")]
+    Broken,
+    /// jjfsd didn't answer in time.
+    #[error("jjfsd didn't answer within {0:?}")]
+    Timeout(Duration),
+    /// jjfsd answered with the wrong message.
+    #[error("jjfsd answered a {0} request with another message")]
+    Unexpected(&'static str),
+}
+
+impl ControlFailure {
+    /// Whether jjfsd may have carried out the request anyway: the answer
+    /// was lost, late or garbled.
+    pub(crate) fn is_uncertain(&self) -> bool {
+        matches!(self, Self::Broken | Self::Timeout(_) | Self::Unexpected(_))
+    }
+}
+
+/// An attached jjfsd.
+pub(crate) struct Session {
+    id: u64,
+    outbound: mpsc::Sender<Result<v1alpha::ControlFromDaemon, Status>>,
+    /// The request waiting for its answer.
+    pending: Mutex<Option<(u64, oneshot::Sender<Answer>)>>,
+    /// Held while a request waits for its answer: one request at a time.
+    one_at_a_time: tokio::sync::Mutex<()>,
+    /// Becomes true when jj-daemon drops the session: its stream ends.
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+impl Session {
+    async fn request(
+        &self,
+        request_id: u64,
+        message: ToJjfsd,
+        timeout: Duration,
+    ) -> Result<Answer, ControlFailure> {
+        let _one = self.one_at_a_time.lock().await;
+        let (tx, rx) = oneshot::channel();
+        *self.pending.lock().expect("pending lock") = Some((request_id, tx));
+        self.outbound
+            .send(Ok(v1alpha::ControlFromDaemon { msg: Some(message) }))
+            .await
+            .map_err(|_| ControlFailure::Broken)?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) => Err(ControlFailure::Broken),
+            Err(_) => {
+                self.pending.lock().expect("pending lock").take();
+                Err(ControlFailure::Timeout(timeout))
+            }
+        }
+    }
+
+    fn answer(&self, request_id: u64, answer: Answer) {
+        let mut pending = self.pending.lock().expect("pending lock");
+        if pending.as_ref().is_some_and(|(id, _)| *id == request_id) {
+            let (_, tx) = pending.take().expect("checked above");
+            tx.send(answer).ok();
+        } else {
+            eprintln!("jj-daemon: jjfsd answered request {request_id}, which isn't pending");
+        }
+    }
+}
+
+/// The attached jjfsd of every workspace.
+pub(crate) struct Sessions {
+    sessions: Mutex<HashMap<WorkspaceKey, Arc<Session>>>,
+    next_session: AtomicU64,
+    next_request: AtomicU64,
+    checkout_timeout: Mutex<Duration>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::default(),
+            next_session: AtomicU64::default(),
+            next_request: AtomicU64::default(),
+            checkout_timeout: Mutex::new(CHECKOUT_TIMEOUT),
+        }
+    }
+}
+
+impl Sessions {
+    fn attach(
+        &self,
+        key: WorkspaceKey,
+        outbound: mpsc::Sender<Result<v1alpha::ControlFromDaemon, Status>>,
+    ) -> Arc<Session> {
+        let session = Arc::new(Session {
+            id: self.next_session.fetch_add(1, Ordering::SeqCst),
+            outbound,
+            pending: Mutex::new(None),
+            one_at_a_time: tokio::sync::Mutex::new(()),
+            closed: tokio::sync::watch::Sender::new(false),
+        });
+        // A new attach replaces the old stream.
+        let old = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .insert(key, session.clone());
+        if let Some(old) = old {
+            Self::close_session(&old);
+        }
+        session
+    }
+
+    /// Drops the workspace's session, if any: its requests in flight fail,
+    /// and its stream ends.
+    fn close(&self, key: &WorkspaceKey) {
+        let old = self.sessions.lock().expect("sessions lock").remove(key);
+        if let Some(old) = old {
+            Self::close_session(&old);
+        }
+    }
+
+    fn close_session(session: &Session) {
+        session.pending.lock().expect("pending lock").take();
+        session.closed.send_replace(true);
+    }
+
+    fn detach(&self, key: &WorkspaceKey, session: &Session) {
+        let mut sessions = self.sessions.lock().expect("sessions lock");
+        if sessions
+            .get(key)
+            .is_some_and(|current| current.id == session.id)
+        {
+            sessions.remove(key);
+        }
+        drop(sessions);
+        Self::close_session(session);
+    }
+
+    fn session(&self, key: &WorkspaceKey) -> Result<Arc<Session>, ControlFailure> {
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .get(key)
+            .cloned()
+            .ok_or(ControlFailure::NotAttached)
+    }
+
+    /// Shortens the checkout timeout, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_checkout_timeout(&self, timeout: Duration) {
+        *self.checkout_timeout.lock().expect("timeout lock") = timeout;
+    }
+
+    fn checkout_timeout(&self) -> Duration {
+        *self.checkout_timeout.lock().expect("timeout lock")
+    }
+
+    fn next_request_id(&self) -> u64 {
+        self.next_request.fetch_add(1, Ordering::SeqCst) + 1
+    }
+}
+
+fn workspace_ref(key: &WorkspaceKey) -> v1alpha::WorkspaceRef {
+    v1alpha::WorkspaceRef {
+        repository_id: key.0.clone(),
+        workspace_name: key.1.clone(),
+    }
+}
+
+/// Runs `future` from a blocking thread of jj-daemon's runtime.
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Handle::current().block_on(future)
+}
+
+/// Asks the workspace's jjfsd for a snapshot. Call from a blocking thread.
+pub(crate) fn snapshot(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+) -> Result<v1alpha::SnapshotResult, ControlFailure> {
+    let sessions = &daemon.vfs.sessions;
+    let session = sessions.session(key)?;
+    let request_id = sessions.next_request_id();
+    let message = ToJjfsd::SnapshotRequest(v1alpha::SnapshotRequest {
+        request_id,
+        workspace: Some(workspace_ref(key)),
+    });
+    let result = match block_on(session.request(request_id, message, SNAPSHOT_TIMEOUT)) {
+        Ok(Answer::Snapshot(result)) => Ok(result),
+        Ok(Answer::Error(error)) => Err(ControlFailure::Failed(error.message)),
+        Ok(Answer::CheckoutDone) => Err(ControlFailure::Unexpected("snapshot")),
+        Err(err) => Err(err),
+    };
+    close_if_uncertain(sessions, key, &session, &result);
+    result
+}
+
+/// Asks the workspace's jjfsd to serve `root_tree_id`. With
+/// `keep_entries_after_gen`, jjfsd retires the dirty entries a snapshot
+/// saw; without it, jjfsd refuses if it holds any dirty entry. Call from a
+/// blocking thread.
+pub(crate) fn checkout(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    root_tree_id: Vec<u8>,
+    keep_entries_after_gen: Option<u64>,
+) -> Result<(), ControlFailure> {
+    let sessions = &daemon.vfs.sessions;
+    let session = sessions.session(key)?;
+    let request_id = sessions.next_request_id();
+    let message = ToJjfsd::CheckoutRequest(v1alpha::CheckoutRequest {
+        request_id,
+        workspace: Some(workspace_ref(key)),
+        root_tree_id,
+        keep_entries_after_gen,
+    });
+    let timeout = sessions.checkout_timeout();
+    let result = match block_on(session.request(request_id, message, timeout)) {
+        Ok(Answer::CheckoutDone) => Ok(()),
+        Ok(Answer::Error(error)) if error.code() == v1alpha::ControlErrorCode::Dirty => {
+            Err(ControlFailure::Dirty(error.message))
+        }
+        Ok(Answer::Error(error)) => Err(ControlFailure::Failed(error.message)),
+        Ok(Answer::Snapshot(_)) => Err(ControlFailure::Unexpected("checkout")),
+        Err(err) => Err(err),
+    };
+    close_if_uncertain(sessions, key, &session, &result);
+    result
+}
+
+/// Drops the session after an answer that leaves jjfsd's state unknown, so
+/// that a re-attach, which says which tree jjfsd serves, is the only way on.
+fn close_if_uncertain<T>(
+    sessions: &Sessions,
+    key: &WorkspaceKey,
+    session: &Session,
+    result: &Result<T, ControlFailure>,
+) {
+    if let Err(err) = result
+        && err.is_uncertain()
+    {
+        let mut current = sessions.sessions.lock().expect("sessions lock");
+        if current
+            .get(key)
+            .is_some_and(|current| current.id == session.id)
+        {
+            current.remove(key);
+        }
+        drop(current);
+        Sessions::close_session(session);
+    }
+}
+
+#[tonic::async_trait]
+impl VfsControl for Services {
+    type ControlStream = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<v1alpha::ControlFromDaemon, Status>> + Send>,
+    >;
+
+    async fn control(
+        &self,
+        request: Request<Streaming<v1alpha::ControlFromJjfsd>>,
+    ) -> Result<Response<Self::ControlStream>, Status> {
+        let mut inbound = request.into_inner();
+        let Some(FromJjfsd::Attach(attach)) = inbound
+            .next()
+            .await
+            .transpose()?
+            .and_then(|message| message.msg)
+        else {
+            return Err(Status::invalid_argument(
+                "the first Control message must be ControlAttach",
+            ));
+        };
+        let workspace = required_workspace(attach.workspace.as_ref())?.clone();
+        let daemon = self.0.clone();
+        {
+            let daemon = daemon.clone();
+            let workspace = workspace.clone();
+            blocking(move || registry_entry(&daemon, &workspace).map(drop)).await?;
+        }
+        let key = key_of(&workspace);
+        // The old stream's requests are void from now on, and no request
+        // goes out until jjfsd's tree is reconciled with the working copy.
+        daemon.vfs.sessions.close(&key);
+        {
+            let daemon = daemon.clone();
+            let workspace = workspace.clone();
+            let root = attach.root_tree_id.clone();
+            blocking(move || {
+                super::flow::reconcile_attach(&daemon, &workspace, &root).map_err(Status::from)
+            })
+            .await?;
+        }
+        let (outbound, rx) = mpsc::channel(16);
+        let session = daemon.vfs.sessions.attach(key.clone(), outbound);
+        let mut reader_closed = session.closed.subscribe();
+        let session_closed = session.closed.subscribe();
+        let mut reader_stopping = daemon.vfs.stopping.subscribe();
+        tokio::spawn(async move {
+            loop {
+                // Stop reading when jj-daemon stops: dropping the request
+                // stream ends the call.
+                let message = tokio::select! {
+                    message = inbound.next() => message,
+                    _ = reader_stopping.wait_for(|stopping| *stopping) => None,
+                    _ = reader_closed.wait_for(|closed| *closed) => None,
+                };
+                let Some(Ok(message)) = message else {
+                    break;
+                };
+                match message.msg {
+                    Some(FromJjfsd::WorkspaceDirty(_)) => daemon.vfs.workspace_dirty(&daemon, &key),
+                    Some(FromJjfsd::SnapshotResult(result)) => {
+                        session.answer(result.request_id, Answer::Snapshot(result));
+                    }
+                    Some(FromJjfsd::CheckoutDone(done)) => {
+                        session.answer(done.request_id, Answer::CheckoutDone);
+                    }
+                    Some(FromJjfsd::Error(error)) => {
+                        session.answer(error.request_id, Answer::Error(error));
+                    }
+                    Some(FromJjfsd::Attach(_)) | None => {
+                        eprintln!("jj-daemon: ignoring an unexpected Control message from jjfsd");
+                    }
+                }
+            }
+            daemon.vfs.sessions.detach(&key, &session);
+        });
+        // The stream ends when jj-daemon stops or drops the session.
+        let mut stopping = self.0.vfs.stopping.subscribe();
+        let mut closed = session_closed;
+        let stream = futures::StreamExt::take_until(ReceiverStream::new(rx), async move {
+            tokio::select! {
+                _ = stopping.wait_for(|stopping| *stopping) => {}
+                _ = closed.wait_for(|closed| *closed) => {}
+            }
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+}

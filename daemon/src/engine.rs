@@ -34,7 +34,6 @@ use jj_frontend::workspace_env::WorkspaceEnvironmentDiagnostics;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
 use jj_lib::default_backend_factories::default_backend_factories;
-use jj_lib::default_backend_factories::default_working_copy_factories;
 use jj_lib::default_backend_factories::default_workspace_loader_factory;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
@@ -146,7 +145,7 @@ impl WorkspaceCache {
             .load(
                 &invocation.settings,
                 &default_backend_factories(),
-                &default_working_copy_factories(),
+                &crate::vfs::working_copy_factories(),
             )
             .map_err(DaemonError::internal)?;
         let entry = Arc::new(WorkspaceEntry {
@@ -302,19 +301,29 @@ pub struct SnapshotInfo {
     pub notices: Vec<String>,
 }
 
-/// Loads the repository a request runs against.
+/// Snapshots the working copy and loads the repository a request runs
+/// against.
 ///
 /// jj-daemon owns the working copy of a jj-daemon workspace and never scans
-/// a directory for changes: in Demo 2 the client's directory holds only
-/// `.jj`, and from Demo 3 on jj-vfs reports writes. So unlike stock jj (and
-/// the prototype), there is no snapshot here, only the load at head (or at
-/// `--at-operation`). Caller holds the workspace mutex.
+/// a directory for changes. In a workspace that jj-daemon created with
+/// `workspace add` (Demo 2), the client's directory holds only `.jj`: there
+/// is no snapshot, only the load at head (or at `--at-operation`). In a VFS
+/// workspace (Demo 3), jjfsd reports the changes (see `vfs::flow`). Caller
+/// holds the workspace mutex.
 pub fn snapshot(
+    daemon: &crate::service::Daemon,
     workspace: &mut Workspace,
     invocation: &Invocation,
     _revsets: &Revsets,
 ) -> Result<(Arc<ReadonlyRepo>, SnapshotInfo), DaemonError> {
     let mut notices = Vec::new();
+    // As stock jj: no snapshot at another operation than head.
+    if crate::vfs::flow::is_vfs(workspace)
+        && matches!(invocation.at_operation.as_deref(), None | Some("@"))
+    {
+        let repo = crate::vfs::flow::snapshot(daemon, workspace, invocation, &mut notices)?;
+        return Ok((repo, SnapshotInfo { notices }));
+    }
     let repo = load_repo_reporting(workspace, invocation, &mut notices)?;
     Ok((repo, SnapshotInfo { notices }))
 }

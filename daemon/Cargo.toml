@@ -24,6 +24,7 @@ name = "jj-daemon"
 path = "src/main.rs"
 
 [dependencies]
+async-trait = { workspace = true }
 clap = { workspace = true }
 dunce = { workspace = true }
 futures = { workspace = true }

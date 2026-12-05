@@ -30,8 +30,11 @@ use std::sync::Arc;
 
 use jj_daemon_api::v1alpha;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::OperationId;
 use jj_lib::repo::ReadonlyRepo;
+use jj_lib::repo::RepoLoader;
 use jj_lib::transaction::Transaction;
+use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::workspace::Workspace;
 use pollster::FutureExt as _;
 
@@ -71,20 +74,12 @@ pub fn publish(
     _invocation: &Invocation,
     publishing: impl FnOnce(),
 ) -> Result<Published, DaemonError> {
-    // TODO: Commit Cloud replaces this body: store the operation as a new
-    // head and report ACCEPTED. Merging heads is left to the next command,
-    // as in stock jj.
     let unpublished = tx
         .write(description)
         .block_on()
         .map_err(DaemonError::internal)?;
     publishing();
-    // Updating the operation heads adds the new head before it removes the
-    // old ones, so an error here may come after the operation is a head.
-    let repo = unpublished
-        .publish()
-        .block_on()
-        .map_err(DaemonError::internal)?;
+    let repo = publish_operation(unpublished)?;
     let operation_ids = vec![repo.op_id().as_bytes().to_vec()];
     // Another operation published on the same head meanwhile (another
     // client, or a command run with --at-operation) leaves two heads; the
@@ -99,6 +94,51 @@ pub fn publish(
     })
 }
 
+/// Publishes an operation that is already written: makes it an operation
+/// head.
+///
+/// This is where a remote store (jj-server) publishes with compare-and-swap
+/// instead. Every operation jj-daemon publishes, a command's or a VFS
+/// snapshot's, goes through here.
+pub fn publish_operation(
+    unpublished: UnpublishedOperation,
+) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    // TODO(jj-server): THE PUBLISH HOOK. With jj-server's stores, publish
+    // here with `PublishOperation`, then `UpdateWorkspace(expected_operation_id
+    // = the head the command loaded)`. On `ABORTED` (someone else moved the
+    // head), keep the operation unpublished locally, mark the workspace
+    // "behind the server", fail the command and stop background publishing
+    // for the workspace. Merging heads is left to the next command, as in
+    // stock jj.
+    // Updating the operation heads adds the new head before it removes the
+    // old ones, so an error here may come after the operation is a head.
+    unpublished
+        .publish()
+        .block_on()
+        .map_err(DaemonError::internal)
+}
+
+/// Publishes an operation that was written earlier and left unpublished
+/// (a VFS snapshot whose checkout jjfsd turned out to have applied).
+///
+/// Part of the publish hook: with jj-server, this publishes too.
+pub fn publish_written_operation(
+    repo_loader: &RepoLoader,
+    id: &OperationId,
+) -> Result<(), DaemonError> {
+    async {
+        let operation = repo_loader.load_operation(id).await?;
+        let op_heads_store = repo_loader.op_heads_store();
+        let _lock = op_heads_store.lock().await?;
+        op_heads_store
+            .update_op_heads(operation.parent_ids(), operation.id())
+            .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .block_on()
+    .map_err(DaemonError::internal)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -107,7 +147,6 @@ mod tests {
     use jj_lib::config::ConfigLayer;
     use jj_lib::config::ConfigSource;
     use jj_lib::config::StackedConfig;
-    use jj_lib::op_store::OperationId;
     use jj_lib::ref_name::WorkspaceName;
     use jj_lib::repo::Repo as _;
     use jj_lib::settings::UserSettings;
