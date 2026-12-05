@@ -505,3 +505,237 @@ fn test_daemon_vfs_files_changed_during_the_command() {
     let output = test.jj(&["status"]).success();
     assert!(output.stdout.raw().contains("D a.txt"), "{output}");
 }
+
+/// Another machine for `test`: a jj-daemon, a backing workspace and a
+/// scripted jjfsd of its own, serving the same workspace (`repo-1/default`)
+/// of the same repository on its own mount, `mount-<name>`. As with
+/// jj-server, the machines share only the repository: each learns of the
+/// other's operations from its operation log.
+struct OtherMachine {
+    jjfsd: ScriptedJjfsd,
+    mount: PathBuf,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+    _socket_dir: tempfile::TempDir,
+}
+
+impl OtherMachine {
+    fn new(test: &VfsTest, name: &str) -> Self {
+        let root = test.env.env_root();
+        // A second backing workspace of the repository with the same
+        // workspace name: `.jj/repo` points to the repository, and the
+        // working copy starts as a copy of the first one's.
+        let backing = root.join(format!("backing-{name}"));
+        let working_copy = backing.join(".jj").join("working_copy");
+        std::fs::create_dir_all(&working_copy).unwrap();
+        std::fs::write(
+            backing.join(".jj").join("repo"),
+            root.join("backing")
+                .join(".jj")
+                .join("repo")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        for file in std::fs::read_dir(root.join("backing/.jj/working_copy")).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), working_copy.join(file.file_name())).unwrap();
+            }
+        }
+        let socket_dir = tempfile::Builder::new()
+            .prefix("jjd-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = socket_dir.path().join("run").join("daemon.sock");
+        let registry = root.join(format!("workspaces-{name}.toml"));
+        let mount = root.join(format!("mount-{name}"));
+        jj_daemon::workspace_add::run_vfs(
+            &WorkspaceAddVfsArgs {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "default".to_owned(),
+                mount: mount.clone(),
+                backing: Some(backing),
+            },
+            &registry,
+        )
+        .unwrap();
+        write_marker(&mount, &socket);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let ledger = root.join(format!("transactions-{name}"));
+        let thread = {
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(jj_daemon::serve(socket, registry, Some(ledger), async {
+                        stopped.await.ok();
+                    }))
+                    .unwrap();
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "jj-daemon didn't start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let jjfsd = ScriptedJjfsd::start(
+            &socket,
+            v1alpha::WorkspaceRef {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "default".to_owned(),
+            },
+        );
+        Self {
+            jjfsd,
+            mount,
+            stop: Some(stop),
+            thread: Some(thread),
+            _socket_dir: socket_dir,
+        }
+    }
+
+    /// Runs jj in this machine's mount.
+    fn jj(&self, test: &VfsTest, args: &[&str]) -> crate::common::CommandOutput {
+        test.env.work_dir(&self.mount).run_jj(args)
+    }
+}
+
+impl Drop for OtherMachine {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
+
+/// Two machines mount the same workspace. A file saved on one reaches the
+/// other's mount with `jj workspace fetch`, through a strict checkout on
+/// its jjfsd. Fetch writes no operation.
+#[test]
+fn test_daemon_vfs_fetch_picks_up_another_machines_change() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let other = OtherMachine::new(&test, "b");
+    assert_eq!(other.jjfsd.root(), test.jjfsd.root());
+    // A saves a file; its next command snapshots and publishes it.
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    assert_ne!(other.jjfsd.root(), test.jjfsd.root());
+    let ops = test.op_descriptions();
+
+    let output = other.jj(&test, &["workspace", "fetch"]).success();
+    assert!(
+        output
+            .stderr
+            .raw()
+            .starts_with("Checked out the latest head"),
+        "{output}"
+    );
+    assert_eq!(output.stdout.raw(), "", "{output}");
+    let checkouts = other.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert_eq!(checkouts[0].keep_entries_after_gen, None);
+    assert_eq!(checkouts[0].root_tree_id, test.jjfsd.root());
+    assert_eq!(other.jjfsd.root(), test.jjfsd.root());
+    assert_eq!(other.jjfsd.snapshots(), 0, "fetch doesn't snapshot");
+    assert_eq!(test.op_descriptions(), ops, "fetch writes no operation");
+
+    // B's commands see the file, and B is up to date.
+    let output = other
+        .jj(&test, &["file", "show", "-r", "@", "hello.txt"])
+        .success();
+    assert_eq!(output.stdout.into_raw(), "hello from A\n");
+    let output = other.jj(&test, &["workspace", "fetch"]).success();
+    assert_eq!(output.stderr.raw(), "Nothing changed.\n", "{output}");
+    assert_eq!(other.jjfsd.checkouts().len(), 1);
+
+    // And the other way round: B's write reaches A.
+    other.jjfsd.write("reply.txt", b"hello from B\n");
+    other.jj(&test, &["status"]).success();
+    test.jj(&["workspace", "fetch"]).success();
+    assert_eq!(test.jjfsd.root(), other.jjfsd.root());
+    let output = test.jj(&["file", "show", "-r", "@", "reply.txt"]).success();
+    assert_eq!(output.stdout.into_raw(), "hello from B\n");
+}
+
+/// Nothing new: fetch says so, and asks jjfsd for nothing.
+#[test]
+fn test_daemon_vfs_fetch_up_to_date() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let ops = test.op_descriptions();
+    let output = test.jj(&["workspace", "fetch"]).success();
+    assert_eq!(output.stderr.raw(), "Nothing changed.\n", "{output}");
+    assert_eq!(output.stdout.raw(), "", "{output}");
+    assert!(test.jjfsd.checkouts().is_empty());
+    assert_eq!(test.jjfsd.snapshots(), 0);
+    assert_eq!(test.op_descriptions(), ops);
+}
+
+/// Writes in the mount that no snapshot has seen: jjfsd refuses the
+/// checkout, and fetch fails with a user error and changes nothing.
+#[test]
+fn test_daemon_vfs_fetch_refuses_unsnapshotted_writes() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let other = OtherMachine::new(&test, "b");
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    other.jjfsd.write("mine.txt", b"not snapshotted\n");
+    let root = other.jjfsd.root();
+
+    let output = other.jj(&test, &["workspace", "fetch"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    let stderr = output.stderr.raw();
+    assert!(
+        stderr.contains("The mount has writes that no snapshot has seen"),
+        "{output}"
+    );
+    assert!(stderr.contains("Hint: "), "{output}");
+    let checkouts = other.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert_eq!(checkouts[0].keep_entries_after_gen, None);
+    assert_eq!(other.jjfsd.root(), root);
+}
+
+/// `jj workspace fetch` takes no arguments, and makes no sense without the
+/// working copy or at another operation.
+#[test]
+fn test_daemon_vfs_fetch_arguments() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    for args in [
+        &["workspace", "fetch", "extra"][..],
+        &["workspace", "fetch", "--ignore-working-copy"],
+        &["--at-op", "@-", "workspace", "fetch"],
+        &["workspace", "fetch", "--no-integrate-operation"],
+        &["workspace", "fetch", "--config", "ui.color=never"],
+        &["workspace", "fetch", "--ignore-immutable"],
+    ] {
+        let output = test.jj(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output}");
+        assert!(
+            output.stderr.raw().contains("jj workspace fetch"),
+            "{args:?}: {output}"
+        );
+    }
+    assert!(test.jjfsd.checkouts().is_empty());
+}
+
+/// `jj workspace fetch --help` prints the command's help; `--quiet` hides
+/// the status line.
+#[test]
+fn test_daemon_vfs_fetch_help_and_quiet() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    for flag in ["--help", "-h"] {
+        let output = test.jj(&["workspace", "fetch", flag]).success();
+        let stdout = output.stdout.raw();
+        assert!(stdout.contains("Usage: jj workspace fetch"), "{output}");
+        assert!(stdout.contains("latest head"), "{output}");
+    }
+    let output = test.jj(&["workspace", "fetch", "--quiet"]).success();
+    assert_eq!(output.stderr.raw(), "", "{output}");
+    assert!(test.jjfsd.checkouts().is_empty());
+}

@@ -2514,6 +2514,50 @@ pub struct UntrackRepositoryRequest {
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UntrackRepositoryResponse {}
+/// Request for WorkspaceService.FetchWorkspace.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FetchWorkspaceRequest {
+    /// The workspace to fetch.
+    #[prost(message, optional, tag = "1")]
+    pub workspace: ::core::option::Option<WorkspaceRef>,
+    /// The client's environment (allowlisted names only), as in
+    /// ResolveInvocationRequest: it selects the user's configuration.
+    #[prost(map = "string, string", tag = "2")]
+    pub environment: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+}
+/// Response for WorkspaceService.FetchWorkspace.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FetchWorkspaceResponse {
+    /// Whether the working copy moved to another operation. False: it was
+    /// already at the latest head, and nothing changed.
+    #[prost(bool, tag = "1")]
+    pub updated: bool,
+    /// The operation the working copy was at before.
+    #[prost(bytes = "vec", tag = "2")]
+    pub old_operation_id: ::prost::alloc::vec::Vec<u8>,
+    /// The operation the working copy is at now: the latest head.
+    #[prost(bytes = "vec", tag = "3")]
+    pub operation_id: ::prost::alloc::vec::Vec<u8>,
+    /// The workspace's working-copy commit at that operation, when `updated`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub working_copy_commit_id: ::prost::alloc::vec::Vec<u8>,
+    /// Whether the files changed: the new working-copy commit has another tree,
+    /// which was checked out. False when only the operation moved.
+    #[prost(bool, tag = "5")]
+    pub checked_out: bool,
+    /// Status lines, as stock jj prints them (e.g. when several operation heads
+    /// were merged).
+    #[prost(string, repeated, tag = "6")]
+    pub notices: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Warnings (e.g. the working-copy commit is divergent at the head).
+    #[prost(string, repeated, tag = "7")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 /// How a request treats the working copy before reading the repository.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -5575,6 +5619,365 @@ pub mod repository_service_server {
     /// Generated gRPC service name
     pub const SERVICE_NAME: &str = "jj.daemon.v1alpha.RepositoryService";
     impl<T> tonic::server::NamedService for RepositoryServiceServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
+/// Generated client implementations.
+pub mod workspace_service_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// A workspace's files, kept at the workspace's latest head. Another machine
+    /// may move that head (it publishes to the same server), and this jj-daemon
+    /// learns of it only when asked: there are no server subscriptions yet.
+    #[derive(Debug, Clone)]
+    pub struct WorkspaceServiceClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl WorkspaceServiceClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> WorkspaceServiceClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> WorkspaceServiceClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            WorkspaceServiceClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// Brings a VFS workspace's working copy to the latest head of the
+        /// workspace: refuses while a checkout on jjfsd is unsettled (an answer was
+        /// lost), gets the latest head (merging several operation heads into one,
+        /// as any jj command does, which writes that merge operation), compares it
+        /// with the operation the working copy is at, loads it, refuses it unless
+        /// it descends from that operation, and checks its working-copy commit out
+        /// through jjfsd when its tree differs from the one jjfsd serves. Does
+        /// nothing when the working copy is already at the head. Writes no other
+        /// operation, and never snapshots. Only VFS workspaces are supported.
+        ///
+        /// Reasons, all FAILED_PRECONDITION unless noted:
+        /// VFS_NOT_SERVED: not a VFS workspace this jj-daemon serves.
+        /// VFS_BUSY: a command or snapshot held the workspace for too long.
+        /// VFS_CHECKOUT_UNSETTLED: jjfsd's answer to an earlier checkout was lost;
+        /// jjfsd's next attach settles it.
+        /// VFS_HEAD_NOT_DESCENDANT: the head doesn't descend from the working
+        /// copy's operation; fetching it would undo this machine's operations.
+        /// NO_WORKING_COPY: the workspace has no working-copy commit at the head.
+        /// VFS_NOT_ATTACHED: the tree must change and no jjfsd is attached.
+        /// VFS_UNSNAPSHOTTED_CHANGES: jjfsd holds writes no snapshot has seen;
+        /// nothing changes.
+        /// VFS_CONTROL_FAILED (UNAVAILABLE): jjfsd failed the checkout.
+        /// VFS_CHECKOUT_UNCERTAIN (UNAVAILABLE): jjfsd's answer was lost; its next
+        /// attach settles it.
+        pub async fn fetch_workspace(
+            &mut self,
+            request: impl tonic::IntoRequest<super::FetchWorkspaceRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FetchWorkspaceResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/jj.daemon.v1alpha.WorkspaceService/FetchWorkspace",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "jj.daemon.v1alpha.WorkspaceService",
+                        "FetchWorkspace",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod workspace_service_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with WorkspaceServiceServer.
+    #[async_trait]
+    pub trait WorkspaceService: std::marker::Send + std::marker::Sync + 'static {
+        /// Brings a VFS workspace's working copy to the latest head of the
+        /// workspace: refuses while a checkout on jjfsd is unsettled (an answer was
+        /// lost), gets the latest head (merging several operation heads into one,
+        /// as any jj command does, which writes that merge operation), compares it
+        /// with the operation the working copy is at, loads it, refuses it unless
+        /// it descends from that operation, and checks its working-copy commit out
+        /// through jjfsd when its tree differs from the one jjfsd serves. Does
+        /// nothing when the working copy is already at the head. Writes no other
+        /// operation, and never snapshots. Only VFS workspaces are supported.
+        ///
+        /// Reasons, all FAILED_PRECONDITION unless noted:
+        /// VFS_NOT_SERVED: not a VFS workspace this jj-daemon serves.
+        /// VFS_BUSY: a command or snapshot held the workspace for too long.
+        /// VFS_CHECKOUT_UNSETTLED: jjfsd's answer to an earlier checkout was lost;
+        /// jjfsd's next attach settles it.
+        /// VFS_HEAD_NOT_DESCENDANT: the head doesn't descend from the working
+        /// copy's operation; fetching it would undo this machine's operations.
+        /// NO_WORKING_COPY: the workspace has no working-copy commit at the head.
+        /// VFS_NOT_ATTACHED: the tree must change and no jjfsd is attached.
+        /// VFS_UNSNAPSHOTTED_CHANGES: jjfsd holds writes no snapshot has seen;
+        /// nothing changes.
+        /// VFS_CONTROL_FAILED (UNAVAILABLE): jjfsd failed the checkout.
+        /// VFS_CHECKOUT_UNCERTAIN (UNAVAILABLE): jjfsd's answer was lost; its next
+        /// attach settles it.
+        async fn fetch_workspace(
+            &self,
+            request: tonic::Request<super::FetchWorkspaceRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FetchWorkspaceResponse>,
+            tonic::Status,
+        >;
+    }
+    /// A workspace's files, kept at the workspace's latest head. Another machine
+    /// may move that head (it publishes to the same server), and this jj-daemon
+    /// learns of it only when asked: there are no server subscriptions yet.
+    #[derive(Debug)]
+    pub struct WorkspaceServiceServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> WorkspaceServiceServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for WorkspaceServiceServer<T>
+    where
+        T: WorkspaceService,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/jj.daemon.v1alpha.WorkspaceService/FetchWorkspace" => {
+                    #[allow(non_camel_case_types)]
+                    struct FetchWorkspaceSvc<T: WorkspaceService>(pub Arc<T>);
+                    impl<
+                        T: WorkspaceService,
+                    > tonic::server::UnaryService<super::FetchWorkspaceRequest>
+                    for FetchWorkspaceSvc<T> {
+                        type Response = super::FetchWorkspaceResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::FetchWorkspaceRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkspaceService>::fetch_workspace(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = FetchWorkspaceSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for WorkspaceServiceServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "jj.daemon.v1alpha.WorkspaceService";
+    impl<T> tonic::server::NamedService for WorkspaceServiceServer<T> {
         const NAME: &'static str = SERVICE_NAME;
     }
 }

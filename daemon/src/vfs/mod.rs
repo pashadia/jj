@@ -37,6 +37,7 @@
 //! conflict markers ([`flatten`]).
 
 pub(crate) mod control;
+pub(crate) mod fetch;
 pub(crate) mod flatten;
 pub(crate) mod flow;
 pub(crate) mod objects;

@@ -101,6 +101,7 @@ pub async fn serve(
         .add_service(InvocationServiceServer::new(services.clone()))
         .add_service(QueryServiceServer::new(services.clone()))
         .add_service(TransactionServiceServer::new(services.clone()))
+        .add_service(vfs::fetch::server(services.clone()))
         // jjfsd.v1alpha, for jjfsd.
         .add_service(vfs::objects::server(services.clone()))
         .add_service(vfs::control::server(services))
