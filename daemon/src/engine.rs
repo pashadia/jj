@@ -79,6 +79,11 @@ pub const RESERVED_PREFIXES: &[&str] = &[
 pub struct WorkspaceEntry {
     /// The loaded workspace (gix handle, stores, working-copy state).
     pub workspace: Mutex<Workspace>,
+    /// The workspace's repository loader, for readers that must not take the
+    /// workspace lock (the VFS object service).
+    pub repo_loader: RepoLoader,
+    /// The workspace's name, readable without the workspace lock.
+    pub workspace_name: WorkspaceNameBuf,
     /// Settings the `Store` and working copy froze at load time.
     fingerprint: String,
     /// Device and inode of `.jj` and `.jj/repo`: a repo re-created at the
@@ -145,6 +150,8 @@ impl WorkspaceCache {
             )
             .map_err(DaemonError::internal)?;
         let entry = Arc::new(WorkspaceEntry {
+            repo_loader: workspace.repo_loader().clone(),
+            workspace_name: workspace.workspace_name().to_owned(),
             workspace: Mutex::new(workspace),
             fingerprint,
             identity,

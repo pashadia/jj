@@ -1,0 +1,206 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! jj-daemon's side of the VFS: the `jjfsd.v1alpha` protocol between jjfsd
+//! (the FUSE daemon in jj-vfs) and jj-daemon.
+//!
+//! jj-daemon serves both of the protocol's services on its own Unix socket,
+//! next to `jj.daemon.v1alpha`: jjfsd connects to the socket that the mount's
+//! `.jj/daemon.sock` names, so jj and jjfsd reach the same jj-daemon.
+//!
+//! * `VfsObjects` ([`objects`]) reads and writes trees, files and symlinks
+//!   through the workspace's jj-lib `Store`. It never takes the workspace
+//!   lock, so jjfsd can call it while jj-daemon waits for jjfsd to answer a
+//!   snapshot or a checkout.
+//!
+//! jjfsd never sees a conflict: the root tree jj-daemon hands out is the
+//! working-copy commit's tree with every conflict materialised as a file with
+//! conflict markers ([`flatten`]).
+
+pub(crate) mod flatten;
+pub(crate) mod objects;
+#[cfg(test)]
+pub(crate) mod testutil;
+
+use std::collections::HashMap;
+use std::os::unix::ffi::OsStrExt as _;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use jj_lib::backend::FileId;
+use jj_lib::ref_name::WorkspaceNameBuf;
+use jj_lib::repo::RepoLoader;
+use jjfsd_proto::v1alpha;
+use tonic::Status;
+
+use crate::error::DaemonError;
+use crate::invocation::Invocation;
+use crate::registry;
+use crate::service::Daemon;
+
+/// A workspace as the VFS protocol names it: repository id and workspace
+/// name.
+pub(crate) type WorkspaceKey = (String, String);
+
+/// The key of a `WorkspaceRef`.
+pub(crate) fn key_of(workspace: &v1alpha::WorkspaceRef) -> WorkspaceKey {
+    (
+        workspace.repository_id.clone(),
+        workspace.workspace_name.clone(),
+    )
+}
+
+/// A VFS workspace's stores, loaded once and shared by `VfsObjects` calls.
+pub(crate) struct Loaded {
+    /// The backing workspace's repository loader (and so its `Store`).
+    pub repo_loader: RepoLoader,
+    /// The jj workspace name of the backing workspace: the name its
+    /// working-copy commit is recorded under in the view.
+    pub workspace_name: WorkspaceNameBuf,
+}
+
+/// jj-daemon's VFS state, shared by every connection.
+#[derive(Default)]
+pub(crate) struct VfsState {
+    /// The environment jj-daemon resolves configuration with for its own
+    /// work in VFS workspaces (loading stores; later, snapshots that jjfsd
+    /// asks for). It starts as jj-daemon's own environment and follows the
+    /// environment of the latest jj command jj-daemon resolves, in any
+    /// workspace: one jj-daemon serves one user.
+    environment: Mutex<Option<HashMap<String, String>>>,
+    /// Loaded workspaces.
+    loaded: Mutex<HashMap<WorkspaceKey, Arc<Loaded>>>,
+    /// File sizes by file id, for `StatFile` and `ReadTree`. Ids are content
+    /// hashes, so an id's size never changes.
+    sizes: Mutex<HashMap<FileId, u64>>,
+}
+
+impl VfsState {
+    /// Replaces the environment of jj-daemon's own work in VFS workspaces.
+    pub(crate) fn set_environment(&self, environment: HashMap<String, String>) {
+        *self.environment.lock().expect("environment lock") = Some(environment);
+    }
+
+    /// The environment of jj-daemon's own work in VFS workspaces: the
+    /// latest client's, or else jj-daemon's own (the keys a client may
+    /// forward).
+    fn environment(&self) -> HashMap<String, String> {
+        self.environment
+            .lock()
+            .expect("environment lock")
+            .clone()
+            .unwrap_or_else(|| {
+                std::env::vars()
+                    .filter(|(key, _)| jj_daemon_api::environment_key_allowed(key))
+                    .collect()
+            })
+    }
+
+    /// The cached size of `id`.
+    pub(crate) fn cached_size(&self, id: &FileId) -> Option<u64> {
+        self.sizes.lock().expect("size cache lock").get(id).copied()
+    }
+
+    /// Records the size of `id`.
+    pub(crate) fn cache_size(&self, id: FileId, size: u64) {
+        self.sizes.lock().expect("size cache lock").insert(id, size);
+    }
+}
+
+/// The registry entry for `workspace`, or `FAILED_PRECONDITION` if this
+/// jj-daemon doesn't serve it.
+pub(crate) fn registry_entry(
+    daemon: &Daemon,
+    workspace: &v1alpha::WorkspaceRef,
+) -> Result<registry::Entry, Status> {
+    registry::load(&daemon.registry_path)
+        .map_err(|err| Status::internal(err.to_string()))?
+        .into_iter()
+        .find(|entry| {
+            entry.repository_id == workspace.repository_id
+                && entry.workspace_name == workspace.workspace_name
+        })
+        .ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "This jj-daemon doesn't serve workspace {} of repository {}",
+                workspace.workspace_name, workspace.repository_id
+            ))
+        })
+}
+
+/// An invocation for jj-daemon's own work in the workspace of `entry`, with
+/// the configuration a jj command there would have, but no arguments.
+pub(crate) fn background_invocation(
+    daemon: &Daemon,
+    entry: &registry::Entry,
+) -> Result<Invocation, DaemonError> {
+    let request = jj_daemon_api::v1alpha::ResolveInvocationRequest {
+        workspace: Some(jj_daemon_api::v1alpha::WorkspaceRef {
+            repository_id: entry.repository_id.clone(),
+            workspace_name: entry.workspace_name.clone(),
+        }),
+        cwd: Some(jj_daemon_api::v1alpha::NativePath {
+            encoding: Some(jj_daemon_api::v1alpha::native_path::Encoding::UnixBytes(
+                entry.client_root.as_os_str().as_bytes().to_vec(),
+            )),
+        }),
+        environment: daemon.vfs.environment(),
+        ..Default::default()
+    };
+    crate::invocation::resolve(&request, "vfs".to_owned(), &daemon.registry_path)
+        .map(|(invocation, _)| invocation)
+}
+
+/// The loaded stores of `workspace`, loading them on first use. Never takes
+/// the workspace lock.
+pub(crate) fn loaded(
+    daemon: &Daemon,
+    workspace: &v1alpha::WorkspaceRef,
+) -> Result<Arc<Loaded>, Status> {
+    let key = key_of(workspace);
+    if let Some(loaded) = daemon.vfs.loaded.lock().expect("loaded lock").get(&key) {
+        return Ok(loaded.clone());
+    }
+    let entry = registry_entry(daemon, workspace)?;
+    let invocation = background_invocation(daemon, &entry)?;
+    let cached = daemon.workspaces.get(&invocation)?;
+    let loaded = Arc::new(Loaded {
+        repo_loader: cached.repo_loader.clone(),
+        workspace_name: cached.workspace_name.clone(),
+    });
+    Ok(daemon
+        .vfs
+        .loaded
+        .lock()
+        .expect("loaded lock")
+        .entry(key)
+        .or_insert(loaded)
+        .clone())
+}
+
+/// Runs jj-lib work on a blocking thread: jj-lib's futures are not `Send`.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Status> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| Status::internal(format!("request panicked: {err}")))?
+}
+
+/// The `WorkspaceRef` of a request, which every request must carry.
+pub(crate) fn required_workspace(
+    workspace: Option<&v1alpha::WorkspaceRef>,
+) -> Result<&v1alpha::WorkspaceRef, Status> {
+    workspace.ok_or_else(|| Status::invalid_argument("workspace is required"))
+}

@@ -32,6 +32,7 @@ jj-cli = { workspace = true, default-features = false, features = ["git"] }
 jj-daemon-api = { workspace = true }
 jj-frontend = { workspace = true }
 jj-lib = { workspace = true, features = ["git"] }
+jjfsd-proto = { workspace = true }
 pollster = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
@@ -43,7 +44,9 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 
 [dev-dependencies]
+hyper-util = { workspace = true }
 tempfile = { workspace = true }
+tower = { workspace = true }
 
 [lints]
 workspace = true
