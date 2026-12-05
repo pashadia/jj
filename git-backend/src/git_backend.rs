@@ -1159,7 +1159,13 @@ impl Backend for GitBackend {
         contents: &mut (dyn AsyncRead + Send + Unpin),
     ) -> BackendResult<FileId> {
         let mut bytes = Vec::new();
-        contents.read_to_end(&mut bytes).await.unwrap();
+        contents
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|err| BackendError::WriteObject {
+                object_type: "file",
+                source: err.into(),
+            })?;
 
         let oid = self.write_blob(&bytes, "file")?;
         Ok(FileId::new(oid.as_bytes().to_vec()))
@@ -2721,6 +2727,27 @@ mod tests {
                 tz_offset: 0,
             },
         }
+    }
+
+    /// A reader that fails part-way, as a reader over a network upload may,
+    /// makes `write_file` fail, not panic.
+    #[test]
+    fn write_file_reader_error() -> TestResult {
+        use futures::TryStreamExt as _;
+
+        let settings = backend_settings();
+        let temp_dir = new_temp_dir();
+        let backend = GitBackend::init_internal(&settings, temp_dir.path(), gix::hash::Kind::Sha1)?;
+        let mut contents = futures::stream::iter([
+            Ok(b"some bytes".to_vec()),
+            Err(std::io::Error::other("the upload broke")),
+        ])
+        .into_async_read();
+        let result = backend
+            .write_file(RepoPath::root(), &mut contents)
+            .block_on();
+        assert_matches!(result, Err(BackendError::WriteObject { .. }));
+        Ok(())
     }
 
     fn backend_settings() -> GitBackendSettings {
