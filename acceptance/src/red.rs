@@ -25,6 +25,9 @@
 //!   `test_expect_failure`: a `RED:` failure that contains the expected text
 //!   passes the test and is reported as `known_red`; a pass fails it with
 //!   `FIXED:` so the marker gets removed; any other failure fails it.
+//!   Nested `expect_red`s pass a `RED:` failure that the inner one does not
+//!   expect on to the outer one, so a test can be red for an outer reason
+//!   (a backend not loadable yet) and, behind it, for an inner one.
 //! * Each test appends JSON lines `{test, backend, outcome, message}` to
 //!   `$JJ_ACCEPTANCE_REPORT` when set: `started` first, then one of `green`,
 //!   `known_red`, `fixed`, `skipped`, `failed`. The `acceptance-report`
@@ -68,6 +71,8 @@ thread_local! {
     static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
     static KNOWN_RED: RefCell<Option<String>> = const { RefCell::new(None) };
     static TEARDOWN_PROBLEMS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// How many `expect_red` calls enclose the running code.
+    static EXPECT_RED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Fails the current check: the system under test does not behave as
@@ -219,9 +224,18 @@ pub fn run_test(test: &str, backend: &str, needs: &[Need], body: impl FnOnce()) 
 /// Marks `body` as known red: it must fail with a `RED:` message that
 /// contains `expected`. `reason` says why it is red today. Delete the
 /// `expect_red` call (keep the body) when the feature lands.
+///
+/// Inside another `expect_red`, a `RED:` failure without `expected` goes
+/// on to the outer one unchanged; at the outermost, it fails the test.
 pub fn expect_red(reason: &str, expected: &str, body: impl FnOnce()) {
     let test = CURRENT.with(|current| current.borrow().clone().unwrap_or_default());
-    match std::panic::catch_unwind(AssertUnwindSafe(body)) {
+    let outer = EXPECT_RED_DEPTH.with(|depth| {
+        depth.set(depth.get() + 1);
+        depth.get() - 1
+    });
+    let result = std::panic::catch_unwind(AssertUnwindSafe(body));
+    EXPECT_RED_DEPTH.with(|depth| depth.set(outer));
+    match result {
         Ok(()) => panic!("FIXED: {test} passes now; remove expect_red(\"{reason}\")"),
         Err(payload) => {
             let message = panic_message(&*payload);
@@ -230,6 +244,8 @@ pub fn expect_red(reason: &str, expected: &str, body: impl FnOnce()) {
                     "KNOWN RED {test}: {message}\n  (expected: {reason})"
                 ));
                 KNOWN_RED.with(|known| *known.borrow_mut() = Some(message));
+            } else if message.starts_with("RED:") && outer > 0 {
+                std::panic::resume_unwind(payload);
             } else if message.starts_with("RED:") {
                 panic!(
                     "red for another reason than expected.\n  expected a RED: containing \
@@ -281,5 +297,44 @@ fn report(test: &str, backend: &str, outcome: &str, message: &str) {
         .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
     if let Err(err) = result {
         eprintln!("cannot append to JJ_ACCEPTANCE_REPORT {path:?}: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(body: impl FnOnce()) -> Result<Option<String>, String> {
+        KNOWN_RED.with(|known| known.borrow_mut().take());
+        std::panic::catch_unwind(AssertUnwindSafe(body))
+            .map(|()| KNOWN_RED.with(|known| known.borrow_mut().take()))
+            .map_err(|payload| panic_message(&*payload))
+    }
+
+    #[test]
+    fn test_nested_expect_red_passes_an_unexpected_red_outwards() {
+        let result = outcome(|| {
+            expect_red("outer", "backend", || {
+                expect_red("inner", "refused", || red("backend not loadable"));
+            });
+        });
+        assert_eq!(result, Ok(Some("RED: backend not loadable".to_owned())));
+    }
+
+    #[test]
+    fn test_nested_expect_red_inner_red_makes_the_outer_fixed() {
+        let result = outcome(|| {
+            expect_red("outer", "backend", || {
+                expect_red("inner", "refused", || red("fetch refused"));
+            });
+        });
+        let message = result.unwrap_err();
+        assert!(message.starts_with("FIXED:"), "{message}");
+    }
+
+    #[test]
+    fn test_expect_red_at_the_outermost_fails_on_another_red() {
+        let message = outcome(|| expect_red("only", "refused", || red("other"))).unwrap_err();
+        assert!(message.starts_with("red for another reason"), "{message}");
     }
 }

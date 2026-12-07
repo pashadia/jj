@@ -19,6 +19,7 @@
 mod checkout_in_mount;
 mod daemon_unavailable;
 mod editor_saves;
+mod fetch_over_unsnapshotted_write;
 mod file_operations_snapshot;
 mod jj_commands_in_mount;
 mod jj_server_unavailable;

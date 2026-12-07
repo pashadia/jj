@@ -36,11 +36,12 @@
 //! file contents B read before are cached by the kernel, so `cat` after
 //! the fetch checks that the fetch invalidated them.
 //!
-//! A fetch while B holds a write that no snapshot has seen refuses and
-//! keeps the write. jj-daemon refuses it only when the fetch must change
-//! B's files, so A edits again first. B's own snapshot of that write fails
-//! meanwhile: the latest head's `@` has another tree than B serves (the
-//! known gap in jj-daemon's README).
+//! No jj command runs in B between A's edit and the fetch: B's reads there
+//! are `cat`, `ls` and `stat` only (`Stack::start_second`'s `jj status`
+//! runs before A's edit). jj-daemon moves an unchanged mount to `@` at the
+//! start of any jj command in it, `jj status` included, so a command there
+//! would end B's staleness before the fetch. A fetch over a write that no
+//! snapshot has seen is `fetch_over_unsnapshotted_write`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -69,19 +70,12 @@ const EDITED: &str = fixture::paths::LIB;
 const CREATED: &str = "src/from-a.rs";
 const A_BYTES: &str = "pub fn answer() -> u32 {\n    46\n}\n";
 const CREATED_BYTES: &str = "pub fn from_a() {}\n";
-const A_BYTES_AGAIN: &str = "pub fn answer() -> u32 {\n    47\n}\n";
-/// The file B writes before its refused fetch.
-const B_WRITE: &str = "src/from-b.txt";
-const B_BYTES: &str = "written in B\n";
 /// jj-daemon snapshots a dirty mount within 2 s; the rest is margin.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
 /// jjfsd's timeout of negative entries in the kernel.
 const NEGATIVE_TTL: Duration = Duration::from_secs(1);
 /// What `jj workspace fetch` prints when the workspace is up to date.
 const NOTHING_CHANGED: &str = "Nothing changed.";
-/// The start of jj-daemon's refusal of a fetch over unsnapshotted writes
-/// (`VFS_UNSNAPSHOTTED_CHANGES`).
-const REFUSED: &str = "The mount has writes that no snapshot has seen";
 
 #[test]
 fn local() {
@@ -243,26 +237,5 @@ fn body(backend: Backend) {
         stack.head_operation(),
         head,
         "the second fetch must change nothing in the backend"
-    );
-
-    // A edits again; B writes, and fetches at once.
-    stack.sh_ok(&format!("printf '%s' '{A_BYTES_AGAIN}' > {EDITED}"));
-    let head = wait_for_snapshot(&stack, EDITED, A_BYTES_AGAIN);
-    stack.sh_in(&b, &format!("printf '%s' '{B_BYTES}' > {B_WRITE}"));
-    let output = fetch(&stack, &b);
-    check!(
-        !output.success() && output.stderr_str().contains(REFUSED),
-        "a fetch in B over a write no snapshot has seen must refuse with {REFUSED:?}: {}",
-        output.describe()
-    );
-    check_eq!(
-        stack.sh_in(&b, &format!("cat {B_WRITE} {EDITED}")),
-        format!("{B_BYTES}{A_BYTES}"),
-        "B must keep its write and its files after the refused fetch"
-    );
-    check_eq!(
-        stack.head_operation(),
-        head,
-        "the refused fetch must change nothing in the backend"
     );
 }
