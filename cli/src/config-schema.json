@@ -739,7 +739,7 @@
                 },
                 "git-sign-on-push": {
                     "type": "string",
-                    "description": "Set of revisions to sign before pushing with jj git push",
+                    "description": "Set of revisions to sign during `jj git push` or `jj gerrit upload`",
                     "default": "none()"
                 },
                 "log": {
@@ -1224,6 +1224,13 @@
                 "workspaces": {
                     "type": "array",
                     "description": "List of paths to match the workspace path prefix",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "commit-backends": {
+                    "type": "array",
+                    "description": "List of commit backend names to match (as printed by `jj util backend name`)",
                     "items": {
                         "type": "string"
                     }
