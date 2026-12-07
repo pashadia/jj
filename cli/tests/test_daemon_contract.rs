@@ -914,13 +914,16 @@ fn test_jj_daemon_restart() {
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
 
-    // jj-daemon goes away; a command started meanwhile waits for the new one.
+    // jj-daemon goes away; a command started meanwhile waits for the new one,
+    // as for a jj-daemon that is starting up. The new one listens about
+    // 300 ms later, well within the 1 s jj gives it and after jj's first
+    // attempt; the unit tests of `after_failure` check the budgets.
     contract.daemon.stop();
     let socket = contract.daemon.socket.clone();
     let registry = contract.daemon.registry.clone();
     let ledger = contract.daemon.ledger.clone();
     let restart = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(300));
         Daemon::start(&socket, &registry, &ledger)
     });
     let output = contract
@@ -952,15 +955,15 @@ fn test_write_while_jj_daemon_restarts() {
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
 
-    // A mutating command started while jj-daemon is away is sent once it is
-    // back, and applied once: the output and the operation log are stock
-    // jj's.
+    // A mutating command started while jj-daemon is away (300 ms, as above)
+    // is sent once it is back, and applied once: the output and the
+    // operation log are stock jj's.
     contract.daemon.stop();
     let socket = contract.daemon.socket.clone();
     let registry = contract.daemon.registry.clone();
     let ledger = contract.daemon.ledger.clone();
     let restart = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(300));
         Daemon::start(&socket, &registry, &ledger)
     });
     let args = ["describe", "-m", "second"];
