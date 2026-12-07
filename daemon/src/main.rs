@@ -101,16 +101,38 @@ async fn serve(
     registry_path: PathBuf,
     head_poll: jj_daemon::HeadPoll,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Next to the registry: two jj-daemons with registries of their own
+    // keep their own records, which only one jj-daemon may use.
+    let ledger_dir = jj_daemon::ledger_dir_for_registry(&registry_path);
     eprintln!(
-        "jj-daemon: listening on {} (pid {}), workspaces in {}",
+        "jj-daemon: listening on {} (pid {}), workspaces in {}, transactions in {}",
         socket_path.display(),
         std::process::id(),
-        registry_path.display()
+        registry_path.display(),
+        ledger_dir.display()
     );
+    if let Some(old) = jj_daemon::ledger_records_left_behind(&ledger_dir)? {
+        // Not moved: the records may belong to a jj-daemon that serves the
+        // default registry.
+        eprintln!(
+            "jj-daemon: warning: transaction records in {} are no longer read: with --registry, \
+             this jj-daemon keeps them in {}, so a command re-sent across this restart may run \
+             twice",
+            old.display(),
+            ledger_dir.display()
+        );
+    }
     let stop = async {
         tokio::signal::ctrl_c().await.ok();
     };
-    jj_daemon::serve_with_head_poll(socket_path, registry_path, None, head_poll, stop).await?;
+    jj_daemon::serve_with_head_poll(
+        socket_path,
+        registry_path,
+        Some(ledger_dir),
+        head_poll,
+        stop,
+    )
+    .await?;
     eprintln!("jj-daemon: stopped");
     Ok(())
 }

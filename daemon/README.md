@@ -56,9 +56,9 @@ A change made in `client-b` shows up in `client`'s `jj log`, and the other way r
 | `jj-daemon socket-path` | Print the default socket |
 
 Defaults:
-- **Socket:** `$XDG_RUNTIME_DIR/jj-daemon/daemon.sock`, or `/tmp/jj-daemon-<uid>/daemon.sock`, in a directory with mode 0700. Both sides check the peer's UID.
+- **Socket:** `$XDG_RUNTIME_DIR/jj-daemon/daemon.sock`, or `/tmp/jj-daemon-<uid>/daemon.sock`, in a directory with mode 0700. jj-daemon creates a missing socket directory (also with `--socket`) with mode 0700, and refuses an existing one that group or others can access. Both sides check the peer's UID.
 - **Registry:** `$XDG_STATE_HOME/jj-daemon/workspaces.toml`, or `~/.local/state/jj-daemon/workspaces.toml`.
-- **Transaction ledger:** `$XDG_STATE_HOME/jj-daemon/transactions`, or `~/.local/state/jj-daemon/transactions`, also with `--registry`. Records are kept for seven days. A re-sent transaction relies on its record, so the ledger must survive restarts: with a wiped ledger, a command re-sent after a broken connection could run twice.
+- **Transaction ledger:** `$XDG_STATE_HOME/jj-daemon/transactions`, or `~/.local/state/jj-daemon/transactions`. With `--registry`, next to the registry and named after it: `serve --registry dir/registry.toml` keeps its records in `dir/registry.transactions`. So two jj-daemons of one user, each with its own `--socket` and `--registry`, run side by side; only one jj-daemon may use a ledger. Earlier versions kept the records in the default ledger also with `--registry`; after the upgrade, such a jj-daemon starts with an empty ledger next to its registry and warns once, at its first start, if the default ledger has records. It leaves them there (they may belong to a jj-daemon without `--registry`), so a command re-sent across that restart could run twice: stop clients before upgrading, or move the records by hand while no jj-daemon runs. Records are kept for seven days. A re-sent transaction relies on its record, so the ledger must survive restarts: with a wiped ledger, a command re-sent after a broken connection could run twice.
 
 ## What runs through jj-daemon
 

@@ -65,6 +65,78 @@ pub fn default_dir() -> PathBuf {
     registry::state_dir().join("transactions")
 }
 
+/// The directory records live in for a jj-daemon that serves the workspaces
+/// of `registry`: `transactions` in jj-daemon's per-user state directory
+/// for the default registry, and otherwise next to the registry, named
+/// after it (`registry.toml` keeps its records in `registry.transactions`).
+/// So jj-daemons with registries of their own keep records of their own,
+/// also with their registries in one directory.
+pub fn dir_for_registry(registry: &Path) -> PathBuf {
+    dir_for_registry_in(registry, &registry::default_path(), &default_dir())
+}
+
+/// [`dir_for_registry`] with the given default registry and records
+/// directory. The registries are compared as the files they name (see
+/// [`canonical`]).
+fn dir_for_registry_in(registry: &Path, default_registry: &Path, default: &Path) -> PathBuf {
+    if canonical(registry) == canonical(default_registry) {
+        default.to_owned()
+    } else {
+        registry.with_extension("transactions")
+    }
+}
+
+/// `path` with links and `..` resolved: of the file, or if it doesn't
+/// exist (yet), of its directory. As is if neither exists.
+fn canonical(path: &Path) -> PathBuf {
+    if let Ok(path) = fs::canonicalize(path) {
+        return path;
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_owned();
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    fs::canonicalize(parent).map_or_else(|_| path.to_owned(), |parent| parent.join(name))
+}
+
+/// Marks a records directory whose jj-daemon was warned about the records
+/// left in the default directory.
+const WARNED_FILE: &str = "warned-records-left-behind";
+
+/// The records a jj-daemon that keeps them in `dir` no longer reads: those
+/// in the default directory, when `dir` is another one with no records of
+/// its own yet. That is the case after `--registry` was added to a
+/// jj-daemon that ran without it (where earlier versions also kept the
+/// records with `--registry`). Returns the default directory then, once per
+/// `dir`: it marks `dir` so that later starts don't warn again.
+///
+/// # Errors
+///
+/// `dir` can't be created or marked.
+pub fn records_left_behind(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let default = default_dir();
+    if canonical(dir) == canonical(&default) || dir.join(WARNED_FILE).exists() {
+        return Ok(None);
+    }
+    let has_records = |dir: &Path| {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "toml"))
+        })
+    };
+    if has_records(dir) || !has_records(&default) {
+        return Ok(None);
+    }
+    create_dir(dir)?;
+    fs::write(dir.join(WARNED_FILE), "")?;
+    Ok(Some(default))
+}
+
 /// [`default_dir`] for the given `XDG_STATE_HOME` and home directory.
 #[cfg(test)]
 pub fn default_dir_for(
@@ -574,6 +646,54 @@ mod tests {
         let fallback = PathBuf::from("/home/u/.local/state/jj-daemon/transactions");
         assert_eq!(default_dir_for(None, home.clone()), fallback);
         assert_eq!(default_dir_for(Some("".into()), home), fallback);
+    }
+
+    #[test]
+    fn test_dir_for_registry() {
+        assert_eq!(
+            dir_for_registry(Path::new("/demo/a/registry.toml")),
+            PathBuf::from("/demo/a/registry.transactions")
+        );
+        assert_eq!(
+            dir_for_registry(Path::new("/demo/registry-b.toml")),
+            PathBuf::from("/demo/registry-b.transactions")
+        );
+        assert_eq!(dir_for_registry(&registry::default_path()), default_dir());
+    }
+
+    #[test]
+    fn test_dir_for_registry_default_by_another_name() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = temp_dir.path().join("state/jj-daemon");
+        fs::create_dir_all(&state).unwrap();
+        let default_registry = state.join("workspaces.toml");
+        fs::write(&default_registry, "").unwrap();
+        std::os::unix::fs::symlink(&state, temp_dir.path().join("link")).unwrap();
+        let default = state.join("transactions");
+        let dir = |registry: &Path| dir_for_registry_in(registry, &default_registry, &default);
+        // The default registry, also through a link or with `..`.
+        assert_eq!(dir(&default_registry), default);
+        assert_eq!(dir(&temp_dir.path().join("link/workspaces.toml")), default);
+        assert_eq!(
+            dir(&temp_dir
+                .path()
+                .join("state/../state/jj-daemon/workspaces.toml")),
+            default
+        );
+        // The default registry before it exists, through a link or `..`.
+        fs::remove_file(&default_registry).unwrap();
+        assert_eq!(dir(&temp_dir.path().join("link/workspaces.toml")), default);
+        assert_eq!(
+            dir(&temp_dir
+                .path()
+                .join("state/../state/jj-daemon/workspaces.toml")),
+            default
+        );
+        // Another registry, even one that doesn't exist yet.
+        assert_eq!(
+            dir(&temp_dir.path().join("other.toml")),
+            temp_dir.path().join("other.transactions")
+        );
     }
 
     #[test]

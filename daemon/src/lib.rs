@@ -29,6 +29,9 @@
 pub mod registry;
 pub mod workspace_add;
 
+pub use ledger::dir_for_registry as ledger_dir_for_registry;
+pub use ledger::records_left_behind as ledger_records_left_behind;
+
 mod engine;
 mod error;
 mod invocation;
@@ -58,7 +61,8 @@ pub use crate::vfs::heads::HeadPoll;
 /// Serves requests on `socket_path` for the workspaces registered in
 /// `registry_path`, until `stop` completes or a client drains jj-daemon.
 /// Transaction records go to `ledger_dir`, or without it to this user's state
-/// directory (see the ledger module).
+/// directory; `jj-daemon serve` keeps them next to its registry (see
+/// [`ledger_dir_for_registry`]).
 ///
 /// # Errors
 ///
