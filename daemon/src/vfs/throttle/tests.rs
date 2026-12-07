@@ -179,8 +179,8 @@ async fn fail_snapshot(jjfsd: &mut ScriptedJjfsd) {
         .await;
 }
 
-/// A failed snapshot is retried after 1 s, 2 s, 4 s and so on, until one
-/// succeeds; then nothing more happens until the next report.
+/// A failed snapshot is retried after 2 s (the interval), 2 s, 4 s and so
+/// on, until one succeeds; then nothing more happens until the next report.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_failed_snapshot_is_retried_with_backoff() {
     let harness = Harness::new().await;
@@ -220,9 +220,11 @@ fn test_backoff() {
     assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
 }
 
-/// A snapshot that fails before it starts (here: the registry can't be
-/// read) is retried after the backoff, timed from the attempt's own start,
-/// even when the last successful snapshot started long before.
+/// A snapshot that fails before jjfsd is asked for anything (here: the
+/// registry can't be read, `VFS_NOT_SERVED`) is retried, as jjfsd reports
+/// no new write until a snapshot walk starts. The retry comes at the 2 s
+/// mark after the attempt's own start, even when the last successful
+/// snapshot started long before.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_failure_before_start_waits_before_retrying() {
     let harness = Harness::new().await;
@@ -239,7 +241,7 @@ async fn test_failure_before_start_waits_before_retrying() {
     std::fs::write(&registry, "not [ toml").unwrap();
     dirty(&jjfsd).await;
     // Let the failure reach the throttle, then fix the registry.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    harness.daemon().vfs.throttle.failures_handled(1).await;
     std::fs::write(&registry, good).unwrap();
     // No time passes on the throttle's clock: no retry yet.
     let next = tokio::time::timeout(Duration::from_secs(2), jjfsd.next_request()).await;
@@ -247,8 +249,11 @@ async fn test_failure_before_start_waits_before_retrying() {
         next.is_err(),
         "a retry ran although no time passed on the throttle's clock: {next:?}"
     );
-    // After the first retry delay, the retry reaches jjfsd.
+    // The failed attempt counts toward the interval: the first retry
+    // waits for the 2 s mark, not just the 1 s first delay.
     clock.advance(super::FIRST_RETRY);
+    jjfsd.expect_no_request().await;
+    clock.advance(super::SNAPSHOT_INTERVAL - super::FIRST_RETRY);
     answer(&mut jjfsd, vec![]).await;
 }
 
@@ -296,10 +301,11 @@ async fn test_dirty_snapshot_merges_writes_on_a_moved_at() {
     jjfsd.expect_no_request().await;
 }
 
-/// A follow that arrives while a failed snapshot's retry backs off waits
-/// for the backoff, but not for the 2 s mark after it.
+/// A follow that arrives while a failed snapshot's retry backs off doesn't
+/// wait for the backoff, nor skip the interval: it snapshots 2 s after the
+/// failed attempt's start, as a report would.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_follow_during_backoff_skips_the_interval_after_it() {
+async fn test_follow_during_backoff_waits_for_the_interval() {
     let harness = Harness::new().await;
     let clock = ManualClock::new();
     harness.daemon().vfs.throttle.set_clock(clock.clone());
@@ -311,12 +317,166 @@ async fn test_follow_during_backoff_skips_the_interval_after_it() {
     daemon
         .vfs
         .workspace_follow(&daemon, &crate::vfs::key_of(&harness.workspace));
-    // The backoff holds the follow.
-    clock.advance(Duration::from_millis(900));
+    // Neither the follow nor the 1 s retry runs before the 2 s mark.
+    clock.advance(Duration::from_millis(1900));
     jjfsd.expect_no_request().await;
-    // The retry is due after 1 s; the follow skips the 2 s mark.
     clock.advance(Duration::from_millis(100));
     answer(&mut jjfsd, vec![]).await;
     clock.advance(Duration::from_secs(60));
     jjfsd.expect_no_request().await;
+}
+
+/// Answers a snapshot request with `entries` on a root tree jj-daemon
+/// doesn't know, which no retry can fix.
+async fn answer_on_unknown_base(jjfsd: &mut ScriptedJjfsd, entries: Vec<v1alpha::ChangedEntry>) {
+    let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: request.request_id,
+            snapshot_gen: 1,
+            entries,
+            base_root_tree_id: vec![0xab; 20],
+        }))
+        .await;
+}
+
+/// A snapshot that fails in a way a retry can't fix (here: writes on a
+/// tree jj-daemon doesn't know) isn't retried; the next report snapshots
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_error_a_retry_cant_fix_waits_for_the_next_report() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    answer_on_unknown_base(
+        &mut jjfsd,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    for _ in 0..6 {
+        clock.advance(Duration::from_secs(10));
+        jjfsd.expect_no_request().await;
+    }
+    dirty(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+}
+
+/// A snapshot whose connection to jjfsd breaks isn't retried: jjfsd
+/// attaches again and reports the workspace dirty again if it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_broken_connection_waits_for_the_next_report() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    let ToJjfsd::SnapshotRequest(_) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    drop(jjfsd);
+    // Let the failure reach the throttle.
+    harness.daemon().vfs.throttle.failures_handled(1).await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    for _ in 0..6 {
+        clock.advance(Duration::from_secs(10));
+        jjfsd.expect_no_request().await;
+    }
+    dirty(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+}
+
+/// During a retry's backoff, a report doesn't cut the backoff short: jjfsd
+/// reports the workspace dirty again after each walk or upload it fails,
+/// so a report that woke the task would repeat a failing snapshot every
+/// 2 s. The retry covers the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dirty_during_backoff_waits_for_the_backoff() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    fail_snapshot(&mut jjfsd).await;
+    clock.advance(Duration::from_secs(2));
+    fail_snapshot(&mut jjfsd).await;
+    clock.advance(Duration::from_secs(2));
+    fail_snapshot(&mut jjfsd).await;
+    // The next retry is due in 4 s; a report 500 ms later, as jjfsd sends
+    // after its failure, waits for the retry, not just for the 2 s mark.
+    clock.advance(Duration::from_millis(500));
+    dirty(&jjfsd).await;
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(1500));
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_secs(2));
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_secs(60));
+    jjfsd.expect_no_request().await;
+}
+
+/// During a retry's backoff, a follow wakes the task too, but waits for
+/// the 2 s mark like a report: a failing workspace isn't snapshotted more
+/// often than the interval.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_follow_during_a_long_backoff_snapshots_at_the_interval() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    fail_snapshot(&mut jjfsd).await;
+    clock.advance(Duration::from_secs(2));
+    fail_snapshot(&mut jjfsd).await;
+    clock.advance(Duration::from_secs(2));
+    fail_snapshot(&mut jjfsd).await;
+    clock.advance(Duration::from_millis(500));
+    let key = crate::vfs::key_of(&harness.workspace);
+    harness
+        .daemon()
+        .vfs
+        .throttle
+        .workspace_follow(harness.daemon(), &key);
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(1500));
+    answer(&mut jjfsd, vec![]).await;
+}
+
+/// A snapshot task that panics is replaced by one that snapshots at the
+/// 2 s mark without another report: jjfsd sends none for new writes until
+/// a snapshot walk starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_panicked_task_is_replaced_and_snapshots() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    let throttle = &harness.daemon().vfs.throttle;
+    throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    throttle.panic_on_next_wake();
+    dirty(&jjfsd).await;
+    throttle.failures_handled(1).await;
+    clock.advance(Duration::from_millis(1900));
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(100));
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_secs(60));
+    jjfsd.expect_no_request().await;
+}
+
+/// The failure log says each error once, until it changes or a snapshot
+/// succeeds.
+#[test]
+fn test_failure_log_dedups() {
+    let mut log = super::FailureLog::default();
+    let error = |message: &str| crate::error::DaemonError::internal(message);
+    assert!(log.failed(&error("upload failed")));
+    assert!(!log.failed(&error("upload failed")));
+    assert!(log.failed(&error("disk full")));
+    assert!(!log.failed(&error("disk full")));
+    assert!(log.succeeded());
+    assert!(!log.succeeded());
+    assert!(log.failed(&error("disk full")));
 }
