@@ -433,6 +433,31 @@ impl Stack {
         self.observe_str(&["diff", "--summary", "-r", commit])
     }
 
+    /// The description of operation `op`.
+    pub fn operation_description(&self, op: &str) -> String {
+        self.observe_str(&[
+            "op",
+            "log",
+            "--no-graph",
+            "-n",
+            "1",
+            "--at-op",
+            op,
+            "-T",
+            "description",
+        ])
+    }
+
+    /// `template` rendered for each commit of `revset` at the head, one
+    /// line each.
+    pub fn log_template(&self, revset: &str, template: &str) -> Vec<String> {
+        let template = format!("{template} ++ \"\\n\"");
+        self.observe_str(&["log", "--no-graph", "-r", revset, "-T", &template])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// The content of `path` at `commit`.
     pub fn file_at(&self, commit: &str, path: &str) -> Vec<u8> {
         let fileset = format!("root-file:{path:?}");

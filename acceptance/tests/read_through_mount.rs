@@ -61,17 +61,24 @@ fn server() {
 
 fn body(backend: Backend) {
     let stack = Stack::start(backend);
+    check_mount_matches_manifest(&stack);
+    check_errors(&stack);
+    check_no_content_on_disk(&stack);
+}
+
+/// The mount serves exactly the fixture: `stat`, content, symlink targets
+/// and listings of every path match the manifest, and everything is owned
+/// by the user who mounted it.
+pub(crate) fn check_mount_matches_manifest(stack: &Stack) {
     let manifest = fixture::manifest();
     // The owner of the temporary root is the user running the test, who
     // mounted the workspace.
     let uid = std::fs::metadata(&stack.ctx.root).unwrap().uid();
 
-    check_stat(&stack, &manifest, uid);
-    check_content(&stack, &manifest);
-    check_symlinks(&stack, &manifest);
-    check_listings(&stack, &manifest, uid);
-    check_errors(&stack);
-    check_no_content_on_disk(&stack);
+    check_stat(stack, &manifest, uid);
+    check_content(stack, &manifest);
+    check_symlinks(stack, &manifest);
+    check_listings(stack, &manifest, uid);
 }
 
 /// Runs `script` in the mount; it must succeed and print nothing on stderr.

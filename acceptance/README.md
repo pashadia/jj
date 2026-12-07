@@ -143,6 +143,7 @@ SIGCONT: a memory store does not survive a restart.
 | `read_through_mount` | `ls -l`, `stat`, `cat`, `readlink` of every fixture path; owner; ENOENT, ENOTDIR, never EIO; no copy of the 10 MiB file and no Git object store on local disk outside the mount, the backing repository and the daemons' state |
 | `saved_file_snapshot` | one save becomes one new operation in the backend within 3 s, changing only that file |
 | `status_in_mount` | `jj status` right after edits lists exactly them and matches a plain checkout's output; the backend has them afterwards |
+| `jj_commands_in_mount` | `jj log`, `jj describe -m`, `jj new`, `jj log` in the mount print what a plain checkout prints (ids and timestamps normalized); the backend's head is `jj new`'s operation, on top of `jj describe`'s; the mount still serves the fixture (its tree is unchanged); a later edit goes into the new commit |
 | `daemon_unavailable::not_running` | with jj-daemon stopped, `jj status` in a jj-daemon workspace prints the "jj-daemon is not running" error, creates nothing, and does not fall back to stock jj |
 
 The fixture (`src/fixture.rs`) has regular files, an executable, symlinks, an
