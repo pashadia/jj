@@ -67,6 +67,12 @@ const BACKING_WORKSPACE: &str = "default";
 /// How long the mount gets to come up, and `jj` to work in it.
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// jj-daemon's `SNAPSHOT_INTERVAL` (`daemon/src/vfs/throttle.rs` at the
+/// pin): the shortest time between the starts of two snapshots that
+/// jjfsd's dirty reports cause. The first report after a quiet interval
+/// is snapshotted at once.
+pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Why every server variant is red today, for `expect_red`.
 pub const SERVER_RED_REASON: &str = "jj-daemon cannot load a workspace from jj-server yet";
 /// The text its `RED:` message must contain.
@@ -547,6 +553,32 @@ impl Stack {
         .collect()
     }
 
+    /// The operations from `head` back to `start`, newest first, `start`
+    /// excluded. Each must have exactly one parent (red otherwise), and
+    /// `start` must be among the 50 newest ancestors of `head`.
+    pub fn operations_since(&self, start: &str, head: &str) -> Vec<String> {
+        const LIMIT: usize = 50;
+        let mut operations = Vec::new();
+        let mut op = head.to_owned();
+        while op != start {
+            if operations.len() >= LIMIT {
+                red(format!(
+                    "operation {start} is not among the {LIMIT} newest ancestors of {head}"
+                ));
+            }
+            let parents = self.operation_parents(&op);
+            if parents.len() != 1 {
+                red(format!(
+                    "operation {op} has parents {parents:?}; the history since {start} must be \
+                     one line"
+                ));
+            }
+            operations.push(op);
+            op = parents.into_iter().next().unwrap();
+        }
+        operations
+    }
+
     /// The mounted workspace's working-copy commit at operation `op`.
     pub fn working_copy_commit(&self, op: &str) -> String {
         self.observe_str(&[
@@ -602,6 +634,24 @@ impl Stack {
     pub fn file_at(&self, commit: &str, path: &str) -> Vec<u8> {
         let fileset = format!("root-file:{path:?}");
         self.observe(&["file", "show", "-r", commit, &fileset])
+    }
+
+    /// Every path in `commit`'s tree with its type and executable bit:
+    /// `path`, `file_type` (`file`, `symlink`, ...) and `executable` (`true`
+    /// or `false`), separated by `|`, one line each, in path order.
+    pub fn tree_entries(&self, commit: &str) -> Vec<String> {
+        let template = r#"path ++ "|" ++ file_type ++ "|" ++ executable ++ "\n""#;
+        self.observe_str(&["file", "list", "-r", commit, "-T", template])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `jj diff --git --from from --to to` for `path` only. It shows modes
+    /// and a symlink's target, which `jj file show` does not print.
+    pub fn diff_git(&self, from: &str, to: &str, path: &str) -> String {
+        let fileset = format!("root-file:{path:?}");
+        self.observe_str(&["diff", "--git", "--from", from, "--to", to, &fileset])
     }
 
     // --- processes --------------------------------------------------------------
