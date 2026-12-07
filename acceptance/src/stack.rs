@@ -579,6 +579,25 @@ impl Stack {
         operations
     }
 
+    /// When operation `op` started, in seconds since the Unix epoch, to the
+    /// millisecond.
+    pub fn operation_start_time(&self, op: &str) -> f64 {
+        let text = self.observe_str(&[
+            "op",
+            "log",
+            "--no-graph",
+            "-n",
+            "1",
+            "--at-op",
+            op,
+            "-T",
+            r#"time.start().format("%s%.3f")"#,
+        ]);
+        text.trim()
+            .parse()
+            .unwrap_or_else(|err| panic!("operation {op}'s start time {text:?}: {err}"))
+    }
+
     /// The mounted workspace's working-copy commit at operation `op`.
     pub fn working_copy_commit(&self, op: &str) -> String {
         self.observe_str(&[
