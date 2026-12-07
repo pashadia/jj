@@ -16,6 +16,7 @@
 //! on the `local` and the `server` backend (`<flow>::local`,
 //! `<flow>::server`). See `acceptance/README.md`.
 
+mod checkout_in_mount;
 mod daemon_unavailable;
 mod editor_saves;
 mod file_operations_snapshot;
