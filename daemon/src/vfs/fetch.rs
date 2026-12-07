@@ -20,38 +20,24 @@
 //! `WorkspaceService.FetchWorkspace` call). Under the workspace's command
 //! lock (waiting at most [`LOCK_WAIT`] for a command or snapshot), fetch:
 //!
-//! 1. refuses while a checkout's answer is lost (a pending record): only
-//!    jjfsd's next attach can tell which tree it serves;
-//! 2. asks a [`HeadSource`] for the workspace's latest head (with jj-server:
+//! 1. asks a [`HeadSource`] for the workspace's latest head (with jj-server:
 //!    `GetWorkspace`). The local source merges several operation heads into
-//!    one, as any command does, which writes that merge operation, before
-//!    any of the refusals below;
-//! 3. compares it with the operation the working copy is at, and stops if
-//!    they are the same;
-//! 4. refuses a head that doesn't descend from that operation: it would
-//!    undo this machine's operations in the mount;
-//! 5. loads the head's working-copy commit, and warns if it is divergent;
-//! 6. if its tree differs from the one jjfsd serves, records a pending
-//!    checkout (no operation: the head is published already) and checks the
-//!    tree out on jjfsd with a strict `CheckoutRequest`, which jjfsd refuses
-//!    with `DIRTY` while it holds writes no snapshot has seen;
-//! 7. records the head and its tree in the working copy.
+//!    one, as any command does, which writes that merge operation;
+//! 2. stops if the working copy is at that operation, with nothing pending;
+//! 3. loads the head: the local operation heads, merged with the source's
+//!    head if it is neither one of them nor behind them, as concurrent
+//!    operations are merged (which writes and publishes the merge);
+//! 4. snapshots the mount to that head, as a command does
+//!    ([`flow::snapshot_to`]): writes no snapshot has seen are merged into
+//!    the current `@`, and `@`'s tree is checked out on jjfsd. Without such
+//!    writes, that checkout is strict: a write since the snapshot fails the
+//!    fetch (`VFS_FILES_CHANGED`), and the next snapshot records it;
+//! 5. warns if the working-copy commit is divergent.
 //!
-//! Every refusal changes nothing in the mount or the working copy (only the
-//! merge of step 2 may have been written).
-//!
-//! A lost answer is settled by jjfsd's next attach: with the fetched tree,
-//! the working copy records that tree (and keeps its operation until the
-//! next fetch); with the old one, the record is dropped.
-//!
-//! Known gap: any write that no snapshot has seen, made while the latest
-//! head's `@` tree differs from the tree jjfsd serves, is stuck. That window
-//! runs from the other machine's publish until this one fetches, and a write
-//! made just before the publish (inside the 2 s throttle) falls in it too.
-//! The snapshot fails as stale (naming the written files) and fetch refuses
-//! the dirty mount. Nothing is lost: jjfsd keeps the write. Recording such
-//! writes against the tree they were made on, and letting jj merge, comes
-//! next. A mount without such writes follows `@` at every command.
+//! Fetch never refuses because of writes in the mount. Without an attached
+//! jjfsd, fetch only records a head whose `@` has the tree the working copy
+//! records; anything else waits for jjfsd's attach, which brings the mount
+//! to `@` by itself.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -62,8 +48,9 @@ use jj_daemon_api::v1alpha as api;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
+use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
-use jj_lib::workspace::LockedWorkspace;
+use jj_lib::working_copy::LockedWorkingCopy as _;
 use jj_lib::workspace::Workspace;
 use pollster::FutureExt as _;
 use tonic::Request;
@@ -71,12 +58,10 @@ use tonic::Response;
 use tonic::Status;
 
 use super::WorkspaceKey;
-use super::control;
 use super::control::ControlFailure;
 use super::flatten::flatten;
 use super::flow;
 use super::working_copy::LockedVfsWorkingCopy;
-use super::working_copy::Pending;
 use crate::engine;
 use crate::error::DaemonError;
 use crate::invocation::Invocation;
@@ -188,39 +173,6 @@ fn backend(err: impl std::fmt::Display) -> DaemonError {
     DaemonError::internal(err)
 }
 
-/// The reason fetch fails with when jjfsd holds writes no snapshot has seen.
-pub(crate) const UNSNAPSHOTTED_CHANGES: &str = "VFS_UNSNAPSHOTTED_CHANGES";
-
-/// The error of a failed checkout on jjfsd.
-fn checkout_error(err: ControlFailure) -> DaemonError {
-    match err {
-        ControlFailure::Dirty(detail) => DaemonError {
-            hints: vec![
-                "The writes are safe in the mount, which keeps them as they are. While the latest \
-                 head's @ has another tree than the mount, jj-daemon can't record them yet; it \
-                 records them once it can record writes on top of a working copy that moved."
-                    .to_owned(),
-            ],
-            ..DaemonError::precondition(
-                UNSNAPSHOTTED_CHANGES,
-                format!(
-                    "The mount has writes that no snapshot has seen; fetch doesn't replace them, \
-                     and changes nothing in the mount or the working copy ({detail})"
-                ),
-            )
-        },
-        err if err.is_uncertain() => DaemonError::new(
-            tonic::Code::Unavailable,
-            flow::CHECKOUT_UNCERTAIN,
-            format!(
-                "{err}. jjfsd may have applied the checkout; jj-daemon records the tree jjfsd \
-                 serves when it attaches again"
-            ),
-        ),
-        err => flow::control_error(err),
-    }
-}
-
 /// What a fetch did, and what to tell the user.
 #[derive(Clone, Debug)]
 pub(crate) struct FetchReport {
@@ -230,6 +182,9 @@ pub(crate) struct FetchReport {
     pub notices: Vec<String>,
     /// Warnings (e.g. `@` is divergent at the head).
     pub warnings: Vec<String>,
+    /// When the working copy moved: its new `@` and the parents, as `jj
+    /// workspace update-stale` prints them.
+    pub report: String,
 }
 
 /// How long fetch waits for a command or snapshot in the workspace to
@@ -255,11 +210,30 @@ pub(crate) fn fetch_within(
 ) -> Result<FetchReport, DaemonError> {
     let mut notices = vec![];
     let mut warnings = vec![];
-    let fetched = fetch_inner(daemon, key, heads, lock_wait, &mut notices, &mut warnings)?;
+    let mut report = String::new();
+    let fetched = fetch_inner(
+        daemon,
+        key,
+        heads,
+        lock_wait,
+        &mut notices,
+        &mut warnings,
+        &mut report,
+    )?;
+    // `jj workspace fetch` prints warnings with their heading.
+    let (warned, notices): (Vec<String>, Vec<String>) = notices
+        .into_iter()
+        .partition(|notice| notice.starts_with(flow::WARNING));
+    warnings.extend(
+        warned
+            .into_iter()
+            .map(|warning| warning[flow::WARNING.len()..].to_owned()),
+    );
     Ok(FetchReport {
         fetched,
         notices,
         warnings,
+        report,
     })
 }
 
@@ -270,6 +244,7 @@ fn fetch_inner(
     lock_wait: Duration,
     notices: &mut Vec<String>,
     warnings: &mut Vec<String>,
+    report: &mut String,
 ) -> Result<Fetched, DaemonError> {
     let workspace_ref = jjfsd_proto::v1alpha::WorkspaceRef {
         repository_id: key.0.clone(),
@@ -297,113 +272,84 @@ fn fetch_inner(
     let cached = daemon.workspaces.get(&invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
 
-    // A checkout whose answer was lost: only jjfsd's next attach can tell
-    // whether it was applied, and recording over it would lose that (and,
-    // for a snapshot's, the operation holding the user's writes).
-    // With jjfsd attached, the root it serves settles it now (a command's
-    // checkout succeeded, then its publish or recording the new `@` failed,
-    // leaving the record).
-    let served = daemon.vfs.sessions.served_root(key);
-    if let Some(served) = &served {
-        flow::settle_pending(
-            &mut workspace,
-            key,
-            served,
-            &invocation.settings,
-            &mut vec![],
-        )?;
-    }
-    {
+    // The latest head, and the operation the working copy is at.
+    let head = heads.latest_operation(&workspace, &invocation, notices)?;
+    let name = workspace.workspace_name().to_owned();
+    let (old_operation_id, pending) = {
+        // Read from disk, as the cached workspace may hold an older state.
         let mut locked = workspace
             .start_working_copy_mutation()
             .block_on()
             .map_err(backend)?;
-        if vfs_locked(&mut locked).pending().is_some() {
-            let hint = if served.is_some() {
-                "jjfsd serves neither the tree of that checkout nor the working copy's. Run a jj \
-                 command in the mount (for example `jj status`): it brings the mount to @ and \
-                 settles the record. Then fetch again."
-            } else {
-                "jjfsd's next attach settles it; if jjfsd isn't running, start it. Then fetch \
-                 again."
-            };
-            return Err(DaemonError {
-                hints: vec![hint.to_owned()],
-                ..DaemonError::precondition(
-                    "VFS_CHECKOUT_UNSETTLED",
-                    "jjfsd's answer to an earlier checkout was lost, so jj-daemon doesn't know \
-                     which tree the mount serves",
-                )
-            });
+        let wc = locked
+            .locked_wc()
+            .downcast_mut::<LockedVfsWorkingCopy>()
+            .expect("a VFS workspace has a VFS working copy");
+        (wc.old_operation_id().clone(), wc.pending().is_some())
+    };
+    if old_operation_id == head && !pending {
+        // Nothing to snapshot: the notices that earlier background
+        // snapshots kept for the next command are this fetch's.
+        let queued = daemon.vfs.take_notices(key);
+        if !queued.is_empty() {
+            let repo = engine::load_repo_reporting(&workspace, &invocation, &mut vec![])?;
+            notices.extend(flow::fresh(queued, &repo, &name));
         }
-    }
-
-    // The latest head, and the operation the working copy is at.
-    let head = heads.latest_operation(&workspace, &invocation, notices)?;
-    let name = workspace.workspace_name().to_owned();
-    let repo_loader = workspace.repo_loader().clone();
-    let mut locked = workspace
-        .start_working_copy_mutation()
-        .block_on()
-        .map_err(backend)?;
-    let old_operation_id = locked.locked_wc().old_operation_id().clone();
-    if old_operation_id == head {
         return Ok(Fetched::UpToDate { operation_id: head });
     }
 
-    // The head must descend from the working copy's operation: anything
-    // else (an older operation, a sibling) would undo this machine's
-    // operations in the mount.
-    let operation = repo_loader
-        .load_operation(&head)
-        .block_on()
-        .map_err(backend)?;
-    let (descends, _) = descends_from(&operation, &old_operation_id)
-        .block_on()
-        .map_err(backend)?;
-    if !descends {
-        // TODO(jj-server): this is how "behind the server" shows up: a local
-        // snapshot published after the server's head moved leaves the
-        // working copy on a sibling of the server's head. Resolving it
-        // (merging, then publishing) comes after the demo.
-        return Err(DaemonError {
-            hints: vec![
-                "A jj command in the mount (for example `jj status`) brings the mount to @ at \
-                 this machine's latest operation instead, as long as the mount has no writes that \
-                 no snapshot has seen."
-                    .to_owned(),
-            ],
-            ..DaemonError::precondition(
-                "VFS_HEAD_NOT_DESCENDANT",
-                format!(
-                    "The latest head, operation {}, doesn't descend from operation {}, which the \
-                     working copy is at: fetching it would undo this machine's operations",
-                    short_hex(&head.hex()),
-                    short_hex(&old_operation_id.hex())
-                ),
-            )
+    let (repo, checked_out) = if daemon.vfs.sessions.served_root(key).is_some() {
+        let load_head = |workspace: &Workspace, notices: &mut Vec<String>| {
+            head_repo(workspace, &invocation, &head, notices)
+        };
+        let done = flow::snapshot_to(daemon, &mut workspace, &invocation, notices, &load_head)?;
+        if done.follow_skipped {
+            return Err(DaemonError {
+                hints: vec!["Fetch again once jj-daemon has recorded the write".to_owned()],
+                ..DaemonError::new(
+                    tonic::Code::Aborted,
+                    "VFS_FILES_CHANGED",
+                    "A file in the mount changed during the fetch, so the mount stays on its \
+                     tree; jj-daemon records the write and merges it into @ at the next snapshot",
+                )
+            });
+        }
+        (done.repo, done.checked_out)
+    } else {
+        // Without jjfsd, nothing can be checked out, and a pending checkout
+        // waits for its attach.
+        if pending {
+            return Err(not_attached());
+        }
+        let repo = head_repo(&workspace, &invocation, &head, notices)?;
+        let commit = wc_commit(&repo, &name)?;
+        let mut locked = workspace
+            .start_working_copy_mutation()
+            .block_on()
+            .map_err(backend)?;
+        let recorded = flatten(locked.locked_wc().old_tree())
+            .block_on()
+            .map_err(backend)?;
+        if flatten(&commit.tree()).block_on().map_err(backend)? != recorded {
+            return Err(not_attached());
+        }
+        locked
+            .locked_wc()
+            .reset(&commit)
+            .block_on()
+            .map_err(backend)?;
+        locked
+            .finish(repo.op_id().clone())
+            .block_on()
+            .map_err(backend)?;
+        (repo, false)
+    };
+    let commit = wc_commit(&repo, &name)?;
+    if *repo.op_id() == old_operation_id && !checked_out {
+        return Ok(Fetched::UpToDate {
+            operation_id: old_operation_id,
         });
     }
-
-    // The head's working-copy commit.
-    let repo = repo_loader
-        .load_at(&operation)
-        .block_on()
-        .map_err(backend)?;
-    let commit_id = repo
-        .view()
-        .get_wc_commit_id(&name)
-        .cloned()
-        .ok_or_else(|| {
-            DaemonError::precondition(
-                "NO_WORKING_COPY",
-                format!(
-                    "Workspace {} has no working-copy commit at the latest head",
-                    name.as_symbol()
-                ),
-            )
-        })?;
-    let commit = repo.store().get_commit(&commit_id).map_err(backend)?;
     let targets = repo
         .resolve_change_id(commit.change_id())
         .block_on()
@@ -412,65 +358,105 @@ fn fetch_inner(
         warnings.push(format!(
             "The working-copy commit {} is divergent at the latest head: another machine rewrote \
              it at the same time as this one",
-            short_hex(&commit_id.hex())
+            short_hex(&commit.id().hex())
         ));
     }
-
-    // Check its tree out on jjfsd, strictly: jjfsd refuses while it holds
-    // writes no snapshot has seen.
-    let tree = commit.tree();
-    let root = flatten(&tree).block_on().map_err(backend)?.to_bytes();
-    let served = match daemon.vfs.sessions.served_root(key) {
-        Some(served) => served,
-        None => flatten(locked.locked_wc().old_tree())
-            .block_on()
-            .map_err(backend)?
-            .to_bytes(),
-    };
-    let checked_out = served != root;
-    if checked_out {
-        // Recorded first, as for a snapshot: if the answer is lost, jjfsd's
-        // next attach with `root` records the tree (the operation follows
-        // with the next fetch), and one with the old tree drops the record.
-        // No operation: the head is published already.
-        vfs_locked(&mut locked)
-            .record_pending(Pending {
-                operation_id: None,
-                root: root.clone(),
-                tree,
-                commit_id: Some(commit_id.clone()),
-            })
-            .map_err(backend)?;
-        if let Err(err) = control::checkout(daemon, key, root, None) {
-            if !err.is_uncertain()
-                && let Err(clear_err) = vfs_locked(&mut locked).clear_pending()
-            {
-                // The refusal is what the user needs to see; a record left
-                // behind only makes the next fetch refuse until jjfsd
-                // attaches again.
-                eprintln!(
-                    "jj-daemon: workspace {} of repository {}: cannot drop the pending checkout \
-                     of a refused fetch: {clear_err}",
-                    key.1, key.0
-                );
-            }
-            return Err(checkout_error(err));
-        }
+    // As `jj workspace update-stale` prints it, with the user's templates.
+    // The working copy has moved already: a template that fails leaves the
+    // report empty (jj then prints the commit id), and the fetch succeeds.
+    let rendered = crate::engine::Revsets::new(&workspace, &invocation).and_then(|revsets| {
+        crate::query::render_wc_report(
+            &repo,
+            &revsets,
+            &invocation.config,
+            &invocation.settings,
+            &crate::query::Render {
+                color: "never",
+                width: 0,
+            },
+            None,
+            &name,
+            None,
+        )
+    });
+    match rendered {
+        Ok(rendered) => *report = String::from_utf8_lossy(&rendered).into_owned(),
+        Err(err) => warnings.push(format!("Couldn't render the working copy: {}", err.message)),
     }
-
-    // Record the head in the working copy (which clears the record).
-    locked
-        .locked_wc()
-        .reset(&commit)
-        .block_on()
-        .map_err(backend)?;
-    locked.finish(head.clone()).block_on().map_err(backend)?;
     Ok(Fetched::Updated {
         old_operation_id,
-        operation_id: head,
-        working_copy_commit_id: commit_id,
+        operation_id: repo.op_id().clone(),
+        working_copy_commit_id: commit.id().clone(),
         checked_out,
     })
+}
+
+/// The error of a fetch that needs jjfsd while none is attached.
+fn not_attached() -> DaemonError {
+    DaemonError {
+        hints: vec![
+            "jjfsd's next attach brings the mount to @ by itself; if jjfsd isn't running, start \
+             it."
+            .to_owned(),
+        ],
+        ..flow::control_error(ControlFailure::NotAttached)
+    }
+}
+
+/// The working-copy commit of workspace `name` at `repo`'s operation.
+fn wc_commit(
+    repo: &ReadonlyRepo,
+    name: &jj_lib::ref_name::WorkspaceName,
+) -> Result<jj_lib::commit::Commit, DaemonError> {
+    let id = repo.view().get_wc_commit_id(name).ok_or_else(|| {
+        DaemonError::precondition(
+            "NO_WORKING_COPY",
+            format!(
+                "Workspace {} has no working-copy commit at the latest head",
+                name.as_symbol()
+            ),
+        )
+    })?;
+    repo.store().get_commit(id).map_err(backend)
+}
+
+/// The repository at the latest head: the local operation heads (merged,
+/// as a command merges them), merged with `head` from the head source
+/// unless `head` is one of them or behind them. Like any merge of
+/// concurrent operations, that merge is written and published.
+fn head_repo(
+    workspace: &Workspace,
+    invocation: &Invocation,
+    head: &OperationId,
+    notices: &mut Vec<String>,
+) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    let local = engine::load_repo_reporting(workspace, invocation, notices)?;
+    if local.op_id() == head {
+        return Ok(local);
+    }
+    let (behind, _) = descends_from(local.operation(), head)
+        .block_on()
+        .map_err(backend)?;
+    if behind {
+        return Ok(local);
+    }
+    let loader = local.loader();
+    let head = loader.load_operation(head).block_on().map_err(backend)?;
+    notices.push("Concurrent modification detected, resolving automatically.".to_owned());
+    let (merged, _) = loader
+        .merge_operations(
+            vec![local.operation().clone(), head],
+            Some(workspace.workspace_name()),
+            Some("reconcile divergent operations"),
+            invocation
+                .attributes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        )
+        .block_on()
+        .map_err(backend)?;
+    crate::publish::publish_written_operation(loader, merged.op_id(), None)?;
+    Ok(merged)
 }
 
 /// Whether `head` is `ancestor` or descends from it, and how many
@@ -535,14 +521,6 @@ pub(crate) async fn descends_from(
     Ok((false, read))
 }
 
-/// The VFS working copy of a locked VFS workspace.
-fn vfs_locked<'a>(locked: &'a mut LockedWorkspace<'_>) -> &'a mut LockedVfsWorkingCopy {
-    locked
-        .locked_wc()
-        .downcast_mut::<LockedVfsWorkingCopy>()
-        .expect("a VFS workspace has a VFS working copy")
-}
-
 /// The first 12 digits of a hex id, as jj shows ids.
 fn short_hex(hex: &str) -> &str {
     &hex[..hex.len().min(12)]
@@ -598,6 +576,7 @@ impl From<FetchReport> for api::FetchWorkspaceResponse {
         Self {
             notices: report.notices,
             warnings: report.warnings,
+            report: report.report,
             ..response
         }
     }
@@ -614,6 +593,7 @@ impl From<Fetched> for api::FetchWorkspaceResponse {
                 checked_out: false,
                 notices: vec![],
                 warnings: vec![],
+                report: String::new(),
             },
             Fetched::Updated {
                 old_operation_id,
@@ -628,6 +608,7 @@ impl From<Fetched> for api::FetchWorkspaceResponse {
                 checked_out,
                 notices: vec![],
                 warnings: vec![],
+                report: String::new(),
             },
         }
     }
@@ -672,7 +653,9 @@ impl api::workspace_service_server::WorkspaceService for Services {
             if super::registry_entry(&daemon, &workspace_ref).is_ok() && !environment.is_empty() {
                 daemon.vfs.set_environment(environment);
             }
-            fetch(&daemon, &key, default_head_source()).map_err(Status::from)
+            let result = fetch(&daemon, &key, default_head_source());
+            daemon.vfs.command_ended(&key, result.is_ok());
+            result.map_err(Status::from)
         })
         .await?;
         Ok(Response::new(fetched.into()))

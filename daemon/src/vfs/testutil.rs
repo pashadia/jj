@@ -379,8 +379,13 @@ impl Harness {
             let cached = daemon.workspaces.get(&invocation)?;
             let mut locked = daemon.workspaces.lock(&cached)?;
             let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
-            crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets)
-                .map(|(repo, _)| repo)
+            let result = crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets)
+                .map(|(repo, _)| repo);
+            // As the service does when a command ends.
+            daemon
+                .vfs
+                .command_ended(&super::flow::key_of_invocation(&invocation), result.is_ok());
+            result
         });
         async move { handle.await.unwrap() }
     }
@@ -395,8 +400,12 @@ impl Harness {
             let cached = daemon.workspaces.get(&invocation)?;
             let mut locked = daemon.workspaces.lock(&cached)?;
             let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
-            crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets)
-                .map(|(repo, info)| (repo, info.notices))
+            let result = crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets)
+                .map(|(repo, info)| (repo, info.notices));
+            daemon
+                .vfs
+                .command_ended(&super::flow::key_of_invocation(&invocation), result.is_ok());
+            result
         });
         async move { handle.await.unwrap() }
     }

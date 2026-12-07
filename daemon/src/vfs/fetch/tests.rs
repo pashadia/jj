@@ -179,9 +179,9 @@ async fn test_fetch_up_to_date_does_nothing() {
     assert_eq!(recorded(&harness).0, before.0);
 }
 
-/// Another machine moved `@`: fetch checks its tree out on jjfsd with a
-/// strict checkout, and records the head in the working copy. Snapshots
-/// then build on the fetched tree.
+/// Another machine moved `@`: fetch snapshots the mount (it has no
+/// writes), checks `@`'s tree out on jjfsd (strictly), and records the head in the working copy. Snapshots then build
+/// on the fetched tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_checks_out_a_head_moved_elsewhere() {
     let harness = Harness::new().await;
@@ -199,6 +199,7 @@ async fn test_fetch_checks_out_a_head_moved_elsewhere() {
     assert_ne!(head, old_head);
 
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let request = answer_checkout(&mut jjfsd).await;
     assert_eq!(
         request,
@@ -249,42 +250,59 @@ async fn test_fetch_checks_out_a_head_moved_elsewhere() {
     jjfsd.expect_no_request().await;
 }
 
-/// jjfsd holds writes that no snapshot has seen: it refuses the strict
-/// checkout, and fetch fails without changing anything.
+/// Scenario 6 of the view model: the mount is behind (another machine
+/// moved `@`) and has writes no snapshot has seen. Fetch doesn't refuse: it
+/// snapshots, the writes are merged into the current `@`, and the mount
+/// serves the result.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fetch_refuses_unsnapshotted_writes() {
+async fn test_fetch_merges_unsnapshotted_writes() {
     let harness = Harness::new().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
-    let before = recorded(&harness);
+    let old_head = harness.repo().op_id().clone();
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
-    publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
+    publish_elsewhere(
+        &harness,
+        &[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))],
+    );
     let head = harness.repo().op_id().clone();
+    let file = jjfsd.write_file(b"c\n").await;
 
     let fetching = fetch(&harness);
-    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
-        panic!("expected a checkout request");
-    };
-    assert_eq!(request.keep_entries_after_gen, None, "a strict checkout");
-    jjfsd
-        .send(FromJjfsd::Error(v1alpha::ControlError {
-            request_id: request.request_id,
-            code: v1alpha::ControlErrorCode::Dirty.into(),
-            message: "2 dirty entries".to_owned(),
-        }))
-        .await;
-    let err = fetching.await.unwrap_err();
-    assert_eq!(err.code, tonic::Code::FailedPrecondition, "{err:?}");
-    assert_eq!(err.reason, "VFS_UNSNAPSHOTTED_CHANGES", "{err:?}");
-    assert!(err.message.contains("no snapshot has seen"), "{err:?}");
-    assert!(
-        err.hints.iter().any(|hint| hint.contains("safe")),
-        "{err:?}"
+    answer_snapshot(
+        &mut jjfsd,
+        vec![changed(
+            "c",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    let request = answer_checkout(&mut jjfsd).await;
+    assert_eq!(request.keep_entries_after_gen, Some(1));
+    let fetched = fetching.await.unwrap();
+    assert_eq!(harness.wc_files(), ["a", "b", "c"]);
+    let wc = harness.wc_commit();
+    assert_eq!(request.root_tree_id, root_of(&wc));
+    let repo = harness.repo();
+    assert_eq!(
+        repo.operation().parent_ids(),
+        [head],
+        "one linear operation"
     );
-
+    assert_eq!(
+        fetched,
+        Fetched::Updated {
+            old_operation_id: old_head,
+            operation_id: repo.op_id().clone(),
+            working_copy_commit_id: wc.id().clone(),
+            checked_out: true,
+        }
+    );
     let (operation, tree) = recorded(&harness);
-    assert_eq!(operation, before.0);
-    assert_eq!(tree.tree_ids(), before.1.tree_ids());
-    assert_eq!(harness.repo().op_id(), &head);
+    assert_eq!(&operation, repo.op_id());
+    assert_eq!(tree.tree_ids(), wc.tree().tree_ids());
     jjfsd.expect_no_request().await;
 }
 
@@ -301,7 +319,8 @@ async fn test_fetch_needs_jjfsd() {
 }
 
 /// Another machine moved the head without changing `@`'s tree: fetch
-/// records the new operation and asks jjfsd for nothing.
+/// snapshots (nothing to record), records the new operation, and checks
+/// nothing out.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_same_tree_moves_only_the_operation() {
     let harness = Harness::new().await;
@@ -325,7 +344,9 @@ async fn test_fetch_same_tree_moves_only_the_operation() {
     tx.commit("describe elsewhere").block_on().unwrap();
     let head = harness.repo().op_id().clone();
 
-    let fetched = fetch(&harness).await.unwrap();
+    let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
+    let fetched = fetching.await.unwrap();
     assert_eq!(
         fetched,
         Fetched::Updated {
@@ -339,50 +360,43 @@ async fn test_fetch_same_tree_moves_only_the_operation() {
     assert_eq!(recorded(&harness).0, head);
 }
 
-/// Fetch compares the working copy with the head its source gives, not with
-/// the local operation log.
+/// Fetch asks its head source for the latest head. A source at the
+/// working copy's operation means nothing new: fetch asks jjfsd for nothing,
+/// even if the local operation log moved on. A source behind the local
+/// operation log is merged with it, which is the local head.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_follows_the_head_source() {
     let harness = Harness::new().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let old_head = harness.repo().op_id().clone();
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
-    let first = publish_elsewhere(&harness, &[("first", Content::File(b"1\n"))]);
+    publish_elsewhere(&harness, &[("first", Content::File(b"1\n"))]);
     let first_head = harness.repo().op_id().clone();
     let second = publish_elsewhere(&harness, &[("second", Content::File(b"2\n"))]);
     let second_head = harness.repo().op_id().clone();
 
-    let fetching = fetch_from(&harness, Arc::new(FixedHead(first_head.clone())));
-    let request = answer_checkout(&mut jjfsd).await;
-    assert_eq!(request.root_tree_id, root_of(&first));
-    let fetched = fetching.await.unwrap();
-    assert!(
-        matches!(&fetched, Fetched::Updated { operation_id, .. } if *operation_id == first_head),
-        "{fetched:?}"
-    );
-    assert_eq!(recorded(&harness).0, first_head);
-
-    // The same source again: up to date.
-    let fetched = fetch_from(&harness, Arc::new(FixedHead(first_head.clone())))
+    let fetched = fetch_from(&harness, Arc::new(FixedHead(old_head.clone())))
         .await
         .unwrap();
-    assert!(matches!(fetched, Fetched::UpToDate { .. }), "{fetched:?}");
+    assert_eq!(
+        fetched,
+        Fetched::UpToDate {
+            operation_id: old_head
+        }
+    );
     jjfsd.expect_no_request().await;
 
-    // The local operation log is one operation further.
-    let fetching = fetch(&harness);
+    let fetching = fetch_from(&harness, Arc::new(FixedHead(first_head)));
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let request = answer_checkout(&mut jjfsd).await;
     assert_eq!(request.root_tree_id, root_of(&second));
-    fetching.await.unwrap();
+    let fetched = fetching.await.unwrap();
+    assert!(
+        matches!(&fetched, Fetched::Updated { operation_id, .. } if *operation_id == second_head),
+        "{fetched:?}"
+    );
     assert_eq!(recorded(&harness).0, second_head);
-
-    // A source that gives an older operation would roll the mount back: it
-    // is refused.
-    let err = fetch_from(&harness, Arc::new(FixedHead(first_head)))
-        .await
-        .unwrap_err();
-    assert_eq!(err.reason, "VFS_HEAD_NOT_DESCENDANT", "{err:?}");
-    assert_eq!(recorded(&harness).0, second_head);
-    jjfsd.expect_no_request().await;
+    assert_eq!(harness.repo().op_id(), &second_head, "no operation written");
 }
 
 /// jjfsd's answer to the checkout is lost: fetch fails as uncertain, and
@@ -398,6 +412,7 @@ async fn test_fetch_answer_lost_is_settled_on_reattach() {
     let head = harness.repo().op_id().clone();
 
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
         panic!("expected a checkout request");
     };
@@ -455,6 +470,7 @@ async fn test_fetch_workspace_rpc() {
             checked_out: false,
             notices: vec![],
             warnings: vec![],
+            report: String::new(),
         }
     );
 
@@ -463,8 +479,23 @@ async fn test_fetch_workspace_rpc() {
     let services = harness.services.clone();
     let fetching =
         tokio::spawn(async move { services.fetch_workspace(request("repo-1", "default")).await });
+    answer_snapshot(&mut jjfsd, vec![]).await;
     answer_checkout(&mut jjfsd).await;
     let response = fetching.await.unwrap().unwrap().into_inner();
+    // The new `@` and its parent, as `jj workspace update-stale` prints them.
+    let report = format!(
+        "Working copy  (@) now at: {} {} ",
+        &new_wc.change_id().reverse_hex()[..8],
+        &new_wc.id().hex()[..8]
+    );
+    assert!(response.report.starts_with(&report), "{}", response.report);
+    let lines: Vec<_> = response.report.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", response.report);
+    assert!(
+        lines[1].starts_with("Parent commit (@-)      : "),
+        "{}",
+        response.report
+    );
     assert_eq!(
         response,
         api::FetchWorkspaceResponse {
@@ -475,6 +506,7 @@ async fn test_fetch_workspace_rpc() {
             checked_out: true,
             notices: vec![],
             warnings: vec![],
+            report: response.report.clone(),
         }
     );
 
@@ -537,11 +569,11 @@ fn describe_elsewhere(repo: &Arc<jj_lib::repo::ReadonlyRepo>, wc: &Commit, text:
 }
 
 /// A snapshot's checkout answer was lost, so the working copy holds a
-/// pending checkout and an unpublished operation with the user's writes.
-/// Fetch refuses until jjfsd attaches again and settles it, rather than
-/// recording over it.
+/// pending checkout and an unpublished operation with the user's writes,
+/// and jjfsd is gone. Fetch needs jjfsd, and leaves the record for jjfsd's
+/// next attach, which settles it.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fetch_refuses_while_a_checkout_is_unsettled() {
+async fn test_fetch_without_jjfsd_leaves_an_unsettled_checkout() {
     let harness = Harness::new().await;
     let wc = harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let before = recorded(&harness);
@@ -564,7 +596,7 @@ async fn test_fetch_refuses_while_a_checkout_is_unsettled() {
 
     let err = fetch(&harness).await.unwrap_err();
     assert_eq!(err.code, tonic::Code::FailedPrecondition, "{err:?}");
-    assert_eq!(err.reason, "VFS_CHECKOUT_UNSETTLED", "{err:?}");
+    assert_eq!(err.reason, "VFS_NOT_ATTACHED", "{err:?}");
     assert_eq!(pending_root(&harness), Some(request.root_tree_id.clone()));
     assert_eq!(recorded(&harness).0, before.0);
 
@@ -577,10 +609,11 @@ async fn test_fetch_refuses_while_a_checkout_is_unsettled() {
 }
 
 /// A head that doesn't descend from the working copy's operation (a
-/// sibling: another machine published on an older operation) would undo
-/// this machine's operations: it is refused.
+/// sibling: another machine published on an older operation) is merged
+/// with the local head, as any concurrent operation: fetch ends at the
+/// merge, which keeps this machine's operations.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fetch_refuses_a_head_that_does_not_descend() {
+async fn test_fetch_merges_a_head_that_does_not_descend() {
     let harness = Harness::new().await;
     let wc = harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let base = harness.repo();
@@ -588,34 +621,56 @@ async fn test_fetch_refuses_a_head_that_does_not_descend() {
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     publish_elsewhere(&harness, &[("mine", Content::File(b"mine\n"))]);
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     answer_checkout(&mut jjfsd).await;
     fetching.await.unwrap();
     let mine = recorded(&harness).0;
-    describe_elsewhere(&base, &wc, "sibling");
-    // Read the heads without loading the repository, which merges them.
-    let sibling = base
-        .loader()
-        .op_heads_store()
-        .get_op_heads()
+    // The other machine's operation, which the local operation heads don't
+    // know (as with jj-server, before this machine reads its heads).
+    let mut tx = base.start_transaction();
+    async {
+        tx.repo_mut()
+            .rewrite_commit(&wc)
+            .await
+            .set_description("sibling")
+            .write()
+            .await
+            .unwrap();
+        tx.repo_mut().rebase_descendants().await.unwrap();
+    }
+    .block_on();
+    let sibling = tx
+        .write("sibling")
         .block_on()
         .unwrap()
-        .into_iter()
-        .find(|id| *id != mine)
-        .unwrap();
+        .leave_unpublished()
+        .op_id()
+        .clone();
 
-    let err = fetch_from(&harness, Arc::new(FixedHead(sibling)))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, tonic::Code::FailedPrecondition, "{err:?}");
-    assert_eq!(err.reason, "VFS_HEAD_NOT_DESCENDANT", "{err:?}");
-    assert!(
-        err.hints
-            .iter()
-            .all(|hint| !hint.to_lowercase().contains("restart")),
-        "{err:?}"
+    let fetching = fetch_report(
+        &harness,
+        Arc::new(FixedHead(sibling.clone())),
+        super::LOCK_WAIT,
     );
-    assert!(!err.hints.is_empty(), "{err:?}");
-    assert_eq!(recorded(&harness).0, mine);
+    answer_snapshot(&mut jjfsd, vec![]).await;
+    let report = fetching.await.unwrap();
+    let Fetched::Updated { operation_id, .. } = &report.fetched else {
+        panic!("{report:?}");
+    };
+    let merge = harness.repo();
+    assert_eq!(merge.op_id(), operation_id);
+    let parents = merge.operation().parent_ids().to_vec();
+    assert!(parents.contains(&mine), "{parents:?}");
+    assert!(parents.contains(&sibling), "{parents:?}");
+    assert_eq!(&recorded(&harness).0, operation_id);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("divergent")),
+        "{report:?}"
+    );
+    assert_eq!(harness.wc_files(), ["mine"], "this machine's @ is kept");
     jjfsd.expect_no_request().await;
 }
 
@@ -642,9 +697,9 @@ async fn test_fetch_merges_two_heads() {
     };
     assert_eq!(heads().len(), 2);
 
-    let report = fetch_report(&harness, Arc::new(LocalHeads), super::LOCK_WAIT)
-        .await
-        .unwrap();
+    let fetching = fetch_report(&harness, Arc::new(LocalHeads), super::LOCK_WAIT);
+    answer_snapshot(&mut jjfsd, vec![]).await;
+    let report = fetching.await.unwrap();
     assert!(
         report
             .notices
@@ -683,66 +738,6 @@ async fn test_fetch_merges_two_heads() {
     jjfsd.expect_no_request().await;
 }
 
-/// The head moved elsewhere, then the mount got a write: the snapshot
-/// fails as stale and fetch refuses, so neither side wins. No data is lost:
-/// jjfsd is never asked to retire the write. The throttle doesn't retry a
-/// stale snapshot until jjfsd reports another change.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_head_moved_then_local_write_keeps_the_write() {
-    let harness = Harness::new().await;
-    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
-    let before = recorded(&harness);
-    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
-    publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
-    let file = jjfsd.write_file(b"local\n").await;
-    let entry = changed(
-        "local",
-        Kind::File(v1alpha::changed_entry::File {
-            file_id: file,
-            executable: false,
-        }),
-    );
-
-    // jjfsd reports the write; the throttle snapshots, and it is stale.
-    jjfsd
-        .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
-            workspace: Some(harness.workspace.clone()),
-        }))
-        .await;
-    answer_snapshot(&mut jjfsd, vec![entry.clone()]).await;
-    // No retry while nothing changes. A retry would come about 2 s after
-    // the failed snapshot started (the 1 s retry delay, held back to the
-    // throttle's 2 s interval). `throttle/tests.rs` checks this with a fake
-    // clock; this only checks the wiring.
-    let next = tokio::time::timeout(Duration::from_millis(3500), jjfsd.next_request()).await;
-    assert!(next.is_err(), "the throttle retried: {next:?}");
-
-    // A command's snapshot is stale too.
-    let snapshot = harness.snapshot();
-    answer_snapshot(&mut jjfsd, vec![entry]).await;
-    let err = snapshot.await.unwrap_err();
-    assert_eq!(err.reason, "VFS_STALE", "{err:?}");
-
-    // Fetch's strict checkout is refused.
-    let fetching = fetch(&harness);
-    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
-        panic!("expected a checkout request");
-    };
-    assert_eq!(request.keep_entries_after_gen, None);
-    jjfsd
-        .send(FromJjfsd::Error(v1alpha::ControlError {
-            request_id: request.request_id,
-            code: v1alpha::ControlErrorCode::Dirty.into(),
-            message: "1 dirty entry".to_owned(),
-        }))
-        .await;
-    let err = fetching.await.unwrap_err();
-    assert_eq!(err.reason, "VFS_UNSNAPSHOTTED_CHANGES", "{err:?}");
-    assert_eq!(recorded(&harness).0, before.0);
-    assert_eq!(pending_root(&harness), None);
-    jjfsd.expect_no_request().await;
-}
-
 /// After an attach with a tree behind `@`: answers the snapshot jj-daemon
 /// asks for (no changes) and its checkout of `expected_root`, which keeps
 /// later writes, and waits until the working copy records the head.
@@ -772,6 +767,7 @@ async fn test_fetch_answer_lost_not_applied() {
     let old_root = jjfsd.root.clone();
     let new_wc = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let ToJjfsd::CheckoutRequest(_) = jjfsd.next_request().await else {
         panic!("expected a checkout request");
     };
@@ -803,6 +799,7 @@ async fn test_fetch_checkout_timeout() {
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let new_wc = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
         panic!("expected a checkout request");
     };
@@ -830,6 +827,7 @@ async fn test_fetch_answer_lost_then_head_moves_again() {
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let first = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
         panic!("expected a checkout request");
     };
@@ -888,6 +886,7 @@ async fn test_fetch_waits_for_the_command_lock() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     release.send(()).ok();
     holder.join().unwrap();
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let request = answer_checkout(&mut jjfsd).await;
     assert_eq!(request.root_tree_id, root_of(&new_wc));
     fetching.await.unwrap();
@@ -909,7 +908,9 @@ async fn test_fetch_without_working_copy_commit_at_head() {
         .unwrap();
     tx.commit("forget elsewhere").block_on().unwrap();
 
-    let err = fetch(&harness).await.unwrap_err();
+    let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
+    let err = fetching.await.unwrap_err();
     assert_eq!(err.reason, "NO_WORKING_COPY", "{err:?}");
     assert_eq!(recorded(&harness).0, before.0);
     jjfsd.expect_no_request().await;
@@ -939,6 +940,7 @@ async fn test_fetch_conflicted_head() {
     assert!(new_wc.tree().has_conflict());
 
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let request = answer_checkout(&mut jjfsd).await;
     assert_eq!(request.root_tree_id, root_of(&new_wc));
     fetching.await.unwrap();
@@ -958,6 +960,7 @@ async fn test_fetch_control_error_clears_the_record() {
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let new_wc = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
         panic!("expected a checkout request");
     };
@@ -974,6 +977,7 @@ async fn test_fetch_control_error_clears_the_record() {
     assert_eq!(recorded(&harness).0, before.0);
 
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let request = answer_checkout(&mut jjfsd).await;
     assert_eq!(request.root_tree_id, root_of(&new_wc));
     fetching.await.unwrap();
@@ -994,6 +998,7 @@ async fn test_fetch_settles_a_pending_record_while_attached() {
         .unwrap()
         .record_pending(crate::vfs::working_copy::Pending {
             operation_id: None,
+            at_operation_id: None,
             root: root_of(&wc),
             tree: wc.tree(),
             commit_id: None,
@@ -1001,6 +1006,7 @@ async fn test_fetch_settles_a_pending_record_while_attached() {
         .unwrap();
     let new_wc = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
     let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
     let request = answer_checkout(&mut jjfsd).await;
     assert_eq!(request.root_tree_id, root_of(&new_wc));
     fetching.await.unwrap();
@@ -1156,4 +1162,87 @@ async fn test_fetch_rpc_environment() {
         .await
         .unwrap();
     assert_eq!(harness.daemon().vfs.environment(), environment);
+}
+
+/// A file in the mount changes between fetch's snapshot and its checkout of
+/// the moved `@`: jjfsd refuses the strict checkout, and fetch fails with
+/// `VFS_FILES_CHANGED` instead of reporting a head the mount doesn't show.
+/// Nothing is recorded, so the next snapshot merges the write into `@`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_with_a_write_during_its_checkout() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let before = recorded(&harness);
+    publish_elsewhere(&harness, &[("a", Content::File(b"from elsewhere\n"))]);
+
+    let fetching = fetch(&harness);
+    answer_snapshot(&mut jjfsd, vec![]).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    assert_eq!(request.keep_entries_after_gen, None);
+    jjfsd
+        .send(FromJjfsd::Error(v1alpha::ControlError {
+            request_id: request.request_id,
+            code: v1alpha::ControlErrorCode::Dirty.into(),
+            message: "dirty entries".to_owned(),
+        }))
+        .await;
+    let err = fetching.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_FILES_CHANGED", "{err:?}");
+    let (operation, tree) = recorded(&harness);
+    assert_eq!(operation, before.0);
+    assert_eq!(tree.tree_ids(), before.1.tree_ids());
+    jjfsd.expect_no_request().await;
+}
+
+/// A background snapshot merges the mount's write into a moved `@`, which
+/// conflicts, and keeps the warning for the next command. A fetch that
+/// finds nothing to do is that command: it shows the warning, right after
+/// the conflict appeared.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_shows_the_warning_of_a_background_snapshot() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    publish_elsewhere(&harness, &[("a", Content::File(b"other\n"))]);
+    let file = jjfsd.write_file(b"mine\n").await;
+    jjfsd
+        .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
+            workspace: Some(jjfsd.workspace.clone()),
+        }))
+        .await;
+    answer_snapshot(
+        &mut jjfsd,
+        vec![changed(
+            "a",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    for _ in 0..200 {
+        if recorded(&harness).0 == *harness.repo().op_id() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(harness.wc_commit().has_conflict(), "the merge conflicts");
+
+    let report = fetch_report(&harness, Arc::new(LocalHeads), super::LOCK_WAIT)
+        .await
+        .unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("now has conflicts")),
+        "{:?} {:?}",
+        report.notices,
+        report.warnings
+    );
 }
