@@ -40,6 +40,7 @@ use std::fs;
 use std::io;
 use std::io::Write as _;
 use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -63,6 +64,124 @@ const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// per-user state directory.
 pub fn default_dir() -> PathBuf {
     registry::state_dir().join("transactions")
+}
+
+/// The directory records live in for a jj-daemon that serves the workspaces
+/// of `registry`: `transactions` in jj-daemon's per-user state directory
+/// for the default registry, and otherwise next to the registry, named
+/// after it (`registry.toml` keeps its records in
+/// `registry.toml.transactions`).
+/// So jj-daemons with registries of their own keep records of their own,
+/// also with their registries in one directory.
+pub fn dir_for_registry(registry: &Path) -> PathBuf {
+    dir_for_registry_in(registry, &registry::default_path(), &default_dir())
+}
+
+/// [`dir_for_registry`] with the given default registry and records
+/// directory. The registries are compared as the files they name (see
+/// [`canonical`]).
+fn dir_for_registry_in(registry: &Path, default_registry: &Path, default: &Path) -> PathBuf {
+    if canonical(registry) == canonical(default_registry) {
+        default.to_owned()
+    } else {
+        // Appended, so that no registry name gives the registry itself.
+        let mut name = registry.file_name().unwrap_or_default().to_owned();
+        name.push(".transactions");
+        registry.with_file_name(name)
+    }
+}
+
+/// `path` with links and `..` resolved: of the file, or if it doesn't
+/// exist (yet), of its directory. As is if neither exists.
+fn canonical(path: &Path) -> PathBuf {
+    if let Ok(path) = fs::canonicalize(path) {
+        return path;
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_owned();
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    fs::canonicalize(parent).map_or_else(|_| path.to_owned(), |parent| parent.join(name))
+}
+
+/// Marks a records directory whose jj-daemon carried over the default
+/// directory's records (or, in an earlier version, warned about them).
+const CARRIED_OVER_FILES: [&str; 2] = ["carried-over", "warned-records-left-behind"];
+
+/// At the first start of a jj-daemon that keeps its records in `dir`, not
+/// the default directory (see [`dir_for_registry`]): copies there the
+/// default directory's records of the workspaces in `registry`. That is
+/// the case after `--registry` was added to a jj-daemon that ran without it
+/// (where earlier versions also kept the records with `--registry`): a
+/// command re-sent across that restart then still finds its record. Records
+/// of other workspaces may belong to a jj-daemon that serves the default
+/// registry, and are left alone; so are the originals. Transaction ids are
+/// random, so a copy never answers for another transaction.
+///
+/// Returns the default directory and how many records were copied, if
+/// any. Once per `dir`: it marks `dir`, and does nothing if `dir` has
+/// records of its own.
+///
+/// # Errors
+///
+/// `dir` can't be created, written or marked.
+pub fn carry_over(dir: &Path, registry: &Path) -> io::Result<Option<(PathBuf, usize)>> {
+    carry_over_from(&default_dir(), dir, registry)
+}
+
+/// [`carry_over`] from the records directory `default`.
+fn carry_over_from(
+    default: &Path,
+    dir: &Path,
+    registry: &Path,
+) -> io::Result<Option<(PathBuf, usize)>> {
+    if canonical(dir) == canonical(default)
+        || CARRIED_OVER_FILES
+            .iter()
+            .any(|marker| dir.join(marker).exists())
+    {
+        return Ok(None);
+    }
+    let records = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    create_dir(dir)?;
+    // Before anything is read from it or written to it.
+    check_own_dir(dir)?;
+    let mut copied = 0;
+    if records(dir).is_empty() {
+        // A registry that can't be read: nothing is known to be its own.
+        let entries = registry::load(registry).unwrap_or_default();
+        for record in records(default) {
+            let ours = match read(&record) {
+                Ok(Lookup::Unresolved(workspace) | Lookup::Done(workspace, _)) => {
+                    entries.iter().any(|entry| entry.matches(&workspace))
+                }
+                _ => false,
+            };
+            let Some(name) = record.file_name() else {
+                continue;
+            };
+            if ours && !dir.join(name).exists() {
+                fs::copy(&record, dir.join(name))?;
+                copied += 1;
+            }
+        }
+    }
+    fs::write(dir.join(CARRIED_OVER_FILES[0]), "")?;
+    Ok((copied > 0).then(|| (default.to_owned(), copied)))
 }
 
 /// [`default_dir`] for the given `XDG_STATE_HOME` and home directory.
@@ -289,9 +408,29 @@ impl Ledger {
     }
 }
 
+/// Checks that the records directory `dir` is a directory (not a symlink)
+/// owned by this user. Next to a registry in a shared directory, another
+/// user may have made the ledger's path first: never chmod or write
+/// through it.
+fn check_own_dir(dir: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.file_type().is_dir() || metadata.uid() != jj_daemon_api::endpoint::euid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: the transaction records directory must be a directory (not a symlink) owned \
+                 by this user",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Creates the records directory `dir` if needed, and locks its lock file.
 fn lock(dir: &Path) -> io::Result<fs::File> {
     create_dir(dir)?;
+    check_own_dir(dir)?;
     // A directory made by an earlier version may be more open.
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     let file = fs::OpenOptions::new()
@@ -574,6 +713,114 @@ mod tests {
         let fallback = PathBuf::from("/home/u/.local/state/jj-daemon/transactions");
         assert_eq!(default_dir_for(None, home.clone()), fallback);
         assert_eq!(default_dir_for(Some("".into()), home), fallback);
+    }
+
+    #[test]
+    fn test_dir_for_registry() {
+        assert_eq!(
+            dir_for_registry(Path::new("/demo/a/registry.toml")),
+            PathBuf::from("/demo/a/registry.toml.transactions")
+        );
+        assert_eq!(
+            dir_for_registry(Path::new("/demo/registry-b.toml")),
+            PathBuf::from("/demo/registry-b.toml.transactions")
+        );
+        assert_eq!(dir_for_registry(&registry::default_path()), default_dir());
+    }
+
+    #[test]
+    fn test_dir_for_registry_default_by_another_name() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = temp_dir.path().join("state/jj-daemon");
+        fs::create_dir_all(&state).unwrap();
+        let default_registry = state.join("workspaces.toml");
+        fs::write(&default_registry, "").unwrap();
+        std::os::unix::fs::symlink(&state, temp_dir.path().join("link")).unwrap();
+        let default = state.join("transactions");
+        let dir = |registry: &Path| dir_for_registry_in(registry, &default_registry, &default);
+        // The default registry, also through a link or with `..`.
+        assert_eq!(dir(&default_registry), default);
+        assert_eq!(dir(&temp_dir.path().join("link/workspaces.toml")), default);
+        assert_eq!(
+            dir(&temp_dir
+                .path()
+                .join("state/../state/jj-daemon/workspaces.toml")),
+            default
+        );
+        // The default registry before it exists, through a link or `..`.
+        fs::remove_file(&default_registry).unwrap();
+        assert_eq!(dir(&temp_dir.path().join("link/workspaces.toml")), default);
+        assert_eq!(
+            dir(&temp_dir
+                .path()
+                .join("state/../state/jj-daemon/workspaces.toml")),
+            default
+        );
+        // Another registry, even one that doesn't exist yet.
+        assert_eq!(
+            dir(&temp_dir.path().join("other.toml")),
+            temp_dir.path().join("other.toml.transactions")
+        );
+    }
+
+    /// The carry-over at a new ledger's first start writes into it too: a
+    /// symlink planted there is refused before anything is copied or marked.
+    #[test]
+    fn test_carry_over_refuses_a_symlinked_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let default = temp_dir.path().join("default");
+        fs::create_dir(&default).unwrap();
+        fs::write(
+            default.join("t1.toml"),
+            "repository_id = \"repo-1\"\nworkspace_name = \"default\"\n",
+        )
+        .unwrap();
+        let registry = temp_dir.path().join("registry.toml");
+        registry::add(
+            &registry,
+            &registry::Entry {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "default".to_owned(),
+                backing_root: temp_dir.path().join("backing"),
+                client_root: temp_dir.path().join("client"),
+                kind: registry::Kind::Local,
+            },
+        )
+        .unwrap();
+        let target = temp_dir.path().join("elsewhere");
+        fs::create_dir(&target).unwrap();
+        let dir = temp_dir.path().join("registry.toml.transactions");
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        let err = carry_over_from(&default, &dir, &registry)
+            .expect_err("the carry-over wrote through a symlink");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// A ledger next to a registry in a shared directory: another user may
+    /// have put a symlink where the ledger goes. jj-daemon refuses it rather
+    /// than write records through it.
+    #[test]
+    fn test_ledger_refuses_a_symlinked_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("elsewhere");
+        fs::create_dir(&target).unwrap();
+        let dir = temp_dir.path().join("registry.toml.transactions");
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        let err = Ledger::new(dir).err().expect("a symlinked ledger was used");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(!target.join(LOCK_FILE).exists());
+    }
+
+    /// The ledger's name appends to the registry's file name, so that no
+    /// registry name makes the ledger the registry file itself.
+    #[test]
+    fn test_dir_for_registry_never_is_the_registry() {
+        let registry = Path::new("/demo/x.transactions");
+        assert_eq!(
+            dir_for_registry(registry),
+            PathBuf::from("/demo/x.transactions.transactions")
+        );
     }
 
     #[test]

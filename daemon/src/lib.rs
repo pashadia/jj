@@ -29,6 +29,9 @@
 pub mod registry;
 pub mod workspace_add;
 
+pub use ledger::carry_over as ledger_carry_over;
+pub use ledger::dir_for_registry as ledger_dir_for_registry;
+
 mod engine;
 mod error;
 mod invocation;
@@ -58,13 +61,14 @@ pub use crate::vfs::heads::HeadPoll;
 
 /// Serves requests on `socket_path` for the workspaces registered in
 /// `registry_path`, until `stop` completes or a client drains jj-daemon.
-/// Transaction records go to `ledger_dir`, or without it to this user's state
-/// directory (see the ledger module).
+/// Transaction records go to `ledger_dir`, or without it to the directory
+/// for `registry_path` (see [`ledger_dir_for_registry`]): this user's state
+/// directory for the default registry, else next to the registry.
 ///
 /// # Errors
 ///
-/// Another jj-daemon uses the transaction records directory, the socket
-/// can't be prepared or bound, or the server fails.
+/// Another jj-daemon serves on the socket or uses the transaction records
+/// directory, the socket can't be prepared or bound, or the server fails.
 pub async fn serve(
     socket_path: PathBuf,
     registry_path: PathBuf,
@@ -88,16 +92,25 @@ pub async fn serve_with_head_poll(
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let shutdown = Arc::new(Notify::new());
+    // Held until the socket is removed: a jj-daemon that serves on this
+    // socket already, whatever its ledger, keeps it.
+    let socket_lock = endpoint::lock(&socket_path)?;
     // Before the socket: a jj-daemon that may not start mustn't replace
     // another one's socket.
-    let daemon = Daemon::new(
-        shutdown.clone(),
-        ledger_dir.unwrap_or_else(ledger::default_dir),
-        registry_path,
-    )?;
+    let ledger_dir = ledger_dir.unwrap_or_else(|| ledger::dir_for_registry(&registry_path));
+    let listening = format!(
+        "jj-daemon: listening on {} (pid {}), workspaces in {}, transactions in {}",
+        socket_path.display(),
+        std::process::id(),
+        registry_path.display(),
+        ledger_dir.display()
+    );
+    let daemon = Daemon::new(shutdown.clone(), ledger_dir, registry_path)?;
     daemon.vfs.heads.set(head_poll);
     endpoint::prepare(&socket_path)?;
     let listener = UnixListener::bind(&socket_path)?;
+    // Only now: a jj-daemon that refused to start never says it listens.
+    eprintln!("{listening}");
     let uid = endpoint::euid();
     // Owner-only: drop connections from other users.
     let incoming = UnixListenerStream::new(listener).filter(move |stream| match stream {
@@ -127,5 +140,6 @@ pub async fn serve_with_head_poll(
         .serve_with_incoming_shutdown(incoming, stop)
         .await?;
     std::fs::remove_file(&socket_path).ok();
+    drop(socket_lock);
     Ok(())
 }
