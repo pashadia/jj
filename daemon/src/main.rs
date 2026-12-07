@@ -74,7 +74,64 @@ struct ServeArgs {
     /// any other operation-heads store.
     #[arg(long, value_name = "SECONDS", value_parser = parse_head_poll)]
     head_poll_interval: Option<jj_daemon::HeadPoll>,
+    /// The largest file jjfsd may upload, in bytes: at most what
+    /// `--max-upload-bytes-in-flight` allows one upload while the others
+    /// hold their shares. 512 MiB by default.
+    #[arg(long, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
+    max_upload_size: Option<u64>,
+    /// How many uploads from jjfsd may write at once; the others wait up to
+    /// 5 s for a turn. Each writes on a thread of its own, outside the
+    /// blocking pool other requests use. At most 64; 8 by default.
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u64)
+            .range(1..=jj_daemon::UploadLimits::MAX_CONCURRENT as u64),
+    )]
+    max_concurrent_uploads: Option<u64>,
+    /// How many bytes all uploads from jjfsd together may hold. jj-daemon
+    /// holds a whole upload in memory on the Git backend, so this bounds the
+    /// memory that uploads take. Half of it is shared evenly among the
+    /// uploads that may write at once; the other half goes to one larger
+    /// upload at a time. A larger upload that waits more than 5 s for
+    /// another to end fails, and jjfsd retries it later. 1 GiB by default.
+    #[arg(long, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
+    max_upload_bytes_in_flight: Option<u64>,
 }
+
+impl ServeArgs {
+    /// The serve options the arguments ask for.
+    fn options(&self) -> Result<jj_daemon::ServeOptions, String> {
+        let defaults = jj_daemon::UploadLimits::default();
+        let mut uploads = defaults;
+        uploads.max_bytes_in_flight = self
+            .max_upload_bytes_in_flight
+            .unwrap_or(defaults.max_bytes_in_flight);
+        if let Some(n) = self.max_concurrent_uploads {
+            uploads.max_concurrent = usize::try_from(n).expect("at most MAX_CONCURRENT");
+        }
+        let largest = uploads.largest_upload();
+        uploads.max_bytes = match self.max_upload_size {
+            Some(size) if size > largest => {
+                return Err(format!(
+                    "--max-upload-size {size} is more than the {largest} bytes that \
+                     --max-upload-bytes-in-flight {} allows one upload with \
+                     --max-concurrent-uploads {}: such a file could never be uploaded",
+                    uploads.max_bytes_in_flight, uploads.max_concurrent
+                ));
+            }
+            Some(size) => size,
+            None => defaults.max_bytes.min(largest),
+        };
+        Ok(jj_daemon::ServeOptions::default()
+            .with_head_poll(self.head_poll_interval.unwrap_or_default())
+            .with_uploads(uploads))
+    }
+}
+
+/// The size of jj-daemon's blocking thread pool (tokio's default). Uploads
+/// write on threads of their own, outside it.
+const BLOCKING_THREADS: usize = 512;
 
 /// How long jj-daemon waits for blocking work in flight when it stops.
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -124,7 +181,7 @@ enum WorkspaceCommand {
 async fn serve(
     socket_path: PathBuf,
     registry_path: PathBuf,
-    head_poll: jj_daemon::HeadPoll,
+    options: jj_daemon::ServeOptions,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Next to the registry: two jj-daemons with registries of their own
     // keep their own records, which only one jj-daemon may use.
@@ -140,35 +197,29 @@ async fn serve(
     let stop = async {
         tokio::signal::ctrl_c().await.ok();
     };
-    jj_daemon::serve_with_head_poll(
-        socket_path,
-        registry_path,
-        Some(ledger_dir),
-        head_poll,
-        stop,
-    )
-    .await?;
+    jj_daemon::serve_with_options(socket_path, registry_path, Some(ledger_dir), options, stop)
+        .await?;
     eprintln!("jj-daemon: stopped");
     Ok(())
 }
 
 fn main() -> ExitCode {
     let result = match Command::parse() {
-        Command::Serve(args) => tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(Into::into)
-            .and_then(|runtime| {
-                let served = runtime.block_on(serve(
-                    args.socket.unwrap_or_else(endpoint::default_socket_path),
-                    args.registry.unwrap_or_else(registry::default_path),
-                    args.head_poll_interval.unwrap_or_default(),
-                ));
-                // Dropping the runtime would wait for every blocking task,
-                // such as a read of the operation heads that never returns.
-                runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
-                served
-            }),
+        Command::Serve(args) => args.options().map_err(Into::into).and_then(|options| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .max_blocking_threads(BLOCKING_THREADS)
+                .enable_all()
+                .build()?;
+            let served = runtime.block_on(serve(
+                args.socket.unwrap_or_else(endpoint::default_socket_path),
+                args.registry.unwrap_or_else(registry::default_path),
+                options,
+            ));
+            // Dropping the runtime would wait for every blocking task,
+            // such as a read of the operation heads that never returns.
+            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            served
+        }),
         Command::SocketPath => {
             println!("{}", endpoint::default_socket_path().display());
             Ok(())
@@ -257,6 +308,78 @@ mod tests {
         assert_eq!(
             parse(&["--head-poll-interval", "0.1"]),
             Some(jj_daemon::HeadPoll::Every(MIN_HEAD_POLL_INTERVAL))
+        );
+    }
+
+    #[test]
+    fn test_upload_limits() {
+        let options = |args: &[&str]| {
+            let Command::Serve(args) =
+                Command::try_parse_from([&["jj-daemon", "serve"], args].concat()).unwrap()
+            else {
+                panic!();
+            };
+            args.options()
+        };
+        assert_eq!(
+            options(&[]).unwrap().uploads,
+            jj_daemon::UploadLimits::default()
+        );
+        assert_eq!(
+            options(&[
+                "--max-upload-size",
+                "1000",
+                "--max-concurrent-uploads",
+                "2",
+                "--max-upload-bytes-in-flight",
+                "5000",
+            ])
+            .unwrap()
+            .uploads,
+            jj_daemon::UploadLimits {
+                max_bytes: 1000,
+                max_concurrent: 2,
+                max_bytes_in_flight: 5000,
+            }
+        );
+        // A file larger than one upload's part of the budget could never
+        // be uploaded: with 2 uploads at once, 1000 bytes allow 750.
+        let err = options(&[
+            "--max-upload-size",
+            "751",
+            "--max-concurrent-uploads",
+            "2",
+            "--max-upload-bytes-in-flight",
+            "1000",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--max-upload-bytes-in-flight"), "{err}");
+        assert!(err.contains("750 bytes"), "{err}");
+        // The budget alone lowers the default file size: with 8 uploads at
+        // once, 1600 bytes allow 1600 - 7 * 100.
+        assert_eq!(
+            options(&["--max-upload-bytes-in-flight", "1600"])
+                .unwrap()
+                .uploads
+                .max_bytes,
+            900
+        );
+        for bad in [
+            ["--max-upload-size", "0"],
+            ["--max-upload-size", "1G"],
+            ["--max-concurrent-uploads", "0"],
+            // More than the most upload threads.
+            ["--max-concurrent-uploads", "65"],
+            ["--max-upload-bytes-in-flight", "0"],
+        ] {
+            assert!(
+                Command::try_parse_from([&["jj-daemon", "serve"][..], &bad].concat()).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(
+            Command::try_parse_from(["jj-daemon", "serve", "--max-concurrent-uploads", "64"])
+                .is_ok()
         );
     }
 }
