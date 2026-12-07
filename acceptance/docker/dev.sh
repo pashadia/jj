@@ -31,7 +31,13 @@
 # The pinned checkouts are mounted read-only. Cargo's registry cache, each
 # repository's target directory and the built binaries live in named Docker
 # volumes (prefix jj-acceptance-); remove them with `docker volume rm` when
-# done. Each repository has its own target volume: never share one.
+# done. Each repository has its own target volume: never share one. A
+# target volume records the commit it was built from (built-from); `bins`
+# cleans the repository's own packages there when the checkout's commit
+# differs, so that no build script's output from another commit survives.
+# Local edits in a checkout give it a new commit, so they clean too. Two
+# `bins` runs at once take turns, and `test` waits for a running `bins`
+# (flock on /bins/.lock: exclusive in `bins`, shared in `test`).
 
 set -euo pipefail
 
@@ -111,21 +117,34 @@ cmd_image() {
     -t "$IMAGE" "$SCRIPT_DIR"
 }
 
-# The commit FORK_DAEMON_DIR holds (@, or @- when @ is empty), or nothing
-# if jj cannot tell. jj snapshots the working copy first, so local changes
-# give @ another commit id than the pin.
-fork_daemon_commit() {
+# The commit checkout $1 holds (@, or @- when @ is empty), or nothing if jj
+# cannot tell. jj snapshots the working copy first, so local changes give @
+# another commit id than the pin.
+source_commit() {
   command -v jj > /dev/null || return 0
-  jj -R "$FORK_DAEMON_DIR" log --no-graph -r @ \
+  jj -R "$1" log --no-graph -r @ \
     -T 'if(empty, parents.map(|c| c.commit_id()).join(","), commit_id)' 2> /dev/null || true
+}
+
+# Warns on stderr when the commit of checkout $1 is unknown ($2 empty).
+warn_unknown_commit() {
+  if [[ -z $2 ]]; then
+    echo "cannot tell the commit of $1; its own packages are cleaned and rebuilt on" \
+      "every bins run" >&2
+  fi
 }
 
 cmd_bins() {
   check_dir "$JJ_SERVER_DIR" JJ_SERVER_DIR
   check_dir "$JJ_VFS_DIR" JJ_VFS_DIR
   check_dir "$FORK_DAEMON_DIR" FORK_DAEMON_DIR
-  local daemon_rev
-  daemon_rev=$(fork_daemon_commit)
+  local daemon_rev server_rev vfs_rev
+  daemon_rev=$(source_commit "$FORK_DAEMON_DIR")
+  server_rev=$(source_commit "$JJ_SERVER_DIR")
+  vfs_rev=$(source_commit "$JJ_VFS_DIR")
+  warn_unknown_commit "$FORK_DAEMON_DIR" "$daemon_rev"
+  warn_unknown_commit "$JJ_SERVER_DIR" "$server_rev"
+  warn_unknown_commit "$JJ_VFS_DIR" "$vfs_rev"
   own_volumes cargo-home target-server target-vfs target-fork bins
   # --locked: the lockfiles are committed, and the sources are read-only, so
   # cargo could not update them anyway.
@@ -138,17 +157,61 @@ cmd_bins() {
     -v "$VOLUME_PREFIX-target-fork:/target/fork" \
     -v "$VOLUME_PREFIX-bins:/bins" \
     -e DAEMON_REV="$daemon_rev" \
+    -e SERVER_REV="$server_rev" \
+    -e VFS_REV="$vfs_rev" \
     "$IMAGE" bash -euo pipefail -c '
+      # One bins run at a time: the clean, build, stamp and copy below
+      # share the target and bins volumes.
+      exec 9> /bins/.lock
+      flock 9
       step() { echo "== $* ($(date +%T))"; }
+      # A target volume outlives the checkout it was built from. Cargo
+      # reruns a build script only when a file it watches is newer than its
+      # last run, so after a move to an older commit the volume can keep
+      # generated code (protobuf) from another commit. When the commit
+      # differs from the one the volume was last built from (or is
+      # unknown), clean the packages of the workspace itself; dependencies,
+      # the bulk of the build, stay.
+      clean_if_moved() { # source, target dir, commit
+        local stamp=$2/built-from
+        if [[ -n $3 && -f $stamp && $(< "$stamp") == "$3" ]]; then
+          return
+        fi
+        local packages
+        packages=$(cargo metadata --locked --no-deps --format-version 1 \
+          --manifest-path "$1/Cargo.toml" |
+          python3 -c "import json, sys; print(\" \".join(\"-p \" + p[\"name\"] for p in json.load(sys.stdin)[\"packages\"]))")
+        echo "$1: clean its packages: built from ${3:-an unknown commit} now"
+        rm -f "$stamp"
+        # cargo clean refuses a target dir without this tag, which cargo
+        # writes only into a target dir it creates; a volume exists already.
+        if [[ ! -f $2/CACHEDIR.TAG ]]; then
+          printf "%s\n" "Signature: 8a477f597d28d172789f06886806bc55" \
+            "# This file is a cache directory tag created by cargo." \
+            "# For information about cache directory tags see https://bford.info/cachedir/" \
+            > "$2/CACHEDIR.TAG"
+        fi
+        # shellcheck disable=SC2086
+        cargo clean --manifest-path "$1/Cargo.toml" --target-dir "$2" $packages
+      }
+      built_from() { # target dir, commit
+        if [[ -n $2 ]]; then echo "$2" > "$1/built-from"; fi
+      }
       step "jj-server and its CLI"
+      clean_if_moved /src/jj-server /target/server "$SERVER_REV"
       cargo build --locked --manifest-path /src/jj-server/Cargo.toml \
         --target-dir /target/server -p jj-server --bin jj-server -p cli --bin jj
+      built_from /target/server "$SERVER_REV"
       step "jjfsd"
+      clean_if_moved /src/jj-vfs /target/vfs "$VFS_REV"
       cargo build --locked --manifest-path /src/jj-vfs/Cargo.toml \
         --target-dir /target/vfs -p jjfsd
+      built_from /target/vfs "$VFS_REV"
       step "jj-daemon and the fork jj"
+      clean_if_moved /src/fork /target/fork "$DAEMON_REV"
       cargo build --locked --manifest-path /src/fork/Cargo.toml \
         --target-dir /target/fork -p jj-daemon -p jj-cli --bin jj --bin jj-daemon
+      built_from /target/fork "$DAEMON_REV"
       step "copy to /bins"
       install -m 0755 /target/server/debug/jj-server /bins/jj-server
       install -m 0755 /target/server/debug/jj /bins/jj-server-cli
@@ -188,9 +251,19 @@ cmd_test() {
   own_volumes cargo-home target-harness
   harness_args
   : > "$REPORT_DIR/report.jsonl"
+  # A shared lock on /bins/.lock, which `bins` holds exclusively while it
+  # builds: the tests wait for a running `bins`, and `bins` for running
+  # tests. /bins is read-only here, so the file is opened for reading, and
+  # without it (bins built by an older dev.sh) there is no lock. The shell
+  # holds the lock; the tests get no copy of the descriptor, so a process a
+  # test leaves behind cannot hold it. The redirection `9<&-` also keeps
+  # bash from exec'ing nextest as its last command, which would hand the
+  # lock to nextest and to any child it leaves. With `--init`, `docker
+  # stop` signals this bash, not nextest.
   run "${HARNESS_ARGS[@]}" "$IMAGE" bash -c \
-    'if [[ -f /bins/jj-daemon.rev ]]; then export JJ_DAEMON_REV=$(cat /bins/jj-daemon.rev); fi
-     exec "$@"' bash cargo nextest run --profile acceptance -p "$crate" "$@"
+    'if [[ -f /bins/.lock ]]; then exec 9< /bins/.lock; flock -s 9; fi
+     if [[ -f /bins/jj-daemon.rev ]]; then export JJ_DAEMON_REV=$(cat /bins/jj-daemon.rev); fi
+     "$@" 9<&-' bash cargo nextest run --profile acceptance -p "$crate" "$@"
   echo "report: $REPORT_DIR/report.jsonl"
 }
 
