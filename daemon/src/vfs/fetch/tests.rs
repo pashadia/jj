@@ -277,7 +277,7 @@ async fn test_fetch_refuses_unsnapshotted_writes() {
     assert_eq!(err.reason, "VFS_UNSNAPSHOTTED_CHANGES", "{err:?}");
     assert!(err.message.contains("no snapshot has seen"), "{err:?}");
     assert!(
-        err.hints.iter().any(|hint| hint.contains("copy")),
+        err.hints.iter().any(|hint| hint.contains("safe")),
         "{err:?}"
     );
 
@@ -408,26 +408,18 @@ async fn test_fetch_answer_lost_is_settled_on_reattach() {
 
     assert_eq!(pending_root(&harness), Some(request.root_tree_id.clone()));
 
-    // jjfsd applied it, and attaches again with the new tree: the working
-    // copy records the tree; the next fetch records the operation.
+    // jjfsd applied it, and attaches again with the new tree, `@`'s at
+    // head: the working copy records the tree and the head.
     let mut jjfsd = ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone())
         .await
         .unwrap();
-    let (_, tree) = recorded(&harness);
+    let (operation, tree) = recorded(&harness);
     assert_eq!(tree.tree_ids(), new_wc.tree().tree_ids());
+    assert_eq!(operation, head);
     assert_eq!(pending_root(&harness), None);
     let fetched = fetch(&harness).await.unwrap();
-    assert_eq!(
-        fetched,
-        Fetched::Updated {
-            old_operation_id: before.0,
-            operation_id: head.clone(),
-            working_copy_commit_id: new_wc.id().clone(),
-            checked_out: false,
-        }
-    );
+    assert_eq!(fetched, Fetched::UpToDate { operation_id: head });
     jjfsd.expect_no_request().await;
-    assert_eq!(recorded(&harness).0, head);
 }
 
 /// `WorkspaceService.FetchWorkspace`: the gRPC face of fetch.
@@ -617,9 +609,12 @@ async fn test_fetch_refuses_a_head_that_does_not_descend() {
     assert_eq!(err.code, tonic::Code::FailedPrecondition, "{err:?}");
     assert_eq!(err.reason, "VFS_HEAD_NOT_DESCENDANT", "{err:?}");
     assert!(
-        err.hints.iter().any(|hint| hint.contains("Restart jjfsd")),
+        err.hints
+            .iter()
+            .all(|hint| !hint.to_lowercase().contains("restart")),
         "{err:?}"
     );
+    assert!(!err.hints.is_empty(), "{err:?}");
     assert_eq!(recorded(&harness).0, mine);
     jjfsd.expect_no_request().await;
 }
@@ -748,9 +743,26 @@ async fn test_head_moved_then_local_write_keeps_the_write() {
     jjfsd.expect_no_request().await;
 }
 
+/// After an attach with a tree behind `@`: answers the snapshot jj-daemon
+/// asks for (no changes) and its checkout of `expected_root`, which keeps
+/// later writes, and waits until the working copy records the head.
+async fn follow_after_attach(harness: &Harness, jjfsd: &mut ScriptedJjfsd, expected_root: Vec<u8>) {
+    answer_snapshot(jjfsd, vec![]).await;
+    let request = answer_checkout(jjfsd).await;
+    assert_eq!(request.root_tree_id, expected_root);
+    assert!(request.keep_entries_after_gen.is_some(), "{request:?}");
+    for _ in 0..200 {
+        if recorded(harness).0 == *harness.repo().op_id() && pending_root(harness).is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the working copy didn't follow the head");
+}
+
 /// jjfsd's answer is lost and it didn't apply the checkout: it attaches
-/// again with the old tree, the pending checkout is dropped, and fetch
-/// works again.
+/// again with the old tree, the pending checkout is dropped, and the view
+/// follows `@` by itself; fetch then has nothing to do.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_answer_lost_not_applied() {
     let harness = Harness::new().await;
@@ -771,14 +783,14 @@ async fn test_fetch_answer_lost_not_applied() {
         .unwrap();
     assert_eq!(pending_root(&harness), None);
     assert_eq!(recorded(&harness).0, before.0);
-    let fetching = fetch(&harness);
-    let request = answer_checkout(&mut jjfsd).await;
-    assert_eq!(request.root_tree_id, root_of(&new_wc));
-    fetching.await.unwrap();
+    follow_after_attach(&harness, &mut jjfsd, root_of(&new_wc)).await;
+    let fetched = fetch(&harness).await.unwrap();
+    assert!(matches!(fetched, Fetched::UpToDate { .. }), "{fetched:?}");
 }
 
 /// jjfsd doesn't answer in time: the stream is dropped, and jjfsd's next
-/// attach with the new tree settles the fetch.
+/// attach with the new tree settles the fetch: it is `@`'s tree at head, so
+/// the working copy records the head.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_checkout_timeout() {
     let harness = Harness::new().await;
@@ -798,20 +810,19 @@ async fn test_fetch_checkout_timeout() {
     assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
     assert!(jjfsd.stream_ended().await, "jj-daemon kept the stream");
     assert_eq!(pending_root(&harness), Some(request.root_tree_id.clone()));
-    let old_operation = recorded(&harness).0;
 
     let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone())
         .await
         .unwrap();
     let (operation, tree) = recorded(&harness);
     assert_eq!(tree.tree_ids(), new_wc.tree().tree_ids());
-    assert_eq!(operation, old_operation, "the next fetch records the head");
+    assert_eq!(&operation, harness.repo().op_id());
     assert_eq!(pending_root(&harness), None);
 }
 
 /// The answer is lost, and the head moves again before jjfsd attaches:
-/// the attach is accepted (jjfsd serves what fetch sent), and the next
-/// fetch goes on to the newer head.
+/// the attach is accepted (jjfsd serves what fetch sent), and the view
+/// follows the newer head by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_answer_lost_then_head_moves_again() {
     let harness = Harness::new().await;
@@ -831,12 +842,9 @@ async fn test_fetch_answer_lost_then_head_moves_again() {
     let mut jjfsd = ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone())
         .await
         .unwrap();
-    assert_eq!(recorded(&harness).1.tree_ids(), first.tree().tree_ids());
-    let fetching = fetch(&harness);
-    let request = answer_checkout(&mut jjfsd).await;
-    assert_eq!(request.root_tree_id, root_of(&second));
-    fetching.await.unwrap();
+    follow_after_attach(&harness, &mut jjfsd, root_of(&second)).await;
     assert_eq!(recorded(&harness).0, head);
+    assert_eq!(recorded(&harness).1.tree_ids(), second.tree().tree_ids());
 }
 
 /// Fetch waits for a command or snapshot that holds the workspace's
@@ -972,13 +980,13 @@ async fn test_fetch_control_error_clears_the_record() {
 }
 
 /// A pending record while jjfsd is attached (a command's checkout
-/// succeeded, then its publish failed): no attach is coming, so fetch says
-/// to restart jjfsd.
+/// succeeded, then recording the new `@` failed): no attach is coming, so
+/// fetch settles it from the root the attached jjfsd serves, and goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fetch_unsettled_while_attached_says_to_restart_jjfsd() {
+async fn test_fetch_settles_a_pending_record_while_attached() {
     let harness = Harness::new().await;
     let wc = harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
-    let _jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let workspace = harness.load_backing_workspace();
     workspace
         .working_copy()
@@ -988,14 +996,16 @@ async fn test_fetch_unsettled_while_attached_says_to_restart_jjfsd() {
             operation_id: None,
             root: root_of(&wc),
             tree: wc.tree(),
+            commit_id: None,
         })
         .unwrap();
-    let err = fetch(&harness).await.unwrap_err();
-    assert_eq!(err.reason, "VFS_CHECKOUT_UNSETTLED", "{err:?}");
-    assert!(
-        err.hints.iter().any(|hint| hint.contains("Restart jjfsd")),
-        "{err:?}"
-    );
+    let new_wc = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
+    let fetching = fetch(&harness);
+    let request = answer_checkout(&mut jjfsd).await;
+    assert_eq!(request.root_tree_id, root_of(&new_wc));
+    fetching.await.unwrap();
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(recorded(&harness).0, *harness.repo().op_id());
 }
 
 /// The ancestry check stops where the two operations' histories meet,

@@ -15,8 +15,9 @@
 //! `VfsWorkingCopy`: the working copy of a VFS workspace, as jj-lib sees it.
 //!
 //! The files live in jjfsd's mount, not on jj-daemon's disk. This working
-//! copy records only which operation and tree jjfsd was last brought to, in
-//! `vfs_state.toml` in the backing workspace's `.jj/working_copy/`.
+//! copy records only which working-copy commit, tree and operation jjfsd was
+//! last brought to, in `vfs_state.toml` in the backing workspace's
+//! `.jj/working_copy/`.
 //!
 //! * A snapshot applies the changed entries jjfsd reported (handed over with
 //!   [`LockedVfsWorkingCopy::apply`]) to the recorded tree.
@@ -34,6 +35,7 @@ use async_trait::async_trait;
 use futures::AsyncReadExt as _;
 use futures::StreamExt as _;
 use jj_lib::backend::BackendError;
+use jj_lib::backend::CommitId;
 use jj_lib::backend::CopyId;
 use jj_lib::backend::FileId;
 use jj_lib::backend::MergedTreeValue;
@@ -102,6 +104,8 @@ pub(crate) struct Pending {
     pub root: Vec<u8>,
     /// The working copy's tree then.
     pub tree: MergedTree,
+    /// The working-copy commit then, if known.
+    pub commit_id: Option<CommitId>,
 }
 
 /// What a VFS working copy records.
@@ -110,6 +114,10 @@ struct State {
     workspace_name: WorkspaceNameBuf,
     operation_id: OperationId,
     tree: MergedTree,
+    /// The working-copy commit whose tree `tree` is, if known: a state
+    /// written before jj-daemon recorded it, or right after `add-vfs`, has
+    /// none.
+    commit_id: Option<CommitId>,
     pending: Option<Pending>,
 }
 
@@ -163,6 +171,12 @@ impl State {
             .and_then(OperationId::try_from_hex)
             .ok_or_else(|| invalid("operation_id"))?;
         let tree = read_tree(store, &doc, "").ok_or_else(|| invalid("tree_ids"))?;
+        let commit_id = |key: &str| match hex(key) {
+            None => Ok(None),
+            Some(id) => CommitId::try_from_hex(id)
+                .map(Some)
+                .ok_or_else(|| invalid(key)),
+        };
         let pending = match hex("pending_root") {
             None => None,
             Some(root) => Some(Pending {
@@ -176,12 +190,14 @@ impl State {
                 root: jj_lib::hex_util::decode_hex(root).ok_or_else(|| invalid("pending_root"))?,
                 tree: read_tree(store, &doc, "pending_")
                     .ok_or_else(|| invalid("pending_tree_ids"))?,
+                commit_id: commit_id("pending_commit_id")?,
             }),
         };
         Ok(Self {
             workspace_name: workspace_name.into(),
             operation_id,
             tree,
+            commit_id: commit_id("commit_id")?,
             pending,
         })
     }
@@ -191,12 +207,18 @@ impl State {
         doc["workspace_name"] = toml_edit::value(self.workspace_name.as_str());
         doc["operation_id"] = toml_edit::value(self.operation_id.hex());
         write_tree(&mut doc, "", &self.tree);
+        if let Some(id) = &self.commit_id {
+            doc["commit_id"] = toml_edit::value(id.hex());
+        }
         if let Some(pending) = &self.pending {
             doc["pending_root"] = toml_edit::value(jj_lib::hex_util::encode_hex(&pending.root));
             if let Some(id) = &pending.operation_id {
                 doc["pending_operation_id"] = toml_edit::value(id.hex());
             }
             write_tree(&mut doc, "pending_", &pending.tree);
+            if let Some(id) = &pending.commit_id {
+                doc["pending_commit_id"] = toml_edit::value(id.hex());
+            }
         }
         let path = state_path.join(STATE_FILE);
         let temp = state_path.join(format!("{STATE_FILE}.tmp"));
@@ -247,6 +269,7 @@ impl VfsWorkingCopy {
             workspace_name,
             operation_id,
             tree,
+            commit_id: None,
             pending: None,
         };
         state.write(&state_path)?;
@@ -291,6 +314,7 @@ impl WorkingCopy for VfsWorkingCopy {
             state_path: self.state_path.clone(),
             workspace_name: state.workspace_name.clone(),
             tree: state.tree.clone(),
+            commit_id: state.commit_id.clone(),
             old_state: state,
         }))
     }
@@ -303,6 +327,7 @@ pub(crate) struct LockedVfsWorkingCopy {
     workspace_name: WorkspaceNameBuf,
     old_state: State,
     tree: MergedTree,
+    commit_id: Option<CommitId>,
 }
 
 impl LockedVfsWorkingCopy {
@@ -327,6 +352,16 @@ impl LockedVfsWorkingCopy {
     /// Sets the tree [`LockedWorkingCopy::finish`] records.
     pub(crate) fn set_tree(&mut self, tree: MergedTree) {
         self.tree = tree;
+    }
+
+    /// The working-copy commit recorded when the lock was taken, if known.
+    pub(crate) fn old_commit_id(&self) -> Option<&CommitId> {
+        self.old_state.commit_id.as_ref()
+    }
+
+    /// Sets the working-copy commit [`LockedWorkingCopy::finish`] records.
+    pub(crate) fn set_commit_id(&mut self, commit_id: Option<CommitId>) {
+        self.commit_id = commit_id;
     }
 
     /// Records a checkout about to be sent to jjfsd, in the state on disk;
@@ -364,6 +399,7 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
 
     async fn check_out(&mut self, commit: &Commit) -> Result<CheckoutStats, CheckoutError> {
         self.tree = commit.tree();
+        self.commit_id = Some(commit.id().clone());
         Ok(CheckoutStats::default())
     }
 
@@ -373,11 +409,13 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
 
     async fn reset(&mut self, commit: &Commit) -> Result<(), ResetError> {
         self.tree = commit.tree();
+        self.commit_id = Some(commit.id().clone());
         Ok(())
     }
 
     async fn recover(&mut self, commit: &Commit) -> Result<(), ResetError> {
         self.tree = commit.tree();
+        self.commit_id = Some(commit.id().clone());
         Ok(())
     }
 
@@ -404,6 +442,7 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             workspace_name: self.workspace_name,
             operation_id,
             tree: self.tree,
+            commit_id: self.commit_id,
             pending: None,
         };
         state.write(&self.state_path)?;

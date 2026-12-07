@@ -19,7 +19,9 @@
 
 use std::sync::Arc;
 
+use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::OperationId;
 use jj_lib::operation::Operation;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
@@ -74,11 +76,6 @@ fn backend(err: impl std::fmt::Display) -> DaemonError {
     DaemonError::internal(err)
 }
 
-/// How to recover from a working copy and a jjfsd that disagree.
-pub(crate) const RESTART_HINT: &str = "Restart jjfsd: it then serves @, and writes it hasn't \
-                                       reported in a snapshot are lost; to keep them, copy the \
-                                       changed files out of the mount first";
-
 /// The VFS working copy of a locked VFS workspace.
 fn vfs_locked<'a>(locked: &'a mut LockedWorkspace<'_>) -> &'a mut LockedVfsWorkingCopy {
     locked
@@ -93,8 +90,8 @@ pub(crate) fn uncertain_checkout(err: ControlFailure) -> DaemonError {
         tonic::Code::Unavailable,
         CHECKOUT_UNCERTAIN,
         format!(
-            "{err}. jjfsd may have applied the checkout; jj-daemon publishes it when jjfsd \
-             attaches again with the new tree"
+            "{err}. jjfsd may have applied the checkout; jj-daemon settles it (and publishes its \
+             operation, if any) when jjfsd attaches again"
         ),
     )
 }
@@ -102,23 +99,131 @@ pub(crate) fn uncertain_checkout(err: ControlFailure) -> DaemonError {
 /// The reason of [`uncertain_checkout`].
 pub(crate) const CHECKOUT_UNCERTAIN: &str = "VFS_CHECKOUT_UNCERTAIN";
 
-/// Reconciles the working copy with the tree jjfsd says it serves when it
-/// attaches:
+/// Settles the working copy's pending checkout, if any, from the root tree
+/// jjfsd says it serves (`served`, from an attach or a snapshot's base):
 ///
-/// * a pending checkout to `root` was applied: its operation is published
-///   and the working copy finished;
-/// * `root` is the working copy's tree: a pending checkout wasn't applied
-///   and is dropped;
-/// * `root` is `@`'s tree at head (a restarted jjfsd serves what
-///   `ListWorkspaces` gives): the working copy is reset to it;
-/// * anything else is refused.
+/// * the pending root: jjfsd applied the checkout. Its operation, if any,
+///   is published, and the working copy records its tree;
+/// * the working copy's root: jjfsd didn't apply it, and the record is
+///   dropped;
+/// * anything else: the record stays, and this returns false.
+///
+/// Returns whether nothing is pending any more. Caller holds the workspace
+/// lock and the workspace's command lock.
+pub(crate) fn settle_pending(
+    workspace: &mut Workspace,
+    key: &WorkspaceKey,
+    served: &[u8],
+) -> Result<bool, DaemonError> {
+    let repo_loader = workspace.repo_loader().clone();
+    let mut locked = workspace
+        .start_working_copy_mutation()
+        .block_on()
+        .map_err(backend)?;
+    let wc = vfs_locked(&mut locked);
+    let Some(pending) = wc.pending().cloned() else {
+        return Ok(true);
+    };
+    if pending.root == served {
+        let operation_id = match &pending.operation_id {
+            // Published already (a command's checkout reached jjfsd, the
+            // command published, then recording the new `@` failed): not
+            // again.
+            Some(id) if is_published(&repo_loader, id) => id.clone(),
+            Some(id) => {
+                if let Err(err) = crate::publish::publish_written_operation(&repo_loader, id) {
+                    // Failing here would fail every later snapshot and attach
+                    // the same way: drop the record, and say what is lost.
+                    log_unpublishable(key, id, &err);
+                    wc.clear_pending().map_err(backend)?;
+                    return Ok(true);
+                }
+                id.clone()
+            }
+            None => wc.old_operation_id().clone(),
+        };
+        wc.set_tree(pending.tree);
+        wc.set_commit_id(pending.commit_id);
+        locked.finish(operation_id).block_on().map_err(backend)?;
+        return Ok(true);
+    }
+    if flatten(wc.old_tree())
+        .block_on()
+        .map_err(backend)?
+        .to_bytes()
+        == served
+    {
+        log_dropped(key, &pending);
+        wc.clear_pending().map_err(backend)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Whether operation `id` is an operation head or an ancestor of one. An
+/// operation that can't be read (say, after `jj util gc`) isn't.
+fn is_published(repo_loader: &jj_lib::repo::RepoLoader, id: &OperationId) -> bool {
+    async {
+        let heads = repo_loader.op_heads_store().get_op_heads().await.ok()?;
+        for head in heads {
+            let head = repo_loader.load_operation(&head).await.ok()?;
+            if super::fetch::descends_from(&head, id).await.ok()?.0 {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+    .block_on()
+    .unwrap_or(false)
+}
+
+/// Logs a pending checkout whose operation can't be published: jjfsd
+/// applied it, but its writes are only in that operation.
+fn log_unpublishable(key: &WorkspaceKey, id: &OperationId, err: &DaemonError) {
+    eprintln!(
+        "jj-daemon: workspace {} of repository {}: cannot publish operation {}, whose checkout \
+         jjfsd applied ({}); dropping the record, and the mount follows @. If the operation still \
+         exists, `jj op show {}` shows its writes and `jj op restore {}` brings them back",
+        key.1,
+        key.0,
+        id.hex(),
+        err.message,
+        id.hex(),
+        id.hex()
+    );
+}
+
+/// Drops a pending checkout that [`settle_pending`] couldn't settle: jjfsd
+/// serves neither of its trees, so as far as anyone can tell, it didn't
+/// apply it. Logged, as its operation may hold writes.
+fn drop_unsettled(workspace: &mut Workspace, key: &WorkspaceKey) -> Result<(), DaemonError> {
+    let mut locked = workspace
+        .start_working_copy_mutation()
+        .block_on()
+        .map_err(backend)?;
+    let wc = vfs_locked(&mut locked);
+    if let Some(pending) = wc.pending().cloned() {
+        log_dropped(key, &pending);
+    }
+    wc.clear_pending().map_err(backend)
+}
+
+/// Reconciles the working copy with the tree jjfsd says it serves when it
+/// attaches. First a pending checkout is settled from `root` (see
+/// [`settle_pending`]); one that jjfsd serves neither side of is dropped.
+/// Then, if `root` is `@`'s tree at head (a restarted jjfsd serves what
+/// `ListWorkspaces` gives), the working copy records `@`.
+///
+/// Any root is accepted: a view behind the working copy or `@` is not an
+/// error. Returns whether the view lags `@`, so that the caller brings it
+/// there with a snapshot (which keeps jjfsd's writes).
 ///
 /// Call from a blocking thread.
 pub(crate) fn reconcile_attach(
     daemon: &Daemon,
     workspace: &jjfsd_proto::v1alpha::WorkspaceRef,
     root: &[u8],
-) -> Result<(), DaemonError> {
+) -> Result<bool, DaemonError> {
     let entry = super::registry_entry(daemon, workspace)
         .map_err(|status| DaemonError::precondition("VFS_NOT_SERVED", status.message()))?;
     let invocation = super::background_invocation(daemon, &entry)?;
@@ -128,56 +233,37 @@ pub(crate) fn reconcile_attach(
     let _command = super::lock_command(&lock);
     let cached = daemon.workspaces.get(&invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
+    if !settle_pending(&mut workspace, &workspace_key, root)? {
+        drop_unsettled(&mut workspace, &workspace_key)?;
+    }
     let repo = engine::load_repo_reporting(&workspace, &invocation, &mut vec![])?;
     let name = workspace.workspace_name().to_owned();
-    let repo_loader = workspace.repo_loader().clone();
+    let Some(head_id) = repo.view().get_wc_commit_id(&name).cloned() else {
+        return Ok(false);
+    };
+    let head_commit = repo.store().get_commit(&head_id).map_err(backend)?;
+    let head_tree = head_commit.tree();
+    if flatten(&head_tree).block_on().map_err(backend)?.to_bytes() != root {
+        return Ok(true);
+    }
     let mut locked = workspace
         .start_working_copy_mutation()
         .block_on()
         .map_err(backend)?;
     let wc = vfs_locked(&mut locked);
-    let old_tree = wc.old_tree().clone();
-    let old_operation = wc.old_operation_id().clone();
-    if let Some(pending) = wc.pending().cloned()
-        && pending.root == root
+    if wc.old_tree().tree_ids_and_labels() == head_tree.tree_ids_and_labels()
+        && wc.old_commit_id() == Some(&head_id)
+        && wc.old_operation_id() == repo.op_id()
     {
-        let operation_id = match &pending.operation_id {
-            Some(id) => {
-                crate::publish::publish_written_operation(&repo_loader, id)?;
-                id.clone()
-            }
-            None => old_operation,
-        };
-        wc.set_tree(pending.tree);
-        return locked.finish(operation_id).block_on().map_err(backend);
+        return Ok(false);
     }
-    if flatten(&old_tree).block_on().map_err(backend)?.to_bytes() == root {
-        if let Some(pending) = wc.pending().cloned() {
-            log_dropped(&workspace_key, &pending);
-            wc.clear_pending().map_err(backend)?;
-        }
-        return Ok(());
-    }
-    let head_tree = match repo.view().get_wc_commit_id(&name) {
-        Some(id) => Some(repo.store().get_commit(id).map_err(backend)?.tree()),
-        None => None,
-    };
-    if let Some(head_tree) = head_tree
-        && flatten(&head_tree).block_on().map_err(backend)?.to_bytes() == root
-    {
-        if let Some(pending) = wc.pending().cloned() {
-            log_dropped(&workspace_key, &pending);
-        }
-        wc.set_tree(head_tree);
-        return locked
-            .finish(repo.op_id().clone())
-            .block_on()
-            .map_err(backend);
-    }
-    Err(DaemonError::precondition(
-        "VFS_UNKNOWN_ROOT",
-        format!("jjfsd serves a tree that is neither the working copy's nor @'s. {RESTART_HINT}"),
-    ))
+    wc.set_tree(head_tree);
+    wc.set_commit_id(Some(head_id));
+    locked
+        .finish(repo.op_id().clone())
+        .block_on()
+        .map_err(backend)?;
+    Ok(false)
 }
 
 /// Logs a pending checkout that a re-attach shows jjfsd didn't apply. Its
@@ -199,8 +285,38 @@ fn log_dropped(key: &WorkspaceKey, pending: &Pending) {
     );
 }
 
+/// The most paths an error lists.
+const MAX_LISTED_PATHS: usize = 20;
+
+/// The paths of a snapshot's changed entries, for an error message: at most
+/// [`MAX_LISTED_PATHS`], then how many more.
+fn written_paths(entries: &[jjfsd_proto::v1alpha::ChangedEntry]) -> String {
+    let mut listed = entries
+        .iter()
+        .take(MAX_LISTED_PATHS)
+        .map(|entry| entry.repo_path.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if entries.len() > MAX_LISTED_PATHS {
+        listed = format!("{listed} and {} more", entries.len() - MAX_LISTED_PATHS);
+    }
+    listed
+}
+
+/// What the error for writes jj-daemon can't record yet says about them.
+const WRITES_ARE_SAFE: &str = "The writes are safe in the mount, which keeps them as they are; \
+                               jj-daemon records them once it can record writes on top of a \
+                               working copy that moved";
+
 /// Snapshots the VFS workspace `workspace`, in the order above, and returns
 /// the repository at head after it. Without changes, nothing is written.
+///
+/// The snapshot also brings the working copy and jjfsd's view to `@` at
+/// head: a pending checkout is settled from the snapshot's base, and
+/// without changes, a working copy or a view behind `@` moves to it (a
+/// checkout that keeps the writes after the snapshot). With changes on a
+/// moved `@`, the snapshot fails, and the writes stay in the mount.
+///
 /// Caller holds the workspace lock and the workspace's command lock.
 pub(crate) fn snapshot(
     daemon: &Daemon,
@@ -211,35 +327,57 @@ pub(crate) fn snapshot(
     let key = key_of_invocation(invocation);
     daemon.vfs.snapshot_started(&key);
     let result = control::snapshot(daemon, &key).map_err(control_error)?;
+    // A checkout whose answer was lost, or whose record a failure left:
+    // the base tells whether jjfsd applied it.
+    if !settle_pending(workspace, &key, &result.base_root_tree_id)? {
+        drop_unsettled(workspace, &key)?;
+    }
     let repo = engine::load_repo_reporting(workspace, invocation, notices)?;
     let name = workspace.workspace_name().to_owned();
+    let wc_commit = match repo.view().get_wc_commit_id(&name) {
+        Some(id) => Some(repo.store().get_commit(id).map_err(backend)?),
+        None => None,
+    };
     let mut locked = workspace
         .start_working_copy_mutation()
         .block_on()
         .map_err(backend)?;
+    if result.entries.is_empty() {
+        if let Some(wc_commit) = wc_commit {
+            follow(
+                daemon,
+                &key,
+                locked,
+                &repo,
+                &wc_commit,
+                &result.base_root_tree_id,
+                result.snapshot_gen,
+            )?;
+        }
+        return Ok(repo);
+    }
+    let wc_commit = wc_commit
+        .ok_or_else(|| DaemonError::precondition("NO_WORKING_COPY", "The workspace has no @"))?;
     let old_tree = locked.locked_wc().old_tree().clone();
     let expected_root = flatten(&old_tree).block_on().map_err(backend)?;
     if result.base_root_tree_id != expected_root.to_bytes() {
         return Err(DaemonError::precondition(
             "VFS_BASE_MISMATCH",
-            format!("jjfsd serves another tree than the working copy's. {RESTART_HINT}"),
+            format!(
+                "The mount has writes on another tree than the one jj-daemon last checked out \
+                 there, which jj-daemon can't record yet: {}. {WRITES_ARE_SAFE}",
+                written_paths(&result.entries)
+            ),
         ));
     }
-    if result.entries.is_empty() {
-        return Ok(repo);
-    }
-    let wc_id = repo
-        .view()
-        .get_wc_commit_id(&name)
-        .cloned()
-        .ok_or_else(|| DaemonError::precondition("NO_WORKING_COPY", "The workspace has no @"))?;
-    let wc_commit = repo.store().get_commit(&wc_id).map_err(backend)?;
     if wc_commit.tree().tree_ids_and_labels() != old_tree.tree_ids_and_labels() {
         return Err(DaemonError::precondition(
             "VFS_STALE",
             format!(
-                "The working copy is stale: @ changed since jjfsd last checked it out. \
-                 {RESTART_HINT}"
+                "@ changed (in another mount or workspace) since the mount last checked it out, \
+                 and the mount has writes that jj-daemon can't record on top of the new @ yet: \
+                 {}. {WRITES_ARE_SAFE}",
+                written_paths(&result.entries)
             ),
         ));
     }
@@ -252,23 +390,26 @@ pub(crate) fn snapshot(
             ApplyError::Backend(err) => backend(err),
         })?;
     // Write the trees, the commit and the operation, unpublished.
+    let mut new_commit_id = wc_commit.id().clone();
     let unpublished = if new_tree.tree_ids_and_labels() == old_tree.tree_ids_and_labels() {
         None
     } else {
         let mut tx = engine::start_transaction(&repo, invocation, &name);
         tx.set_is_snapshot(true);
-        async {
-            tx.repo_mut()
+        let new_commit = async {
+            let new_commit = tx
+                .repo_mut()
                 .rewrite_commit(&wc_commit)
                 .await
                 .set_tree(new_tree.clone())
                 .write()
                 .await?;
             tx.repo_mut().rebase_descendants().await?;
-            Ok::<_, jj_lib::backend::BackendError>(())
+            Ok::<_, jj_lib::backend::BackendError>(new_commit)
         }
         .block_on()
         .map_err(backend)?;
+        new_commit_id = new_commit.id().clone();
         Some(
             tx.write("snapshot working copy")
                 .block_on()
@@ -287,6 +428,7 @@ pub(crate) fn snapshot(
                 .map(|unpublished| unpublished.operation().id().clone()),
             root: root.clone(),
             tree: new_tree.clone(),
+            commit_id: Some(new_commit_id.clone()),
         })
         .map_err(backend)?;
     if let Err(err) = control::checkout(daemon, &key, root, Some(result.snapshot_gen)) {
@@ -305,11 +447,59 @@ pub(crate) fn snapshot(
         Some(unpublished) => crate::publish::publish_operation(unpublished)?,
         None => repo,
     };
+    vfs_locked(&mut locked).set_commit_id(Some(new_commit_id));
     locked
         .finish(repo.op_id().clone())
         .block_on()
         .map_err(backend)?;
     Ok(repo)
+}
+
+/// Without changes in the mount: brings the working copy and jjfsd's view
+/// to `wc_commit`, `@` at `repo`'s operation. If the view (`base`) shows
+/// another tree, `@`'s tree is checked out on jjfsd, keeping the writes
+/// after `snapshot_gen` (recorded first, as for a snapshot); then the
+/// working copy records `@`. Nothing to do: nothing is written.
+fn follow(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    mut locked: LockedWorkspace<'_>,
+    repo: &ReadonlyRepo,
+    wc_commit: &Commit,
+    base: &[u8],
+    snapshot_gen: u64,
+) -> Result<(), DaemonError> {
+    let tree = wc_commit.tree();
+    let root = flatten(&tree).block_on().map_err(backend)?.to_bytes();
+    let wc = vfs_locked(&mut locked);
+    if root != base {
+        wc.record_pending(Pending {
+            operation_id: None,
+            root: root.clone(),
+            tree: tree.clone(),
+            commit_id: Some(wc_commit.id().clone()),
+        })
+        .map_err(backend)?;
+        if let Err(err) = control::checkout(daemon, key, root, Some(snapshot_gen)) {
+            if err.is_uncertain() {
+                return Err(uncertain_checkout(err));
+            }
+            vfs_locked(&mut locked).clear_pending().map_err(backend)?;
+            return Err(control_error(err));
+        }
+    } else if wc.old_tree().tree_ids_and_labels() == tree.tree_ids_and_labels()
+        && wc.old_commit_id() == Some(wc_commit.id())
+        && wc.old_operation_id() == repo.op_id()
+    {
+        return Ok(());
+    }
+    let wc = vfs_locked(&mut locked);
+    wc.set_tree(tree);
+    wc.set_commit_id(Some(wc_commit.id().clone()));
+    locked
+        .finish(repo.op_id().clone())
+        .block_on()
+        .map_err(backend)
 }
 
 /// Before a command's operation is published: checks the new `@` out on
@@ -357,6 +547,7 @@ pub(crate) fn check_out_before_publish(
         operation_id: Some(operation.id().clone()),
         root: root.clone(),
         tree,
+        commit_id: Some(wc_id.clone()),
     })
     .map_err(backend)?;
     match control::checkout(daemon, &key, root, None) {

@@ -285,7 +285,9 @@ async fn test_snapshot_keeps_untouched_conflicts() {
     );
 }
 
-/// A snapshot of another tree than the working copy's is refused.
+/// A snapshot with writes on another tree than the working copy's is
+/// refused (recording writes against their own base comes later); the
+/// writes stay in the mount.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_snapshot_refuses_another_base() {
     let harness = Harness::new().await;
@@ -309,6 +311,8 @@ async fn test_snapshot_refuses_another_base() {
     .await;
     let err = snapshot.await.unwrap_err();
     assert_eq!(err.reason, "VFS_BASE_MISMATCH", "{err:?}");
+    assert!(err.message.contains("safe"), "{err:?}");
+    assert!(!err.message.to_lowercase().contains("restart"), "{err:?}");
     assert_eq!(harness.repo().op_id(), &before);
     jjfsd.expect_no_request().await;
 }
@@ -717,9 +721,46 @@ async fn test_reattach_with_the_old_root_drops_the_pending_checkout() {
     assert_eq!(wc_value(&harness, "a"), None);
 }
 
-/// A re-attach with a tree jj-daemon doesn't expect is refused.
+/// The flattened root tree jjfsd serves for `tree`.
+fn root_of(tree: &jj_lib::merged_tree::MergedTree) -> Vec<u8> {
+    crate::vfs::flatten::flatten(tree)
+        .block_on()
+        .unwrap()
+        .to_bytes()
+}
+
+/// What the backing workspace's VFS working copy records: its operation
+/// and its tree.
+fn recorded(harness: &Harness) -> (jj_lib::op_store::OperationId, Vec<u8>) {
+    let workspace = harness.load_backing_workspace();
+    let wc = workspace.working_copy();
+    (wc.operation_id().clone(), root_of(wc.tree().unwrap()))
+}
+
+/// Waits until the working copy records `@` at head, with no pending
+/// checkout.
+async fn until_recorded_at_head(harness: &Harness) {
+    for _ in 0..200 {
+        let repo = harness.repo();
+        if recorded(harness) == (repo.op_id().clone(), root_of(&harness.wc_commit().tree()))
+            && pending_root(harness).is_none()
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!(
+        "the working copy didn't follow @: it records {:?}, pending {:?}",
+        recorded(harness),
+        pending_root(harness)
+    );
+}
+
+/// A jjfsd that attaches again with a tree jj-daemon knows nothing about
+/// is accepted: the view is only behind. jj-daemon then brings it to `@`
+/// with a snapshot and a checkout that keeps later writes.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_reattach_with_an_unknown_root_is_refused() {
+async fn test_reattach_with_an_unknown_root_is_followed() {
     let harness = Harness::new().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -728,60 +769,68 @@ async fn test_reattach_with_an_unknown_root_is_refused() {
     snapshot.await.unwrap_err();
     let store = harness.repo().store().clone();
     let other = crate::vfs::testutil::write_tree(&store, &[("x", Content::File(b"x\n"))]);
-    let other = other.tree_ids().as_resolved().unwrap().to_bytes();
-    let status = ScriptedJjfsd::try_attach_at(&harness, other)
+    let mut jjfsd = ScriptedJjfsd::try_attach_at(&harness, root_of(&other))
         .await
-        .err()
-        .expect("the attach was accepted");
-    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
-    assert!(status.message().contains("Restart jjfsd"), "{status:?}");
+        .expect("the attach was refused");
+    // The reconcile: a snapshot, then a checkout of `@`.
+    answer_snapshot(&mut jjfsd, 5, vec![]).await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.root_tree_id, root_of(&harness.wc_commit().tree()));
+    assert_eq!(checkout.keep_entries_after_gen, Some(5));
+    until_recorded_at_head(&harness).await;
+    assert!(wc_value(&harness, "a").is_some(), "@ keeps its files");
 }
 
-/// A snapshot of another base is reported even without changes.
+/// A snapshot without changes of another tree than `@`'s (the view lags)
+/// is not an error: jj-daemon checks `@` out on jjfsd, keeping the writes
+/// after the snapshot.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_snapshot_without_changes_checks_the_base() {
+async fn test_snapshot_without_changes_brings_a_lagging_view_to_at() {
     let harness = Harness::new().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     jjfsd.root = harness.repo().store().empty_tree_id().to_bytes();
     let snapshot = harness.snapshot();
-    answer_snapshot(&mut jjfsd, 1, vec![]).await;
-    let err = snapshot.await.unwrap_err();
-    assert_eq!(err.reason, "VFS_BASE_MISMATCH", "{err:?}");
-    assert!(err.message.contains("Restart jjfsd"), "{err:?}");
+    answer_snapshot(&mut jjfsd, 3, vec![]).await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.root_tree_id, root_of(&harness.wc_commit().tree()));
+    assert_eq!(checkout.keep_entries_after_gen, Some(3));
+    let repo = snapshot.await.unwrap();
+    assert_eq!(repo.op_id(), &before, "nothing is written");
+    until_recorded_at_head(&harness).await;
 }
 
-/// A stale working copy (`@` moved behind jjfsd's back) is reported with
-/// how to recover: restarting jjfsd, which then serves `@`.
+/// `@` moved behind jjfsd's back (another mount or workspace) and the
+/// mount has no writes: a command's snapshot moves the working copy to `@`
+/// and checks it out on jjfsd, keeping writes after the snapshot. The next
+/// snapshot records writes on top of it.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_restarting_jjfsd_recovers_a_stale_working_copy() {
+async fn test_snapshot_without_changes_follows_a_moved_at() {
     let harness = Harness::new().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let store = harness.repo().store().clone();
-    harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+    let moved = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
         &store,
         &[("b", Content::File(b"b\n"))],
     ));
+    let head = harness.repo().op_id().clone();
     let snapshot = harness.snapshot();
-    answer_snapshot(
-        &mut jjfsd,
-        1,
-        vec![changed("a", Kind::Deleted(Default::default()))],
-    )
-    .await;
-    let err = snapshot.await.unwrap_err();
-    assert_eq!(err.reason, "VFS_STALE", "{err:?}");
-    assert!(err.message.contains("Restart jjfsd"), "{err:?}");
-    drop(jjfsd);
+    answer_snapshot(&mut jjfsd, 4, vec![]).await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.root_tree_id, root_of(&moved.tree()));
+    assert_eq!(checkout.keep_entries_after_gen, Some(4));
+    let repo = snapshot.await.unwrap();
+    assert_eq!(repo.op_id(), &head, "following @ writes no operation");
+    assert_eq!(recorded(&harness), (head, root_of(&moved.tree())));
+    assert_eq!(pending_root(&harness), None);
 
-    // A restarted jjfsd serves what ListWorkspaces gives: `@`.
-    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let file = jjfsd.write_file(b"c\n").await;
     let snapshot = harness.snapshot();
     answer_snapshot(
         &mut jjfsd,
-        1,
+        5,
         vec![changed(
             "c",
             Kind::File(v1alpha::changed_entry::File {
@@ -794,6 +843,196 @@ async fn test_restarting_jjfsd_recovers_a_stale_working_copy() {
     answer_checkout(&mut jjfsd).await;
     snapshot.await.unwrap();
     assert_eq!(harness.wc_files(), ["b", "c"]);
+}
+
+/// Another workspace of the repository rewrites `@`'s parent, which
+/// rebases `@`: the next command's snapshot follows it without an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_follows_a_rebase_by_another_workspace() {
+    let harness = Harness::new().await;
+    let store = harness.repo().store().clone();
+    let a = crate::vfs::testutil::write_tree(&store, &[("a", Content::File(b"a\n"))]);
+    // `@` on top of a parent with `a`.
+    let repo = harness.repo();
+    let mut tx = repo.start_transaction();
+    let parent = tx
+        .repo_mut()
+        .new_commit(vec![store.root_commit_id().clone()], a.clone())
+        .write()
+        .block_on()
+        .unwrap();
+    let wc = tx
+        .repo_mut()
+        .new_commit(vec![parent.id().clone()], a.clone())
+        .write()
+        .block_on()
+        .unwrap();
+    tx.repo_mut()
+        .set_wc_commit(
+            jj_lib::ref_name::WorkspaceName::DEFAULT.to_owned(),
+            wc.id().clone(),
+        )
+        .unwrap();
+    tx.commit("test: @ on a parent").block_on().unwrap();
+    harness.set_wc_tree(a);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+
+    // Another workspace adds `p` to the parent.
+    let repo = harness.repo();
+    let mut tx = repo.start_transaction();
+    let parent = repo.store().get_commit(parent.id()).unwrap();
+    let with_p = crate::vfs::testutil::write_tree(
+        &store,
+        &[("a", Content::File(b"a\n")), ("p", Content::File(b"p\n"))],
+    );
+    async {
+        tx.repo_mut()
+            .rewrite_commit(&parent)
+            .await
+            .set_tree(with_p)
+            .write()
+            .await
+            .unwrap();
+        tx.repo_mut().rebase_descendants().await.unwrap();
+    }
+    .block_on();
+    tx.commit("test: another workspace rewrites @-")
+        .block_on()
+        .unwrap();
+    assert_eq!(harness.wc_files(), ["a", "p"], "@ was rebased");
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![]).await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.root_tree_id, root_of(&harness.wc_commit().tree()));
+    snapshot.await.unwrap();
+    until_recorded_at_head(&harness).await;
+
+    // The next write lands on the rebased `@`.
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        3,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    assert_eq!(harness.wc_files(), ["p"]);
+}
+
+/// jjfsd reports a change (`WorkspaceDirty`) after `@` moved, and its
+/// snapshot finds none: the background snapshot moves the working copy and
+/// the view to `@`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_background_snapshot_follows_a_moved_at() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let store = harness.repo().store().clone();
+    let moved = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("b", Content::File(b"b\n"))],
+    ));
+    jjfsd
+        .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
+            workspace: Some(jjfsd.workspace.clone()),
+        }))
+        .await;
+    answer_snapshot(&mut jjfsd, 2, vec![]).await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.root_tree_id, root_of(&moved.tree()));
+    assert_eq!(checkout.keep_entries_after_gen, Some(2));
+    until_recorded_at_head(&harness).await;
+}
+
+/// A command's checkout reached jjfsd, but the working copy kept the record
+/// (its answer was lost, or recording the new `@` failed). jjfsd's next
+/// snapshot names the pending root as its base: the record is settled, and
+/// the snapshot's writes are recorded on top of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_settles_a_pending_checkout_from_its_base() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let store = harness.repo().store().clone();
+    let moved = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("b", Content::File(b"b\n"))],
+    ));
+    harness
+        .load_backing_workspace()
+        .working_copy()
+        .downcast_ref::<crate::vfs::working_copy::VfsWorkingCopy>()
+        .unwrap()
+        .record_pending(crate::vfs::working_copy::Pending {
+            operation_id: None,
+            root: root_of(&moved.tree()),
+            tree: moved.tree(),
+            commit_id: None,
+        })
+        .unwrap();
+    // jjfsd applied it.
+    jjfsd.root = root_of(&moved.tree());
+    let file = jjfsd.write_file(b"c\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        2,
+        vec![changed(
+            "c",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    assert_eq!(harness.wc_files(), ["b", "c"]);
+    until_recorded_at_head(&harness).await;
+}
+
+/// The mount has writes, and `@` moved behind jjfsd's back: jj-daemon
+/// can't record them yet. The error names the written paths (at most 20),
+/// says the writes are safe, and doesn't tell the user to restart jjfsd.
+/// Nothing is written, and the mount keeps its writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stale_snapshot_lists_the_written_paths() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let store = harness.repo().store().clone();
+    harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("b", Content::File(b"b\n"))],
+    ));
+    let head = harness.repo().op_id().clone();
+    let recorded_before = recorded(&harness);
+    let entries = (0..25)
+        .map(|i| changed(&format!("f{i:02}"), Kind::Deleted(Default::default())))
+        .collect();
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, entries).await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_STALE", "{err:?}");
+    let message = &err.message;
+    assert!(message.contains("f00"), "{message}");
+    assert!(message.contains("f19"), "{message}");
+    assert!(!message.contains("f20"), "{message}");
+    assert!(message.contains("and 5 more"), "{message}");
+    assert!(message.contains("safe"), "{message}");
+    assert!(!message.to_lowercase().contains("restart"), "{message}");
+    assert!(
+        err.hints
+            .iter()
+            .all(|hint| !hint.to_lowercase().contains("restart")),
+        "{err:?}"
+    );
+    assert_eq!(harness.repo().op_id(), &head);
+    assert_eq!(recorded(&harness), recorded_before);
+    jjfsd.expect_no_request().await;
 }
 
 mod conflict_markers {
@@ -1625,4 +1864,180 @@ async fn test_command_checkout_answer_lost_is_published_on_reattach() {
             .operation_id(),
         repo.op_id()
     );
+}
+
+/// Records `pending` in the backing workspace's VFS state, as a checkout
+/// whose answer was lost would.
+fn record_pending(harness: &Harness, pending: crate::vfs::working_copy::Pending) {
+    harness
+        .load_backing_workspace()
+        .working_copy()
+        .downcast_ref::<crate::vfs::working_copy::VfsWorkingCopy>()
+        .unwrap()
+        .record_pending(pending)
+        .unwrap();
+}
+
+/// The repository's operation heads, without merging them.
+fn op_heads(harness: &Harness) -> Vec<jj_lib::op_store::OperationId> {
+    harness
+        .repo()
+        .loader()
+        .op_heads_store()
+        .get_op_heads()
+        .block_on()
+        .unwrap()
+}
+
+/// A pending checkout names an operation that is published already, below
+/// the head (a command's checkout reached jjfsd, the command published, and
+/// recording the new `@` failed). Settling it publishes nothing again: the
+/// head stays the only operation head.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_settle_of_an_already_published_operation() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let store = harness.repo().store().clone();
+    let moved = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("b", Content::File(b"b\n"))],
+    ));
+    let published = harness.repo().op_id().clone();
+    // Another operation on top, keeping the tree.
+    let repo = harness.repo();
+    let mut tx = repo.start_transaction();
+    tx.repo_mut()
+        .rewrite_commit(&moved)
+        .block_on()
+        .set_description("later")
+        .write()
+        .block_on()
+        .unwrap();
+    tx.repo_mut().rebase_descendants().block_on().unwrap();
+    tx.commit("test: later").block_on().unwrap();
+    let head = harness.repo().op_id().clone();
+    record_pending(
+        &harness,
+        crate::vfs::working_copy::Pending {
+            operation_id: Some(published),
+            root: root_of(&moved.tree()),
+            tree: moved.tree(),
+            commit_id: Some(moved.id().clone()),
+        },
+    );
+    jjfsd.root = root_of(&moved.tree());
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    let repo = snapshot.await.unwrap();
+    assert_eq!(repo.op_id(), &head);
+    assert_eq!(op_heads(&harness), [head]);
+    assert_eq!(pending_root(&harness), None);
+    until_recorded_at_head(&harness).await;
+    jjfsd.expect_no_request().await;
+}
+
+/// A pending checkout names an operation that can't be published (here it
+/// can't even be read, as after `jj util gc`). The record is dropped (and
+/// logged) instead of failing every later snapshot, and the view follows
+/// `@`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_settle_of_an_unpublishable_operation_drops_the_record() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let store = harness.repo().store().clone();
+    let other = crate::vfs::testutil::write_tree(&store, &[("x", Content::File(b"x\n"))]);
+    let head = harness.repo().op_id().clone();
+    record_pending(
+        &harness,
+        crate::vfs::working_copy::Pending {
+            operation_id: Some(jj_lib::op_store::OperationId::new(vec![0xab; 64])),
+            root: root_of(&other),
+            tree: other.clone(),
+            commit_id: None,
+        },
+    );
+    // jjfsd applied that checkout.
+    jjfsd.root = root_of(&other);
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![]).await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.root_tree_id, root_of(&harness.wc_commit().tree()));
+    assert_eq!(checkout.keep_entries_after_gen, Some(2));
+    snapshot.await.unwrap();
+    assert_eq!(harness.repo().op_id(), &head);
+    until_recorded_at_head(&harness).await;
+}
+
+/// The checkout that brings the view to a moved `@` is lost: the snapshot
+/// fails as uncertain, the record stays, and the working copy keeps its
+/// tree. jjfsd's next attach with `@`'s tree settles it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_follow_checkout_answer_lost() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let before = recorded(&harness);
+    let store = harness.repo().store().clone();
+    let moved = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("b", Content::File(b"b\n"))],
+    ));
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    assert_eq!(request.root_tree_id, root_of(&moved.tree()));
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    assert_eq!(pending_root(&harness), Some(root_of(&moved.tree())));
+    assert_eq!(recorded(&harness), before);
+
+    let mut jjfsd = ScriptedJjfsd::try_attach_at(&harness, root_of(&moved.tree()))
+        .await
+        .unwrap();
+    until_recorded_at_head(&harness).await;
+    jjfsd.expect_no_request().await;
+}
+
+/// jjfsd refuses the checkout that brings the view to a moved `@`: the
+/// snapshot fails, the record is dropped, and the working copy keeps its
+/// tree. The next snapshot follows `@`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_follow_checkout_refused() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let before = recorded(&harness);
+    let store = harness.repo().store().clone();
+    let moved = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("b", Content::File(b"b\n"))],
+    ));
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    jjfsd
+        .send(FromJjfsd::Error(v1alpha::ControlError {
+            request_id: request.request_id,
+            code: v1alpha::ControlErrorCode::Internal.into(),
+            message: "disk full".to_owned(),
+        }))
+        .await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CONTROL_FAILED", "{err:?}");
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(recorded(&harness), before);
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![]).await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.root_tree_id, root_of(&moved.tree()));
+    snapshot.await.unwrap();
+    until_recorded_at_head(&harness).await;
 }
