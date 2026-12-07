@@ -90,6 +90,10 @@ jiff = { version = "1.0.3", features = ["serde"] }
 # revision and moved deliberately when the protocol changes.
 jjfsd-proto = { git = "https://github.com/jj-vcs/jj-vfs", rev = "dfc245b7287b40b05b41ae221179c2bcd0db0806" }
 jsonschema = { version = "0.61.0", default-features = false }
+# jj-server's client library (jj-lib stores that talk to jj-server) and its
+# protocol types, pinned to a revision on jj-lib 0.48.
+jj-server-common = { git = "https://github.com/jj-vcs/jj-server", rev = "bfc6d297fea6562ec946d9eee04fea3c8c9ce1e1" }
+jj-server-lib = { git = "https://github.com/jj-vcs/jj-server", rev = "bfc6d297fea6562ec946d9eee04fea3c8c9ce1e1" }
 libc = { version = "0.2.186" }
 maplit = "1.0.2"
 memchr = "2.8.2"
@@ -230,3 +234,10 @@ opt-level = 3
 [profile.release]
 strip = "debuginfo"
 codegen-units = 1
+
+# jj-server-lib depends on jj-lib from crates.io; use this repository's jj-lib
+# instead, so that there is one jj-lib. It must stay semver-compatible with the
+# version jj-server-lib asks for: `cargo tree -d | grep -E '^jj-'` must print
+# nothing.
+[patch.crates-io]
+jj-lib = { path = "lib" }

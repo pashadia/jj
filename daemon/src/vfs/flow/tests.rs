@@ -1589,6 +1589,7 @@ async fn test_command_checkout_answer_lost_is_published_on_reattach() {
             "new empty commit",
             &workspace,
             &invocation,
+            None,
             |operation| {
                 super::check_out_before_publish(&daemon, &workspace, &invocation, true, operation)
             },

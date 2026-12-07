@@ -2119,6 +2119,7 @@ fn execute(
         &op_description,
         &workspace,
         invocation,
+        None,
         // A VFS workspace checks the new `@` out on jjfsd before publishing.
         |operation| {
             crate::vfs::flow::check_out_before_publish(

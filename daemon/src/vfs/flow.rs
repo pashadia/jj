@@ -143,7 +143,7 @@ pub(crate) fn reconcile_attach(
     {
         let operation_id = match &pending.operation_id {
             Some(id) => {
-                crate::publish::publish_written_operation(&repo_loader, id)?;
+                crate::publish::publish_written_operation(&repo_loader, id, None)?;
                 id.clone()
             }
             None => old_operation,

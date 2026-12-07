@@ -41,6 +41,7 @@ use pollster::FutureExt as _;
 
 use crate::error::DaemonError;
 use crate::invocation::Invocation;
+use crate::server::Claim;
 
 /// A published operation.
 pub struct Published {
@@ -59,6 +60,13 @@ pub struct Published {
 /// Publishes `tx` with `description` in the workspace `workspace`. The
 /// caller holds the workspace lock.
 ///
+/// `claim`, for a workspace in jj-server whose `@` the operation moves,
+/// checks the workspace's record on jj-server before anything else, and
+/// then publishes the operation together with the record's move, in one
+/// jj-server transaction (see [`crate::server`]). If the record isn't at an
+/// operation this one builds on, the operation stays unpublished and the
+/// error is returned.
+///
 /// `before_publish` is called with the written operation before it is
 /// published; a VFS workspace checks the new `@` out on jjfsd there. An
 /// error from it leaves the operation unpublished and is returned. An error
@@ -72,11 +80,13 @@ pub struct Published {
 /// The operation couldn't be written, or couldn't be published. An error
 /// before `publishing` is called means nothing was published; an error after
 /// it means the operation may have been published.
+#[expect(unused_variables, reason = "claims are not implemented yet")]
 pub fn publish(
     tx: Transaction,
     description: &str,
     _workspace: &Workspace,
     _invocation: &Invocation,
+    claim: Option<&Claim>,
     before_publish: impl FnOnce(&Operation) -> Result<(), DaemonError>,
     publishing: impl FnOnce(),
 ) -> Result<Published, DaemonError> {
@@ -138,10 +148,14 @@ pub fn publish_operation(
 /// Publishes an operation that was written earlier and left unpublished
 /// (a VFS snapshot whose checkout jjfsd turned out to have applied).
 ///
-/// Part of the publish hook: with jj-server, this publishes too.
+/// With `claim`, the operation is published together with the workspace's
+/// record move, as by [`publish`]; a retry after an unknown outcome is
+/// idempotent.
+#[expect(unused_variables, reason = "claims are not implemented yet")]
 pub fn publish_written_operation(
     repo_loader: &RepoLoader,
     id: &OperationId,
+    claim: Option<&Claim>,
 ) -> Result<(), DaemonError> {
     async {
         let operation = repo_loader.load_operation(id).await?;
@@ -255,8 +269,26 @@ mod tests {
         let mut second = repo.start_transaction();
         new_commit(&mut second);
 
-        let first = publish(first, "first", &workspace, &invocation, |_| Ok(()), || {}).unwrap();
-        let second = publish(second, "second", &workspace, &invocation, |_| Ok(()), || {}).unwrap();
+        let first = publish(
+            first,
+            "first",
+            &workspace,
+            &invocation,
+            None,
+            |_| Ok(()),
+            || {},
+        )
+        .unwrap();
+        let second = publish(
+            second,
+            "second",
+            &workspace,
+            &invocation,
+            None,
+            |_| Ok(()),
+            || {},
+        )
+        .unwrap();
         for published in [&first, &second] {
             // Each publish reports what the operation log shows, and that
             // is ACCEPTED: its one operation, on the starting operation.

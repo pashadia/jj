@@ -34,6 +34,8 @@ jj-cli = { workspace = true, default-features = false, features = ["git"] }
 jj-daemon-api = { workspace = true }
 jj-frontend = { workspace = true }
 jj-lib = { workspace = true, features = ["git"] }
+jj-server-common = { workspace = true }
+jj-server-lib = { workspace = true }
 jjfsd-proto = { workspace = true }
 pollster = { workspace = true }
 prost = { workspace = true }
