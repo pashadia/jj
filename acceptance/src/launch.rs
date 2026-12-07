@@ -18,8 +18,10 @@
 //!
 //! PROVISIONAL: every command line here follows the pinned revisions (see
 //! `acceptance/README.md`) and may change:
-//! * `jj-server --host 127.0.0.1 --port 0 --store-type memory`; it logs
-//!   `jj-server listening on <addr>` (jj-server's `server/src/main.rs`).
+//! * `jj-server --host 127.0.0.1 --port 0 --store-type memory`, or, to
+//!   survive a restart, `--port <port> --store-type sqlite --sqlite-path
+//!   <path>`; it logs `jj-server listening on <addr>` (jj-server's
+//!   `server/src/main.rs`).
 //! * jj-server's CLI (its binary is also named `jj`): `server import-git
 //!   --git-dir --server --repo-id --create` and `server clone --server REPO
 //!   DEST --workspace-name -r` (its `cli/src/commands/`).
@@ -173,40 +175,73 @@ fn command(ctx: &Ctx, bin: Bin) -> Command {
 
 // --- jj-server ---------------------------------------------------------------
 
-/// A running jj-server with a memory store.
+/// A running jj-server.
 pub struct JjServer {
     pub child: ManagedChild,
     /// `http://127.0.0.1:<port>`.
     pub url: String,
+    /// The port it listens on.
+    pub port: u16,
 }
 
-/// Starts jj-server on a free port and waits for its `listening on` line.
+/// Starts jj-server with a memory store on a free port and waits for its
+/// `listening on` line.
 pub fn start_jj_server(ctx: &Ctx) -> Result<JjServer, LaunchError> {
+    start_jj_server_with(ctx, None, 0)
+}
+
+/// Starts jj-server on `port` (0: a free one) and waits for its `listening
+/// on` line. With `state_dir`, its store is SQLite in `state_dir`
+/// (`--store-type sqlite --sqlite-path <state_dir>/jj_server.db`, blobs
+/// beside it in `jj_server.db.blobs`), so a jj-server started again on the
+/// same `state_dir` has the same repositories and workspaces; without it,
+/// a memory store, lost when jj-server stops.
+pub fn start_jj_server_with(
+    ctx: &Ctx,
+    state_dir: Option<&Path>,
+    port: u16,
+) -> Result<JjServer, LaunchError> {
     let mut command = command(ctx, Bin::JjServer);
-    command.args([
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "0",
-        "--store-type",
-        "memory",
-    ]);
+    command.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
+    match state_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir).unwrap();
+            command
+                .args(["--store-type", "sqlite", "--sqlite-path"])
+                .arg(dir.join("jj_server.db"));
+        }
+        None => {
+            command.args(["--store-type", "memory"]);
+        }
+    }
     command.env("NO_COLOR", "1");
     let log = ctx.logs.join("jj-server.log");
+    // A jj-server started again appends to the same log: read only what
+    // this one writes.
+    let skip = std::fs::metadata(&log).map_or(0, |meta| meta.len() as usize);
     let mut child = ManagedChild::spawn("jj-server", command, log.clone())
         .map_err(|err| LaunchError::Failed(format!("cannot start jj-server: {err}")))?;
     let mut address = None;
     poll_until(STARTUP_TIMEOUT, || {
-        address = listening_address(&std::fs::read_to_string(&log).unwrap_or_default());
+        let bytes = std::fs::read(&log).unwrap_or_default();
+        address = listening_address(&String::from_utf8_lossy(
+            bytes.get(skip..).unwrap_or_default(),
+        ));
         address.is_some() || child.exited().is_some()
     });
-    match address {
-        Some(address) => Ok(JjServer {
+    let port = address
+        .as_deref()
+        .and_then(|address| address.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse().ok());
+    match (address, port) {
+        (Some(address), Some(port)) => Ok(JjServer {
             child,
             url: format!("http://{address}"),
+            port,
         }),
-        None => Err(LaunchError::Failed(format!(
-            "jj-server did not log `listening on` within {STARTUP_TIMEOUT:?} (exit: {:?}):\n{}",
+        _ => Err(LaunchError::Failed(format!(
+            "jj-server did not log `listening on <host>:<port>` within {STARTUP_TIMEOUT:?} (exit: \
+             {:?}):\n{}",
             child.exited(),
             child.tail(30)
         ))),

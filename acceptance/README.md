@@ -128,8 +128,12 @@ An observer reads the backend from outside the stack: on `local`, the fork's
 `jj --ignore-working-copy` in a second plain workspace of the backing
 repository; on `server`, `GetWorkspace` over gRPC and jj-server's CLI.
 
-"jj-server unavailable" tests pause jj-server with SIGSTOP and resume it with
-SIGCONT: a memory store does not survive a restart.
+A test makes jj-server unavailable in one of two ways: it pauses jj-server
+with SIGSTOP and resumes it with SIGCONT (`Stack::pause_server`), which keeps
+the memory store; or it stops jj-server and starts it again on the same port
+(`Stack::kill`, `Stack::restart`). A memory store does not survive a restart,
+so a stack started with `Stack::start_restartable` gives jj-server a SQLite
+store in the temporary root (`jj-server-state/`).
 
 ## Tests
 
@@ -142,6 +146,7 @@ SIGCONT: a memory store does not survive a restart.
 | `self_test::process_cleanup` | the process scan kills a grandchild known only by its working directory, and spares an own process that names another root |
 | `rapid_saves` | after 5 s without an operation, five saves of one file within 1 s make one or two operations (jj-daemon snapshots at most every 2 s), counted by walking the op log back to the head before them, started at least 1 s (half the interval) apart, and the newest holds the fifth save's bytes; saving the same bytes again makes no operation within 5 s |
 | `read_through_mount` | `ls -l`, `stat`, `cat`, `readlink` of every fixture path; owner; ENOENT, ENOTDIR, never EIO; no copy of the 10 MiB file and no Git object store on local disk outside the mount, the backing repository and the daemons' state |
+| `jj_server_unavailable::server` | server backend only (no local variant: the local backend has no jj-server); with the mount up, after a read of `README.md` and a `stat` of the two files below, jj-server (SQLite store) is killed: a save of `src/lib.rs` returns success and the mount serves its bytes, `README.md` still reads, `docs/guide.md` (never read) returns within jjfsd's 10 s deadline and 5 s, with an error other than ENOENT or ENOTDIR or with exactly its fixture bytes (which one is printed); at least two throttle intervals after the save, jj-server starts again on the same port and store, and within 30 s (observer failures retried) the newest working-copy commit has the saved bytes and differs from the one before the stop in that file only; the mount then serves the saved bytes and `docs/guide.md` |
 | `large_file_and_directory` | `stat` of the 10 MiB file gives its size; `ls -l` of the 1,000-entry directory lists exactly its entries, cold then warm; `cat` of the 10 MiB file gives its bytes, cold then warm; after jjfsd restarts, `dd` of seeded byte ranges (start, middle, end, last partial block) gives their bytes, cold then warm. Nothing fetches the file before `stat`; from before `stat` until just before the cold `cat` (both listings and 2 s) jj-daemon does not fetch it, and for the cold `cat` it fetches the file once, its size in bytes (not once per read call), as `jj-daemon debug stats` counts its reads of file content by path. The timings of the read and the listing are printed next to the proposed targets, not asserted |
 | `saved_file_snapshot` | one save becomes one new operation in the backend within 3 s, changing only that file |
 | `editor_saves` | an atomic save (write, fsync, rename over) of the 10 MiB file while a reader holds it open: the reader gets exactly the old bytes, no EIO, and a new open the new bytes at once; Vim's save (swap file, rename to a backup, write, delete both); an in-place save (truncate, rewrite): the backend's working-copy commit changes exactly these files, with their final bytes, and still does after a quiet window (swap and backup files may be in earlier snapshots, not in the newest), and the mount serves them |

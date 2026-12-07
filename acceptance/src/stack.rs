@@ -18,9 +18,9 @@
 //! Two backends, one test body:
 //! * `local`: jj-daemon on a local backing jj repository (`workspace add-vfs
 //!   --backing`), as jj-vfs's end-to-end smoke script does.
-//! * `server`: the fixture is imported into jj-server (memory store) and
-//!   jj-daemon is to load the workspace from there. Red today: jj-daemon
-//!   cannot (see `launch.rs`).
+//! * `server`: the fixture is imported into jj-server (memory store, or
+//!   SQLite for [`Stack::start_restartable`]) and jj-daemon is to load the
+//!   workspace from there. Red today: jj-daemon cannot (see `launch.rs`).
 //!
 //! The observer reads the backend's state from outside the stack: the head
 //! operation, the workspace's working-copy commit at an operation, diffs and
@@ -170,6 +170,9 @@ pub struct Stack {
     /// The commit holding the fixture.
     pub fixture_commit: String,
     server: Option<JjServer>,
+    /// jj-server's SQLite store, if it has one (see
+    /// [`Stack::start_restartable`]).
+    server_state: Option<PathBuf>,
     daemon: Option<ManagedChild>,
     jjfsd: Option<ManagedChild>,
     observer: Option<Observer>,
@@ -184,6 +187,19 @@ impl Stack {
     /// in the mount. A missing feature fails with `RED:` at the first step
     /// that needs it.
     pub fn start(backend: Backend) -> Self {
+        Self::start_with(backend, false)
+    }
+
+    /// [`Stack::start`], with jj-server's store in SQLite under the
+    /// temporary root (`jj-server-state/`) instead of memory, so that
+    /// [`Stack::restart`] can start jj-server again on the same port with
+    /// the same repositories and workspaces. On the local backend, the same
+    /// as [`Stack::start`].
+    pub fn start_restartable(backend: Backend) -> Self {
+        Self::start_with(backend, true)
+    }
+
+    fn start_with(backend: Backend, restartable: bool) -> Self {
         let ctx = Ctx::new();
         let root = ctx.root.clone();
         let mut stack = Self {
@@ -195,6 +211,8 @@ impl Stack {
             backing: None,
             fixture_commit: String::new(),
             server: None,
+            server_state: (restartable && backend == Backend::Server)
+                .then(|| root.join("jj-server-state")),
             daemon: None,
             jjfsd: None,
             observer: None,
@@ -245,7 +263,8 @@ impl Stack {
     }
 
     fn set_up_server(&mut self) {
-        let server = launch::start_jj_server(&self.ctx).or_red();
+        let server =
+            launch::start_jj_server_with(&self.ctx, self.server_state.as_deref(), 0).or_red();
         let url = server.url.clone();
         self.server = Some(server);
         let source = self.ctx.root.join("fixture-source");
@@ -481,6 +500,7 @@ impl Stack {
             self.jjfsd_state.clone(),
         ];
         dirs.extend(self.backing.clone());
+        dirs.extend(self.server_state.clone());
         if let Some(second) = &self.second {
             dirs.extend([
                 second.mount.clone(),
@@ -498,16 +518,29 @@ impl Stack {
     // --- the observer ----------------------------------------------------------
 
     fn observe(&self, args: &[&str]) -> Vec<u8> {
+        self.try_observe(args, launch::COMMAND_TIMEOUT)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// The observer's command with `args`, killed after `timeout`; `Err`
+    /// says how it failed.
+    fn try_observe(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
         let mut all = vec!["--ignore-working-copy"];
         all.extend_from_slice(args);
         let output = match self.observer.as_ref().expect("the stack has no observer") {
-            Observer::Local { dir } => launch::jj(&self.ctx, dir, &all, launch::COMMAND_TIMEOUT),
-            Observer::Server { dir, .. } => {
-                launch::server_cli(&self.ctx, dir, &all, launch::COMMAND_TIMEOUT)
-            }
+            Observer::Local { dir } => launch::jj(&self.ctx, dir, &all, timeout),
+            Observer::Server { dir, .. } => launch::server_cli(&self.ctx, dir, &all, timeout),
         };
-        assert!(output.success(), "observer: {}", output.describe());
-        output.stdout
+        if output.success() {
+            Ok(output.stdout)
+        } else {
+            Err(format!("observer: {}", output.describe()))
+        }
+    }
+
+    fn try_observe_str(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
+        self.try_observe(args, timeout)
+            .map(|bytes| String::from_utf8(bytes).unwrap())
     }
 
     fn observe_str(&self, args: &[&str]) -> String {
@@ -523,16 +556,28 @@ impl Stack {
 
     /// The backend's head operation.
     pub fn head_operation(&self) -> String {
+        self.try_head_operation(launch::COMMAND_TIMEOUT)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// [`Stack::head_operation`], or how it failed, within `timeout` (on
+    /// the server backend at most 10 s, the gRPC call's own deadline).
+    pub fn try_head_operation(&self, timeout: Duration) -> Result<String, String> {
         if let Some(Observer::Server { url, .. }) = &self.observer {
-            return match crate::grpc::get_workspace(url, REPOSITORY_ID, WORKSPACE_NAME) {
-                Ok(Some(workspace)) => crate::grpc::hex(&workspace.operation_id),
-                Ok(None) => panic!("jj-server has no workspace {WORKSPACE_NAME}"),
-                Err(err) => panic!("{err}"),
+            let timeout = timeout.min(Duration::from_secs(10));
+            return match crate::grpc::get_workspace_within(
+                url,
+                REPOSITORY_ID,
+                WORKSPACE_NAME,
+                timeout,
+            ) {
+                Ok(Some(workspace)) => Ok(crate::grpc::hex(&workspace.operation_id)),
+                Ok(None) => Err(format!("jj-server has no workspace {WORKSPACE_NAME}")),
+                Err(err) => Err(err),
             };
         }
-        self.observe_str(&["op", "log", "--no-graph", "-n", "1", "-T", "id"])
-            .trim()
-            .to_owned()
+        self.try_observe_str(&["op", "log", "--no-graph", "-n", "1", "-T", "id"], timeout)
+            .map(|text| text.trim().to_owned())
     }
 
     /// The parents of operation `op`.
@@ -600,18 +645,27 @@ impl Stack {
 
     /// The mounted workspace's working-copy commit at operation `op`.
     pub fn working_copy_commit(&self, op: &str) -> String {
-        self.observe_str(&[
-            "log",
-            "--at-op",
-            op,
-            "--no-graph",
-            "-r",
-            &self.workspace_revset(),
-            "-T",
-            "commit_id",
-        ])
-        .trim()
-        .to_owned()
+        self.try_working_copy_commit(op, launch::COMMAND_TIMEOUT)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// [`Stack::working_copy_commit`], killed after `timeout`, or how it
+    /// failed.
+    pub fn try_working_copy_commit(&self, op: &str, timeout: Duration) -> Result<String, String> {
+        self.try_observe_str(
+            &[
+                "log",
+                "--at-op",
+                op,
+                "--no-graph",
+                "-r",
+                &self.workspace_revset(),
+                "-T",
+                "commit_id",
+            ],
+            timeout,
+        )
+        .map(|text| text.trim().to_owned())
     }
 
     /// `jj diff --summary --from from --to to`.
@@ -651,8 +705,19 @@ impl Stack {
 
     /// The content of `path` at `commit`.
     pub fn file_at(&self, commit: &str, path: &str) -> Vec<u8> {
+        self.try_file_at(commit, path, launch::COMMAND_TIMEOUT)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// [`Stack::file_at`], killed after `timeout`, or how it failed.
+    pub fn try_file_at(
+        &self,
+        commit: &str,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
         let fileset = format!("root-file:{path:?}");
-        self.observe(&["file", "show", "-r", commit, &fileset])
+        self.try_observe(&["file", "show", "-r", commit, &fileset], timeout)
     }
 
     /// Every path in `commit`'s tree with its type and executable bit:
@@ -685,12 +750,39 @@ impl Stack {
         child.expect("the process is not running").kill();
     }
 
-    /// Starts `process` again after [`Stack::kill`]. jj-server cannot
-    /// restart: its memory store is gone with it.
+    /// Starts `process` again after [`Stack::kill`]. jj-server starts again
+    /// on the same port, so its URL stays the same, and only with the SQLite
+    /// store of [`Stack::start_restartable`]: a memory store is gone with
+    /// the process.
     pub fn restart(&mut self, process: Process) {
         match process {
             Process::JjServer => {
-                panic!("jj-server cannot restart with its memory store; pause it instead")
+                let state = self.server_state.clone().expect(
+                    "jj-server cannot restart with its memory store; use \
+                     Stack::start_restartable, or pause it instead",
+                );
+                let mut old = self.server.take().expect("no jj-server in this stack");
+                old.child.kill();
+                // The port was just freed; another process may take it
+                // meanwhile, or the bind may race the kernel's cleanup.
+                // A few tries, then a harness error.
+                const TRIES: u32 = 5;
+                let mut failures = Vec::new();
+                for _ in 0..TRIES {
+                    match launch::start_jj_server_with(&self.ctx, Some(&state), old.port) {
+                        Ok(server) => {
+                            self.server = Some(server);
+                            return;
+                        }
+                        Err(err) => failures.push(format!("{err:?}")),
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                panic!(
+                    "jj-server did not start again on port {} in {TRIES} tries:\n{}",
+                    old.port,
+                    failures.join("\n")
+                );
             }
             Process::JjDaemon => {
                 let server = self.server.as_ref().map(|server| server.url.clone());

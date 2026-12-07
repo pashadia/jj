@@ -65,6 +65,17 @@ pub fn get_workspace(
     repo_id: &str,
     workspace_name: &str,
 ) -> Result<Option<WorkspaceState>, String> {
+    get_workspace_within(url, repo_id, workspace_name, TIMEOUT)
+}
+
+/// [`get_workspace`] with at most `timeout`, connecting included, instead
+/// of 10 s.
+pub fn get_workspace_within(
+    url: &str,
+    repo_id: &str,
+    workspace_name: &str,
+    timeout: Duration,
+) -> Result<Option<WorkspaceState>, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -74,7 +85,7 @@ pub fn get_workspace(
         workspace_name: workspace_name.to_owned(),
     };
     runtime.block_on(async {
-        tokio::time::timeout(TIMEOUT, async {
+        tokio::time::timeout(timeout, async {
             let channel = tonic::transport::Endpoint::from_shared(url.to_owned())
                 .map_err(|err| format!("bad server URL {url}: {err}"))?
                 .connect()
@@ -98,6 +109,6 @@ pub fn get_workspace(
             Ok(response.into_inner().workspace)
         })
         .await
-        .map_err(|_| format!("GetWorkspace: no answer from {url} within {TIMEOUT:?}"))?
+        .map_err(|_| format!("GetWorkspace: no answer from {url} within {timeout:?}"))?
     })
 }
