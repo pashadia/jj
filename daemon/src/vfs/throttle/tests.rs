@@ -252,12 +252,11 @@ async fn test_failure_before_start_waits_before_retrying() {
     answer(&mut jjfsd, vec![]).await;
 }
 
-/// A snapshot that fails because the working copy is stale (another
-/// machine moved `@`) is retried only every 30 s: it fails the same way
-/// until the head's `@` changes back or jjfsd's tree changes. The next
-/// `WorkspaceDirty` snapshots again at once.
+/// A write on a working copy that another machine moved (`@` rewritten
+/// behind jjfsd's back) isn't stuck: the snapshot jjfsd's report triggers
+/// merges it into the current `@` at once, with no failure and no retry.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_stale_snapshot_is_retried_slowly() {
+async fn test_dirty_snapshot_merges_writes_on_a_moved_at() {
     let harness = Harness::new().await;
     let clock = ManualClock::new();
     harness.daemon().vfs.throttle.set_clock(clock.clone());
@@ -266,37 +265,22 @@ async fn test_stale_snapshot_is_retried_slowly() {
     let store = harness.repo().store().clone();
     harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
         &store,
-        &[("b", Content::File(b"b\n"))],
+        &[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))],
     ));
-    let stale_snapshot = async |jjfsd: &mut ScriptedJjfsd| {
-        let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
-            panic!("expected a snapshot request");
-        };
-        jjfsd
-            .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
-                request_id: request.request_id,
-                snapshot_gen: 1,
-                entries: vec![changed("a", Kind::Deleted(Default::default()))],
-                base_root_tree_id: jjfsd.root.clone(),
-            }))
-            .await;
-    };
     dirty(&jjfsd).await;
-    stale_snapshot(&mut jjfsd).await;
-    // Let the failure reach the throttle. The usual retries (1 s, 2 s, 4 s
-    // and so on) don't happen.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    for _ in 0..29 {
-        clock.advance(Duration::from_secs(1));
-        jjfsd.expect_no_request().await;
+    answer(
+        &mut jjfsd,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    for _ in 0..200 {
+        if harness.wc_files() == ["b"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // 30 s after the failed snapshot started, a retry.
-    clock.advance(Duration::from_secs(1));
-    stale_snapshot(&mut jjfsd).await;
-
-    // Another report snapshots again without waiting for the 30 s.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    clock.advance(Duration::from_secs(2));
-    dirty(&jjfsd).await;
-    stale_snapshot(&mut jjfsd).await;
+    assert_eq!(harness.wc_files(), ["b"]);
+    // Nothing failed, so nothing is retried.
+    clock.advance(Duration::from_secs(60));
+    jjfsd.expect_no_request().await;
 }

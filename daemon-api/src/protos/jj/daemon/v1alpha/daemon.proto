@@ -108,26 +108,27 @@ service RepositoryService {
 // learns of it only when asked: there are no server subscriptions yet.
 service WorkspaceService {
   // Brings a VFS workspace's working copy to the latest head of the
-  // workspace: refuses while a checkout on jjfsd is unsettled (an answer was
-  // lost), gets the latest head (merging several operation heads into one,
-  // as any jj command does, which writes that merge operation), compares it
-  // with the operation the working copy is at, loads it, refuses it unless
-  // it descends from that operation, and checks its working-copy commit out
-  // through jjfsd when its tree differs from the one jjfsd serves. Does
-  // nothing when the working copy is already at the head. Writes no other
-  // operation, and never snapshots. Only VFS workspaces are supported.
+  // workspace. Takes the workspace's command lock (so no command or
+  // snapshot runs meanwhile), gets the latest head (merging several
+  // operation heads into one, as any jj command does, which writes that
+  // merge operation), and compares it with the operation the working copy
+  // is at. Does nothing when the working copy is already at the head.
+  // Otherwise it snapshots the mount to that head as a command does: a
+  // pending checkout is settled first, writes in the mount that no snapshot
+  // has seen are merged into the current working-copy commit (never
+  // refused because of them), and the working-copy commit's tree is checked
+  // out through jjfsd when it differs from the one jjfsd serves. Only VFS
+  // workspaces are supported.
   //
   // Reasons, all FAILED_PRECONDITION unless noted:
   // VFS_NOT_SERVED: not a VFS workspace this jj-daemon serves.
   // VFS_BUSY: a command or snapshot held the workspace for too long.
-  // VFS_CHECKOUT_UNSETTLED: jjfsd's answer to an earlier checkout was lost;
-  //   jjfsd's next attach settles it.
-  // VFS_HEAD_NOT_DESCENDANT: the head doesn't descend from the working
-  //   copy's operation; fetching it would undo this machine's operations.
   // NO_WORKING_COPY: the workspace has no working-copy commit at the head.
-  // VFS_NOT_ATTACHED: the tree must change and no jjfsd is attached.
-  // VFS_UNSNAPSHOTTED_CHANGES: jjfsd holds writes no snapshot has seen;
-  //   nothing changes.
+  // VFS_NOT_ATTACHED: the tree must change (or a checkout is pending) and
+  //   no jjfsd is attached.
+  // VFS_UNKNOWN_BASE: the writes in the mount are on a tree jj-daemon
+  //   doesn't know; they are kept in the mount.
+  // VFS_INVALID_SNAPSHOT (INVALID_ARGUMENT): jjfsd reported an entry that can't be recorded.
   // VFS_CONTROL_FAILED (UNAVAILABLE): jjfsd failed the checkout.
   // VFS_CHECKOUT_UNCERTAIN (UNAVAILABLE): jjfsd's answer was lost; its next
   //   attach settles it.
@@ -2205,4 +2206,10 @@ message FetchWorkspaceResponse {
   repeated string notices = 6;
   // Warnings (e.g. the working-copy commit is divergent at the head).
   repeated string warnings = 7;
+  // When `updated`: the new working-copy commit and its parents, as stock
+  // jj's `jj workspace update-stale` prints them ("Working copy  (@) now at:
+  // ..." and "Parent commit (@-)      : ..." lines, each ending in a
+  // newline), rendered with the user's `templates.commit_summary`, without
+  // colour. Empty otherwise.
+  string report = 8;
 }

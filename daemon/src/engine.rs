@@ -467,6 +467,30 @@ impl Revsets {
         Ok(!empty)
     }
 
+    /// Whether `id` is in the immutable set (`immutable_heads()::`, or the
+    /// root). Unlike [`Self::became_immutable`], a set whose symbols don't
+    /// resolve is an error, for callers that must not rewrite a commit they
+    /// can't tell is mutable.
+    pub fn is_immutable(
+        &self,
+        repo: &dyn jj_lib::repo::Repo,
+        id: &CommitId,
+    ) -> Result<bool, DaemonError> {
+        let immutable = self
+            .env
+            .resolve_immutable_expression(repo, false)
+            .block_on()
+            .map_err(invalid_immutable_heads)?;
+        let empty = immutable
+            .intersection(&RevsetExpression::commit(id.clone()))
+            .evaluate(repo)
+            .map_err(evaluation_error)?
+            .is_empty()
+            .block_on()
+            .map_err(evaluation_error)?;
+        Ok(!empty)
+    }
+
     /// Fails with stock jj's config error if a symbol in the immutable set
     /// doesn't resolve. Stock jj resolves the set at the end of every
     /// transaction, when it rebases descendants; with `ignore_immutable`, the

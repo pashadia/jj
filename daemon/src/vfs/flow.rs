@@ -19,12 +19,17 @@
 
 use std::sync::Arc;
 
+use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
+use jj_lib::merge::Merge;
+use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
 use jj_lib::operation::Operation;
+use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
+use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::LockedWorkingCopy as _;
 use jj_lib::workspace::LockedWorkspace;
 use jj_lib::workspace::Workspace;
@@ -39,6 +44,7 @@ use super::working_copy::LockedVfsWorkingCopy;
 use super::working_copy::Pending;
 use super::working_copy::VFS_WORKING_COPY_TYPE;
 use super::working_copy::VfsWorkingCopy;
+use super::working_copy::apply_changes;
 use crate::engine;
 use crate::error::DaemonError;
 use crate::invocation::Invocation;
@@ -140,7 +146,11 @@ pub(crate) fn settle_pending(
                 }
                 id.clone()
             }
-            None => wc.old_operation_id().clone(),
+            // The operation the checkout's commit is visible at, if recorded.
+            None => pending
+                .at_operation_id
+                .clone()
+                .unwrap_or_else(|| wc.old_operation_id().clone()),
         };
         wc.set_tree(pending.tree);
         wc.set_commit_id(pending.commit_id);
@@ -266,9 +276,10 @@ pub(crate) fn reconcile_attach(
     Ok(false)
 }
 
-/// Logs a pending checkout that a re-attach shows jjfsd didn't apply. Its
-/// operation, left unpublished, may hold writes that jjfsd reported and
-/// then lost in a crash; the log line lets someone recover them by hand.
+/// Logs a pending checkout that jjfsd didn't apply and that is dropped (a
+/// re-attach, a snapshot or `drop_unsettled` shows it). Its operation, left
+/// unpublished, may hold writes that jjfsd reported and then lost in a
+/// crash; the log line lets someone recover them by hand.
 fn log_dropped(key: &WorkspaceKey, pending: &Pending) {
     let Some(id) = &pending.operation_id else {
         return;
@@ -303,10 +314,28 @@ fn written_paths(entries: &[jjfsd_proto::v1alpha::ChangedEntry]) -> String {
     listed
 }
 
-/// What the error for writes jj-daemon can't record yet says about them.
-const WRITES_ARE_SAFE: &str = "The writes are safe in the mount, which keeps them as they are; \
-                               jj-daemon records them once it can record writes on top of a \
-                               working copy that moved";
+/// The reason a snapshot fails with when its writes are on a tree
+/// jj-daemon doesn't know.
+pub(crate) const UNKNOWN_BASE: &str = "VFS_UNKNOWN_BASE";
+
+/// What a snapshot did.
+pub(crate) struct Snapshotted {
+    /// The repository at the operation the working copy records now.
+    pub repo: Arc<ReadonlyRepo>,
+    /// Whether a tree was checked out on jjfsd.
+    pub checked_out: bool,
+}
+
+/// What [`record_writes`] did.
+struct WritesRecorded {
+    snapshotted: Snapshotted,
+    /// What to tell the user about where the writes went, if not into `@`.
+    notice: Option<String>,
+}
+
+/// Loads the repository a snapshot brings the working copy to: the head.
+pub(crate) type LoadHead<'a> =
+    dyn Fn(&Workspace, &mut Vec<String>) -> Result<Arc<ReadonlyRepo>, DaemonError> + 'a;
 
 /// Snapshots the VFS workspace `workspace`, in the order above, and returns
 /// the repository at head after it. Without changes, nothing is written.
@@ -314,8 +343,9 @@ const WRITES_ARE_SAFE: &str = "The writes are safe in the mount, which keeps the
 /// The snapshot also brings the working copy and jjfsd's view to `@` at
 /// head: a pending checkout is settled from the snapshot's base, and
 /// without changes, a working copy or a view behind `@` moves to it (a
-/// checkout that keeps the writes after the snapshot). With changes on a
-/// moved `@`, the snapshot fails, and the writes stay in the mount.
+/// checkout that keeps the writes after the snapshot). Changes are recorded
+/// against the tree they were written on and merged into the current `@`
+/// (see [`record_writes`]).
 ///
 /// Caller holds the workspace lock and the workspace's command lock.
 pub(crate) fn snapshot(
@@ -324,6 +354,20 @@ pub(crate) fn snapshot(
     invocation: &Invocation,
     notices: &mut Vec<String>,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    let load_head = |workspace: &Workspace, notices: &mut Vec<String>| {
+        engine::load_repo_reporting(workspace, invocation, notices)
+    };
+    snapshot_to(daemon, workspace, invocation, notices, &load_head).map(|done| done.repo)
+}
+
+/// [`snapshot`], to the head that `load_head` loads.
+pub(crate) fn snapshot_to(
+    daemon: &Daemon,
+    workspace: &mut Workspace,
+    invocation: &Invocation,
+    notices: &mut Vec<String>,
+    load_head: &LoadHead<'_>,
+) -> Result<Snapshotted, DaemonError> {
     let key = key_of_invocation(invocation);
     daemon.vfs.snapshot_started(&key);
     let result = control::snapshot(daemon, &key).map_err(control_error)?;
@@ -332,19 +376,25 @@ pub(crate) fn snapshot(
     if !settle_pending(workspace, &key, &result.base_root_tree_id)? {
         drop_unsettled(workspace, &key)?;
     }
-    let repo = engine::load_repo_reporting(workspace, invocation, notices)?;
+    let repo = load_head(workspace, notices)?;
     let name = workspace.workspace_name().to_owned();
     let wc_commit = match repo.view().get_wc_commit_id(&name) {
         Some(id) => Some(repo.store().get_commit(id).map_err(backend)?),
         None => None,
     };
-    let mut locked = workspace
+    // Which commits are immutable, for recording writes.
+    let revsets = if result.entries.is_empty() {
+        None
+    } else {
+        Some(engine::Revsets::new(workspace, invocation))
+    };
+    let locked = workspace
         .start_working_copy_mutation()
         .block_on()
         .map_err(backend)?;
-    if result.entries.is_empty() {
-        if let Some(wc_commit) = wc_commit {
-            follow(
+    let Some(revsets) = revsets else {
+        let checked_out = match wc_commit {
+            Some(wc_commit) => follow(
                 daemon,
                 &key,
                 locked,
@@ -352,87 +402,328 @@ pub(crate) fn snapshot(
                 &wc_commit,
                 &result.base_root_tree_id,
                 result.snapshot_gen,
-            )?;
-        }
-        return Ok(repo);
-    }
-    let wc_commit = wc_commit
-        .ok_or_else(|| DaemonError::precondition("NO_WORKING_COPY", "The workspace has no @"))?;
-    let old_tree = locked.locked_wc().old_tree().clone();
-    let expected_root = flatten(&old_tree).block_on().map_err(backend)?;
-    if result.base_root_tree_id != expected_root.to_bytes() {
+            )?,
+            None => false,
+        };
+        return Ok(Snapshotted { repo, checked_out });
+    };
+    if wc_commit.is_none() {
         return Err(DaemonError::precondition(
-            "VFS_BASE_MISMATCH",
-            format!(
-                "The mount has writes on another tree than the one jj-daemon last checked out \
-                 there, which jj-daemon can't record yet: {}. {WRITES_ARE_SAFE}",
-                written_paths(&result.entries)
-            ),
+            "NO_WORKING_COPY",
+            "The workspace has no @",
         ));
     }
-    if wc_commit.tree().tree_ids_and_labels() != old_tree.tree_ids_and_labels() {
-        return Err(DaemonError::precondition(
-            "VFS_STALE",
-            format!(
-                "@ changed (in another mount or workspace) since the mount last checked it out, \
-                 and the mount has writes that jj-daemon can't record on top of the new @ yet: \
-                 {}. {WRITES_ARE_SAFE}",
-                written_paths(&result.entries)
-            ),
-        ));
+    let immutability = Immutability {
+        revsets,
+        key: &key,
+        logged: std::cell::Cell::new(false),
+    };
+    let recorded = record_writes(
+        daemon,
+        &name,
+        invocation,
+        locked,
+        repo,
+        &immutability,
+        &result,
+    )?;
+    if let Some(notice) = recorded.notice {
+        eprintln!(
+            "jj-daemon: workspace {} of repository {}: {notice}",
+            key.1, key.0
+        );
+        notices.push(notice);
     }
-    let new_tree = vfs_locked(&mut locked)
-        .apply(&expected_root, &result.entries)
+    Ok(recorded.snapshotted)
+}
+
+/// The operations that record a snapshot's writes, not published yet.
+enum Recorded {
+    /// Nothing to write: the target commit holds the writes already.
+    Nothing,
+    /// One "snapshot working copy" operation on top of the head.
+    Linear(UnpublishedOperation),
+    /// The merge of the head with a snapshot recorded on the base's
+    /// operation.
+    Merged(Arc<ReadonlyRepo>),
+}
+
+/// Records the writes of a snapshot (`result`) and brings the working copy
+/// and jjfsd's view to the resulting `@`:
+///
+/// 1. The writes' base is the commit C whose tree jjfsd's base names: the
+///    working copy's commit (normally), or `@` at head. Any other base is an
+///    error that names the problem, and jjfsd keeps the writes.
+/// 2. The writes are applied to C's tree.
+/// 3. If C's change has exactly one visible commit S at head (C itself, or
+///    another mount's rewrite of C), the writes are merged into a target T:
+///    the three-way merge of T's tree, C's tree as the base, and C's tree
+///    with the writes. T is `@` if `@` is S or descends from S, else S
+///    (with a notice that `@` moved). T is rewritten and descendants are
+///    rebased, in one operation on top of the head; but an immutable T that
+///    is not `@` gets a new commit on top instead (`choose_target`). A file
+///    changed on both sides becomes a conflict.
+/// 4. Otherwise (C was abandoned, or its change is divergent), the writes
+///    are recorded as a rewrite of C in an operation on top of C's
+///    operation, which is merged with the head, keeping this rewrite as the
+///    workspace's `@`. That is a fallback, which may leave a divergent
+///    change.
+///
+/// Then `@`'s tree is checked out on jjfsd, which retires the writes and
+/// keeps later ones, and only then is the operation published, as for any
+/// snapshot.
+fn record_writes(
+    daemon: &Daemon,
+    name: &WorkspaceName,
+    invocation: &Invocation,
+    mut locked: LockedWorkspace<'_>,
+    head: Arc<ReadonlyRepo>,
+    immutability: &Immutability<'_>,
+    result: &jjfsd_proto::v1alpha::SnapshotResult,
+) -> Result<WritesRecorded, DaemonError> {
+    let key = &key_of_invocation(invocation);
+    let name = name.to_owned();
+    let store = head.store().clone();
+    let head_wc = &store
+        .get_commit(&wc_commit_of(head.view(), &name)?)
+        .map_err(backend)?;
+    let repo_loader = head.loader().clone();
+
+    // The base: the commit, its tree, its flattened tree, and an operation
+    // at which it is visible.
+    let wc = vfs_locked(&mut locked);
+    let recorded_tree = wc.old_tree().clone();
+    let recorded_root = flatten(&recorded_tree).block_on().map_err(backend)?;
+    let head_root = flatten(&head_wc.tree()).block_on().map_err(backend)?;
+    let (base_commit, base_tree, base_root, base_operation) =
+        if result.base_root_tree_id == recorded_root.to_bytes() {
+            let operation_id = wc.old_operation_id().clone();
+            let commit = match wc.old_commit_id() {
+                Some(id) => store.get_commit(id).map_err(backend)?,
+                // A working copy recorded before it named its commit: `@` at
+                // its operation.
+                None => {
+                    let operation = repo_loader
+                        .load_operation(&operation_id)
+                        .block_on()
+                        .map_err(backend)?;
+                    let view = operation.view().block_on().map_err(backend)?;
+                    let id = view.get_wc_commit_id(&name).ok_or_else(|| {
+                        DaemonError::precondition(
+                            "NO_WORKING_COPY",
+                            "The workspace had no @ where the mount's writes were made",
+                        )
+                    })?;
+                    store.get_commit(id).map_err(backend)?
+                }
+            };
+            (commit, recorded_tree, recorded_root, operation_id)
+        } else if result.base_root_tree_id == head_root.to_bytes() {
+            (
+                head_wc.clone(),
+                head_wc.tree(),
+                head_root,
+                head.op_id().clone(),
+            )
+        } else {
+            return Err(DaemonError::precondition(
+                UNKNOWN_BASE,
+                format!(
+                    "The mount has writes on an unknown tree, which is neither the tree jj-daemon \
+                     last checked out there nor @'s, so jj-daemon can't tell what they change: \
+                     {}. The writes are safe in the mount, which keeps them as they are",
+                    written_paths(&result.entries)
+                ),
+            ));
+        };
+    let with_writes = apply_changes(&base_tree, &base_root, &result.entries)
         .block_on()
         .map_err(|err| match err {
             ApplyError::Invalid { .. } => DaemonError::invalid("VFS_INVALID_SNAPSHOT", err),
             // The store failed, not jjfsd's entries.
             ApplyError::Backend(err) => backend(err),
         })?;
-    // Write the trees, the commit and the operation, unpublished.
-    let mut new_commit_id = wc_commit.id().clone();
-    let unpublished = if new_tree.tree_ids_and_labels() == old_tree.tree_ids_and_labels() {
-        None
-    } else {
-        let mut tx = engine::start_transaction(&repo, invocation, &name);
-        tx.set_is_snapshot(true);
-        let new_commit = async {
-            let new_commit = tx
-                .repo_mut()
-                .rewrite_commit(&wc_commit)
-                .await
-                .set_tree(new_tree.clone())
-                .write()
-                .await?;
-            tx.repo_mut().rebase_descendants().await?;
-            Ok::<_, jj_lib::backend::BackendError>(new_commit)
-        }
+
+    // Record them, unpublished.
+    let visible: Vec<CommitId> = head
+        .resolve_change_id(base_commit.change_id())
         .block_on()
-        .map_err(backend)?;
-        new_commit_id = new_commit.id().clone();
-        Some(
-            tx.write("snapshot working copy")
-                .block_on()
-                .map_err(backend)?,
-        )
+        .map_err(backend)?
+        .map(|targets| {
+            targets
+                .visible_with_offsets()
+                .map(|(_, id)| id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let target = match &visible[..] {
+        [successor] => {
+            let successor = store.get_commit(successor).map_err(backend)?;
+            Some(choose_target(&head, immutability, successor, head_wc)?)
+        }
+        _ => None,
     };
-    // Check out the new tree on jjfsd: it retires the entries the snapshot
+    let mut notice = None;
+    let (recorded, wc_id) = if let Some(Target {
+        commit: target,
+        at,
+        on_top,
+    }) = target
+    {
+        // At head: merge the writes into the target.
+        let new_tree = if target.id() == base_commit.id() {
+            with_writes
+        } else {
+            MergedTree::merge(Merge::from_vec(vec![
+                (target.tree(), target.conflict_label()),
+                (
+                    base_tree,
+                    format!("{} (the mount's base)", base_commit.conflict_label()),
+                ),
+                (with_writes, "the mount's writes".to_owned()),
+            ]))
+            .block_on()
+            .map_err(backend)?
+        };
+        let (recorded, written_to, wc_id) =
+            if new_tree.tree_ids_and_labels() == target.tree().tree_ids_and_labels() {
+                (Recorded::Nothing, target.clone(), head_wc.id().clone())
+            } else {
+                let mut tx = engine::start_transaction(&head, invocation, &name);
+                tx.set_is_snapshot(true);
+                let written_to = if on_top {
+                    tx.repo_mut()
+                        .new_commit(vec![target.id().clone()], new_tree)
+                        .write()
+                        .block_on()
+                        .map_err(backend)?
+                } else {
+                    async {
+                        let written_to = tx
+                            .repo_mut()
+                            .rewrite_commit(&target)
+                            .await
+                            .set_tree(new_tree)
+                            .write()
+                            .await?;
+                        tx.repo_mut().rebase_descendants().await?;
+                        Ok::<_, jj_lib::backend::BackendError>(written_to)
+                    }
+                    .block_on()
+                    .map_err(backend)?
+                };
+                let wc_id = wc_commit_of(tx.repo().view(), &name)?;
+                let unpublished = tx
+                    .write("snapshot working copy")
+                    .block_on()
+                    .map_err(backend)?;
+                (Recorded::Linear(unpublished), written_to, wc_id)
+            };
+        if !at && !matches!(recorded, Recorded::Nothing) {
+            let place = if on_top {
+                "a new commit on top of the immutable commit they were made on"
+            } else {
+                "the change they were made on"
+            };
+            notice = Some(format!(
+                "The mount's writes ({}) went into commit {} (change {}), {place}, which isn't @ \
+                 any more: @ moved, in another mount or workspace, before jj-daemon recorded \
+                 them. The mount now shows @",
+                written_paths(&result.entries),
+                short_hex(&written_to.id().hex()),
+                short_hex(&written_to.change_id().reverse_hex()),
+            ));
+        }
+        (recorded, wc_id)
+    } else {
+        // Fallback: a rewrite of C where it is visible, merged with the
+        // head.
+        let operation = repo_loader
+            .load_operation(&base_operation)
+            .block_on()
+            .map_err(backend)?;
+        let base_repo = repo_loader
+            .load_at(&operation)
+            .block_on()
+            .map_err(backend)?;
+        let mut tx = engine::start_transaction(&base_repo, invocation, &name);
+        tx.set_is_snapshot(true);
+        if immutability.is_immutable(head.as_ref(), &base_commit) {
+            // Never rewritten: a new `@` on top of it.
+            let written_to = tx
+                .repo_mut()
+                .new_commit(vec![base_commit.id().clone()], with_writes)
+                .write()
+                .block_on()
+                .map_err(backend)?;
+            engine::edit_workspace(tx.repo_mut(), name.clone(), &written_to)?;
+        } else {
+            async {
+                tx.repo_mut()
+                    .rewrite_commit(&base_commit)
+                    .await
+                    .set_tree(with_writes)
+                    .write()
+                    .await?;
+                tx.repo_mut().rebase_descendants().await?;
+                Ok::<_, jj_lib::backend::BackendError>(())
+            }
+            .block_on()
+            .map_err(backend)?;
+        }
+        let wc_id = wc_commit_of(tx.repo().view(), &name)?;
+        let unpublished = tx
+            .write("snapshot working copy")
+            .block_on()
+            .map_err(backend)?;
+        if base_operation == *head.op_id() {
+            (Recorded::Linear(unpublished), wc_id)
+        } else {
+            let written = unpublished.leave_unpublished();
+            // This snapshot first: on a conflict over the workspace's `@`,
+            // the merge keeps the commit with the writes, which the mount
+            // keeps serving.
+            let (merged, _) = repo_loader
+                .merge_operations(
+                    vec![written.operation().clone(), head.operation().clone()],
+                    Some(&name),
+                    Some("reconcile divergent operations"),
+                    invocation
+                        .attributes
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone())),
+                )
+                .block_on()
+                .map_err(backend)?;
+            let wc_id = wc_commit_of(merged.view(), &name)?;
+            (Recorded::Merged(merged), wc_id)
+        }
+    };
+
+    // Check `@`'s tree out on jjfsd: it retires the entries the snapshot
     // saw, and keeps later ones.
-    let root = flatten(&new_tree).block_on().map_err(backend)?.to_bytes();
+    let wc_commit = store.get_commit(&wc_id).map_err(backend)?;
+    let tree = wc_commit.tree();
+    let root = flatten(&tree).block_on().map_err(backend)?.to_bytes();
+    let operation_id = match &recorded {
+        Recorded::Nothing => None,
+        Recorded::Linear(unpublished) => Some(unpublished.operation().id().clone()),
+        Recorded::Merged(merged) => Some(merged.op_id().clone()),
+    };
     // Recorded first: if jjfsd applies the checkout but its answer is lost,
     // its next attach tells, and the operation is published then.
     vfs_locked(&mut locked)
         .record_pending(Pending {
-            operation_id: unpublished
-                .as_ref()
-                .map(|unpublished| unpublished.operation().id().clone()),
+            // Nothing to publish: the working copy records the head.
+            at_operation_id: operation_id.is_none().then(|| head.op_id().clone()),
+            operation_id,
             root: root.clone(),
-            tree: new_tree.clone(),
-            commit_id: Some(new_commit_id.clone()),
+            tree: tree.clone(),
+            commit_id: Some(wc_id.clone()),
         })
         .map_err(backend)?;
-    if let Err(err) = control::checkout(daemon, &key, root, Some(result.snapshot_gen)) {
-        if let Some(unpublished) = unpublished {
+    if let Err(err) = control::checkout(daemon, key, root, Some(result.snapshot_gen)) {
+        if let Recorded::Linear(unpublished) = recorded {
             // Kept in the stores, but not published (until the re-attach).
             drop(unpublished.leave_unpublished());
         }
@@ -443,23 +734,119 @@ pub(crate) fn snapshot(
         return Err(control_error(err));
     }
     // Publish.
-    let repo = match unpublished {
-        Some(unpublished) => crate::publish::publish_operation(unpublished)?,
-        None => repo,
+    let repo = match recorded {
+        Recorded::Nothing => head,
+        Recorded::Linear(unpublished) => crate::publish::publish_operation(unpublished)?,
+        Recorded::Merged(merged) => {
+            crate::publish::publish_written_operation(&repo_loader, merged.op_id())?;
+            merged
+        }
     };
-    vfs_locked(&mut locked).set_commit_id(Some(new_commit_id));
+    let wc = vfs_locked(&mut locked);
+    wc.set_tree(tree);
+    wc.set_commit_id(Some(wc_id));
     locked
         .finish(repo.op_id().clone())
         .block_on()
         .map_err(backend)?;
-    Ok(repo)
+    Ok(WritesRecorded {
+        snapshotted: Snapshotted {
+            repo,
+            checked_out: true,
+        },
+        notice,
+    })
+}
+
+/// The commit a snapshot's writes are merged into, at head.
+struct Target {
+    commit: Commit,
+    /// Whether it is the workspace's `@`, so that the mount keeps showing
+    /// the writes.
+    at: bool,
+    /// Whether the writes go into a new commit on top of `commit` (which
+    /// is immutable and not `@`) instead.
+    on_top: bool,
+}
+
+/// Which commits are immutable, for recording writes into a commit other
+/// than `@`. A check that fails (configuration that doesn't load, an
+/// immutable set that doesn't resolve or evaluate) counts as immutable, so
+/// that writes are never lost to a rewrite of a commit that may be
+/// immutable, and never wedged either. The failure is logged once per
+/// snapshot.
+struct Immutability<'a> {
+    revsets: Result<engine::Revsets, DaemonError>,
+    key: &'a WorkspaceKey,
+    logged: std::cell::Cell<bool>,
+}
+
+impl Immutability<'_> {
+    fn is_immutable(&self, repo: &dyn jj_lib::repo::Repo, commit: &Commit) -> bool {
+        let checked = match &self.revsets {
+            Ok(revsets) => revsets.is_immutable(repo, commit.id()),
+            Err(err) => Err(err.clone()),
+        };
+        checked.unwrap_or_else(|err| {
+            if !self.logged.replace(true) {
+                eprintln!(
+                    "jj-daemon: workspace {} of repository {}: cannot tell which commits are \
+                     immutable ({}); recording the mount's writes in a new commit instead of \
+                     rewriting one",
+                    self.key.1, self.key.0, err.message
+                );
+            }
+            true
+        })
+    }
+}
+
+/// Where to merge writes made on a commit whose change has one visible
+/// commit, `successor`, at head:
+///
+/// * `@` if it is `successor` or descends from it (`jj commit` or `jj new`
+///   in another mount): the writes belong to `@`, and `successor` (which
+///   may be bookmarked or pushed by now) stays as it is;
+/// * else `successor`: `@` moved to an unrelated commit (`jj edit`), and as
+///   in stock jj, the writes go into the change they were made on;
+/// * a target that is not the workspace's `@` is never rewritten when it
+///   is immutable: the writes go into a new commit on top of it. `@`
+///   itself is rewritten without asking, as stock jj's snapshot does, so a
+///   broken `immutable_heads()` can't make every snapshot stack a commit.
+fn choose_target(
+    head: &ReadonlyRepo,
+    immutability: &Immutability<'_>,
+    successor: Commit,
+    wc: &Commit,
+) -> Result<Target, DaemonError> {
+    let wc_descends = head
+        .index()
+        .is_ancestor(successor.id(), wc.id())
+        .block_on()
+        .map_err(backend)?;
+    let (commit, at) = if wc_descends {
+        (wc.clone(), true)
+    } else {
+        (successor, false)
+    };
+    Ok(Target {
+        on_top: !at && immutability.is_immutable(head, &commit),
+        commit,
+        at,
+    })
+}
+
+/// The first 12 digits of a hex id, as jj shows ids.
+fn short_hex(hex: &str) -> &str {
+    &hex[..hex.len().min(12)]
 }
 
 /// Without changes in the mount: brings the working copy and jjfsd's view
 /// to `wc_commit`, `@` at `repo`'s operation. If the view (`base`) shows
 /// another tree, `@`'s tree is checked out on jjfsd, keeping the writes
 /// after `snapshot_gen` (recorded first, as for a snapshot); then the
-/// working copy records `@`. Nothing to do: nothing is written.
+/// working copy records `@`. Nothing to do: nothing is written. Returns
+/// whether a tree was checked out.
 fn follow(
     daemon: &Daemon,
     key: &WorkspaceKey,
@@ -468,13 +855,15 @@ fn follow(
     wc_commit: &Commit,
     base: &[u8],
     snapshot_gen: u64,
-) -> Result<(), DaemonError> {
+) -> Result<bool, DaemonError> {
     let tree = wc_commit.tree();
     let root = flatten(&tree).block_on().map_err(backend)?.to_bytes();
     let wc = vfs_locked(&mut locked);
-    if root != base {
+    let checked_out = root != base;
+    if checked_out {
         wc.record_pending(Pending {
             operation_id: None,
+            at_operation_id: Some(repo.op_id().clone()),
             root: root.clone(),
             tree: tree.clone(),
             commit_id: Some(wc_commit.id().clone()),
@@ -491,7 +880,7 @@ fn follow(
         && wc.old_commit_id() == Some(wc_commit.id())
         && wc.old_operation_id() == repo.op_id()
     {
-        return Ok(());
+        return Ok(false);
     }
     let wc = vfs_locked(&mut locked);
     wc.set_tree(tree);
@@ -499,7 +888,18 @@ fn follow(
     locked
         .finish(repo.op_id().clone())
         .block_on()
-        .map_err(backend)
+        .map_err(backend)?;
+    Ok(checked_out)
+}
+
+/// The workspace `name`'s working-copy commit in `view`.
+fn wc_commit_of(view: &jj_lib::view::View, name: &WorkspaceName) -> Result<CommitId, DaemonError> {
+    view.get_wc_commit_id(name).cloned().ok_or_else(|| {
+        DaemonError::precondition(
+            "NO_WORKING_COPY",
+            format!("Workspace {} has no working-copy commit", name.as_symbol()),
+        )
+    })
 }
 
 /// Before a command's operation is published: checks the new `@` out on
@@ -545,6 +945,7 @@ pub(crate) fn check_out_before_publish(
     // Recorded first, as for a snapshot: a re-attach settles a lost answer.
     wc.record_pending(Pending {
         operation_id: Some(operation.id().clone()),
+        at_operation_id: None,
         root: root.clone(),
         tree,
         commit_id: Some(wc_id.clone()),
