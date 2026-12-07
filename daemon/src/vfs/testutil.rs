@@ -75,7 +75,9 @@ pub(crate) struct Harness {
     pub socket: PathBuf,
     /// The backing workspace, canonical.
     pub backing: PathBuf,
-    _temp_dir: tempfile::TempDir,
+    temp_dir: tempfile::TempDir,
+    /// The jj-server the backing repository is in, if any.
+    _server: Option<TestServer>,
     pub workspace: v1alpha::WorkspaceRef,
     /// One loader, so that every tree the test writes is in the same `Store`.
     repo_loader: RepoLoader,
@@ -86,26 +88,47 @@ impl Harness {
     /// Starts a jj-daemon with an empty backing repository, on jj's simple
     /// backend.
     pub async fn new() -> Self {
-        Self::with_backend(false).await
+        Self::with_backend(Backend::Simple).await
     }
 
     /// Starts a jj-daemon with an empty backing repository, on the Git
     /// backend, as `jj git init` makes it.
     pub async fn new_git() -> Self {
-        Self::with_backend(true).await
+        Self::with_backend(Backend::Git).await
     }
 
-    async fn with_backend(git: bool) -> Self {
+    /// Starts a jj-daemon with a backing workspace made by `jj server init`
+    /// in a memory jj-server, as the workspace `default`. Needs
+    /// `JJ_SERVER_BIN` and `JJ_SERVER_JJ`, as `test_daemon_server` does.
+    pub async fn new_server() -> Self {
+        Self::with_backend(Backend::Server).await
+    }
+
+    async fn with_backend(backend: Backend) -> Self {
         let temp_dir = tempfile::Builder::new()
             .prefix("jjd-vfs-")
             .tempdir_in("/tmp")
             .unwrap();
         let backing = temp_dir.path().join("backing");
         let mount = temp_dir.path().join("mount");
-        std::fs::create_dir(&backing).unwrap();
         std::fs::create_dir(&mount).unwrap();
         std::fs::write(temp_dir.path().join("config.toml"), USER_CONFIG).unwrap();
-        let (workspace, _) = if git {
+        let mut server = None;
+        let workspace = if backend == Backend::Server {
+            let started = TestServer::start();
+            started.init(temp_dir.path(), "backing", "default");
+            server = Some(started);
+            jj_lib::default_backend_factories::default_workspace_loader_factory()
+                .create(&backing)
+                .unwrap()
+                .load(
+                    &settings(),
+                    &crate::server::store_factories(),
+                    &crate::server::working_copy_factories(),
+                )
+                .unwrap()
+        } else if backend == Backend::Git {
+            std::fs::create_dir(&backing).unwrap();
             Workspace::init_internal_git(
                 &settings(),
                 &backing,
@@ -113,10 +136,15 @@ impl Harness {
                 gix::hash::Kind::Sha1,
             )
             .block_on()
+            .unwrap()
+            .0
         } else {
-            Workspace::init_simple(&settings(), &backing, WorkspaceName::DEFAULT).block_on()
-        }
-        .unwrap();
+            std::fs::create_dir(&backing).unwrap();
+            Workspace::init_simple(&settings(), &backing, WorkspaceName::DEFAULT)
+                .block_on()
+                .unwrap()
+                .0
+        };
         let repo_loader = workspace.repo_loader().clone();
         let registry_path = temp_dir.path().join("workspaces.toml");
         crate::workspace_add::run_vfs(
@@ -165,7 +193,8 @@ impl Harness {
         ));
         Self {
             backing: dunce::canonicalize(&backing).unwrap(),
-            _temp_dir: temp_dir,
+            temp_dir,
+            _server: server,
             services,
             socket,
             workspace: v1alpha::WorkspaceRef {
@@ -175,6 +204,25 @@ impl Harness {
             repo_loader,
             stop: Some(stop),
         }
+    }
+
+    /// Makes jj-daemon's own work in the workspace run as the user with
+    /// `email`, as after a command from another environment.
+    pub fn set_user_email(&self, email: &str) {
+        let config = self.temp_dir.path().join("config-other.toml");
+        std::fs::write(&config, USER_CONFIG.replace("test.user@example.com", email)).unwrap();
+        self.daemon().vfs.set_environment(HashMap::from([
+            (
+                "HOME".to_owned(),
+                self.temp_dir
+                    .path()
+                    .join("home")
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            ("JJ_CONFIG".to_owned(), config.to_str().unwrap().to_owned()),
+        ]));
     }
 
     /// The daemon state.
@@ -341,6 +389,14 @@ impl Drop for Harness {
             stop.send(()).ok();
         }
     }
+}
+
+/// The backing repository's backend.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Simple,
+    Git,
+    Server,
 }
 
 /// A jj-server with in-memory storage (`JJ_SERVER_BIN`), killed on drop.
@@ -648,5 +704,31 @@ impl super::throttle::Clock for ManualClock {
         Box::pin(async move {
             now.wait_for(|now| *now >= deadline).await.ok();
         })
+    }
+}
+
+impl Harness {
+    /// The operation id `default`'s record on jj-server names (a backing
+    /// workspace in jj-server only).
+    pub fn record_operation(&self) -> Vec<u8> {
+        let config = jj_server_lib::util::JjServerConfig::load_from_store(
+            &self.backing.join(".jj").join("repo").join("store"),
+        )
+        .unwrap();
+        jj_server_lib::util::run_async(move || async move {
+            let mut client =
+                jj_server_lib::util::connect_workspace_client(config.server_url).await?;
+            let record = client
+                .get_workspace(jj_server_common::workspace::GetWorkspaceRequest {
+                    repo_id: config.repo_id,
+                    workspace_name: "default".to_owned(),
+                })
+                .await?
+                .into_inner()
+                .workspace
+                .expect("default has a record");
+            Ok(record.operation_id)
+        })
+        .unwrap()
     }
 }

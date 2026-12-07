@@ -20,11 +20,13 @@
 //! head meanwhile. jj-daemon doesn't report that case as `MERGED`; the
 //! `MERGED` outcome stays in the protocol but no backend reports it.
 //!
-//! This is the local implementation, for a backing jj workspace: jj-lib
-//! publishes as stock jj does, which never fails on a moved head but leaves
-//! two heads, and the next command merges them, printing what stock jj
-//! prints. So output matches stock jj. A Commit Cloud backend replaces the
-//! body of [`publish`]; callers don't change.
+//! jj-lib publishes as stock jj does, which never fails on a moved head but
+//! leaves two heads, and the next command merges them, printing what stock jj
+//! prints. So output matches stock jj. That holds for a local backing
+//! workspace and for one in jj-server, whose stores add the operation to the
+//! server's operation heads. In jj-server, an operation that moves a
+//! workspace's `@` is published together with the move of its workspace
+//! record, through a [`Claim`] (see [`crate::server`]).
 
 use std::sync::Arc;
 
@@ -80,7 +82,6 @@ pub struct Published {
 /// The operation couldn't be written, or couldn't be published. An error
 /// before `publishing` is called means nothing was published; an error after
 /// it means the operation may have been published.
-#[expect(unused_variables, reason = "claims are not implemented yet")]
 pub fn publish(
     tx: Transaction,
     description: &str,
@@ -94,6 +95,17 @@ pub fn publish(
         .write(description)
         .block_on()
         .map_err(DaemonError::internal)?;
+    let checked = match claim
+        .map(|claim| claim.check(unpublished.operation()))
+        .transpose()
+    {
+        Ok(checked) => checked,
+        Err(err) => {
+            // Kept in the stores, but not published.
+            drop(unpublished.leave_unpublished());
+            return Err(err);
+        }
+    };
     if let Err(err) = before_publish(unpublished.operation()) {
         // Kept in the stores, but not published.
         drop(unpublished.leave_unpublished());
@@ -106,7 +118,14 @@ pub fn publish(
         return Err(err);
     }
     publishing();
-    let repo = publish_operation(unpublished)?;
+    let repo = match claim.zip(checked.as_ref()) {
+        Some((claim, checked)) => {
+            let repo = unpublished.leave_unpublished();
+            claim.publish(checked, repo.operation())?;
+            repo
+        }
+        None => publish_operation(unpublished)?,
+    };
     let operation_ids = vec![repo.op_id().as_bytes().to_vec()];
     // Another operation published on the same head meanwhile (another
     // client, or a command run with --at-operation) leaves two heads; the
@@ -122,21 +141,16 @@ pub fn publish(
 }
 
 /// Publishes an operation that is already written: makes it an operation
-/// head.
-///
-/// This is where a remote store (jj-server) publishes with compare-and-swap
-/// instead. Every operation jj-daemon publishes, a command's or a VFS
+/// head. Every operation jj-daemon publishes, a command's or a VFS
 /// snapshot's, goes through here.
+///
+/// With jj-server's stores, this adds the operation to the server's
+/// operation heads. Adding a head never fails because the head moved; an
+/// operation that moves a workspace's `@` goes through [`Claim::publish`]
+/// instead. Merging heads is left to the next command, as in stock jj.
 pub fn publish_operation(
     unpublished: UnpublishedOperation,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
-    // TODO(jj-server): THE PUBLISH HOOK. With jj-server's stores, publish
-    // here with `PublishOperation`, then `UpdateWorkspace(expected_operation_id
-    // = the head the command loaded)`. On `ABORTED` (someone else moved the
-    // head), keep the operation unpublished locally, mark the workspace
-    // "behind the server", fail the command and stop background publishing
-    // for the workspace. Merging heads is left to the next command, as in
-    // stock jj.
     // Updating the operation heads adds the new head before it removes the
     // old ones, so an error here may come after the operation is a head.
     unpublished
@@ -151,23 +165,22 @@ pub fn publish_operation(
 /// With `claim`, the operation is published together with the workspace's
 /// record move, as by [`publish`]; a retry after an unknown outcome is
 /// idempotent.
-#[expect(unused_variables, reason = "claims are not implemented yet")]
 pub fn publish_written_operation(
     repo_loader: &RepoLoader,
     id: &OperationId,
     claim: Option<&Claim>,
 ) -> Result<(), DaemonError> {
-    async {
-        let operation = repo_loader.load_operation(id).await?;
-        let op_heads_store = repo_loader.op_heads_store();
-        let _lock = op_heads_store.lock().await?;
-        op_heads_store
-            .update_op_heads(operation.parent_ids(), operation.id())
-            .await?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    let operation = repo_loader
+        .load_operation(id)
+        .block_on()
+        .map_err(DaemonError::internal)?;
+    match claim {
+        Some(claim) => {
+            let checked = claim.check(&operation)?;
+            claim.publish(&checked, &operation)
+        }
+        None => crate::server::publish_alone(repo_loader, &operation),
     }
-    .block_on()
-    .map_err(DaemonError::internal)
 }
 
 #[cfg(test)]

@@ -33,17 +33,18 @@
 //! unpublished operation. jj-daemon is the only writer of the record: the
 //! working copy it loads doesn't write it.
 
-#![expect(dead_code, unused_variables, reason = "not implemented yet")]
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use jj_lib::default_backend_factories::default_backend_factories;
 use jj_lib::default_backend_factories::default_working_copy_factories;
 use jj_lib::local_working_copy::LocalWorkingCopyFactory;
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
 use jj_lib::operation::Operation;
+use jj_lib::ref_name::WorkspaceName;
 use jj_lib::ref_name::WorkspaceNameBuf;
 use jj_lib::repo::RepoLoader;
 use jj_lib::settings::UserSettings;
@@ -54,10 +55,14 @@ use jj_lib::working_copy::WorkingCopyFactory;
 use jj_lib::working_copy::WorkingCopyStateError;
 use jj_lib::workspace::WorkingCopyFactories;
 use jj_lib::workspace::Workspace;
+use jj_server_common::workspace::GetWorkspaceRequest;
+use jj_server_common::workspace::WorkspaceState;
 use jj_server_lib::StoreFactoriesExt as _;
 use jj_server_lib::util::JjServerConfig;
 use jj_server_lib::working_copy::JjServerWorkingCopy;
 use jj_server_lib::working_copy::JjServerWorkingCopyFactory;
+use jj_server_lib::workspace_publish::WorkspacePublish;
+use pollster::FutureExt as _;
 
 use crate::error::DaemonError;
 
@@ -68,6 +73,14 @@ pub const WORKSPACE_MOVED_ON_SERVER: &str = "WORKSPACE_MOVED_ON_SERVER";
 /// The name of jj-server's stores (backend, operation store, operation heads
 /// store, index) and working copy.
 const JJ_SERVER: &str = "jj_server";
+
+/// How long a claim waits for jj-server, as jj-server's own working copy
+/// waits for its sync.
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many operations back from the new one a claim looks for the record's
+/// operation. Further back, the record counts as moved.
+const ANCESTRY_LIMIT: usize = 10_000;
 
 /// jj-lib's default store factories, plus jj-server's.
 pub fn store_factories() -> StoreFactories {
@@ -159,7 +172,16 @@ impl Claim {
     /// The claim for an operation that moves `workspace`'s `@`. None if the
     /// workspace's operations are stored locally.
     pub fn of(workspace: &Workspace, settings: &UserSettings) -> Result<Option<Self>, DaemonError> {
-        todo!()
+        let Some(config) = config_of(workspace)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            config,
+            repo_loader: workspace.repo_loader().clone(),
+            workspace_name: workspace.workspace_name().to_owned(),
+            user: jj_server_lib::working_copy::resolve_user(settings),
+            timeout: CLAIM_TIMEOUT,
+        }))
     }
 
     /// Checks that the record is at `operation` or one of its ancestors: that
@@ -170,7 +192,14 @@ impl Claim {
     ///
     /// `WORKSPACE_MOVED_ON_SERVER` if the record is at another operation.
     pub fn check(&self, operation: &Operation) -> Result<Checked, DaemonError> {
-        todo!()
+        let from = self.record_operation()?;
+        if let Some(from) = &from
+            && from != operation.id()
+            && !self.is_ancestor(from, operation)?
+        {
+            return Err(self.moved());
+        }
+        Ok(Checked { from })
     }
 
     /// Publishes `operation`, which must be written, and moves the record to
@@ -181,24 +210,210 @@ impl Claim {
     ///
     /// `WORKSPACE_MOVED_ON_SERVER` if the record moved since the check:
     /// nothing was published. After any other error it's unknown whether the
-    /// operation was published; publishing it again is safe.
+    /// operation was published; publishing it again is safe. A retry
+    /// after an earlier attempt published it succeeds, also when another client
+    /// has moved the record on since.
     pub fn publish(&self, checked: &Checked, operation: &Operation) -> Result<(), DaemonError> {
-        todo!()
+        let Some(state) = self.state_at(operation)? else {
+            // The operation removed the workspace (`jj workspace forget`):
+            // there is no `@` to record.
+            return publish_alone(&self.repo_loader, operation);
+        };
+        let expected = checked
+            .from
+            .as_ref()
+            .map_or_else(Vec::new, |id| id.as_bytes().to_vec());
+        let published = jj_server_lib::workspace_publish::publish_operation_with_workspace(
+            &self.config,
+            operation,
+            state,
+            expected,
+            self.timeout,
+        )
+        .block_on()
+        .map_err(DaemonError::internal)?;
+        match published {
+            WorkspacePublish::Published { .. } => Ok(()),
+            // An earlier attempt whose answer was lost published it, and another client has
+            // built on it since: it is published, which is what this call is for.
+            WorkspacePublish::PublishedRecordMoved => Ok(()),
+            WorkspacePublish::Moved => Err(self.moved()),
+        }
+    }
+
+    fn moved(&self) -> DaemonError {
+        let mut err = DaemonError::new(
+            tonic::Code::FailedPrecondition,
+            WORKSPACE_MOVED_ON_SERVER,
+            format!(
+                "Workspace {} moved on jj-server to an operation this command didn't start from; \
+                 nothing was changed",
+                self.workspace_name.as_symbol()
+            ),
+        );
+        err.hints.push(
+            "Another client is changing this workspace; run the command again once its change is \
+             published."
+                .to_owned(),
+        );
+        err
+    }
+
+    /// Whether `ancestor` is `operation` or one of its ancestors, looking at
+    /// most [`ANCESTRY_LIMIT`] operations back.
+    fn is_ancestor(
+        &self,
+        ancestor: &OperationId,
+        operation: &Operation,
+    ) -> Result<bool, DaemonError> {
+        if ancestor == self.repo_loader.op_store().root_operation_id() {
+            return Ok(true);
+        }
+        async {
+            let mut ancestors = std::pin::pin!(
+                jj_lib::op_walk::walk_ancestors(std::slice::from_ref(operation))
+                    .take(ANCESTRY_LIMIT)
+            );
+            while let Some(found) = ancestors.next().await {
+                if found?.id() == ancestor {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        .block_on()
+        .map_err(|err: jj_lib::op_store::OpStoreError| DaemonError::internal(err))
+    }
+
+    /// The record's state at `operation`: `@` and its tree there. None if
+    /// the workspace has no `@` there.
+    fn state_at(&self, operation: &Operation) -> Result<Option<WorkspaceState>, DaemonError> {
+        let view = operation.view().block_on().map_err(DaemonError::internal)?;
+        let name: &WorkspaceName = &self.workspace_name;
+        let Some(wc_id) = view.get_wc_commit_id(name).cloned() else {
+            return Ok(None);
+        };
+        let tree = self
+            .repo_loader
+            .store()
+            .get_commit(&wc_id)
+            .map_err(DaemonError::internal)?
+            .tree();
+        let tree_ids: Vec<Vec<u8>> = tree
+            .tree_ids()
+            .iter()
+            .map(|id| id.as_bytes().to_vec())
+            .collect();
+        #[expect(deprecated, reason = "tree_id is the legacy form of tree_ids[0]")]
+        Ok(Some(WorkspaceState {
+            repo_id: self.config.repo_id.clone(),
+            user: self.user.clone(),
+            workspace_name: self.workspace_name.as_str().to_owned(),
+            commit_id: wc_id.as_bytes().to_vec(),
+            operation_id: operation.id().as_bytes().to_vec(),
+            tree_id: tree_ids[0].clone(),
+            tree_ids,
+            conflict_labels: tree.labels().as_slice().to_vec(),
+            // Every path: jj-daemon workspaces have no sparse patterns.
+            sparse_patterns: vec![String::new()],
+            sparse_patterns_set: true,
+        }))
+    }
+
+    /// The operation the workspace's record is at, if it exists.
+    fn record_operation(&self) -> Result<Option<OperationId>, DaemonError> {
+        let request = GetWorkspaceRequest {
+            repo_id: self.config.repo_id.clone(),
+            workspace_name: self.workspace_name.as_str().to_owned(),
+        };
+        let server_url = self.config.server_url.clone();
+        let record = self.call(async move {
+            let mut client = jj_server_lib::util::connect_workspace_client(server_url).await?;
+            Ok(client.get_workspace(request).await?.into_inner().workspace)
+        })?;
+        Ok(record.map(|record| OperationId::new(record.operation_id)))
+    }
+
+    /// Runs `call` on jj-server's client runtime, within the claim's
+    /// deadline.
+    fn call<T, F>(&self, call: F) -> Result<T, DaemonError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
+    {
+        let timeout = self.timeout;
+        jj_server_lib::util::run_async(move || async move {
+            tokio::time::timeout(timeout, call)
+                .await
+                .map_err(|_| format!("jj-server didn't answer within {timeout:?}"))?
+        })
+        .map_err(DaemonError::internal)
     }
 }
 
 /// Makes the written `operation` an operation head, without a workspace
 /// record.
 pub fn publish_alone(repo_loader: &RepoLoader, operation: &Operation) -> Result<(), DaemonError> {
-    todo!()
+    async {
+        let op_heads_store = repo_loader.op_heads_store();
+        let _lock = op_heads_store.lock().await?;
+        op_heads_store
+            .update_op_heads(operation.parent_ids(), operation.id())
+            .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .block_on()
+    .map_err(DaemonError::internal)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vfs::testutil::TestServer;
     use crate::vfs::testutil::USER_CONFIG;
     use crate::vfs::testutil::settings;
+
+    /// A jj-server that accepts connections and never answers: the claim
+    /// fails within its deadline instead of holding the workspace's lock
+    /// for good.
+    #[test]
+    fn test_claim_has_a_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = vec![];
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (workspace, repo) =
+            Workspace::init_simple(&settings(), temp_dir.path(), WorkspaceName::DEFAULT)
+                .block_on()
+                .unwrap();
+        let claim = Claim {
+            config: JjServerConfig {
+                server_url: format!("http://{address}"),
+                repo_id: "repo".to_owned(),
+                project_id: None,
+            },
+            repo_loader: workspace.repo_loader().clone(),
+            workspace_name: WorkspaceName::DEFAULT.to_owned(),
+            user: String::new(),
+            timeout: Duration::from_secs(1),
+        };
+        let operation = repo.operation().clone();
+        let (sender, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            sender
+                .send(claim.check(&operation).map_err(|err| err.message))
+                .ok();
+        });
+        let outcome = outcome
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the claim is still waiting for jj-server");
+        let err = outcome.unwrap_err();
+        assert!(err.contains("didn't answer within"), "{err}");
+    }
 
     /// jj-daemon moves a jj-server workspace's record itself, with
     /// compare-and-swap. The working copy it loads for a backing workspace
@@ -217,5 +432,129 @@ mod tests {
             .load(&settings(), &store_factories(), &working_copy_factories())
             .unwrap();
         assert_ne!(workspace.working_copy().name(), JjServerWorkingCopy::name());
+    }
+
+    /// Another client publishes and moves the record between this one's check
+    /// and its publish: the publish is refused, and its operation is not an
+    /// operation head.
+    #[test]
+    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+    fn test_server_record_moved_after_the_check_publishes_nothing() {
+        use jj_lib::repo::Repo as _;
+
+        let server = TestServer::start();
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("config.toml"), USER_CONFIG).unwrap();
+        server.init(temp_dir.path(), "backing", "default");
+        let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+            .create(&temp_dir.path().join("backing"))
+            .unwrap()
+            .load(&settings(), &store_factories(), &working_copy_factories())
+            .unwrap();
+        let repo = workspace
+            .repo_loader()
+            .load_at_head(Some(WorkspaceName::DEFAULT))
+            .block_on()
+            .unwrap();
+        let claim = Claim::of(&workspace, &settings()).unwrap().unwrap();
+        // An operation that moves `@` to a new commit.
+        let write = |description: &str| {
+            let mut tx = repo.start_transaction();
+            let store = repo.store().clone();
+            let commit = tx
+                .repo_mut()
+                .new_commit(
+                    vec![store.root_commit_id().clone()],
+                    store.empty_merged_tree(),
+                )
+                .set_description(description)
+                .write()
+                .block_on()
+                .unwrap();
+            tx.repo_mut()
+                .set_wc_commit(WorkspaceName::DEFAULT.to_owned(), commit.id().clone())
+                .unwrap();
+            tx.write(description)
+                .block_on()
+                .unwrap()
+                .leave_unpublished()
+        };
+        let ours = write("ours");
+        let theirs = write("theirs");
+
+        let checked = claim.check(ours.operation()).unwrap();
+        let their_check = claim.check(theirs.operation()).unwrap();
+        claim.publish(&their_check, theirs.operation()).unwrap();
+        let err = claim.publish(&checked, ours.operation()).unwrap_err();
+        assert_eq!(err.reason, WORKSPACE_MOVED_ON_SERVER, "{err:?}");
+
+        let heads = workspace
+            .repo_loader()
+            .op_heads_store()
+            .get_op_heads()
+            .block_on()
+            .unwrap();
+        assert!(heads.contains(theirs.op_id()), "{heads:?}");
+        assert!(!heads.contains(ours.op_id()), "{heads:?}");
+        // Checking again shows the record at their operation, which ours
+        // doesn't build on.
+        let err = claim.check(ours.operation()).unwrap_err();
+        assert_eq!(err.reason, WORKSPACE_MOVED_ON_SERVER, "{err:?}");
+    }
+
+    /// A publish whose answer was lost is retried after another client built on
+    /// it and moved the record on: the operation is published, so the retry
+    /// succeeds rather than reporting the record as moved.
+    #[test]
+    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+    fn test_server_retry_after_the_record_moved_on_is_published() {
+        use jj_lib::repo::Repo as _;
+
+        let server = TestServer::start();
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("config.toml"), USER_CONFIG).unwrap();
+        server.init(temp_dir.path(), "backing", "default");
+        let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+            .create(&temp_dir.path().join("backing"))
+            .unwrap()
+            .load(&settings(), &store_factories(), &working_copy_factories())
+            .unwrap();
+        let claim = Claim::of(&workspace, &settings()).unwrap().unwrap();
+        // An operation on `parent` that moves `@` to a new commit.
+        let write = |parent: &Operation, description: &str| {
+            let repo = workspace.repo_loader().load_at(parent).block_on().unwrap();
+            let mut tx = repo.start_transaction();
+            let store = repo.store().clone();
+            let commit = tx
+                .repo_mut()
+                .new_commit(
+                    vec![store.root_commit_id().clone()],
+                    store.empty_merged_tree(),
+                )
+                .set_description(description)
+                .write()
+                .block_on()
+                .unwrap();
+            tx.repo_mut()
+                .set_wc_commit(WorkspaceName::DEFAULT.to_owned(), commit.id().clone())
+                .unwrap();
+            tx.write(description)
+                .block_on()
+                .unwrap()
+                .leave_unpublished()
+        };
+        let head = workspace
+            .repo_loader()
+            .load_at_head(Some(WorkspaceName::DEFAULT))
+            .block_on()
+            .unwrap();
+        let ours = write(head.operation(), "ours");
+        let checked = claim.check(ours.operation()).unwrap();
+        claim.publish(&checked, ours.operation()).unwrap();
+        let theirs = write(ours.operation(), "theirs");
+        let their_check = claim.check(theirs.operation()).unwrap();
+        claim.publish(&their_check, theirs.operation()).unwrap();
+        // The retry of ours, with the check it was made with.
+        claim.publish(&checked, ours.operation()).unwrap();
     }
 }
