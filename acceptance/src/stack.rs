@@ -340,6 +340,11 @@ impl Stack {
     /// status` to work there (jjfsd attaches its control stream after
     /// mounting).
     fn start_jjfsd(&mut self) {
+        self.start_jjfsd_until(Settle::JjStatus);
+    }
+
+    /// Starts jjfsd and waits as far as `settle`.
+    fn start_jjfsd_until(&mut self, settle: Settle) {
         let jjfsd = launch::jjfsd(
             &self.ctx,
             &self.socket,
@@ -350,7 +355,7 @@ impl Stack {
         )
         .or_red();
         let jjfsd = self.jjfsd.insert(jjfsd);
-        wait_for_mount(&self.ctx, jjfsd, &self.mount);
+        wait_for_mount(&self.ctx, jjfsd, &self.mount, settle);
     }
 
     /// Starts a second jj-daemon and jjfsd that mount the same workspace,
@@ -428,7 +433,7 @@ impl Stack {
         )
         .or_red();
         let jjfsd = second.jjfsd.insert(jjfsd);
-        wait_for_mount(ctx, jjfsd, &second.mount);
+        wait_for_mount(ctx, jjfsd, &second.mount, Settle::JjStatus);
     }
 
     /// Makes `backing-b`, the second jj-daemon's backing: a second
@@ -499,6 +504,13 @@ impl Stack {
     /// The second mount (after [`Stack::start_second`]).
     pub fn second_mount(&self) -> &Path {
         &self.second.as_ref().expect("no second mount").mount
+    }
+
+    /// jjfsd's state directory (`--state-dir`): its staging files, and the
+    /// `lost-<unix seconds>/` directories a new jjfsd moves an earlier
+    /// one's leftovers to.
+    pub fn jjfsd_state(&self) -> &Path {
+        &self.jjfsd_state
     }
 
     /// Runs `script` with bash in the mount, killed after `timeout`.
@@ -870,6 +882,18 @@ impl Stack {
         }
     }
 
+    /// Starts jjfsd again after [`Stack::kill`], as [`Stack::restart`]
+    /// does, but returns as soon as the `.jj` marker is in the mount: it
+    /// runs no `jj status`, whose snapshot would settle what the new jjfsd
+    /// recovered.
+    pub fn restart_jjfsd_unsettled(&mut self) {
+        if let Some(mut old) = self.jjfsd.take() {
+            old.kill();
+        }
+        mount::unmount(&self.mount);
+        self.start_jjfsd_until(Settle::Marker);
+    }
+
     /// Stops (SIGSTOP) or resumes (SIGCONT) jj-server: "unavailable" for a
     /// server whose memory store must survive.
     pub fn pause_server(&self, paused: bool) {
@@ -962,10 +986,19 @@ impl Stack {
     }
 }
 
-/// Waits for the `.jj` marker in `mount`, then for `jj status` to work
-/// there (jjfsd attaches its control stream after mounting). `mount` is a
-/// direct child of the temporary root.
-fn wait_for_mount(ctx: &Ctx, jjfsd: &mut ManagedChild, mount: &Path) {
+/// How far a start of jjfsd waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// For the `.jj` marker in the mount.
+    Marker,
+    /// Then for `jj status` to work there.
+    JjStatus,
+}
+
+/// Waits for the `.jj` marker in `mount`, then, with [`Settle::JjStatus`],
+/// for `jj status` to work there (jjfsd attaches its control stream after
+/// mounting). `mount` is a direct child of the temporary root.
+fn wait_for_mount(ctx: &Ctx, jjfsd: &mut ManagedChild, mount: &Path, settle: Settle) {
     let marker = format!(
         "cat {}/.jj/working_copy/type",
         mount.file_name().unwrap().to_str().unwrap()
@@ -992,6 +1025,9 @@ fn wait_for_mount(ctx: &Ctx, jjfsd: &mut ManagedChild, mount: &Path) {
              {MOUNT_TIMEOUT:?}; last attempt: {last}",
             mount.display()
         ));
+    }
+    if settle == Settle::Marker {
+        return;
     }
     let ready = poll_until(MOUNT_TIMEOUT, || {
         let output = launch::jj(ctx, mount, ["status"], Duration::from_secs(10));

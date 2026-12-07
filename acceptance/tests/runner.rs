@@ -17,6 +17,7 @@
 //! `<flow>::server`). See `acceptance/README.md`.
 
 mod checkout_in_mount;
+mod crash_after_write_reply;
 mod daemon_unavailable;
 mod diverged_mount;
 mod editor_saves;
