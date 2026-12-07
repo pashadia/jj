@@ -521,16 +521,27 @@ fn process_cleanup() {
 /// which keeps that pid. `$!` of a background `setsid` is not used: it names
 /// `setsid` itself, which forks when it leads its process group, so `sleep`
 /// may run under another pid.
+///
+/// The outer shell reads the pid through a command substitution, which
+/// waits until the grandchild closes its end of the pipe, after it has
+/// printed its pid and so after `setsid`. Without that wait the outer shell
+/// can exit first, and the harness then reads its output and kills its
+/// process group before the grandchild has printed its pid or left the
+/// group.
 fn detached_grandchild(ctx: &Ctx, dir: &std::path::Path) -> libc::pid_t {
     let output = launch::bash(
         ctx,
         dir,
-        "setsid -f bash -c 'echo $$ >&3; exec 3>&-; exec -c sleep 600' 3>&1 </dev/null >/dev/null \
-         2>&1",
+        "pid=$(setsid -f bash -c 'echo $$; exec >&-; exec -c sleep 600' </dev/null 2>/dev/null) \
+         && echo \"$pid\"",
         Duration::from_secs(10),
     );
     assert!(output.success(), "{}", output.describe());
-    let pid = output.stdout_str().trim().parse().unwrap();
+    let pid: libc::pid_t = output
+        .stdout_str()
+        .trim()
+        .parse()
+        .unwrap_or_else(|err| panic!("no grandchild pid ({err}): {}", output.describe()));
     let cmdline = || {
         std::fs::read(format!("/proc/{pid}/cmdline"))
             .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
