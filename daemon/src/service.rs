@@ -501,7 +501,7 @@ fn run_query(
     // The snapshot and merge notices are status lines, which stock jj drops
     // with `--quiet` (`ui.quiet`). Warnings stay.
     if invocation.settings.get_bool("ui.quiet").unwrap_or(false) {
-        notices.clear();
+        notices.retain(|notice| notice.starts_with(crate::vfs::flow::WARNING));
     }
     if let Some(v1alpha::query::Kind::File(file)) = &query.kind {
         if !matches!(
@@ -2035,7 +2035,15 @@ fn execute(
     };
     let base_lines = audible(base_lines);
     let tx_lines = audible(tx_lines);
-    let notices = if quiet { Vec::new() } else { notices };
+    let notices: Vec<String> = if quiet {
+        // Status lines go; warnings (writes that left `@`) stay.
+        notices
+            .into_iter()
+            .filter(|notice| notice.starts_with(crate::vfs::flow::WARNING))
+            .collect()
+    } else {
+        notices
+    };
     let mut rendered: Vec<u8> = notices
         .iter()
         .flat_map(|n| format!("{n}\n").into_bytes())
