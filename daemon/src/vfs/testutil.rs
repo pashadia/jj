@@ -225,6 +225,15 @@ impl Harness {
         ]));
     }
 
+    /// Stops the jj-server the backing repository is in: every later call
+    /// to it fails, as while the server is unreachable.
+    pub fn kill_server(&mut self) {
+        if let Some(server) = &mut self._server {
+            server.child.kill().ok();
+            server.child.wait().ok();
+        }
+    }
+
     /// The daemon state.
     pub fn daemon(&self) -> &Arc<Daemon> {
         &self.services.0
@@ -376,6 +385,22 @@ impl Harness {
         async move { handle.await.unwrap() }
     }
 
+    /// [`Self::snapshot`], also returning the notices for the command.
+    pub fn snapshot_reporting(&self) -> impl Future<Output = SnapshotReport> + use<> {
+        let daemon = self.daemon().clone();
+        let workspace = self.workspace.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let entry = super::registry_entry(&daemon, &workspace).unwrap();
+            let invocation = super::background_invocation(&daemon, &entry)?;
+            let cached = daemon.workspaces.get(&invocation)?;
+            let mut locked = daemon.workspaces.lock(&cached)?;
+            let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
+            crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets)
+                .map(|(repo, info)| (repo, info.notices))
+        });
+        async move { handle.await.unwrap() }
+    }
+
     /// Writes `files` as the tree of `default`'s working-copy commit.
     pub fn set_wc_files(&self, files: &[(&str, Content<'_>)]) -> Commit {
         let tree = write_tree(&self.repo().store().clone(), files);
@@ -523,6 +548,10 @@ pub(crate) fn changed(path: &str, kind: v1alpha::changed_entry::Kind) -> v1alpha
         kind: Some(kind),
     }
 }
+
+/// The repository after a snapshot, and the notices for the command.
+pub(crate) type SnapshotReport =
+    Result<(Arc<ReadonlyRepo>, Vec<String>), crate::error::DaemonError>;
 
 /// A jjfsd played by the test: it attaches a `Control` stream and answers
 /// what the test tells it to.
