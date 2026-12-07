@@ -35,17 +35,29 @@
 
 #![expect(dead_code, unused_variables, reason = "not implemented yet")]
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::default_backend_factories::default_working_copy_factories;
+use jj_lib::local_working_copy::LocalWorkingCopyFactory;
 use jj_lib::op_store::OperationId;
 use jj_lib::operation::Operation;
 use jj_lib::ref_name::WorkspaceNameBuf;
 use jj_lib::repo::RepoLoader;
 use jj_lib::settings::UserSettings;
+use jj_lib::store::Store;
 use jj_lib::store_factories::StoreFactories;
+use jj_lib::working_copy::WorkingCopy;
+use jj_lib::working_copy::WorkingCopyFactory;
+use jj_lib::working_copy::WorkingCopyStateError;
 use jj_lib::workspace::WorkingCopyFactories;
 use jj_lib::workspace::Workspace;
+use jj_server_lib::StoreFactoriesExt as _;
 use jj_server_lib::util::JjServerConfig;
+use jj_server_lib::working_copy::JjServerWorkingCopy;
+use jj_server_lib::working_copy::JjServerWorkingCopyFactory;
 
 use crate::error::DaemonError;
 
@@ -59,19 +71,68 @@ const JJ_SERVER: &str = "jj_server";
 
 /// jj-lib's default store factories, plus jj-server's.
 pub fn store_factories() -> StoreFactories {
-    todo!()
+    let mut factories = default_backend_factories();
+    factories.add_jj_server();
+    factories
 }
 
 /// jj-lib's default working-copy factories, plus one for jj-server's working
 /// copy type.
 pub fn working_copy_factories() -> WorkingCopyFactories {
-    todo!()
+    let mut factories = default_working_copy_factories();
+    factories.insert(
+        JjServerWorkingCopy::name().to_owned(),
+        Box::new(ServerWorkingCopyFactory),
+    );
+    factories
+}
+
+/// Loads jj-server's working copy type as jj's local working copy, which it
+/// wraps: jj-server's own would also write the workspace's record whenever a
+/// checkout finishes, without compare-and-swap, after jj-daemon's
+/// [`Claim`]. Creating one is jj-server's.
+struct ServerWorkingCopyFactory;
+
+impl WorkingCopyFactory for ServerWorkingCopyFactory {
+    fn init_working_copy(
+        &self,
+        store: Arc<Store>,
+        working_copy_path: PathBuf,
+        state_path: PathBuf,
+        operation_id: OperationId,
+        workspace_name: WorkspaceNameBuf,
+        settings: &UserSettings,
+    ) -> Result<Box<dyn WorkingCopy>, WorkingCopyStateError> {
+        JjServerWorkingCopyFactory::new().init_working_copy(
+            store,
+            working_copy_path,
+            state_path,
+            operation_id,
+            workspace_name,
+            settings,
+        )
+    }
+
+    fn load_working_copy(
+        &self,
+        store: Arc<Store>,
+        working_copy_path: PathBuf,
+        state_path: PathBuf,
+        settings: &UserSettings,
+    ) -> Result<Box<dyn WorkingCopy>, WorkingCopyStateError> {
+        LocalWorkingCopyFactory {}.load_working_copy(store, working_copy_path, state_path, settings)
+    }
 }
 
 /// The jj-server repository of a backing workspace, or None if its
 /// operations are stored locally.
 pub fn config_of(workspace: &Workspace) -> Result<Option<JjServerConfig>, DaemonError> {
-    todo!()
+    if workspace.repo_loader().op_heads_store().name() != JJ_SERVER {
+        return Ok(None);
+    }
+    JjServerConfig::load_from_store(&workspace.repo_path().join("store"))
+        .map(Some)
+        .map_err(DaemonError::internal)
 }
 
 /// The compare-and-swap of a workspace's record on jj-server, for an operation
@@ -130,4 +191,31 @@ impl Claim {
 /// record.
 pub fn publish_alone(repo_loader: &RepoLoader, operation: &Operation) -> Result<(), DaemonError> {
     todo!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::testutil::TestServer;
+    use crate::vfs::testutil::USER_CONFIG;
+    use crate::vfs::testutil::settings;
+
+    /// jj-daemon moves a jj-server workspace's record itself, with
+    /// compare-and-swap. The working copy it loads for a backing workspace
+    /// in jj-server must not write the record too, without one, when a
+    /// checkout finishes.
+    #[test]
+    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+    fn test_server_working_copy_does_not_write_the_record() {
+        let server = TestServer::start();
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("config.toml"), USER_CONFIG).unwrap();
+        server.init(temp_dir.path(), "backing", "default");
+        let workspace = jj_lib::default_backend_factories::default_workspace_loader_factory()
+            .create(&temp_dir.path().join("backing"))
+            .unwrap()
+            .load(&settings(), &store_factories(), &working_copy_factories())
+            .unwrap();
+        assert_ne!(workspace.working_copy().name(), JjServerWorkingCopy::name());
+    }
 }

@@ -49,7 +49,7 @@ use crate::service::Daemon;
 use crate::service::Services;
 
 /// The test user's configuration.
-const USER_CONFIG: &str = r#"
+pub(crate) const USER_CONFIG: &str = r#"
 user.name = "Test User"
 user.email = "test.user@example.com"
 operation.username = "test-username"
@@ -304,7 +304,7 @@ impl Harness {
             .unwrap()
             .load(
                 &settings(),
-                &jj_lib::default_backend_factories::default_backend_factories(),
+                &crate::server::store_factories(),
                 &super::working_copy_factories(),
             )
             .unwrap()
@@ -340,6 +340,77 @@ impl Drop for Harness {
         if let Some(stop) = self.stop.take() {
             stop.send(()).ok();
         }
+    }
+}
+
+/// A jj-server with in-memory storage (`JJ_SERVER_BIN`), killed on drop.
+pub(crate) struct TestServer {
+    child: std::process::Child,
+    pub url: String,
+}
+
+impl TestServer {
+    pub fn start() -> Self {
+        use std::io::BufRead as _;
+        let binary = std::env::var_os("JJ_SERVER_BIN").expect("JJ_SERVER_BIN");
+        let mut child = std::process::Command::new(binary)
+            .args(["--store-type", "memory", "--port", "0"])
+            .env("NO_COLOR", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, address) = std::sync::mpsc::channel();
+        // Keeps reading, so that the server never blocks on a full pipe.
+        std::thread::spawn(move || {
+            let mut sender = Some(sender);
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Some((_, rest)) = line.split_once("listening on ")
+                    && let Some(sender) = sender.take()
+                {
+                    let address = rest.split_whitespace().next().unwrap_or_default();
+                    sender.send(address.to_owned()).ok();
+                }
+            }
+        });
+        let address = address
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("jj-server didn't print its address");
+        Self {
+            child,
+            url: format!("http://{address}"),
+        }
+    }
+
+    /// Makes `dir/name` a workspace `workspace_name` of a new repository,
+    /// with jj-server's jj (`JJ_SERVER_JJ`), as the user in
+    /// `dir/config.toml`.
+    pub fn init(&self, dir: &Path, name: &str, workspace_name: &str) {
+        let binary = std::env::var_os("JJ_SERVER_JJ").expect("JJ_SERVER_JJ");
+        let output = std::process::Command::new(binary)
+            .args(["server", "init", "--server", &self.url, "--create"])
+            .args(["--name", "test", "--workspace-name", workspace_name, name])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.join("home"))
+            .env("JJ_CONFIG", dir.join("config.toml"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "jj server init failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
     }
 }
 

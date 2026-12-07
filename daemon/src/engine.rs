@@ -33,7 +33,6 @@ use jj_frontend::workspace_env::WorkspaceEnvironment;
 use jj_frontend::workspace_env::WorkspaceEnvironmentDiagnostics;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
-use jj_lib::default_backend_factories::default_backend_factories;
 use jj_lib::default_backend_factories::default_workspace_loader_factory;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
@@ -144,7 +143,7 @@ impl WorkspaceCache {
         let workspace = loader
             .load(
                 &invocation.settings,
-                &default_backend_factories(),
+                &crate::server::store_factories(),
                 &crate::vfs::working_copy_factories(),
             )
             .map_err(DaemonError::internal)?;

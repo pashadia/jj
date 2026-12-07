@@ -244,9 +244,9 @@ pub(crate) fn required_workspace(
 }
 
 /// The working-copy factories of jj-daemon's backing workspaces: jj's own,
-/// plus the VFS working copy.
+/// jj-server's and the VFS working copy.
 pub(crate) fn working_copy_factories() -> jj_lib::workspace::WorkingCopyFactories {
-    let mut factories = jj_lib::default_backend_factories::default_working_copy_factories();
+    let mut factories = crate::server::working_copy_factories();
     factories.insert(
         working_copy::VFS_WORKING_COPY_TYPE.to_owned(),
         Box::new(working_copy::VfsWorkingCopyFactory),
@@ -261,8 +261,6 @@ pub(crate) fn working_copy_factories() -> jj_lib::workspace::WorkingCopyFactorie
 pub(crate) fn make_vfs_working_copy(
     backing_root: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use jj_lib::default_backend_factories::default_backend_factories;
-    use jj_lib::default_backend_factories::default_working_copy_factories;
     use jj_lib::default_backend_factories::default_workspace_loader_factory;
     use jj_lib::repo::Repo as _;
     use pollster::FutureExt as _;
@@ -277,8 +275,8 @@ pub(crate) fn make_vfs_working_copy(
     )?;
     let workspace = loader.load(
         &settings,
-        &default_backend_factories(),
-        &default_working_copy_factories(),
+        &crate::server::store_factories(),
+        &crate::server::working_copy_factories(),
     )?;
     let name = workspace.workspace_name().to_owned();
     let repo = workspace.load_at_head().block_on()?;
