@@ -214,6 +214,47 @@ impl ScriptedJjfsd {
     pub(crate) fn root(&self) -> Vec<u8> {
         self.state.lock().unwrap().root.clone()
     }
+
+    /// The content of the file `name` at the top of the tree it serves, read
+    /// through jj-daemon as a read in the mount would be.
+    pub(crate) fn read(&self, name: &str) -> Vec<u8> {
+        let mut objects = self.objects.clone();
+        let root = self.root();
+        self.runtime.block_on(async {
+            let entries = objects
+                .read_tree(v1alpha::ReadTreeRequest {
+                    workspace: Some(self.workspace.clone()),
+                    repo_path: String::new(),
+                    tree_id: root,
+                    page_token: String::new(),
+                    page_size: 0,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .entries;
+            let entry = entries.iter().find(|entry| entry.name == name).unwrap();
+            let Some(v1alpha::tree_entry::Kind::File(file)) = &entry.kind else {
+                panic!("{name} is not a file: {entry:?}");
+            };
+            let mut stream = objects
+                .read_file(v1alpha::ReadFileRequest {
+                    workspace: Some(self.workspace.clone()),
+                    repo_path: name.to_owned(),
+                    file_id: file.file_id.clone(),
+                    offset: 0,
+                    length: None,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let mut content = vec![];
+            while let Some(chunk) = stream.message().await.unwrap() {
+                content.extend_from_slice(&chunk.data);
+            }
+            content
+        })
+    }
 }
 
 /// jjfsd's answer to a request.
