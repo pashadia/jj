@@ -4090,6 +4090,7 @@ version = "0.48.0"
 dependencies = [
  "async-trait",
  "clap",
+ "clru",
  "dunce",
  "futures 0.3.34",
  "gix 0.90.0",
@@ -4110,6 +4111,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "toml_edit 0.25.21+spec-1.1.0",
+ "tonic 0.12.3",
  "tonic 0.14.9",
  "tonic-prost",
  "tower 0.5.3",
@@ -4309,7 +4311,7 @@ dependencies = [
 [[package]]
 name = "jj-server-common"
 version = "0.1.0"
-source = "git+https://github.com/jj-vcs/jj-server?rev=bfc6d297fea6562ec946d9eee04fea3c8c9ce1e1#bfc6d297fea6562ec946d9eee04fea3c8c9ce1e1"
+source = "git+https://github.com/jj-vcs/jj-server?rev=1458467d3b7ffa5881de001188b745efc078c234#1458467d3b7ffa5881de001188b745efc078c234"
 dependencies = [
  "prost 0.13.5",
  "protoc-bin-vendored",
@@ -4320,7 +4322,7 @@ dependencies = [
 [[package]]
 name = "jj-server-lib"
 version = "0.1.0"
-source = "git+https://github.com/jj-vcs/jj-server?rev=bfc6d297fea6562ec946d9eee04fea3c8c9ce1e1#bfc6d297fea6562ec946d9eee04fea3c8c9ce1e1"
+source = "git+https://github.com/jj-vcs/jj-server?rev=1458467d3b7ffa5881de001188b745efc078c234#1458467d3b7ffa5881de001188b745efc078c234"
 dependencies = [
  "async-trait",
  "bytes",
