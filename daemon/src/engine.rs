@@ -84,9 +84,30 @@ pub struct WorkspaceEntry {
     pub workspace_name: WorkspaceNameBuf,
     /// Settings the `Store` and working copy froze at load time.
     fingerprint: String,
-    /// Device and inode of `.jj` and `.jj/repo`: a repo re-created at the
-    /// same path gets a fresh entry.
-    identity: Option<[u64; 4]>,
+    /// What the entry was loaded from: a backing workspace re-created at the
+    /// same path, or registered at another path, gets a fresh entry.
+    identity: Option<RepoIdentity>,
+}
+
+/// Where a backing workspace's repository is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RepoIdentity {
+    /// A local repository: the device and inode of the backing workspace's
+    /// `.jj` and `.jj/repo`.
+    Local {
+        root: std::path::PathBuf,
+        inodes: [u64; 4],
+    },
+    /// A repository in jj-server: the server and the repository id, and
+    /// the device and inode of the backing workspace's `.jj` and
+    /// `.jj/repo`, which hold these and the working copy: a re-created one
+    /// has another working copy.
+    Server {
+        root: std::path::PathBuf,
+        inodes: [u64; 4],
+        server_url: String,
+        repo_id: String,
+    },
 }
 
 /// Config tables that jj-lib reads once, when the `Store` / working copy are
@@ -106,17 +127,45 @@ fn load_fingerprint(invocation: &Invocation) -> String {
         })
 }
 
-fn repo_identity(root: &std::path::Path) -> Option<[u64; 4]> {
+fn repo_identity(root: &std::path::Path) -> Option<RepoIdentity> {
     use std::os::unix::fs::MetadataExt as _;
     let jj = std::fs::metadata(root.join(".jj")).ok()?;
     let repo = std::fs::metadata(root.join(".jj").join("repo")).ok()?;
-    Some([jj.dev(), jj.ino(), repo.dev(), repo.ino()])
+    let inodes = [jj.dev(), jj.ino(), repo.dev(), repo.ino()];
+    let store = root.join(".jj").join("repo").join("store");
+    let is_server = std::fs::read_to_string(store.join("type")).is_ok_and(|store_type| {
+        store_type.trim() == jj_server_lib::backend::JjServerBackend::name()
+    });
+    if is_server && let Ok(config) = jj_server_lib::util::JjServerConfig::load_from_store(&store) {
+        return Some(RepoIdentity::Server {
+            root: root.to_owned(),
+            inodes,
+            server_url: config.server_url,
+            repo_id: config.repo_id,
+        });
+    }
+    Some(RepoIdentity::Local {
+        root: root.to_owned(),
+        inodes,
+    })
 }
 
-/// Daemon-wide cache of loaded workspaces, keyed by workspace root.
+/// The cache key of a workspace: its repository id and workspace name, as
+/// the registry names them.
+type CacheKey = (String, String);
+
+fn cache_key(invocation: &Invocation) -> CacheKey {
+    (
+        invocation.workspace.repository_id.clone(),
+        invocation.workspace.workspace_name.clone(),
+    )
+}
+
+/// Daemon-wide cache of loaded workspaces, keyed by repository id and
+/// workspace name.
 #[derive(Default)]
 pub struct WorkspaceCache {
-    entries: Mutex<HashMap<std::path::PathBuf, Arc<WorkspaceEntry>>>,
+    entries: Mutex<HashMap<CacheKey, Arc<WorkspaceEntry>>>,
 }
 
 impl WorkspaceCache {
@@ -127,7 +176,7 @@ impl WorkspaceCache {
             .entries
             .lock()
             .expect("cache lock guards only a map lookup")
-            .get(&invocation.workspace_root)
+            .get(&cache_key(invocation))
             .cloned();
         let fingerprint = load_fingerprint(invocation);
         let identity = repo_identity(&invocation.workspace_root);
@@ -159,7 +208,7 @@ impl WorkspaceCache {
             .lock()
             .expect("cache lock guards only a map insert");
         let slot = entries
-            .entry(invocation.workspace_root.clone())
+            .entry(cache_key(invocation))
             .or_insert_with(|| entry.clone());
         if slot.fingerprint != entry.fingerprint || slot.identity != entry.identity {
             // Settings or repo identity changed: the new entry replaces the
@@ -737,6 +786,36 @@ mod tests {
     use jj_lib::revset::RevsetEvaluationError;
 
     use super::*;
+
+    /// Makes `root` look like a backing workspace in jj-server: its stores
+    /// and the server's address.
+    fn fake_server_backing(root: &std::path::Path) {
+        let store = root.join(".jj").join("repo").join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("type"), "jj_server").unwrap();
+        std::fs::write(
+            store.join("config.toml"),
+            "server_url = \"http://127.0.0.1:1\"\nrepo_id = \"repo\"\n",
+        )
+        .unwrap();
+    }
+
+    /// A backing workspace in jj-server re-created at the same path (a fresh
+    /// copy of another machine's) gets another identity, so that its cache
+    /// entry is reloaded.
+    #[test]
+    fn test_recreated_server_backing_gets_another_identity() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("backing");
+        fake_server_backing(&root);
+        let first = repo_identity(&root).unwrap();
+        assert!(matches!(first, RepoIdentity::Server { .. }), "{first:?}");
+        // Moved away first, so that the new directories can't reuse its
+        // inodes.
+        std::fs::rename(&root, temp_dir.path().join("old")).unwrap();
+        fake_server_backing(&root);
+        assert_ne!(repo_identity(&root).unwrap(), first);
+    }
 
     #[test]
     fn test_check_first_immutable_hit() {
