@@ -46,6 +46,32 @@ jj-daemon workspace add client-b --backing backing-b --repository-id backing --w
 
 A change made in `client-b` shows up in `client`'s `jj log`, and the other way round.
 
+### A repository in jj-server
+
+The backing workspace can keep its repository in [jj-server](https://github.com/jj-vcs/jj-server): its commits, operations and operation heads are then on the server, and its `.jj/repo` holds only the server's address and the repository id. Make it with jj-server's CLI (jj-server's `jj`, built with `cargo build -p cli` in the jj-server repository), then register it as usual:
+
+```sh
+jj-server --store-type memory --port 8080 &        # or a real deployment
+# jj-server's jj:
+jj server init --server http://127.0.0.1:8080 --create --name demo --workspace-name ws1 backing
+# This repository's jj-daemon:
+jj-daemon workspace add client --backing backing --repository-id "$(sed -n 's/^repo_id = "\(.*\)"/\1/p' backing/.jj/repo/store/config.toml)" --workspace-name ws1
+(cd client && jj new && jj describe -m "stored in jj-server")
+```
+
+`jj server init` prints the repository id; `jj server clone --server URL REPO_ID DIR` makes a backing workspace of an existing repository, with a new workspace name. jj-daemon recognises such a backing workspace by its stores (type `jj_server`) and loads it with jj-server's store factories (`src/server.rs`). It loads jj-server's working copy type as jj's local working copy, which jj-server's wraps: jj-server's own would write the workspace's record whenever a checkout finishes. `add-vfs` works on such a backing workspace too.
+
+jj-server also keeps a record per workspace: the operation its `@` was last set at, and its tree. Several machines may serve the same workspace; jj-daemon is the only writer of the record. A machine whose working copy is behind isn't refused: its commands load the latest operation from jj-server and build on it.
+
+An operation that moves the workspace's `@` (in the working copy, or only in the view, as with `--ignore-working-copy`) is published together with the record's move, in one jj-server transaction (`PublishOperation` with `workspace`): both happen or neither, so no crash or lost connection leaves the record naming an unpublished operation. The record moves with compare-and-swap from the operation it is at, which must be the new operation's own or one of its ancestors (at most 10,000 operations back). jj-daemon checks that before anything changes (in a VFS workspace, before jjfsd checks the new tree out), and jj-server checks it again in the publishing transaction. Otherwise another client moved the record to an operation this command didn't build on. The operation is then not published, and the command fails with `WORKSPACE_MOVED_ON_SERVER` ("Workspace ws1 moved on jj-server to an operation this command didn't start from; nothing was changed", with the hint to run the command again once the other change is published). Nothing on the server changes: the operation and its commits are stored but unreachable. A command with `--at-operation` that moves `@` builds on an older operation, so it is refused if the record moved since.
+
+Each call to jj-server has a 30 s deadline; after it, the outcome is unknown, and publishing again is safe. If another client moves the record between jj-daemon's check and its publish, after jjfsd has already checked the new tree out, the publish is refused and jjfsd serves a tree the working copy doesn't have: the command fails with the hint to restart jjfsd, which then serves `@`. A lost checkout answer is settled by jjfsd's next attach, which publishes the operation the same way, or drops it if the record moved meanwhile.
+
+jj-server needs `PublishOperation` with `workspace` (jj-server's `docs/decisions/oplog-reconciliation.md`); an older server ignores the field, and jj-daemon then fails the command, as the record didn't move.
+
+Known gap:
+- `jj server clone` refuses an existing workspace name, so a second machine serving the same workspace needs a copy of the first one's backing workspace for now.
+
 ## Commands
 
 | Command | What it does |
@@ -79,7 +105,7 @@ jj-daemon never scans the client's directory, and `jj workspace update-stale` is
 
 jj-daemon also serves `jjfsd.v1alpha` (crate `jjfsd-proto` from [jj-vfs](https://github.com/jj-vcs/jj-vfs), pinned to a revision in the root `Cargo.toml`) on the same socket, for jjfsd, the FUSE daemon that serves a workspace as a mount. jjfsd finds the socket through the mount's `.jj/daemon.sock`, so jj and jjfsd always reach the same jj-daemon.
 
-A VFS workspace is registered with `jj-daemon workspace add-vfs`. Its registry entry has `kind = "vfs"` and `client_root` = the mount; nothing is written into the mount, whose `.jj` jjfsd serves. `--backing` names the local jj workspace jj-daemon runs the commands in; it is required until jj-daemon loads workspaces from jj-server. Only VFS workspaces are listed to and served for jjfsd.
+A VFS workspace is registered with `jj-daemon workspace add-vfs`. Its registry entry has `kind = "vfs"` and `client_root` = the mount; nothing is written into the mount, whose `.jj` jjfsd serves. `--backing` names the local jj workspace jj-daemon runs the commands in; it is required: the backing workspace may keep its repository in jj-server (see "A repository in jj-server"). Only VFS workspaces are listed to and served for jjfsd.
 
 Snapshot entries are validated: before it applies any entry, jj-daemon checks all of them and fails the snapshot with `VFS_INVALID_SNAPSHOT` (naming the path) if one is bad: a path with a `.git` or `.jj` component at any depth (jj never records those), a path or symlink target containing NUL, an entry with no kind, a `file_id` or `tree_id` whose length isn't the store's, an id that doesn't exist in the store, or an id of the wrong kind (a tree where a file is named, or the reverse). Nothing is recorded then, and jjfsd keeps its writes.
 
@@ -103,7 +129,7 @@ Snapshot entries are validated: before it applies any entry, jj-daemon checks al
   Every refusal changes nothing in the mount or the working copy; with several operation heads, their merge operation is written first.
 
   Known gap: any write that no snapshot has seen, made while the latest head's `@` tree differs from the tree jjfsd serves, is stuck. That window runs from the other machine's publish until this machine fetches, and a write made just before the publish (inside the 2 s throttle) falls in it too. The snapshot fails with `VFS_STALE` and fetch refuses the dirty mount. jjfsd keeps the write, and the `WorkspaceDirty` throttle retries the snapshot only every 30 s (in case the other machine undoes its change) or when jjfsd reports another write. To go on, copy the changed files out of the mount, restart jjfsd (it then serves the latest head, without them), and copy them back. Snapshotting onto the old `@` and letting jj merge comes after the demo.
-- Publishing is local for now: every operation becomes an operation head of the backing repository in `publish::publish_operation`, the one place where jj-server's compare-and-swap publish goes.
+- Publishing: every operation becomes an operation head of the backing repository in `publish::publish_operation`. In a backing workspace in jj-server, a snapshot checks the workspace's record before jjfsd checks the new tree out, and publishes together with the record's move (see "A repository in jj-server").
 - `VfsObjects`: `ListWorkspaces` gives each workspace's working-copy commit tree at head; `ReadTree`, `StatFile`, `ReadFile`, `WriteFile`, `ReadSymlink` and `WriteSymlink` read and write the workspace's store. A conflicted tree is flattened first: conflicted files become plain files with conflict markers, so jjfsd never sees a conflict. `ReadTree` gives symlink targets of at most 4096 bytes, and on the Git backend every file's size, read from the object's header without reading the file; `StatFile` gets a size the same way. `ReadTree` stops these lookups after 1.5 s per tree, and leaves them to `StatFile` and `ReadSymlink` for the remaining entries. Other backends store no sizes: there `ReadTree` gives a size only once `StatFile` or `WriteFile` has seen the file, and `StatFile` reads the file once. No call takes the workspace lock, so jjfsd can call them while jj-daemon waits for jjfsd.
 
 ## Code map
@@ -117,6 +143,7 @@ Snapshot entries are validated: before it applies any entry, jj-daemon checks al
 | `src/engine.rs` | Loading the workspace and the repository (`WorkspaceCache`), revset evaluation, working-copy update after a transaction |
 | `src/query.rs` | Rendering with jj-cli's templater: log, status, op log, file show, reports |
 | `src/publish.rs` | Publishing a transaction's operation; every successful publish is `ACCEPTED` |
+| `src/server.rs` | Backing workspaces in jj-server: store factories, and the compare-and-swap of a workspace's record (`Claim`) |
 | `src/ledger.rs` | Transaction outcomes by `transaction_id`, for exactly-once execution and GetTransaction |
 | `src/registry.rs` | `WorkspaceRef` → backing workspace and client root |
 | `src/workspace_add.rs` | `jj-daemon workspace add` |
@@ -127,10 +154,10 @@ On the client side, the client library is in `cli-lib/` and jj's path in a jj-da
 
 ## Where a Commit Cloud backend plugs in
 
-Today jj-daemon serves a local jj workspace. Replacing that touches these places; the gRPC interface and the CLI stay as they are.
+jj-daemon serves a backing jj workspace whose repository is local or in jj-server. Moving further to the server touches these places; the gRPC interface and the CLI stay as they are.
 
-1. **Stores:** `WorkspaceCache::get` in `src/engine.rs` loads the workspace with `default_workspace_loader_factory()` (which reads a local `.jj/repo`), `default_backend_factories()` and `default_working_copy_factories()`. Pass the Commit Cloud store factories there. The cache key (`load_fingerprint`, `repo_identity`) is built from the device and inode of the local `.jj` and `.jj/repo`, and needs another identity.
-2. **Publishing:** the body of `publish::publish` (see its TODO). Replace it so that it stores the operation as a new head and reports `ACCEPTED`, even if another client published meanwhile. Publishing merges nothing: the next command merges the heads, as in stock jj. Keep the signature and the `Published` fields. Once the store factories are swapped, the current body (`tx.commit()`) may already do this.
+1. **Stores:** `WorkspaceCache::get` in `src/engine.rs` loads the workspace with `default_workspace_loader_factory()` (which reads the backing `.jj`), and jj's and jj-server's store and working-copy factories (`src/server.rs`). The cache is keyed by repository id and workspace name; an entry is reloaded if the backing workspace is re-created (device and inode of a local `.jj/repo`) or points at another jj-server repository.
+2. **Publishing:** `publish::publish` and `publish::publish_operation`. jj-lib adds the operation as a new head, also in jj-server, and every successful publish is `ACCEPTED`. A workspace's `@` is guarded by `server::Claim`, the compare-and-swap of its record in jj-server.
 3. **Workspaces:** `src/registry.rs`, if workspaces come from the server instead of a local file.
 4. **Transaction outcomes:** `src/ledger.rs`, if outcomes must outlive the machine.
 5. **Working copy and repository config:** `update_working_copy` in `src/engine.rs` checks out the new commit on local disk after a transaction, and `src/invocation.rs` reads the repository's config from the backing `.jj/repo`. Both assume a local backing workspace.
@@ -140,6 +167,8 @@ Today jj-daemon serves a local jj workspace. Replacing that touches these places
 ```sh
 cargo test -p jj-daemon -p jj-cli-lib -p jj-daemon-api   # unit tests
 cargo test -p jj-cli --test runner test_daemon            # contract and detection tests
+JJ_SERVER_BIN=.../jj-server JJ_SERVER_JJ=.../jj \
+  cargo test -p jj-cli --test runner test_daemon_server -- --ignored   # with jj-server
 ```
 
 The contract tests (`cli/tests/test_daemon_contract.rs`) run each command in two identical test environments, through jj-daemon in one and as stock jj in the other. stdout, stderr and the exit code must match byte for byte. jj-daemon runs in the test process.

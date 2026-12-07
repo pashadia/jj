@@ -59,7 +59,7 @@ struct JjfsdState {
 /// A jjfsd played by the test: it answers every snapshot with its pending
 /// entries and applies every checkout, refusing a strict one while it has
 /// pending entries, as jjfsd does.
-struct ScriptedJjfsd {
+pub(crate) struct ScriptedJjfsd {
     state: Arc<Mutex<JjfsdState>>,
     runtime: tokio::runtime::Runtime,
     objects: VfsObjectsClient<Channel>,
@@ -67,7 +67,7 @@ struct ScriptedJjfsd {
 }
 
 impl ScriptedJjfsd {
-    fn start(socket: &Path, workspace: v1alpha::WorkspaceRef) -> Self {
+    pub(crate) fn start(socket: &Path, workspace: v1alpha::WorkspaceRef) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -139,7 +139,7 @@ impl ScriptedJjfsd {
     }
 
     /// Writes `content` at `path`, as a write in the mount would.
-    fn write(&self, path: &str, content: &[u8]) {
+    pub(crate) fn write(&self, path: &str, content: &[u8]) {
         let mut objects = self.objects.clone();
         let messages = [
             v1alpha::WriteFileRequest {
@@ -185,7 +185,7 @@ impl ScriptedJjfsd {
         ));
     }
 
-    fn checkouts(&self) -> Vec<v1alpha::CheckoutRequest> {
+    pub(crate) fn checkouts(&self) -> Vec<v1alpha::CheckoutRequest> {
         self.state.lock().unwrap().checkouts.clone()
     }
 
@@ -211,7 +211,7 @@ impl ScriptedJjfsd {
     }
 
     /// The root tree it serves.
-    fn root(&self) -> Vec<u8> {
+    pub(crate) fn root(&self) -> Vec<u8> {
         self.state.lock().unwrap().root.clone()
     }
 }
@@ -385,8 +385,20 @@ impl Drop for VfsTest {
     }
 }
 
-/// Writes the `.jj` marker jjfsd serves at the mount root.
+/// Writes the `.jj` marker jjfsd serves at the mount root, for
+/// `repo-1/default`.
 fn write_marker(mount: &Path, socket: &Path) {
+    write_marker_for(mount, socket, "repo-1", "default");
+}
+
+/// Writes the `.jj` marker jjfsd serves at the mount root, for the workspace
+/// `workspace_name` of the repository `repository_id`.
+pub(crate) fn write_marker_for(
+    mount: &Path,
+    socket: &Path,
+    repository_id: &str,
+    workspace_name: &str,
+) {
     let dot_jj = mount.join(".jj");
     std::fs::create_dir_all(dot_jj.join("repo/store")).unwrap();
     std::fs::create_dir_all(dot_jj.join("working_copy")).unwrap();
@@ -394,7 +406,7 @@ fn write_marker(mount: &Path, socket: &Path) {
     std::fs::write(dot_jj.join("working_copy/type"), "jj_daemon").unwrap();
     std::fs::write(
         dot_jj.join("working_copy/workspace"),
-        "repository_id = \"repo-1\"\nworkspace_name = \"default\"\n",
+        format!("repository_id = \"{repository_id}\"\nworkspace_name = \"{workspace_name}\"\n"),
     )
     .unwrap();
     std::os::unix::fs::symlink(PathBuf::from(socket), dot_jj.join("daemon.sock")).unwrap();

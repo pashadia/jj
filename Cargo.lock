@@ -3957,6 +3957,8 @@ dependencies = [
  "jj-daemon-api",
  "jj-frontend",
  "jj-lib",
+ "jj-server-common",
+ "jj-server-lib",
  "jjfsd-proto",
  "jsonschema",
  "libc",
