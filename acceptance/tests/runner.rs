@@ -18,6 +18,7 @@
 
 mod checkout_in_mount;
 mod daemon_unavailable;
+mod diverged_mount;
 mod editor_saves;
 mod fetch_over_unsnapshotted_write;
 mod file_operations_snapshot;

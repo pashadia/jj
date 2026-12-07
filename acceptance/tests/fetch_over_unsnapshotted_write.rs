@@ -25,7 +25,9 @@
 //! must hold both.
 //!
 //! B's write may already be snapshotted when the fetch runs, since no
-//! bound keeps its snapshot back; either way nothing may be lost.
+//! bound keeps its snapshot back; either way nothing may be lost. The case
+//! that proves a fetch over a write no snapshot has seen, with a timing
+//! bound, is `diverged_mount::fetch_unsnapshotted`.
 //!
 //! Any failure, a fetch that succeeds but loses or misplaces B's write
 //! included, fails the test. The server variant is known red for its

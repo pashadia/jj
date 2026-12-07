@@ -725,6 +725,23 @@ impl Stack {
         self.observe_str(&["diff", "--summary", "--from", from, "--to", to])
     }
 
+    /// The paths `jj resolve --list -r commit` lists as conflicted, in its
+    /// order; none if it finds no conflict (it then fails).
+    pub fn conflicted_paths(&self, commit: &str) -> Vec<String> {
+        match self.try_observe_str(
+            &["resolve", "--list", "-r", commit],
+            launch::COMMAND_TIMEOUT,
+        ) {
+            Ok(text) => text
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .map(str::to_owned)
+                .collect(),
+            Err(err) if err.contains("No conflicts found") => Vec::new(),
+            Err(err) => panic!("{err}"),
+        }
+    }
+
     /// `jj diff --summary -r commit`: the commit's changes from its parent.
     pub fn changes_in(&self, commit: &str) -> String {
         self.observe_str(&["diff", "--summary", "-r", commit])
