@@ -140,10 +140,17 @@ fn fixture_nodes() -> BTreeMap<String, Node> {
         .collect()
 }
 
-/// `jj diff --summary` from `before` to `after`, in path order. jj finds
-/// the rename by content and prints it as one line at the new path:
-/// `RENAMED_TO` comes from `RENAMED_FROM` when both are in the diff.
-fn summary(before: &BTreeMap<String, Node>, after: &BTreeMap<String, Node>) -> String {
+/// `jj diff --summary` from `before` to `after` on `backend`, in path
+/// order. On the local (Git) backend jj finds the rename by content and
+/// prints it as one line at the new path: `RENAMED_TO` comes from
+/// `RENAMED_FROM` when both are in the diff. jj-server's backend records
+/// no copies (its `get_copy_records` is empty), so there the rename is a
+/// `D` and an `A`.
+fn summary(
+    backend: Backend,
+    before: &BTreeMap<String, Node>,
+    after: &BTreeMap<String, Node>,
+) -> String {
     let mut lines = BTreeMap::new();
     for (path, node) in before {
         match after.get(path) {
@@ -161,7 +168,10 @@ fn summary(before: &BTreeMap<String, Node>, after: &BTreeMap<String, Node>) -> S
             lines.insert(path.as_str(), format!("A {path}"));
         }
     }
-    if lines.contains_key(RENAMED_FROM) && lines.contains_key(RENAMED_TO) {
+    if backend == Backend::Local
+        && lines.contains_key(RENAMED_FROM)
+        && lines.contains_key(RENAMED_TO)
+    {
         lines.remove(RENAMED_FROM);
         lines.insert(RENAMED_TO, RENAME_SUMMARY.to_owned());
     }
@@ -236,7 +246,11 @@ fn body(backend: Backend) {
         },
     );
 
-    let first = wait_for_tree(&stack, &before_commit, &summary(&before, &expected));
+    let first = wait_for_tree(
+        &stack,
+        &before_commit,
+        &summary(stack.backend, &before, &expected),
+    );
     // A snapshot the throttle delayed would land within the quiet window.
     std::thread::sleep(QUIET_WINDOW);
     let head = stack.head_operation();
@@ -382,7 +396,7 @@ fn body(backend: Backend) {
 
     let mut commit = String::new();
     let mut last = String::new();
-    let expected_summary = summary(&before, &after);
+    let expected_summary = summary(stack.backend, &before, &after);
     // A snapshot can catch the file created and not yet written; the next
     // one has its bytes.
     let landed = poll_until(SNAPSHOT_WAIT, || {
@@ -481,7 +495,7 @@ fn check_tree(
     );
     check_eq!(
         stack.diff_summary(before_commit, commit),
-        summary(before, expected),
+        summary(stack.backend, before, expected),
         "the snapshot {commit} against the fixture"
     );
     for (path, node) in expected {

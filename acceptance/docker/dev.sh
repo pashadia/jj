@@ -24,6 +24,10 @@
 #   smoke             run jj-vfs's scripts/e2e-smoke.sh against the built bins
 #   shell             interactive shell with the same mounts and environment
 #
+# `bins` records the jj-daemon commit it built in the bins volume
+# (jj-daemon.rev, from `jj` in FORK_DAEMON_DIR: @, or @- when @ is empty),
+# and `test` passes it to the tests as JJ_DAEMON_REV.
+#
 # The pinned checkouts are mounted read-only. Cargo's registry cache, each
 # repository's target directory and the built binaries live in named Docker
 # volumes (prefix jj-acceptance-); remove them with `docker volume rm` when
@@ -107,10 +111,21 @@ cmd_image() {
     -t "$IMAGE" "$SCRIPT_DIR"
 }
 
+# The commit FORK_DAEMON_DIR holds (@, or @- when @ is empty), or nothing
+# if jj cannot tell. jj snapshots the working copy first, so local changes
+# give @ another commit id than the pin.
+fork_daemon_commit() {
+  command -v jj > /dev/null || return 0
+  jj -R "$FORK_DAEMON_DIR" log --no-graph -r @ \
+    -T 'if(empty, parents.map(|c| c.commit_id()).join(","), commit_id)' 2> /dev/null || true
+}
+
 cmd_bins() {
   check_dir "$JJ_SERVER_DIR" JJ_SERVER_DIR
   check_dir "$JJ_VFS_DIR" JJ_VFS_DIR
   check_dir "$FORK_DAEMON_DIR" FORK_DAEMON_DIR
+  local daemon_rev
+  daemon_rev=$(fork_daemon_commit)
   own_volumes cargo-home target-server target-vfs target-fork bins
   # --locked: the lockfiles are committed, and the sources are read-only, so
   # cargo could not update them anyway.
@@ -122,6 +137,7 @@ cmd_bins() {
     -v "$VOLUME_PREFIX-target-vfs:/target/vfs" \
     -v "$VOLUME_PREFIX-target-fork:/target/fork" \
     -v "$VOLUME_PREFIX-bins:/bins" \
+    -e DAEMON_REV="$daemon_rev" \
     "$IMAGE" bash -euo pipefail -c '
       step() { echo "== $* ($(date +%T))"; }
       step "jj-server and its CLI"
@@ -139,6 +155,11 @@ cmd_bins() {
       install -m 0755 /target/vfs/debug/jjfsd /bins/jjfsd
       install -m 0755 /target/fork/debug/jj-daemon /bins/jj-daemon
       install -m 0755 /target/fork/debug/jj /bins/jj
+      if [[ $DAEMON_REV =~ ^[0-9a-f]{40}$ ]]; then
+        echo "$DAEMON_REV" > /bins/jj-daemon.rev
+      else
+        rm -f /bins/jj-daemon.rev
+      fi
       ls -l /bins
     '
 }
@@ -167,8 +188,9 @@ cmd_test() {
   own_volumes cargo-home target-harness
   harness_args
   : > "$REPORT_DIR/report.jsonl"
-  run "${HARNESS_ARGS[@]}" "$IMAGE" \
-    cargo nextest run --profile acceptance -p "$crate" "$@"
+  run "${HARNESS_ARGS[@]}" "$IMAGE" bash -c \
+    'if [[ -f /bins/jj-daemon.rev ]]; then export JJ_DAEMON_REV=$(cat /bins/jj-daemon.rev); fi
+     exec "$@"' bash cargo nextest run --profile acceptance -p "$crate" "$@"
   echo "report: $REPORT_DIR/report.jsonl"
 }
 

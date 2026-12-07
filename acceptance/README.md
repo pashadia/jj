@@ -112,25 +112,43 @@ Every flow test has one body and two test functions, `<flow>::local` and
 * `local`: jj-daemon on a local backing jj repository (`jj-daemon workspace
   add-vfs --backing`), as jj-vfs's `scripts/e2e-smoke.sh` does.
 * `server`: the fixture is imported into jj-server (memory store) with
-  `server import-git --create`, which creates no workspace; `server clone -r
-  main --workspace-name default` creates the workspace record; jj-daemon is
-  to load the workspace from jj-server (`serve --server <url>`, provisional).
-  Today every server test is known red at `workspace add-vfs` without
-  `--backing`. At the pin jj-daemon refuses with "--backing is required until
-  jj-daemon loads workspaces from jj-server"; the agreed text, which
-  jj-daemon is to print from `add-vfs` or `serve --server`, starts with
-  "jj-daemon: server connection not implemented". The harness accepts either
-  line, quotes it, and reports `RED: not implemented: jj-daemon: server
-  connection not implemented (...)`. Only jj-daemon's own refusal is a known
-  red: once `add-vfs` accepts a workspace without `--backing`, a `serve`
-  without `--server` fails the test, and `src/launch.rs` needs jj-daemon's
-  flag name.
+  `server import-git --create`, which creates no workspace; jj-server's
+  `server clone -r main --workspace-name default` creates the workspace
+  record and a local workspace whose repository stays in jj-server
+  (`server-ws`), and `jj-daemon workspace add-vfs --backing server-ws`
+  serves it, as in fork PR #51 (`--backing` is required there; `serve` has
+  no server flag). After `add-vfs` the harness deletes everything in
+  `server-ws` but `.jj`: the VFS working copy does not use the checked-out
+  files, and nothing may serve them. The second mount's backing is a copy of `server-ws`'s
+  `.jj`, as `server clone` refuses a workspace name that exists. #51 needs
+  jj-server's `PublishOperation` with `workspace` (jj-server PR #170), so
+  `JJ_SERVER_REV` moves with `FORK_DAEMON_REV`.
+  Today every server test is known red at `workspace add-vfs`: the pinned
+  jj-daemon has no jj-server store factories and prints "jj-daemon: Cannot
+  read the repo". That line, on a backing whose store type is `jj_server`,
+  is the known red only for the jj-daemon commit known to lack those
+  factories (`DAEMON_REV_WITHOUT_SERVER_STORES` in `src/launch.rs`, the pin
+  2986ee59). The tests read the commit under test from `JJ_DAEMON_REV`: CI
+  sets it to the commit it checked out, and `dev.sh bins` records the
+  commit of `FORK_DAEMON_DIR` (after a snapshot, so local changes give
+  another commit), which `dev.sh test` passes on. Any other revision, or
+  none, fails the test with the line. The known red
+  is reported as `RED: not implemented: jj-daemon cannot load a backing
+  workspace whose repository is in jj-server (...)`; any other failure
+  fails the test.
 
 Both backends use repository id `fixture` and workspace name `default`.
 
 An observer reads the backend from outside the stack: on `local`, the fork's
 `jj --ignore-working-copy` in a second plain workspace of the backing
-repository; on `server`, `GetWorkspace` over gRPC and jj-server's CLI.
+repository; on `server`, jj-server's CLI in another workspace of the
+repository (`observer`, its own `server clone` at the root commit). Neither
+reads the backing workspace: `add-vfs` makes its working copy jj-daemon's
+own type, which neither CLI can load. The head operation is the operation
+head `jj op log` shows, on both backends, so a check that no operation was
+made sees every published operation. On `server`, jj-server's workspace
+record of `default` (`GetWorkspace`) moves only with an operation that
+moves `@`; `saved_file_snapshot` checks that it follows a snapshot.
 
 A test makes jj-server unavailable in one of two ways: it pauses jj-server
 with SIGSTOP and resumes it with SIGCONT (`Stack::pause_server`), which keeps

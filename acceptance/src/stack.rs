@@ -19,8 +19,11 @@
 //! * `local`: jj-daemon on a local backing jj repository (`workspace add-vfs
 //!   --backing`), as jj-vfs's end-to-end smoke script does.
 //! * `server`: the fixture is imported into jj-server (memory store, or
-//!   SQLite for [`Stack::start_restartable`]) and jj-daemon is to load the
-//!   workspace from there. Red today: jj-daemon cannot (see `launch.rs`).
+//!   SQLite for [`Stack::start_restartable`]); jj-server's `server clone`
+//!   makes the backing workspace (`server-ws`, the server's workspace
+//!   record `default`), whose repository stays in jj-server, and
+//!   `workspace add-vfs --backing` serves it, as in fork PR #51. Red at the
+//!   pin: jj-daemon cannot load its stores (see `launch.rs`).
 //!
 //! The observer reads the backend's state from outside the stack: the head
 //! operation, the workspace's working-copy commit at an operation, diffs and
@@ -33,9 +36,13 @@
 //!   through jj-daemon would observe the system under test with itself.
 //!   `--ignore-working-copy` never snapshots, so observing changes nothing,
 //!   unless the repository has several operation heads, which jj merges.
-//! * Server: `GetWorkspace` over gRPC for the head, and jj-server's CLI with
-//!   `--ignore-working-copy` in the local workspace that created the server
-//!   workspace record.
+//! * Server: jj-server's CLI with `--ignore-working-copy` in another
+//!   workspace of the repository (`observer`, its own `server clone` at the
+//!   root commit), for the same reason as on the local backend. These reads
+//!   write no operation, unless jj-server has several operation heads: the
+//!   CLI then merges them and publishes the merge operation, which a test
+//!   counts as one more operation. A red about an extra merge operation has
+//!   that cause.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -43,7 +50,6 @@ use std::time::Duration;
 
 use crate::fixture;
 use crate::launch;
-use crate::launch::Backing;
 use crate::launch::HeadPoll;
 use crate::launch::JjServer;
 use crate::launch::OrRed as _;
@@ -64,6 +70,8 @@ pub const REPOSITORY_ID: &str = "fixture";
 pub const WORKSPACE_NAME: &str = "default";
 /// The jj workspace name of the local backing workspace (`jj git init`'s).
 const BACKING_WORKSPACE: &str = "default";
+/// The server workspace record of the observer on the server backend.
+const OBSERVER_WORKSPACE: &str = "observer";
 /// How long the mount gets to come up, and `jj` to work in it.
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -74,10 +82,11 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Why every server variant is red today, for `expect_red`.
-pub const SERVER_RED_REASON: &str = "jj-daemon cannot load a workspace from jj-server yet";
+pub const SERVER_RED_REASON: &str =
+    "the pinned jj-daemon cannot load a backing workspace whose repository is in jj-server";
 /// The text its `RED:` message must contain.
 pub const SERVER_RED_EXPECTED: &str =
-    "not implemented: jj-daemon: server connection not implemented";
+    "not implemented: jj-daemon cannot load a backing workspace whose repository is in jj-server";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -145,7 +154,9 @@ struct Second {
     registry: PathBuf,
     jjfsd_state: PathBuf,
     state_home: PathBuf,
-    /// Its own backing directory (local backend only).
+    /// Its own backing directory, `backing-b`: on the local backend a second
+    /// directory of workspace `default`, on the server backend a copy of
+    /// `server-ws`'s `.jj`. None until `add-vfs`.
     backing: Option<PathBuf>,
     daemon: Option<ManagedChild>,
     jjfsd: Option<ManagedChild>,
@@ -254,12 +265,11 @@ impl Stack {
             REPOSITORY_ID,
             WORKSPACE_NAME,
             &self.mount,
-            Backing::Local(&backing),
+            &backing,
         )
         .or_red();
         self.backing = Some(backing);
-        self.daemon =
-            Some(launch::daemon_serve(&self.ctx, &self.socket, &self.registry, None).or_red());
+        self.daemon = Some(launch::daemon_serve(&self.ctx, &self.socket, &self.registry).or_red());
     }
 
     fn set_up_server(&mut self) {
@@ -270,34 +280,60 @@ impl Stack {
         let source = self.ctx.root.join("fixture-source");
         self.fixture_commit = create_fixture_repo(&self.ctx, &source, true);
         launch::import_git(&self.ctx, &url, &source, REPOSITORY_ID).or_red();
-        // No copy of the fixture stays on local disk.
+        // No copy of the fixture stays on local disk: the backing's checkout
+        // below is deleted after `add-vfs`.
         std::fs::remove_dir_all(&source).unwrap();
-        let record = self.ctx.root.join("server-ws");
+        // The observer: another workspace of the repository, at the root
+        // commit. Not the backing: `add-vfs` makes the backing's working
+        // copy jj-daemon's own type, which jj-server's CLI cannot load.
+        // Cloned first, so that its operation comes before every
+        // operation of the mounted workspace.
+        let observer = self.ctx.root.join("observer");
+        launch::create_server_workspace(
+            &self.ctx,
+            &url,
+            REPOSITORY_ID,
+            OBSERVER_WORKSPACE,
+            "root()",
+            &observer,
+        )
+        .or_red();
+        // The backing: a local workspace of the jj-server repository, with
+        // the server's workspace record `default` at the fixture.
+        let backing = self.ctx.root.join("server-ws");
         launch::create_server_workspace(
             &self.ctx,
             &url,
             REPOSITORY_ID,
             WORKSPACE_NAME,
             fixture::BOOKMARK,
-            &record,
+            &backing,
         )
         .or_red();
-        self.observer = Some(Observer::Server {
-            url: url.clone(),
-            dir: record,
-        });
+        self.observer = Some(Observer::Server { url, dir: observer });
         launch::daemon_add_vfs(
             &self.ctx,
             &self.registry,
             REPOSITORY_ID,
             WORKSPACE_NAME,
             &self.mount,
-            Backing::Server { url: &url },
+            &backing,
         )
         .or_red();
-        self.daemon = Some(
-            launch::daemon_serve(&self.ctx, &self.socket, &self.registry, Some(&url)).or_red(),
-        );
+        // The VFS working copy does not use the files `server clone` checked
+        // out: delete them, so that nothing can serve them.
+        for entry in std::fs::read_dir(&backing).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != ".jj" {
+                if entry.file_type().unwrap().is_dir() {
+                    std::fs::remove_dir_all(entry.path()).unwrap();
+                } else {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }
+        self.backing = Some(backing);
+        self.daemon = Some(launch::daemon_serve(&self.ctx, &self.socket, &self.registry).or_red());
     }
 
     /// Starts jjfsd, waits for the `.jj` marker in the mount, then for `jj
@@ -324,10 +360,11 @@ impl Stack {
     /// Local backend: the second jj-daemon's backing is made by
     /// `add_second_backing`.
     ///
-    /// Server backend: the second jj-daemon loads the same jj-server
-    /// workspace, `default`. Fetch follows the workspace's name, so a
-    /// second server workspace (such as `default-b`) would have its own
-    /// `@` and would not show the first mount's changes.
+    /// Server backend: the second backing is a copy of the first
+    /// (`copy_server_backing`), so the second jj-daemon serves the same
+    /// jj-server workspace, `default`. Fetch follows the workspace's name,
+    /// so a second server workspace (such as `default-b`) would have its
+    /// own `@` and would not show the first mount's changes.
     ///
     /// The second jj-daemon follows changes made elsewhere at its default
     /// interval; see [`Stack::start_second_with`].
@@ -353,35 +390,28 @@ impl Stack {
             daemon: None,
             jjfsd: None,
         });
-        let server = self.server.as_ref().map(|server| server.url.clone());
         let backing = match self.backend {
-            Backend::Local => Some(self.add_second_backing()),
-            Backend::Server => None,
+            Backend::Local => self.add_second_backing(),
+            Backend::Server => self.copy_server_backing(),
         };
         let ctx = &self.ctx;
         let second = self.second.as_mut().unwrap();
-        let where_from = match (&backing, &server) {
-            (Some(backing), _) => Backing::Local(backing),
-            (None, Some(url)) => Backing::Server { url },
-            (None, None) => unreachable!("a server stack has a jj-server"),
-        };
         launch::daemon_add_vfs(
             ctx,
             &second.registry,
             REPOSITORY_ID,
             WORKSPACE_NAME,
             &second.mount,
-            where_from,
+            &backing,
         )
         .or_red();
-        second.backing = backing;
+        second.backing = Some(backing);
         second.daemon = Some(
             launch::daemon_serve_as(
                 ctx,
                 "jj-daemon-b",
                 &second.socket,
                 &second.registry,
-                server.as_deref(),
                 Some(&second.state_home),
                 head_poll,
             )
@@ -449,6 +479,20 @@ impl Stack {
                 std::fs::copy(entry.path(), to.join(&name)).unwrap();
             }
         }
+        second
+    }
+
+    /// Makes `backing-b`, the second jj-daemon's backing on the server
+    /// backend: a copy of the first backing workspace's `.jj` (lock files
+    /// excepted), which stands in for another machine's copy of the
+    /// workspace `default`. `jj server clone` refuses a workspace name that
+    /// exists (jj-daemon's README, "A repository in jj-server"). The files
+    /// on the first backing's disk are not copied: a VFS working copy does
+    /// not use them.
+    fn copy_server_backing(&self) -> PathBuf {
+        let backing = self.backing.as_ref().expect("a server stack has a backing");
+        let second = self.ctx.root.join("backing-b");
+        copy_dir_without_locks(&backing.join(".jj"), &second.join(".jj"));
         second
     }
 
@@ -560,24 +604,32 @@ impl Stack {
             .unwrap_or_else(|err| panic!("{err}"))
     }
 
-    /// [`Stack::head_operation`], or how it failed, within `timeout` (on
-    /// the server backend at most 10 s, the gRPC call's own deadline).
+    /// [`Stack::head_operation`], or how it failed, within `timeout`: the
+    /// operation head the observer's `jj op log` reads, on both backends.
+    /// On the server backend not the workspace record of `default`, which
+    /// moves only with an operation that moves `@`
+    /// ([`Stack::workspace_record_operation`]).
     pub fn try_head_operation(&self, timeout: Duration) -> Result<String, String> {
-        if let Some(Observer::Server { url, .. }) = &self.observer {
-            let timeout = timeout.min(Duration::from_secs(10));
-            return match crate::grpc::get_workspace_within(
-                url,
-                REPOSITORY_ID,
-                WORKSPACE_NAME,
-                timeout,
-            ) {
-                Ok(Some(workspace)) => Ok(crate::grpc::hex(&workspace.operation_id)),
-                Ok(None) => Err(format!("jj-server has no workspace {WORKSPACE_NAME}")),
-                Err(err) => Err(err),
-            };
-        }
         self.try_observe_str(&["op", "log", "--no-graph", "-n", "1", "-T", "id"], timeout)
             .map(|text| text.trim().to_owned())
+    }
+
+    /// The operation jj-server's workspace record of `default` names
+    /// (`GetWorkspace`; server backend only).
+    pub fn workspace_record_operation(&self) -> String {
+        let Some(Observer::Server { url, .. }) = &self.observer else {
+            panic!("only the server backend has workspace records");
+        };
+        match crate::grpc::get_workspace_within(
+            url,
+            REPOSITORY_ID,
+            WORKSPACE_NAME,
+            Duration::from_secs(10),
+        ) {
+            Ok(Some(workspace)) => crate::grpc::hex(&workspace.operation_id),
+            Ok(None) => panic!("jj-server has no workspace {WORKSPACE_NAME}"),
+            Err(err) => panic!("{err}"),
+        }
     }
 
     /// The parents of operation `op`.
@@ -785,19 +837,11 @@ impl Stack {
                 );
             }
             Process::JjDaemon => {
-                let server = self.server.as_ref().map(|server| server.url.clone());
                 if let Some(mut old) = self.daemon.take() {
                     old.kill();
                 }
-                self.daemon = Some(
-                    launch::daemon_serve(
-                        &self.ctx,
-                        &self.socket,
-                        &self.registry,
-                        server.as_deref(),
-                    )
-                    .or_red(),
-                );
+                self.daemon =
+                    Some(launch::daemon_serve(&self.ctx, &self.socket, &self.registry).or_red());
             }
             Process::Jjfsd => {
                 if let Some(mut old) = self.jjfsd.take() {
@@ -958,6 +1002,25 @@ impl Drop for Stack {
         }
         if !problems.is_empty() && !panicking {
             panic!("teardown: {}", problems.join("; "));
+        }
+    }
+}
+
+/// Copies the directory `from` to `to`, recursively, without lock files
+/// (`*.lock`), which belong to the process that holds them.
+fn copy_dir_without_locks(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_dir_without_locks(&entry.path(), &to.join(&name));
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path()).unwrap(), to.join(&name))
+                .unwrap();
+        } else if !name.to_string_lossy().ends_with(".lock") {
+            std::fs::copy(entry.path(), to.join(&name)).unwrap();
         }
     }
 }
