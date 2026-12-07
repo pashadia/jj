@@ -3067,11 +3067,13 @@ dependencies = [
  "clap",
  "dunce",
  "futures 0.3.34",
+ "hyper-util",
  "indexmap",
  "jj-cli",
  "jj-daemon-api",
  "jj-frontend",
  "jj-lib",
+ "jjfsd-proto",
  "pollster",
  "prost",
  "prost-types",
@@ -3082,6 +3084,7 @@ dependencies = [
  "toml_edit",
  "tonic",
  "tonic-prost",
+ "tower",
 ]
 
 [[package]]
@@ -3305,6 +3308,16 @@ dependencies = [
  "jj-config",
  "jj-core",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "jjfsd-proto"
+version = "0.1.0"
+source = "git+https://github.com/jj-vcs/jj-vfs?rev=dfc245b7287b40b05b41ae221179c2bcd0db0806#dfc245b7287b40b05b41ae221179c2bcd0db0806"
+dependencies = [
+ "prost",
+ "tonic",
+ "tonic-prost",
 ]
 
 [[package]]

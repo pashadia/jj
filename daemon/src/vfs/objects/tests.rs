@@ -1,0 +1,557 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `VfsObjects` over gRPC, against a local backing repository.
+
+use std::time::Duration;
+
+use jj_lib::backend::TreeId;
+use jj_lib::conflict_labels::ConflictLabels;
+use jj_lib::merge::Merge;
+use jj_lib::merged_tree::MergedTree;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::Repo as _;
+use jjfsd_proto::v1alpha;
+use jjfsd_proto::v1alpha::tree_entry::Kind;
+use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
+use tonic::Code;
+use tonic::transport::Channel;
+
+use crate::vfs::testutil::Content;
+use crate::vfs::testutil::Harness;
+use crate::vfs::testutil::write_tree;
+
+/// The root tree of the harness's workspace, from `ListWorkspaces`.
+async fn root_tree(client: &mut VfsObjectsClient<Channel>) -> Vec<u8> {
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let [info] = response.workspaces.as_slice() else {
+        panic!("expected one workspace: {response:?}");
+    };
+    info.root_tree_id.clone()
+}
+
+async fn read_tree(
+    harness: &Harness,
+    client: &mut VfsObjectsClient<Channel>,
+    repo_path: &str,
+    tree_id: &[u8],
+) -> Vec<v1alpha::TreeEntry> {
+    client
+        .read_tree(v1alpha::ReadTreeRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: repo_path.to_owned(),
+            tree_id: tree_id.to_vec(),
+            page_token: String::new(),
+            page_size: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .entries
+}
+
+async fn read_file(
+    harness: &Harness,
+    client: &mut VfsObjectsClient<Channel>,
+    file_id: &[u8],
+    offset: u64,
+    length: Option<u64>,
+) -> Vec<Vec<u8>> {
+    let mut stream = client
+        .read_file(v1alpha::ReadFileRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: "file".to_owned(),
+            file_id: file_id.to_vec(),
+            offset,
+            length,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut chunks = vec![];
+    while let Some(chunk) = stream.message().await.unwrap() {
+        chunks.push(chunk.data);
+    }
+    chunks
+}
+
+async fn write_file(
+    harness: &Harness,
+    client: &mut VfsObjectsClient<Channel>,
+    chunks: &[&[u8]],
+) -> Vec<u8> {
+    let mut messages = vec![v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Header(
+            v1alpha::WriteFileHeader {
+                workspace: Some(harness.workspace.clone()),
+                repo_path: "dir/new".to_owned(),
+            },
+        )),
+    }];
+    messages.extend(chunks.iter().map(|chunk| v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Data(chunk.to_vec())),
+    }));
+    client
+        .write_file(tokio_stream::iter(messages))
+        .await
+        .unwrap()
+        .into_inner()
+        .file_id
+}
+
+fn file_of(entry: &v1alpha::TreeEntry) -> &v1alpha::FileEntry {
+    match &entry.kind {
+        Some(Kind::File(file)) => file,
+        other => panic!("{} is not a file: {other:?}", entry.name),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_hello() {
+    let harness = Harness::new().await;
+    let mut client = harness.objects().await;
+    let response = client
+        .hello(v1alpha::HelloRequest {
+            version: Some(v1alpha::ProtocolVersion { major: 1, minor: 7 }),
+            features: vec!["unknown".to_owned()],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.version, Some(jjfsd_proto::PROTOCOL_VERSION));
+    let status = client
+        .hello(v1alpha::HelloRequest {
+            version: Some(v1alpha::ProtocolVersion { major: 2, minor: 0 }),
+            features: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces() {
+    let harness = Harness::new().await;
+    let commit = harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut client = harness.objects().await;
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let repo = harness.repo();
+    assert_eq!(
+        response.workspaces,
+        vec![v1alpha::WorkspaceInfo {
+            workspace: Some(harness.workspace.clone()),
+            root_tree_id: commit.tree().tree_ids().as_resolved().unwrap().to_bytes(),
+            operation_id: repo.op_id().to_bytes(),
+        }]
+    );
+}
+
+/// A conflicted working-copy commit is served as a tree whose conflicted
+/// files hold conflict markers, never as a conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_flattens_conflicts() {
+    let harness = Harness::new().await;
+    let store = harness.repo().store().clone();
+    let resolved_id =
+        |tree: MergedTree| -> TreeId { tree.tree_ids().as_resolved().unwrap().clone() };
+    let base = resolved_id(write_tree(
+        &store,
+        &[
+            ("conflicted", Content::File(b"base\n")),
+            ("same", Content::File(b"same\n")),
+        ],
+    ));
+    let left = resolved_id(write_tree(
+        &store,
+        &[
+            ("conflicted", Content::File(b"left\n")),
+            ("same", Content::File(b"same\n")),
+            ("dir/only-left", Content::File(b"only left\n")),
+        ],
+    ));
+    let right = resolved_id(write_tree(
+        &store,
+        &[
+            ("conflicted", Content::File(b"right\n")),
+            ("same", Content::File(b"same\n")),
+        ],
+    ));
+    let conflicted = MergedTree::new(
+        store.clone(),
+        Merge::from_vec(vec![left.clone(), base.clone(), right.clone()]),
+        ConflictLabels::unlabeled(),
+    );
+    harness.set_wc_tree(conflicted);
+
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    for side in [&base, &left, &right] {
+        assert_ne!(root, side.to_bytes());
+    }
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["conflicted", "dir", "same"]);
+    let conflicted = file_of(&entries[0]);
+    let content = read_file(&harness, &mut client, &conflicted.file_id, 0, None)
+        .await
+        .concat();
+    let content = String::from_utf8(content).unwrap();
+    assert!(content.contains("<<<<<<<"), "{content}");
+    assert!(content.contains("left"), "{content}");
+    assert!(content.contains("right"), "{content}");
+    let same = file_of(&entries[2]);
+    let content = read_file(&harness, &mut client, &same.file_id, 0, None).await;
+    assert_eq!(content.concat(), b"same\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_tree() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[
+        ("b-file", Content::File(b"b\n")),
+        ("a-exec", Content::Executable(b"#!/bin/sh\n")),
+        ("c-link", Content::Symlink("b-file")),
+        ("dir/nested", Content::File(b"nested\n")),
+        ("B-upper", Content::File(b"upper\n")),
+    ]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    // Byte order: upper case first.
+    assert_eq!(names, ["B-upper", "a-exec", "b-file", "c-link", "dir"]);
+    assert!(file_of(&entries[1]).executable);
+    assert!(!file_of(&entries[2]).executable);
+    let Some(Kind::Symlink(link)) = &entries[3].kind else {
+        panic!("{:?}", entries[3]);
+    };
+    assert!(!link.symlink_id.is_empty());
+    let Some(Kind::Tree(dir)) = &entries[4].kind else {
+        panic!("{:?}", entries[4]);
+    };
+    let nested = read_tree(&harness, &mut client, "dir", &dir.tree_id).await;
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested[0].name, "nested");
+    let content = read_file(&harness, &mut client, &file_of(&nested[0]).file_id, 0, None).await;
+    assert_eq!(content.concat(), b"nested\n");
+}
+
+/// jj-daemon returns every tree in one page, so it never hands out a page
+/// token: a non-empty one is not one of its tokens, and is refused as the
+/// proto says, instead of silently restarting from the first entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_tree_refuses_unknown_page_token() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    // A page size smaller than the tree still gets every entry, and no token.
+    // This deviates from the proto, where page_size is a maximum: jj-daemon
+    // does not page yet (the proto's ReadTreeRequest says so).
+    let response = client
+        .read_tree(v1alpha::ReadTreeRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: String::new(),
+            tree_id: root.clone(),
+            page_token: String::new(),
+            page_size: 1,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.entries.len(), 2);
+    assert_eq!(response.next_page_token, "");
+    let status = client
+        .read_tree(v1alpha::ReadTreeRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: String::new(),
+            tree_id: root,
+            page_token: "not-a-token".to_owned(),
+            page_size: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+}
+
+/// `StatFile` gives the size, and `ReadTree` then reports it too: the size
+/// is cached by file id.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stat_file_and_size_cache() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("file", Content::File(b"12345"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file = file_of(&entries[0]).clone();
+    assert_eq!(file.size, None, "nothing has read the file yet");
+    let size = client
+        .stat_file(v1alpha::StatFileRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: "file".to_owned(),
+            file_id: file.file_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .size;
+    assert_eq!(size, 5);
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    assert_eq!(file_of(&entries[0]).size, Some(5));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_file_ranges_and_chunks() {
+    let harness = Harness::new().await;
+    let big: Vec<u8> = (0..(5 * jjfsd_proto::MAX_CHUNK_BYTES / 2))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let mut client = harness.objects().await;
+    let id = write_file(&harness, &mut client, &[&big[..1000], &big[1000..]]).await;
+
+    let chunks = read_file(&harness, &mut client, &id, 0, None).await;
+    assert_eq!(chunks.len(), 3);
+    assert!(
+        chunks
+            .iter()
+            .all(|c| c.len() <= jjfsd_proto::MAX_CHUNK_BYTES)
+    );
+    assert_eq!(chunks.concat(), big);
+
+    let range = read_file(&harness, &mut client, &id, 10, Some(20)).await;
+    assert_eq!(range.concat(), &big[10..30]);
+    let tail = read_file(&harness, &mut client, &id, big.len() as u64 - 3, Some(100)).await;
+    assert_eq!(tail.concat(), &big[big.len() - 3..]);
+    let past_end = read_file(&harness, &mut client, &id, big.len() as u64 + 5, None).await;
+    assert_eq!(past_end.concat(), b"");
+    let empty = read_file(&harness, &mut client, &id, 7, Some(0)).await;
+    assert_eq!(empty.concat(), b"");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_file_round_trip() {
+    let harness = Harness::new().await;
+    let mut client = harness.objects().await;
+    let id = write_file(&harness, &mut client, &[b"hello ", b"world\n"]).await;
+    assert!(!id.is_empty());
+    let again = write_file(&harness, &mut client, &[b"hello world\n"]).await;
+    assert_eq!(id, again, "the same bytes get the same id");
+    let content = read_file(&harness, &mut client, &id, 0, None).await;
+    assert_eq!(content.concat(), b"hello world\n");
+    let empty = write_file(&harness, &mut client, &[]).await;
+    assert_eq!(
+        read_file(&harness, &mut client, &empty, 0, None)
+            .await
+            .concat(),
+        b""
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_file_needs_header() {
+    let harness = Harness::new().await;
+    let mut client = harness.objects().await;
+    let status = client
+        .write_file(tokio_stream::iter([v1alpha::WriteFileRequest {
+            msg: Some(v1alpha::write_file_request::Msg::Data(b"data".to_vec())),
+        }]))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_symlinks() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("link", Content::Symlink("target/file"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let Some(Kind::Symlink(link)) = &entries[0].kind else {
+        panic!("{:?}", entries[0]);
+    };
+    let read = |id: Vec<u8>| v1alpha::ReadSymlinkRequest {
+        workspace: Some(harness.workspace.clone()),
+        repo_path: "link".to_owned(),
+        symlink_id: id,
+    };
+    let target = client
+        .read_symlink(read(link.symlink_id.clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .target;
+    assert_eq!(target, "target/file");
+    let id = client
+        .write_symlink(v1alpha::WriteSymlinkRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: "other".to_owned(),
+            target: "../elsewhere".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .symlink_id;
+    let target = client
+        .read_symlink(read(id))
+        .await
+        .unwrap()
+        .into_inner()
+        .target;
+    assert_eq!(target, "../elsewhere");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_errors() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("file", Content::File(b"x"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let stat = |workspace: v1alpha::WorkspaceRef, repo_path: &str, file_id: Vec<u8>| {
+        v1alpha::StatFileRequest {
+            workspace: Some(workspace),
+            repo_path: repo_path.to_owned(),
+            file_id,
+        }
+    };
+    // A workspace this jj-daemon doesn't serve.
+    let other = v1alpha::WorkspaceRef {
+        repository_id: "repo-1".to_owned(),
+        workspace_name: "other".to_owned(),
+    };
+    let status = client
+        .read_tree(v1alpha::ReadTreeRequest {
+            workspace: Some(other.clone()),
+            repo_path: String::new(),
+            tree_id: root.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    // An object that doesn't exist.
+    let missing = vec![0x42; root.len()];
+    let status = client
+        .stat_file(stat(harness.workspace.clone(), "file", missing.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound, "{status:?}");
+    let status = client
+        .read_tree(v1alpha::ReadTreeRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: String::new(),
+            tree_id: missing,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound, "{status:?}");
+    // Invalid ids and paths.
+    let status = client
+        .stat_file(stat(harness.workspace.clone(), "file", vec![]))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    for bad_path in ["/file", "file/", "a//b", "../file", "a/./b"] {
+        let status = client
+            .stat_file(stat(harness.workspace.clone(), bad_path, root.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::InvalidArgument,
+            "{bad_path}: {status:?}"
+        );
+    }
+}
+
+/// No `VfsObjects` call takes the workspace lock: they all answer while a
+/// command holds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_objects_never_take_the_workspace_lock() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("file", Content::File(b"content"))]);
+    let daemon = harness.daemon().clone();
+    let entry = harness.cache_entry();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _workspace = daemon.workspaces.lock(&entry).unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().ok();
+    });
+    locked_rx.await.unwrap();
+    let mut client = harness.objects().await;
+    let calls = async {
+        let root = root_tree(&mut client).await;
+        let entries = read_tree(&harness, &mut client, "", &root).await;
+        let id = file_of(&entries[0]).file_id.clone();
+        let content = read_file(&harness, &mut client, &id, 0, None).await;
+        assert_eq!(content.concat(), b"content");
+        write_file(&harness, &mut client, &[b"new"]).await;
+    };
+    tokio::time::timeout(Duration::from_secs(20), calls)
+        .await
+        .expect("VfsObjects waited for the workspace lock");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+}
+
+/// `serve` serves the VFS protocol on jj-daemon's socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_serve_serves_vfs_objects() {
+    let temp_dir = tempfile::Builder::new()
+        .prefix("jjd-serve-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = temp_dir.path().join("run").join("daemon.sock");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(crate::serve(
+        socket.clone(),
+        temp_dir.path().join("workspaces.toml"),
+        Some(temp_dir.path().join("transactions")),
+        async {
+            stopped.await.ok();
+        },
+    ));
+    while !socket.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut client = VfsObjectsClient::new(crate::vfs::testutil::connect(&socket).await);
+    let response = client
+        .hello(v1alpha::HelloRequest {
+            version: Some(jjfsd_proto::PROTOCOL_VERSION),
+            features: vec![],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.version, Some(jjfsd_proto::PROTOCOL_VERSION));
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.workspaces, vec![]);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

@@ -82,7 +82,9 @@ pub struct Daemon {
     active: AtomicUsize,
     pub(crate) shutdown: Arc<Notify>,
     /// The workspace registry file.
-    registry_path: PathBuf,
+    pub(crate) registry_path: PathBuf,
+    /// The VFS protocol's state.
+    pub(crate) vfs: crate::vfs::VfsState,
     /// Makes the next transaction panic right after it publishes.
     #[cfg(test)]
     panic_after_publish: std::sync::atomic::AtomicBool,
@@ -124,6 +126,7 @@ impl Daemon {
             active: AtomicUsize::new(0),
             shutdown,
             registry_path,
+            vfs: crate::vfs::VfsState::default(),
             #[cfg(test)]
             panic_after_publish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -297,11 +300,15 @@ impl InvocationService for Services {
         let daemon = self.0.clone();
         let name = daemon.invocation_name(daemon.next_id.fetch_add(1, Ordering::SeqCst));
         let request = request.into_inner();
+        let environment = request.environment.clone();
         let registry_path = daemon.registry_path.clone();
         let (invocation, wire) = blocking(&daemon, None, move || {
             invocation::resolve(&request, name, &registry_path)
         })
         .await?;
+        // jj-daemon's own work for jjfsd uses the latest client's
+        // environment: one jj-daemon serves one user.
+        daemon.vfs.set_environment(environment);
         let mut map = daemon.invocations.lock().expect("map lock");
         // Leases: drop invocations older than 10 minutes.
         map.retain(|_, inv| inv.created.elapsed() < Duration::from_secs(600));
