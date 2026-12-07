@@ -1,0 +1,184 @@
+# Acceptance tests of the fork's jj, jj-daemon, jjfsd and jj-server, with a
+# real FUSE mount (`acceptance/`, see its README).
+#
+# The system under test is built from the pins below; the harness itself from
+# this checkout. Known red tests pass while they fail for their stated
+# reason; a test that fails otherwise, or a red test that passes ("FIXED"),
+# fails the job. The job summary shows every test's outcome.
+name: acceptance
+
+# Runs only when the harness, its CI or the workspace's dependencies change.
+# The pins live in this file, so a pin bump runs it too.
+on:
+  pull_request:
+    paths: &paths
+      - "acceptance/**"
+      - ".github/workflows/acceptance.yml"
+      - ".config/nextest.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  push:
+    branches:
+      - main
+    paths: *paths
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{
+      github.event.pull_request.number
+      || github.sha
+    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # The pins: full commit ids, in one place.
+  # jj-vcs/jj-server, branch develop.
+  JJ_SERVER_REV: 89f47eda0b9701f97fcaecc21a36ee79062c91bd
+  # jj-vcs/jj-vfs, the tip of the jjfsd stack.
+  JJ_VFS_REV: 4d372e4f755c6c4be12a599094cb574ca6006517
+  # pashadia/jj, the tip of the jj-daemon VFS stack.
+  FORK_DAEMON_REV: 6dd67b21478f4772129cbb836ebf6ee8e59f3065
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # jj-server's rust-toolchain.toml says "stable"; build everything with the
+  # fork's toolchain.
+  RUSTUP_TOOLCHAIN: 1.97.1
+  # Small builds and caches, as upstream's config-ci.toml (without mold).
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  acceptance:
+    name: acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jj-vcs/jj-server
+          ref: ${{ env.JJ_SERVER_REV }}
+          path: ext/jj-server
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jj-vcs/jj-vfs
+          ref: ${{ env.JJ_VFS_REV }}
+          path: ext/jj-vfs
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: pashadia/jj
+          ref: ${{ env.FORK_DAEMON_REV }}
+          path: ext/fork
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.97.1
+      # One cache per repository: their target directories never mix.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: jj-server-${{ env.JJ_SERVER_REV }}
+          workspaces: ext/jj-server -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: jj-vfs-${{ env.JJ_VFS_REV }}
+          workspaces: ext/jj-vfs -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-daemon-${{ env.FORK_DAEMON_REV }}
+          workspaces: ext/fork -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: harness
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest
+
+      - name: FUSE diagnostics
+        run: |
+          ls -l /dev/fuse || true
+          which -a fusermount3 || true
+          id
+          grep -v '^#' /etc/fuse.conf || true
+      # As rclone's CI does: load the module, install fuse3, and remove a
+      # fusermount3 in /usr/local/bin that shadows the setuid one.
+      - name: Set up FUSE
+        run: |
+          sudo modprobe fuse
+          sudo apt-get update
+          sudo apt-get install -y fuse3 protobuf-compiler
+          if [ -e /usr/local/bin/fusermount3 ] && [ ! -u /usr/local/bin/fusermount3 ]; then
+            sudo rm /usr/local/bin/fusermount3
+          fi
+          ls -l "$(command -v fusermount3)" /dev/fuse
+          fusermount3 --version
+
+      - name: Build jj-server and its CLI
+        working-directory: ext/jj-server
+        run: cargo build --locked -p jj-server --bin jj-server -p cli --bin jj
+      - name: Build jjfsd
+        working-directory: ext/jj-vfs
+        run: cargo build --locked -p jjfsd
+      - name: Build jj-daemon and the fork's jj
+        working-directory: ext/fork
+        run: cargo build --locked -p jj-daemon -p jj-cli --bin jj-daemon --bin jj
+      - name: Collect the binaries
+        run: |
+          bins="$RUNNER_TEMP/bins"
+          mkdir -p "$bins"
+          install -m 0755 ext/jj-server/target/debug/jj-server "$bins/jj-server"
+          # jj-server's CLI binary is also named jj: never mix it up with ours.
+          install -m 0755 ext/jj-server/target/debug/jj "$bins/jj-server-cli"
+          install -m 0755 ext/jj-vfs/target/debug/jjfsd "$bins/jjfsd"
+          install -m 0755 ext/fork/target/debug/jj-daemon "$bins/jj-daemon"
+          install -m 0755 ext/fork/target/debug/jj "$bins/jj"
+          ls -l "$bins"
+      - name: Build the acceptance tests
+        run: cargo nextest run --profile acceptance -p jj-acceptance --no-run
+
+      - name: Run the acceptance tests
+        env:
+          JJ_VFS_REQUIRE_E2E: 1
+          JJ_ACCEPTANCE_REPORT: ${{ runner.temp }}/acceptance-report.jsonl
+          JJ_SERVER_BIN: ${{ runner.temp }}/bins/jj-server
+          JJ_SERVER_CLI_BIN: ${{ runner.temp }}/bins/jj-server-cli
+          JJ_DAEMON_BIN: ${{ runner.temp }}/bins/jj-daemon
+          JJFSD_BIN: ${{ runner.temp }}/bins/jjfsd
+          JJ_BIN: ${{ runner.temp }}/bins/jj
+        run: cargo nextest run --profile acceptance -p jj-acceptance
+      - name: Report
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/acceptance-report.jsonl"
+          if [ -f "$report" ]; then
+            cargo run -q -p jj-acceptance --bin acceptance-report -- "$report" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No acceptance report: the tests did not run." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Clean up mounts and processes
+        if: always()
+        run: |
+          awk '$5 ~ "^/tmp/jjh-" { print $5 }' /proc/self/mountinfo | while read -r mount; do
+            echo "unmounting $mount"
+            fusermount3 -uz "$mount" || sudo umount -l "$mount" || true
+          done
+          pkill -KILL -f /tmp/jjh- || true
+      - name: Upload the logs of kept roots
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acceptance-logs
+          path: /tmp/jjh-*/logs
+          if-no-files-found: ignore
+          retention-days: 7

@@ -3,6 +3,7 @@ cargo-features = []
 [workspace]
 resolver = "3"
 members = [
+    "acceptance",
     "cli",
     "cli-lib",
     "config",

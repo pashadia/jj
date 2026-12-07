@@ -1,0 +1,174 @@
+# Acceptance tests
+
+End-to-end tests of the fork's `jj`, jj-daemon, jjfsd (from jj-vfs) and
+jj-server, each run as a separate process, with a real FUSE mount. They are
+written before the features: a test of a missing feature is **red** and fails
+for a stated reason until the feature lands.
+
+The crate is `jj-acceptance` (`publish = false`). It is a workspace member,
+so `cargo test --workspace` builds it, but without the variables below every
+test skips at once.
+
+## Running
+
+Mount tests need Linux with FUSE (`/dev/fuse` and `fusermount3`, from the
+`fuse3` package). On macOS, use the Docker dev environment:
+
+```sh
+acceptance/docker/dev.sh image    # once: the Linux image
+acceptance/docker/dev.sh bins     # build the five binaries from the pinned checkouts
+acceptance/docker/dev.sh test     # cargo nextest run --profile acceptance -p jj-acceptance
+acceptance/docker/dev.sh shell    # a shell in the same environment
+```
+
+`dev.sh` expects the pinned checkouts next to this workspace (see the top of
+the script); its report lands in `target/acceptance/report.jsonl`.
+
+On Linux, directly:
+
+```sh
+export JJ_SERVER_BIN=... JJ_SERVER_CLI_BIN=... JJ_DAEMON_BIN=... JJFSD_BIN=... JJ_BIN=...
+export JJ_VFS_REQUIRE_E2E=1                  # a missing prerequisite fails instead of skipping
+export JJ_ACCEPTANCE_REPORT=$PWD/report.jsonl
+cargo nextest run --profile acceptance -p jj-acceptance
+cargo run -p jj-acceptance --bin acceptance-report -- report.jsonl
+```
+
+Filter by backend with nextest: `-E 'test(/::local$/)'` or
+`-E 'test(/::server$/)'`. `JJ_ACCEPTANCE_KEEP=1` keeps every test's temporary
+root (`/tmp/jjh-XXXXXX`); a failing test always keeps it and prints its path.
+It holds `logs/` (each process's log and every command's output), the backing
+repository and the mount point.
+
+## Binaries and pins
+
+Each binary comes from an environment variable only. When one is unset, the
+tests that need it skip and print how to build it.
+
+| Variable | Binary | Build |
+|---|---|---|
+| `JJ_SERVER_BIN` | jj-server | `jj-vcs/jj-server` at `JJ_SERVER_REV`: `cargo build -p jj-server` → `target/debug/jj-server` |
+| `JJ_SERVER_CLI_BIN` | jj-server's CLI | same checkout: `cargo build -p cli` → `target/debug/jj`; copy it to `jj-server-cli`. It is **not** the fork's `jj`. |
+| `JJ_DAEMON_BIN` | jj-daemon | `pashadia/jj` at `FORK_DAEMON_REV`: `cargo build -p jj-daemon` → `target/debug/jj-daemon` |
+| `JJ_BIN` | the fork's `jj` | same checkout: `cargo build -p jj-cli --bin jj` → `target/debug/jj` |
+| `JJFSD_BIN` | jjfsd | `jj-vcs/jj-vfs` at `JJ_VFS_REV`: `cargo build -p jjfsd` → `target/debug/jjfsd` |
+
+The pins are in one `env:` block at the top of
+`.github/workflows/acceptance.yml`:
+
+* `JJ_SERVER_REV`: jj-server `develop`.
+* `JJ_VFS_REV`: jj-vfs, the tip of the jjfsd stack.
+* `FORK_DAEMON_REV`: this fork, the tip of the jj-daemon VFS stack. It is not
+  necessarily this workspace's revision: the harness itself builds from here,
+  the system under test from the pin.
+
+Every command line the tests use is in `src/launch.rs`, marked provisional.
+When jjfsd's or jj-daemon's flags change, only that file changes.
+
+## Skip, fail, red, green
+
+* **Skip.** A missing prerequisite (an unset variable, no `/dev/fuse`, no
+  `fusermount3`, not Linux) skips the test: it passes, prints
+  `SKIPPED <test>: <what is missing>` on stderr, and is reported as
+  `skipped`. With `JJ_VFS_REQUIRE_E2E=1` (as in CI) it fails instead. A
+  variable that names no executable file always fails.
+* **Fail.** Assertions about the system under test fail with a message that
+  starts with `RED:` (`check!`, `check_eq!`, `red()`). Anything else that
+  fails (the fixture cannot be written, a command times out) is a harness
+  error.
+* **Known red.** A test of a missing feature wraps its body in
+  `expect_red(reason, expected, || body)`, like git's `test_expect_failure`:
+  * the body fails with a `RED:` message containing `expected`: the test
+    passes, prints `KNOWN RED <test>: <message>`, and is reported as
+    `known_red`;
+  * the body passes: the test fails with `FIXED: <test> passes now; remove
+    expect_red(...)` and is reported as `fixed`;
+  * any other failure, including a `RED:` for another reason, fails the test.
+
+  A red test fails at the first step that needs the missing piece: the
+  launch adapter reports a missing feature as `RED: not implemented: ...`,
+  and the stack a mount that does not come up as `RED: mount not available:
+  ...`; never a timeout or a failure to start a binary.
+* **Green.** No `expect_red`: every check must hold.
+
+To flip a test from red to green, delete its `expect_red(...)` wrapper and
+keep the body. A `FIXED` failure in CI tells you which one.
+
+Each test appends JSON lines `{test, backend, outcome, message}` to
+`$JJ_ACCEPTANCE_REPORT`: `started`, then `green`, `known_red`, `fixed`,
+`skipped` or `failed`. `acceptance-report` prints them as a Markdown table
+(CI appends it to the job summary) and exits 1 on `fixed`, `failed`, or a
+test that has no outcome after `started` (killed by nextest's timeout).
+
+## Backends
+
+Every flow test has one body and two test functions, `<flow>::local` and
+`<flow>::server`:
+
+* `local`: jj-daemon on a local backing jj repository (`jj-daemon workspace
+  add-vfs --backing`), as jj-vfs's `scripts/e2e-smoke.sh` does.
+* `server`: the fixture is imported into jj-server (memory store) with
+  `server import-git --create`, which creates no workspace; `server clone -r
+  main --workspace-name default` creates the workspace record; jj-daemon is
+  to load the workspace from jj-server (`serve --server <url>`, provisional).
+  Today every server test is known red at `workspace add-vfs` without
+  `--backing`. At the pin jj-daemon refuses with "--backing is required until
+  jj-daemon loads workspaces from jj-server"; the agreed text, which
+  jj-daemon is to print from `add-vfs` or `serve --server`, starts with
+  "jj-daemon: server connection not implemented". The harness accepts either
+  line, quotes it, and reports `RED: not implemented: jj-daemon: server
+  connection not implemented (...)`. Only jj-daemon's own refusal is a known
+  red: once `add-vfs` accepts a workspace without `--backing`, a `serve`
+  without `--server` fails the test, and `src/launch.rs` needs jj-daemon's
+  flag name.
+
+Both backends use repository id `fixture` and workspace name `default`.
+
+An observer reads the backend from outside the stack: on `local`, the fork's
+`jj --ignore-working-copy` in a second plain workspace of the backing
+repository; on `server`, `GetWorkspace` over gRPC and jj-server's CLI.
+
+"jj-server unavailable" tests pause jj-server with SIGSTOP and resume it with
+SIGCONT: a memory store does not survive a restart.
+
+## Tests
+
+| Test | What it checks |
+|---|---|
+| `self_test::jj_server` | jj-server on a free port, fixture import, workspace record read back with `GetWorkspace`, files read at its commit from the server (the read fails once it is stopped), clean teardown |
+| `self_test::fuse` | a trivial in-process `fuser` file system mounts, serves a file, unmounts |
+| `self_test::teardown` | the local stack with jjfsd killed by SIGKILL: teardown leaves no mount |
+| `self_test::sweep` | the startup sweep kills the processes of a dead test's root and keeps the root, marked `kept` |
+| `self_test::process_cleanup` | the process scan kills a grandchild known only by its working directory, and spares an own process that names another root |
+| `read_through_mount` | `ls -l`, `stat`, `cat`, `readlink` of every fixture path; owner; ENOENT, ENOTDIR, never EIO; no copy of the 10 MiB file and no Git object store on local disk outside the mount, the backing repository and the daemons' state |
+| `saved_file_snapshot` | one save becomes one new operation in the backend within 3 s, changing only that file |
+| `status_in_mount` | `jj status` right after edits lists exactly them and matches a plain checkout's output; the backend has them afterwards |
+| `daemon_unavailable::not_running` | with jj-daemon stopped, `jj status` in a jj-daemon workspace prints the "jj-daemon is not running" error, creates nothing, and does not fall back to stock jj |
+
+The fixture (`src/fixture.rs`) has regular files, an executable, symlinks, an
+empty file, nested directories, a 10 MiB file of seeded pseudo-random bytes,
+and a directory of 1,000 entries; its manifest (path, kind, mode, size,
+SHA-256) is computed in code, and the 10 MiB file's SHA-256 is pinned.
+
+Teardown runs on drop, also after a panic: stop jjfsd, `fusermount3 -u`, then
+`-uz`, stop jj-daemon and jj-server, kill whatever of the test is left, and
+fail the test if `/proc/self/mountinfo` still lists
+a mount under it or cannot be read. Every child the harness starts runs in
+its own process group, has a hard timeout or is stopped at teardown, and its
+group is killed when it ends. On Linux every direct child also gets SIGKILL
+when the test process dies (`PR_SET_PDEATHSIG`); its own children do not.
+"Whatever of the test is left" is found in `/proc`: processes of this user
+whose working directory is under the root, whose environment has
+`HOME=<root>/home` (every child inherits it), or whose arguments name the
+root as a whole path; never another user's, the test process or its
+ancestors.
+
+A test killed by nextest's timeout runs no teardown. Each root records its
+test's pid in `owner.pid`; every test process, at its start, sweeps every
+`/tmp/jjh-*` root of this user whose owner is gone: it kills what is left of
+that test, lazily unmounts (`fusermount3 -uz`) everything under it, and
+marks the root `kept`. In a root already marked `kept` it kills only
+processes with `HOME=<root>/home`, so a shell or `less` reading its logs
+survives. Teardown fails if a process of the test survives SIGKILL. Nothing is deleted, so the logs stay; CI uploads
+`/tmp/jjh-*/logs` when the job fails. CI's cleanup step unmounts and kills
+after the last test.
