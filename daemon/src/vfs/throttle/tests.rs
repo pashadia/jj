@@ -284,3 +284,28 @@ async fn test_dirty_snapshot_merges_writes_on_a_moved_at() {
     clock.advance(Duration::from_secs(60));
     jjfsd.expect_no_request().await;
 }
+
+/// A follow that arrives while a failed snapshot's retry backs off waits
+/// for the backoff, but not for the 2 s mark after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_follow_during_backoff_skips_the_interval_after_it() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    fail_snapshot(&mut jjfsd).await;
+    jjfsd.expect_no_request().await;
+    let daemon = harness.daemon().clone();
+    daemon
+        .vfs
+        .workspace_follow(&daemon, &crate::vfs::key_of(&harness.workspace));
+    // The backoff holds the follow.
+    clock.advance(Duration::from_millis(900));
+    jjfsd.expect_no_request().await;
+    // The retry is due after 1 s; the follow skips the 2 s mark.
+    clock.advance(Duration::from_millis(100));
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_secs(60));
+    jjfsd.expect_no_request().await;
+}

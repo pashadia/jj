@@ -399,6 +399,8 @@ impl VfsControl for Services {
         if lags {
             daemon.vfs.workspace_dirty(&daemon, &key);
         }
+        // The mount follows operations published elsewhere until it detaches.
+        super::heads::start(&daemon, &key, session.closed.subscribe());
         tokio::spawn(async move {
             loop {
                 // Stop reading when jj-daemon stops: dropping the request

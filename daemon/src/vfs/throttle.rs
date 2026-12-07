@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Snapshots on `WorkspaceDirty`, at most one per workspace every
-//! [`SNAPSHOT_INTERVAL`].
+//! [`SNAPSHOT_INTERVAL`], and on the head watcher's follows, at once.
 //!
 //! When jjfsd reports that a workspace is dirty, jj-daemon snapshots it at
 //! once if the workspace's last snapshot (a command's or one of these)
@@ -23,6 +23,19 @@
 //! apart, until one succeeds. These
 //! snapshots take the workspace's command lock, so they never run during a
 //! command.
+//!
+//! When the head watcher sees another machine's operation, the same task
+//! snapshots (and so follows `@`) at once, without waiting for the
+//! interval: the interval batches a burst of local writes, and a follow
+//! has no reason to wait. A report waiting for the interval meanwhile is
+//! covered by that snapshot. A follow still waits while a failed snapshot's
+//! retry backs off, and while a command runs.
+//!
+//! The watcher wakes the task at most once per new set of operation heads,
+//! so follows make at most one snapshot per head-poll interval (1 s by
+//! default, at least 0.1 s). That bound is reached when two mounts of the
+//! workspace are both written to: each follow snapshot publishes the
+//! mount's writes, which wakes the other mount's watcher.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -36,8 +49,9 @@ use tokio::sync::Notify;
 use super::WorkspaceKey;
 use crate::service::Daemon;
 
-/// The shortest time between the starts of two snapshots of a workspace
-/// that jjfsd's `WorkspaceDirty` causes.
+/// The shortest time between the start of a workspace's last snapshot and
+/// that of a snapshot jjfsd's `WorkspaceDirty` causes. Follows don't wait
+/// for it.
 pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The delay before the first retry of a failed snapshot.
@@ -77,8 +91,8 @@ pub(crate) struct Throttle {
     clock: Mutex<Arc<dyn Clock>>,
     /// When each workspace's last snapshot started.
     last_start: Mutex<HashMap<WorkspaceKey, Instant>>,
-    /// The wake-up of each workspace's snapshot task.
-    dirty: Mutex<HashMap<WorkspaceKey, Arc<Notify>>>,
+    /// The wake-ups of each workspace's snapshot task.
+    wakes: Mutex<HashMap<WorkspaceKey, Arc<Wake>>>,
 }
 
 impl Default for Throttle {
@@ -86,7 +100,7 @@ impl Default for Throttle {
         Self {
             clock: Mutex::new(Arc::new(TokioClock)),
             last_start: Mutex::default(),
-            dirty: Mutex::default(),
+            wakes: Mutex::default(),
         }
     }
 }
@@ -98,7 +112,8 @@ impl Throttle {
         *self.clock.lock().expect("clock lock") = clock;
     }
 
-    fn clock(&self) -> Arc<dyn Clock> {
+    /// The time source of the throttle and of the head watchers.
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
         self.clock.lock().expect("clock lock").clone()
     }
 
@@ -119,31 +134,57 @@ impl Throttle {
             .copied()
     }
 
+    /// The wake-ups of the workspace's snapshot task, starting it on first
+    /// use. Called on jj-daemon's runtime.
+    fn wake(&self, daemon: &Arc<Daemon>, key: &WorkspaceKey) -> Arc<Wake> {
+        let mut wakes = self.wakes.lock().expect("wakes lock");
+        wakes
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let wake = Arc::new(Wake::default());
+                tokio::spawn(snapshot_task(daemon.clone(), key.clone(), wake.clone()));
+                wake
+            })
+            .clone()
+    }
+
     /// jjfsd reports that the workspace is dirty: wakes the workspace's
-    /// snapshot task, starting it on first use. Called on jj-daemon's
+    /// snapshot task, which waits for the interval. Called on jj-daemon's
     /// runtime.
     pub(crate) fn workspace_dirty(&self, daemon: &Arc<Daemon>, key: &WorkspaceKey) {
-        let mut dirty = self.dirty.lock().expect("dirty lock");
-        let notify = dirty.entry(key.clone()).or_insert_with(|| {
-            let notify = Arc::new(Notify::new());
-            tokio::spawn(snapshot_task(daemon.clone(), key.clone(), notify.clone()));
-            notify
-        });
         // Stores a permit if the task isn't waiting: reports coalesce, and
         // none is lost.
-        notify.notify_one();
+        self.wake(daemon, key).dirty.notify_one();
+    }
+
+    /// The head watcher saw an operation the working copy doesn't record:
+    /// wakes the workspace's snapshot task, which snapshots (and follows
+    /// `@`) without waiting for the interval. Called on jj-daemon's
+    /// runtime.
+    pub(crate) fn workspace_follow(&self, daemon: &Arc<Daemon>, key: &WorkspaceKey) {
+        self.wake(daemon, key).follow.notify_one();
     }
 }
 
-/// Snapshots the workspace whenever it is dirty, throttled.
-async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, dirty: Arc<Notify>) {
+/// The wake-ups of a workspace's snapshot task.
+#[derive(Default)]
+struct Wake {
+    /// jjfsd's `WorkspaceDirty`: snapshot, throttled.
+    dirty: Notify,
+    /// The head watcher: snapshot at once.
+    follow: Notify,
+}
+
+/// Snapshots the workspace whenever it is dirty, throttled, and whenever
+/// the head watcher asks, at once.
+async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wake>) {
     let mut stopping = daemon.vfs.stopping.subscribe();
     // The delay before retrying a failed snapshot, and when that attempt
     // started, if the last one failed.
     let mut retry: Option<(Duration, Instant)> = None;
     loop {
         let wake = match retry {
-            None => futures::future::Either::Left(dirty.notified()),
+            None => futures::future::Either::Left(wake_ups.dirty.notified()),
             Some((delay, start)) => {
                 // From the start of the failed attempt, which may have
                 // failed before `flow::snapshot` marked a start.
@@ -152,23 +193,31 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, dirty: Arc<Notify
                 )
             }
         };
+        // A follow doesn't cut a retry's backoff short.
+        let mut follow = false;
         tokio::select! {
             () = wake => {}
+            () = wake_ups.follow.notified(), if retry.is_none() => follow = true,
             // jj-daemon stops.
             _ = stopping.wait_for(|stopping| *stopping) => return,
         }
         let throttle = &daemon.vfs.throttle;
-        // A command's snapshot may start meanwhile and move the mark.
-        while let Some(last) = throttle.last_start(&key) {
+        // A command's snapshot may start meanwhile and move the mark; a
+        // follow ends the wait.
+        while !follow && let Some(last) = throttle.last_start(&key) {
             let due = last + SNAPSHOT_INTERVAL;
             let clock = throttle.clock();
             if clock.now() >= due {
                 break;
             }
-            clock.sleep_until(due).await;
+            tokio::select! {
+                () = clock.sleep_until(due) => {}
+                () = wake_ups.follow.notified() => follow = true,
+            }
         }
-        // This snapshot covers every report until now.
-        futures::FutureExt::now_or_never(dirty.notified());
+        // This snapshot covers every report and follow until now.
+        futures::FutureExt::now_or_never(wake_ups.dirty.notified());
+        futures::FutureExt::now_or_never(wake_ups.follow.notified());
         let attempt_start = throttle.clock().now();
         let snapshot = {
             let daemon = daemon.clone();

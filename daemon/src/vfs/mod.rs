@@ -40,6 +40,7 @@ pub(crate) mod control;
 pub(crate) mod fetch;
 pub(crate) mod flatten;
 pub(crate) mod flow;
+pub(crate) mod heads;
 pub(crate) mod objects;
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -101,6 +102,8 @@ pub(crate) struct VfsState {
     pub(crate) sessions: control::Sessions,
     /// Snapshots on `WorkspaceDirty`, throttled.
     pub(crate) throttle: throttle::Throttle,
+    /// The head watchers of attached workspaces.
+    pub(crate) heads: heads::Watchers,
     /// Becomes true when jj-daemon stops: the `Control` streams end, so
     /// that the server's graceful shutdown doesn't wait for jjfsd.
     pub(crate) stopping: tokio::sync::watch::Sender<bool>,
@@ -133,6 +136,13 @@ impl VfsState {
     /// jjfsd reports that the workspace has changes no snapshot has seen.
     pub(crate) fn workspace_dirty(&self, daemon: &std::sync::Arc<Daemon>, key: &WorkspaceKey) {
         self.throttle.workspace_dirty(daemon, key);
+    }
+
+    /// The head watcher saw an operation the workspace's working copy
+    /// doesn't record: snapshot and follow `@` without waiting for the
+    /// throttle's interval.
+    pub(crate) fn workspace_follow(&self, daemon: &std::sync::Arc<Daemon>, key: &WorkspaceKey) {
+        self.throttle.workspace_follow(daemon, key);
     }
 
     /// A snapshot of the workspace starts now.

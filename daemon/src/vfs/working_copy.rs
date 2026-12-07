@@ -241,6 +241,24 @@ impl State {
     }
 }
 
+/// The operation that the VFS working copy whose state directory is
+/// `state_path` records. Reads only that: no store, and no lock, as the
+/// state file is replaced atomically.
+pub(crate) fn recorded_operation_id(
+    state_path: &Path,
+) -> Result<OperationId, WorkingCopyStateError> {
+    let path = state_path.join(STATE_FILE);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| state_error(format!("Cannot read {}", path.display()), err))?;
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|_| state_error(format!("Invalid {}", path.display()), "not TOML"))?;
+    doc.get("operation_id")
+        .and_then(|item| item.as_str())
+        .and_then(OperationId::try_from_hex)
+        .ok_or_else(|| state_error(format!("Invalid {}", path.display()), "operation_id"))
+}
+
 /// The working copy of a VFS workspace.
 pub(crate) struct VfsWorkingCopy {
     store: Arc<Store>,

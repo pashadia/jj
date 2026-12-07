@@ -42,6 +42,38 @@ struct ServeArgs {
     /// Workspace registry, instead of the default.
     #[arg(long)]
     registry: Option<PathBuf>,
+    /// How often, in seconds, each mounted workspace reads the repository's
+    /// operation heads to follow changes made elsewhere: at least 0.1, or 0
+    /// to turn that off.
+    /// By default, every second on a local repository and every 5 s with
+    /// any other operation-heads store.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_head_poll)]
+    head_poll_interval: Option<jj_daemon::HeadPoll>,
+}
+
+/// How long jj-daemon waits for blocking work in flight when it stops.
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The shortest `--head-poll-interval` other than 0.
+const MIN_HEAD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `--head-poll-interval`: seconds, 0 for none.
+fn parse_head_poll(text: &str) -> Result<jj_daemon::HeadPoll, String> {
+    let seconds: f64 = text
+        .parse()
+        .map_err(|_| format!("not a number of seconds: {text}"))?;
+    if seconds == 0.0 {
+        return Ok(jj_daemon::HeadPoll::Off);
+    }
+    let interval = std::time::Duration::try_from_secs_f64(seconds)
+        .map_err(|_| format!("not a number of seconds: {text}"))?;
+    if interval < MIN_HEAD_POLL_INTERVAL {
+        return Err(format!(
+            "at least {} seconds, or 0 for none",
+            MIN_HEAD_POLL_INTERVAL.as_secs_f64()
+        ));
+    }
+    Ok(jj_daemon::HeadPoll::Every(interval))
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -67,6 +99,7 @@ enum WorkspaceCommand {
 async fn serve(
     socket_path: PathBuf,
     registry_path: PathBuf,
+    head_poll: jj_daemon::HeadPoll,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     eprintln!(
         "jj-daemon: listening on {} (pid {}), workspaces in {}",
@@ -77,7 +110,7 @@ async fn serve(
     let stop = async {
         tokio::signal::ctrl_c().await.ok();
     };
-    jj_daemon::serve(socket_path, registry_path, None, stop).await?;
+    jj_daemon::serve_with_head_poll(socket_path, registry_path, None, head_poll, stop).await?;
     eprintln!("jj-daemon: stopped");
     Ok(())
 }
@@ -89,10 +122,15 @@ fn main() -> ExitCode {
             .build()
             .map_err(Into::into)
             .and_then(|runtime| {
-                runtime.block_on(serve(
+                let served = runtime.block_on(serve(
                     args.socket.unwrap_or_else(endpoint::default_socket_path),
                     args.registry.unwrap_or_else(registry::default_path),
-                ))
+                    args.head_poll_interval.unwrap_or_default(),
+                ));
+                // Dropping the runtime would wait for every blocking task,
+                // such as a read of the operation heads that never returns.
+                runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+                served
             }),
         Command::SocketPath => {
             println!("{}", endpoint::default_socket_path().display());
@@ -142,5 +180,43 @@ mod tests {
         assert_eq!(args.mount, PathBuf::from("/mnt/ws"));
         assert_eq!(args.backing, None);
         assert_eq!(registry, None);
+    }
+
+    #[test]
+    fn test_head_poll_interval() {
+        let parse = |args: &[&str]| {
+            let Command::Serve(args) =
+                Command::try_parse_from([&["jj-daemon", "serve"], args].concat()).unwrap()
+            else {
+                panic!();
+            };
+            args.head_poll_interval
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(
+            parse(&["--head-poll-interval", "2.5"]),
+            Some(jj_daemon::HeadPoll::Every(
+                std::time::Duration::from_millis(2500)
+            ))
+        );
+        assert_eq!(
+            parse(&["--head-poll-interval", "0"]),
+            Some(jj_daemon::HeadPoll::Off)
+        );
+        assert!(
+            Command::try_parse_from(["jj-daemon", "serve", "--head-poll-interval", "x"]).is_err()
+        );
+        assert!(
+            Command::try_parse_from(["jj-daemon", "serve", "--head-poll-interval", "-1"]).is_err()
+        );
+        // Below the minimum: a tight loop.
+        assert!(
+            Command::try_parse_from(["jj-daemon", "serve", "--head-poll-interval", "1e-9"])
+                .is_err()
+        );
+        assert_eq!(
+            parse(&["--head-poll-interval", "0.1"]),
+            Some(jj_daemon::HeadPoll::Every(MIN_HEAD_POLL_INTERVAL))
+        );
     }
 }
