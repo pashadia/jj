@@ -273,6 +273,17 @@ async fn test_dirty_snapshot_merges_writes_on_a_moved_at() {
         vec![changed("a", Kind::Deleted(Default::default()))],
     )
     .await;
+    // Then the strict checkout of `@`'s tree.
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    assert_eq!(request.keep_entries_after_gen, None);
+    jjfsd.root = request.root_tree_id.clone();
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: request.request_id,
+        }))
+        .await;
     for _ in 0..200 {
         if harness.wc_files() == ["b"] {
             break;

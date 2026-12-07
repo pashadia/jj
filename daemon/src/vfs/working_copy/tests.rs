@@ -317,3 +317,86 @@ fn test_git_file_id_is_checked_without_its_content() {
     let result = apply(&base, &[changed("b", file(id))]).unwrap();
     assert_eq!(files(&result), ["a", "b"]);
 }
+
+/// A state file with a pending snapshot whose base tree is `base`, in a
+/// new directory, and that directory.
+fn state_with_pending(store: &Arc<Store>, base: MergedTree) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = write_tree(store, &[("a", Content::File(b"a\n"))]);
+    super::State {
+        workspace_name: WorkspaceName::DEFAULT.to_owned(),
+        operation_id: jj_lib::op_store::OperationId::new(vec![0; 64]),
+        tree: base.clone(),
+        commit_id: None,
+        pending: Some(super::Pending {
+            operation_id: Some(jj_lib::op_store::OperationId::new(vec![1; 64])),
+            at_operation_id: None,
+            root: tree.tree_ids().as_resolved().unwrap().to_bytes(),
+            tree,
+            commit_id: None,
+            kind: super::PendingKind::Snapshot,
+            base_tree: Some(base),
+        }),
+    }
+    .write(dir.path())
+    .unwrap();
+    dir
+}
+
+/// Edits the state file in `dir` with `edit`.
+fn edit_state(dir: &tempfile::TempDir, edit: impl FnOnce(&mut toml_edit::DocumentMut)) {
+    let path = dir.path().join(super::STATE_FILE);
+    let mut doc: toml_edit::DocumentMut = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    edit(&mut doc);
+    std::fs::write(&path, doc.to_string()).unwrap();
+}
+
+/// Every pending checkout records its kind, a snapshot's too; one without
+/// (written by an older jj-daemon) reads as unrecorded, for the settle to
+/// tell from its operation.
+#[test]
+fn test_pending_kind_is_written_and_missing_reads_as_unrecorded() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[]);
+        let dir = state_with_pending(&store, base);
+        let read = super::State::read(&store, dir.path()).unwrap();
+        assert_eq!(read.pending.unwrap().kind, super::PendingKind::Snapshot);
+        let text = std::fs::read_to_string(dir.path().join(super::STATE_FILE)).unwrap();
+        assert!(text.contains("pending_kind = \"snapshot\""), "{text}");
+
+        edit_state(&dir, |doc| {
+            doc.remove("pending_kind");
+        });
+        let read = super::State::read(&store, dir.path()).unwrap();
+        assert_eq!(read.pending.unwrap().kind, super::PendingKind::Unrecorded);
+    }
+}
+
+/// A pending checkout whose base tree is malformed: reading the state is
+/// an error, not a pending checkout without a base tree.
+#[test]
+fn test_malformed_pending_base_tree_is_an_error() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[("b", Content::File(b"b\n"))]);
+        let dir = state_with_pending(&store, base.clone());
+        let read = super::State::read(&store, dir.path()).unwrap();
+        assert_eq!(
+            read.pending
+                .unwrap()
+                .base_tree
+                .map(|tree| tree.tree_ids().clone()),
+            Some(base.tree_ids().clone())
+        );
+
+        edit_state(&dir, |doc| {
+            doc["pending_base_tree_ids"] = toml_edit::value(toml_edit::Array::from_iter(["zz"]));
+        });
+        let Err(err) = super::State::read(&store, dir.path()) else {
+            panic!("a malformed base tree reads");
+        };
+        assert!(
+            format!("{err:?}").contains("pending_base_tree_ids"),
+            "{err:?}"
+        );
+    }
+}

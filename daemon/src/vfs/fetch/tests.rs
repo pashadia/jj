@@ -279,8 +279,11 @@ async fn test_fetch_merges_unsnapshotted_writes() {
         )],
     )
     .await;
+    let retire = answer_checkout(&mut jjfsd).await;
+    assert_eq!(retire.keep_entries_after_gen, Some(1));
+    // Then `@`'s tree, strictly.
     let request = answer_checkout(&mut jjfsd).await;
-    assert_eq!(request.keep_entries_after_gen, Some(1));
+    assert_eq!(request.keep_entries_after_gen, None);
     let fetched = fetching.await.unwrap();
     assert_eq!(harness.wc_files(), ["a", "b", "c"]);
     let wc = harness.wc_commit();
@@ -1002,6 +1005,8 @@ async fn test_fetch_settles_a_pending_record_while_attached() {
             root: root_of(&wc),
             tree: wc.tree(),
             commit_id: None,
+            kind: crate::vfs::working_copy::PendingKind::Snapshot,
+            base_tree: None,
         })
         .unwrap();
     let new_wc = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
@@ -1224,6 +1229,8 @@ async fn test_fetch_shows_the_warning_of_a_background_snapshot() {
         )],
     )
     .await;
+    // The checkout that retires the write, then `@`'s.
+    answer_checkout(&mut jjfsd).await;
     answer_checkout(&mut jjfsd).await;
     for _ in 0..200 {
         if recorded(&harness).0 == *harness.repo().op_id() {

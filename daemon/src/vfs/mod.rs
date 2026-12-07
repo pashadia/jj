@@ -111,7 +111,16 @@ pub(crate) struct VfsState {
     /// Per workspace, the notices of background snapshots, for the next
     /// command (at most [`MAX_QUEUED_NOTICES`], the latest).
     queued_notices: Mutex<HashMap<WorkspaceKey, Vec<KeptNotice>>>,
+    /// Runs in each attempt of a snapshot to record its writes, with the
+    /// attempt's number, after the operation is written and before it is
+    /// checked and published: a test moves `@` elsewhere there.
+    #[cfg(test)]
+    pub(crate) before_claim: Mutex<Option<BeforeClaim>>,
 }
+
+/// See [`VfsState::before_claim`].
+#[cfg(test)]
+pub(crate) type BeforeClaim = Box<dyn FnMut(usize) + Send>;
 
 /// A notice kept for a later command.
 #[derive(Clone, Debug)]
