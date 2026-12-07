@@ -62,6 +62,15 @@ The pins are in one `env:` block at the top of
   necessarily this workspace's revision: the harness itself builds from here,
   the system under test from the pin.
 
+To test candidate revisions without a pin bump, run the workflow by hand
+(`workflow_dispatch`, for example `gh workflow run acceptance.yml --ref
+<branch> -f fork_daemon_rev=<commit>`). Its inputs `fork_daemon_rev`,
+`jj_vfs_rev` and `jj_server_rev` (a commit or a branch) override the pins,
+and `fork_daemon_repo`, `jj_vfs_repo` and `jj_server_repo` the repositories,
+for a candidate in another fork. An empty input keeps the pin. The job
+summary starts with the repository and commit of each component built,
+marked when it is not the pin.
+
 Every command line the tests use is in `src/launch.rs`, marked provisional.
 When jjfsd's or jj-daemon's flags change, only that file changes.
 

@@ -1,10 +1,11 @@
 # Acceptance tests of the fork's jj, jj-daemon, jjfsd and jj-server, with a
 # real FUSE mount (`acceptance/`, see its README).
 #
-# The system under test is built from the pins below; the harness itself from
-# this checkout. Known red tests pass while they fail for their stated
-# reason; a test that fails otherwise, or a red test that passes ("FIXED"),
-# fails the job. The job summary shows every test's outcome.
+# The system under test is built from the pins below, or from the revisions
+# given to a manual run (workflow_dispatch); the harness itself from this
+# checkout. Known red tests pass while they fail for their stated reason; a
+# test that fails otherwise, or a red test that passes ("FIXED"), fails the
+# job. The job summary shows the revisions built and every test's outcome.
 name: acceptance
 
 # Runs only when the harness, its CI or the workspace's dependencies change.
@@ -21,11 +22,40 @@ on:
     branches:
       - main
     paths: *paths
+  # A run against candidate revisions, without a pin bump. An empty input
+  # keeps the pin (or the repository) below.
+  workflow_dispatch:
+    inputs:
+      fork_daemon_rev:
+        description: "jj-daemon and the fork's jj: commit or branch (default: FORK_DAEMON_REV)"
+        type: string
+        default: ""
+      fork_daemon_repo:
+        description: "Repository of fork_daemon_rev"
+        type: string
+        default: pashadia/jj
+      jj_vfs_rev:
+        description: "jjfsd: commit or branch (default: JJ_VFS_REV)"
+        type: string
+        default: ""
+      jj_vfs_repo:
+        description: "Repository of jj_vfs_rev"
+        type: string
+        default: jj-vcs/jj-vfs
+      jj_server_rev:
+        description: "jj-server and its CLI: commit or branch (default: JJ_SERVER_REV)"
+        type: string
+        default: ""
+      jj_server_repo:
+        description: "Repository of jj_server_rev"
+        type: string
+        default: jj-vcs/jj-server
 
 concurrency:
   group: >-
     ${{ github.workflow }}-${{
       github.event.pull_request.number
+      || (github.event_name == 'workflow_dispatch' && github.run_id)
       || github.sha
     }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -59,47 +89,107 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      # The revisions to build: a manual run's inputs, else the pins. The
+      # inputs reach the script only through the environment, and must be
+      # plain repository names and revisions.
+      - name: Choose the revisions
+        id: revs
+        env:
+          IN_SERVER_REPO: ${{ inputs.jj_server_repo }}
+          IN_SERVER_REV: ${{ inputs.jj_server_rev }}
+          IN_VFS_REPO: ${{ inputs.jj_vfs_repo }}
+          IN_VFS_REV: ${{ inputs.jj_vfs_rev }}
+          IN_FORK_REPO: ${{ inputs.fork_daemon_repo }}
+          IN_FORK_REV: ${{ inputs.fork_daemon_rev }}
+        run: |
+          choose() {
+            local name=$1 repo=$2 rev=$3 pin_repo=$4 pin_rev=$5
+            repo=${repo:-$pin_repo}
+            rev=${rev:-$pin_rev}
+            if ! [[ $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::$name: not a repository name: $repo"
+              exit 1
+            fi
+            if ! [[ $rev =~ ^[A-Za-z0-9_./-]+$ ]] || [[ $rev == -* ]]; then
+              echo "::error::$name: not a revision: $rev"
+              exit 1
+            fi
+            echo "${name}_repo=$repo" >> "$GITHUB_OUTPUT"
+            echo "${name}_rev=$rev" >> "$GITHUB_OUTPUT"
+          }
+          choose server "$IN_SERVER_REPO" "$IN_SERVER_REV" jj-vcs/jj-server "$JJ_SERVER_REV"
+          choose vfs "$IN_VFS_REPO" "$IN_VFS_REV" jj-vcs/jj-vfs "$JJ_VFS_REV"
+          choose fork "$IN_FORK_REPO" "$IN_FORK_REV" pashadia/jj "$FORK_DAEMON_REV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: jj-vcs/jj-server
-          ref: ${{ env.JJ_SERVER_REV }}
+          repository: ${{ steps.revs.outputs.server_repo }}
+          ref: ${{ steps.revs.outputs.server_rev }}
           path: ext/jj-server
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: jj-vcs/jj-vfs
-          ref: ${{ env.JJ_VFS_REV }}
+          repository: ${{ steps.revs.outputs.vfs_repo }}
+          ref: ${{ steps.revs.outputs.vfs_rev }}
           path: ext/jj-vfs
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: pashadia/jj
-          ref: ${{ env.FORK_DAEMON_REV }}
+          repository: ${{ steps.revs.outputs.fork_repo }}
+          ref: ${{ steps.revs.outputs.fork_rev }}
           path: ext/fork
           persist-credentials: false
+      # The commits checked out, at the top of the job summary, and as the
+      # cache keys (a branch name would not change when the branch moves).
+      - name: Record the revisions
+        id: built
+        env:
+          SERVER_REPO: ${{ steps.revs.outputs.server_repo }}
+          VFS_REPO: ${{ steps.revs.outputs.vfs_repo }}
+          FORK_REPO: ${{ steps.revs.outputs.fork_repo }}
+        run: |
+          server=$(git -C ext/jj-server rev-parse HEAD)
+          vfs=$(git -C ext/jj-vfs rev-parse HEAD)
+          fork=$(git -C ext/fork rev-parse HEAD)
+          {
+            echo "server=$server"
+            echo "vfs=$vfs"
+            echo "fork=$fork"
+          } >> "$GITHUB_OUTPUT"
+          pinned() { [[ $1 == "$2" ]] && echo "pin" || echo "**not the pin**"; }
+          {
+            echo "### Revisions built"
+            echo
+            echo "| Component | Repository | Commit | |"
+            echo "|---|---|---|---|"
+            echo "| jj-server and its CLI | \`$SERVER_REPO\` | \`$server\` | $(pinned "$server" "$JJ_SERVER_REV") |"
+            echo "| jjfsd | \`$VFS_REPO\` | \`$vfs\` | $(pinned "$vfs" "$JJ_VFS_REV") |"
+            echo "| jj-daemon and jj | \`$FORK_REPO\` | \`$fork\` | $(pinned "$fork" "$FORK_DAEMON_REV") |"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.97.1
-      # One cache per repository: their target directories never mix.
+      # One cache per repository: their target directories never mix. A
+      # manual run never saves one.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: jj-server-${{ env.JJ_SERVER_REV }}
+          key: jj-server-${{ steps.built.outputs.server }}
           workspaces: ext/jj-server -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: jj-vfs-${{ env.JJ_VFS_REV }}
+          key: jj-vfs-${{ steps.built.outputs.vfs }}
           workspaces: ext/jj-vfs -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: fork-daemon-${{ env.FORK_DAEMON_REV }}
+          key: fork-daemon-${{ steps.built.outputs.fork }}
           workspaces: ext/fork -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: harness
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest
@@ -149,6 +239,8 @@ jobs:
       - name: Run the acceptance tests
         env:
           JJ_VFS_REQUIRE_E2E: 1
+          # The jj-daemon commit under test (see acceptance/src/launch.rs).
+          JJ_DAEMON_REV: ${{ steps.built.outputs.fork }}
           JJ_ACCEPTANCE_REPORT: ${{ runner.temp }}/acceptance-report.jsonl
           JJ_SERVER_BIN: ${{ runner.temp }}/bins/jj-server
           JJ_SERVER_CLI_BIN: ${{ runner.temp }}/bins/jj-server-cli
