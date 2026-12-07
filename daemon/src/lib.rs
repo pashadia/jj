@@ -54,6 +54,7 @@ use tokio_stream::wrappers::UnixListenerStream;
 
 use crate::service::Daemon;
 use crate::service::Services;
+pub use crate::vfs::heads::HeadPoll;
 
 /// Serves requests on `socket_path` for the workspaces registered in
 /// `registry_path`, until `stop` completes or a client drains jj-daemon.
@@ -70,6 +71,22 @@ pub async fn serve(
     ledger_dir: Option<PathBuf>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_with_head_poll(socket_path, registry_path, ledger_dir, HeadPoll::Auto, stop).await
+}
+
+/// [`serve`], with how often each attached VFS workspace polls the
+/// repository's operation heads to follow operations published elsewhere.
+///
+/// # Errors
+///
+/// As for [`serve`].
+pub async fn serve_with_head_poll(
+    socket_path: PathBuf,
+    registry_path: PathBuf,
+    ledger_dir: Option<PathBuf>,
+    head_poll: HeadPoll,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let shutdown = Arc::new(Notify::new());
     // Before the socket: a jj-daemon that may not start mustn't replace
     // another one's socket.
@@ -78,6 +95,7 @@ pub async fn serve(
         ledger_dir.unwrap_or_else(ledger::default_dir),
         registry_path,
     )?;
+    daemon.vfs.heads.set(head_poll);
     endpoint::prepare(&socket_path)?;
     let listener = UnixListener::bind(&socket_path)?;
     let uid = endpoint::euid();

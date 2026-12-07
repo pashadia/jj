@@ -178,6 +178,9 @@ impl Harness {
                     .to_owned(),
             ),
         ]));
+        // No head watcher unless a test starts one: it would race with the
+        // requests a test expects.
+        daemon.vfs.heads.set(super::heads::HeadPoll::Off);
         let services = Services(Arc::new(daemon));
         let socket = temp_dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();

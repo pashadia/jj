@@ -64,6 +64,8 @@ pub(crate) struct ScriptedJjfsd {
     runtime: tokio::runtime::Runtime,
     objects: VfsObjectsClient<Channel>,
     workspace: v1alpha::WorkspaceRef,
+    /// Sends jj-daemon messages of the test's own, such as `WorkspaceDirty`.
+    outbound: tokio::sync::mpsc::Sender<v1alpha::ControlFromJjfsd>,
 }
 
 impl ScriptedJjfsd {
@@ -121,6 +123,7 @@ impl ScriptedJjfsd {
                 .into_inner()
         });
         let answer_state = state.clone();
+        let own_outbound = outbound.clone();
         runtime.spawn(async move {
             while let Ok(Some(message)) = inbound.message().await {
                 let reply = answer(&answer_state, message.msg.unwrap());
@@ -135,7 +138,18 @@ impl ScriptedJjfsd {
             runtime,
             objects,
             workspace,
+            outbound: own_outbound,
         }
+    }
+
+    /// Reports that the workspace has changes, as jjfsd does after a write.
+    fn dirty(&self) {
+        let message = v1alpha::ControlFromJjfsd {
+            msg: Some(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
+                workspace: Some(self.workspace.clone()),
+            })),
+        };
+        self.runtime.block_on(self.outbound.send(message)).unwrap();
     }
 
     /// Writes `content` at `path`, as a write in the mount would.
@@ -328,8 +342,16 @@ struct VfsTest {
 }
 
 impl VfsTest {
-    /// Sets up `backing` with `files` in `@-` and an empty `@`.
+    /// Sets up `backing` with `files` in `@-` and an empty `@`. jj-daemon
+    /// doesn't watch the operation heads: the tests control when the mount
+    /// follows.
     fn new(files: &[(&str, &str)]) -> Self {
+        Self::with_head_poll(files, None)
+    }
+
+    /// [`Self::new`], with jj-daemon polling the operation heads every
+    /// `head_poll`.
+    fn with_head_poll(files: &[(&str, &str)], head_poll: Option<Duration>) -> Self {
         let env = TestEnvironment::default();
         env.run_jj_in(".", ["git", "init", "backing"]).success();
         let backing = env.work_dir("backing");
@@ -364,9 +386,15 @@ impl VfsTest {
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(jj_daemon::serve(socket, registry, Some(ledger), async {
-                        stopped.await.ok();
-                    }))
+                    .block_on(jj_daemon::serve_with_head_poll(
+                        socket,
+                        registry,
+                        Some(ledger),
+                        head_poll.map_or(jj_daemon::HeadPoll::Off, jj_daemon::HeadPoll::Every),
+                        async {
+                            stopped.await.ok();
+                        },
+                    ))
                     .unwrap();
             })
         };
@@ -645,6 +673,12 @@ struct OtherMachine {
 
 impl OtherMachine {
     fn new(test: &VfsTest, name: &str) -> Self {
+        Self::with_head_poll(test, name, None)
+    }
+
+    /// [`Self::new`], with this machine's jj-daemon polling the operation
+    /// heads every `head_poll`.
+    fn with_head_poll(test: &VfsTest, name: &str, head_poll: Option<Duration>) -> Self {
         let root = test.env.env_root();
         // A second backing workspace of the repository with the same
         // workspace name: `.jj/repo` points to the repository, and the
@@ -694,9 +728,15 @@ impl OtherMachine {
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(jj_daemon::serve(socket, registry, Some(ledger), async {
-                        stopped.await.ok();
-                    }))
+                    .block_on(jj_daemon::serve_with_head_poll(
+                        socket,
+                        registry,
+                        Some(ledger),
+                        head_poll.map_or(jj_daemon::HeadPoll::Off, jj_daemon::HeadPoll::Every),
+                        async {
+                            stopped.await.ok();
+                        },
+                    ))
                     .unwrap();
             })
         };
@@ -1449,4 +1489,145 @@ fn test_daemon_vfs_writes_that_went_elsewhere_warn_also_with_quiet() {
             .contains("Warning: The mount's writes (mine.txt) went into commit"),
         "{output}"
     );
+}
+
+/// How often the head-watching tests poll the operation heads.
+const TEST_HEAD_POLL: Duration = Duration::from_millis(100);
+
+/// Waits until `done`, for at most 10 s.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A saves a file; B, idle, shows A's change within seconds without any
+/// command: B's jj-daemon sees the new operation head, snapshots (no
+/// writes) and checks `@`'s tree out. Then B stays quiet: no snapshot loop,
+/// and neither B's own command nor its operation wakes it again.
+#[test]
+fn test_daemon_vfs_idle_mount_follows_another_machine() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let other = OtherMachine::with_head_poll(&test, "b", Some(TEST_HEAD_POLL));
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    let a_root = test.jjfsd.root();
+
+    wait_until("B follows A", || other.jjfsd.root() == a_root);
+    let checkouts = other.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert_eq!(checkouts[0].keep_entries_after_gen, None, "a strict follow");
+    let snapshots = other.jjfsd.snapshots();
+    assert_eq!(snapshots, 1);
+    // Idle: nothing more.
+    std::thread::sleep(TEST_HEAD_POLL * 10);
+    assert_eq!(other.jjfsd.snapshots(), snapshots);
+    assert_eq!(other.jjfsd.checkouts().len(), 1);
+
+    // B's own command writes an operation: it snapshots once, for the
+    // command, and the watcher stays quiet.
+    other.jjfsd.write("reply.txt", b"hello from B\n");
+    other.jj(&test, &["describe", "-m", "from B"]).success();
+    let snapshots = other.jjfsd.snapshots();
+    let checkouts = other.jjfsd.checkouts().len();
+    std::thread::sleep(TEST_HEAD_POLL * 10);
+    assert_eq!(other.jjfsd.snapshots(), snapshots);
+    assert_eq!(other.jjfsd.checkouts().len(), checkouts);
+    let output = other
+        .jj(&test, &["file", "show", "-r", "@", "hello.txt"])
+        .success();
+    assert_eq!(output.stdout.into_raw(), "hello from A\n");
+}
+
+/// B has writes no snapshot has seen when A's change arrives: B's watcher
+/// snapshot merges them into A's new `@`, so `@` holds both files and B's
+/// mount shows both, without a command on B.
+#[test]
+fn test_daemon_vfs_idle_mount_merges_its_writes_with_another_machines() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let other = OtherMachine::with_head_poll(&test, "b", Some(TEST_HEAD_POLL));
+    other.jjfsd.write("reply.txt", b"hello from B\n");
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    let a_root = test.jjfsd.root();
+
+    wait_until("B snapshots its writes and follows", || {
+        let root = other.jjfsd.root();
+        root != a_root && other.jjfsd.state.lock().unwrap().pending.is_empty() && {
+            other.jjfsd.daemon_root() == root
+        }
+    });
+    // A's next command follows B's merge; both mounts show both files.
+    let output = test.jj(&["status"]).success();
+    assert!(output.stdout.raw().contains("A hello.txt"), "{output}");
+    assert!(output.stdout.raw().contains("A reply.txt"), "{output}");
+    assert_eq!(test.jjfsd.root(), other.jjfsd.root());
+}
+
+/// When B's jj-daemon stops, its watcher ends with it, and A's later
+/// changes reach B's mount only when it attaches again.
+#[test]
+fn test_daemon_vfs_watcher_stops_with_jj_daemon() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let mut other = OtherMachine::with_head_poll(&test, "b", Some(TEST_HEAD_POLL));
+    if let Some(stop) = other.stop.take() {
+        stop.send(()).ok();
+    }
+    if let Some(thread) = other.thread.take() {
+        thread.join().unwrap();
+    }
+    let snapshots = other.jjfsd.snapshots();
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    std::thread::sleep(TEST_HEAD_POLL * 10);
+    assert_eq!(other.jjfsd.snapshots(), snapshots);
+    assert_ne!(other.jjfsd.root(), test.jjfsd.root());
+}
+
+/// Both mounts watch the operation heads. A saves a file, which jjfsd
+/// reports: B shows it without a command. Then B saves another one: A shows
+/// it. Both mounts end at the same tree, holding both files, and then stay
+/// quiet.
+#[test]
+fn test_daemon_vfs_two_watching_mounts_follow_each_other() {
+    let test = VfsTest::with_head_poll(&[("a.txt", "a\n")], Some(TEST_HEAD_POLL));
+    let other = OtherMachine::with_head_poll(&test, "b", Some(TEST_HEAD_POLL));
+    let settled = |jjfsd: &ScriptedJjfsd| jjfsd.state.lock().unwrap().pending.is_empty();
+
+    let start = test.jjfsd.root();
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jjfsd.dirty();
+    wait_until("A snapshots its write", || {
+        settled(&test.jjfsd) && test.jjfsd.root() != start
+    });
+    let a_root = test.jjfsd.root();
+    wait_until("B follows A", || other.jjfsd.root() == a_root);
+
+    other.jjfsd.write("reply.txt", b"hello from B\n");
+    other.jjfsd.dirty();
+    wait_until("B snapshots its write", || {
+        settled(&other.jjfsd) && other.jjfsd.root() != a_root
+    });
+    let b_root = other.jjfsd.root();
+    wait_until("A follows B", || test.jjfsd.root() == b_root);
+
+    // Quiet from now on, on both sides.
+    let counts = || {
+        (
+            test.jjfsd.snapshots(),
+            test.jjfsd.checkouts().len(),
+            other.jjfsd.snapshots(),
+            other.jjfsd.checkouts().len(),
+        )
+    };
+    let before = counts();
+    std::thread::sleep(TEST_HEAD_POLL * 10);
+    assert_eq!(counts(), before);
+    for path in ["hello.txt", "reply.txt"] {
+        let output = test.jj(&["file", "show", "-r", "@", path]).success();
+        assert!(output.stdout.raw().starts_with("hello from"), "{output}");
+    }
+    assert_eq!(test.jjfsd.root(), other.jjfsd.root());
 }

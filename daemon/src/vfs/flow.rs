@@ -1660,6 +1660,10 @@ pub(crate) fn snapshot_to(
         .cloned();
     match &result {
         Ok(done) => {
+            if done.follow_skipped {
+                // The head watcher tries again at its next poll.
+                daemon.vfs.follow_was_skipped(&key);
+            }
             let queued = fresh(queued, &done.repo);
             notices.extend(queued.iter().map(|notice| notice.text.clone()));
             held.hold(&key, queued);
@@ -2856,6 +2860,12 @@ pub(crate) fn background_snapshot(daemon: &Daemon, key: &WorkspaceKey) -> Result
         engine::load_repo_reporting(workspace, &invocation, notices)
     };
     let result = snapshot_once(daemon, &mut locked, &invocation, &mut notices, &load_head);
+    if let Ok(done) = &result
+        && done.follow_skipped
+    {
+        // The head watcher tries again at its next poll.
+        daemon.vfs.follow_was_skipped(key);
+    }
     // Also if the snapshot failed: what it did before (say, it recorded a
     // pending checkout's writes again) stays done.
     let repo = result.as_ref().ok().map(|done| done.repo.as_ref());
