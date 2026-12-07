@@ -688,8 +688,8 @@ async fn test_fetch_merges_two_heads() {
     let old_head = harness.repo().op_id().clone();
     let base = harness.repo();
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
-    describe_elsewhere(&base, &wc, "first machine");
-    describe_elsewhere(&base, &wc, "second machine");
+    let first = describe_elsewhere(&base, &wc, "first machine");
+    let second = describe_elsewhere(&base, &wc, "second machine");
     // Read without loading the repository, which merges them.
     let heads = || {
         base.loader()
@@ -710,16 +710,10 @@ async fn test_fetch_merges_two_heads() {
             .any(|notice| notice.contains("Concurrent modification detected")),
         "{report:?}"
     );
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("divergent")),
-        "{report:?}"
-    );
     let Fetched::Updated {
         operation_id,
         old_operation_id,
+        working_copy_commit_id,
         ..
     } = &report.fetched
     else {
@@ -738,6 +732,33 @@ async fn test_fetch_merges_two_heads() {
         "reconcile divergent operations"
     );
     assert_eq!(merge.operation().parent_ids().len(), 2);
+    // The warning names `@` and the other commit of its change.
+    let sibling = if working_copy_commit_id == first.id() {
+        &second
+    } else {
+        &first
+    };
+    // Named as jj names divergent commits: short change id and offset.
+    let targets = merge
+        .resolve_change_id(sibling.change_id())
+        .block_on()
+        .unwrap()
+        .unwrap();
+    let name = |id: &jj_lib::backend::CommitId| {
+        format!(
+            "{}/{}",
+            &sibling.change_id().reverse_hex()[..8],
+            targets.find_offset(id).unwrap()
+        )
+    };
+    let warning = report
+        .warnings
+        .iter()
+        .find(|warning| warning.contains("divergent"))
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert!(warning.contains(&name(working_copy_commit_id)), "{warning}");
+    assert!(warning.contains(&name(sibling.id())), "{warning}");
+    assert!(!warning.contains(&sibling.id().hex()[..12]), "{warning}");
     jjfsd.expect_no_request().await;
 }
 
@@ -808,6 +829,7 @@ async fn test_fetch_checkout_timeout() {
     };
     let err = fetching.await.unwrap_err();
     assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    assert_eq!(err.hints.len(), 1, "{err:?}");
     assert!(jjfsd.stream_ended().await, "jj-daemon kept the stream");
     assert_eq!(pending_root(&harness), Some(request.root_tree_id.clone()));
 
@@ -882,6 +904,9 @@ async fn test_fetch_waits_for_the_command_lock() {
         .await
         .unwrap_err();
     assert_eq!(err.reason, "VFS_BUSY", "{err:?}");
+    // The advice is a hint, not part of the message.
+    assert!(!err.message.contains("fetch again"), "{err:?}");
+    assert_eq!(err.hints.len(), 1, "{err:?}");
     jjfsd.expect_no_request().await;
 
     // Released while fetch waits: fetch goes on.
@@ -976,6 +1001,7 @@ async fn test_fetch_control_error_clears_the_record() {
         .await;
     let err = fetching.await.unwrap_err();
     assert_eq!(err.reason, "VFS_CONTROL_FAILED", "{err:?}");
+    assert_eq!(err.hints.len(), 1, "{err:?}");
     assert_eq!(pending_root(&harness), None);
     assert_eq!(recorded(&harness).0, before.0);
 
@@ -1251,6 +1277,145 @@ async fn test_fetch_shows_the_warning_of_a_background_snapshot() {
         "{:?} {:?}",
         report.notices,
         report.warnings
+    );
+}
+
+/// jj waits for `FetchWorkspace` longer than jj-daemon may take: the wait
+/// for the command lock, the snapshot and the checkout, each at its limit.
+/// A jj that gave up earlier would report a fetch that is still running.
+#[test]
+fn test_fetch_timeout_covers_jj_daemon_limits() {
+    use crate::vfs::control::CHECKOUT_TIMEOUT;
+    use crate::vfs::control::SNAPSHOT_TIMEOUT;
+    assert!(
+        jj_cli_lib::FETCH_TIMEOUT > super::LOCK_WAIT + SNAPSHOT_TIMEOUT + CHECKOUT_TIMEOUT,
+        "{:?}",
+        jj_cli_lib::FETCH_TIMEOUT
+    );
+}
+
+/// Names in a sentence: "a", "a and b", "a, b and c".
+#[test]
+fn test_in_words() {
+    let words = |names: &[&str]| super::in_words(names.iter().map(|name| (*name).to_owned()));
+    assert_eq!(words(&["a"]), "a");
+    assert_eq!(words(&["a", "b"]), "a and b");
+    assert_eq!(words(&["a", "b", "c"]), "a, b and c");
+}
+
+/// The working copy is rendered with the user's templates, else with jj's
+/// default one, with a warning that says which; if neither renders, the
+/// report is empty (jj prints the commit id), and the warning claims no
+/// fallback.
+#[test]
+fn test_render_with_fallback() {
+    let failed = || DaemonError::internal("broken");
+    let rendered = |user: Result<&str, ()>, default: Result<&str, ()>| {
+        let mut warnings = vec![];
+        let report = super::render_with_fallback(
+            || {
+                user.map(|text| text.as_bytes().to_vec())
+                    .map_err(|()| failed())
+            },
+            || {
+                default
+                    .map(|text| text.as_bytes().to_vec())
+                    .map_err(|()| failed())
+            },
+            &mut warnings,
+        );
+        (report, warnings)
+    };
+    assert_eq!(
+        rendered(Ok("user"), Ok("default")),
+        ("user".to_owned(), vec![])
+    );
+    assert_eq!(
+        rendered(Err(()), Ok("default")),
+        (
+            "default".to_owned(),
+            vec!["Couldn't render the working copy: broken; used jj's default template".to_owned()]
+        )
+    );
+    assert_eq!(
+        rendered(Err(()), Err(())),
+        (
+            String::new(),
+            vec!["Couldn't render the working copy: broken".to_owned()]
+        )
+    );
+}
+
+/// The local head source merged two heads, and published the merge, before
+/// jjfsd failed the snapshot: the error says the heads were merged, not
+/// that nothing was published.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_snapshot_fails_after_merging_two_heads() {
+    let harness = Harness::new().await;
+    let wc = harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let base = harness.repo();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    describe_elsewhere(&base, &wc, "first machine");
+    describe_elsewhere(&base, &wc, "second machine");
+    let fetching = fetch(&harness);
+    let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    jjfsd
+        .send(FromJjfsd::Error(v1alpha::ControlError {
+            request_id: request.request_id,
+            code: v1alpha::ControlErrorCode::Internal.into(),
+            message: "disk full".to_owned(),
+        }))
+        .await;
+    let err = fetching.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CONTROL_FAILED", "{err:?}");
+    let heads = base
+        .loader()
+        .op_heads_store()
+        .get_op_heads()
+        .block_on()
+        .unwrap();
+    assert_eq!(heads.len(), 1, "the heads were merged");
+    assert!(
+        err.hints
+            .iter()
+            .all(|hint| !hint.contains("Nothing was published")),
+        "{err:?}"
+    );
+    assert!(
+        err.hints.iter().any(|hint| hint
+            .contains("heads were merged, and the merge published; the mount wasn't updated")),
+        "{err:?}"
+    );
+}
+
+/// Another process published while jjfsd took the snapshot, which then
+/// failed: fetch merged nothing, so the error says nothing of a merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_snapshot_fails_after_a_publish_elsewhere() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
+    let fetching = fetch(&harness);
+    let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    // Mid-fetch: the operation heads change, but not by fetch.
+    publish_elsewhere(&harness, &[("c", Content::File(b"c\n"))]);
+    jjfsd
+        .send(FromJjfsd::Error(v1alpha::ControlError {
+            request_id: request.request_id,
+            code: v1alpha::ControlErrorCode::Internal.into(),
+            message: "disk full".to_owned(),
+        }))
+        .await;
+    let err = fetching.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CONTROL_FAILED", "{err:?}");
+    assert!(
+        err.hints.iter().all(|hint| !hint.contains("merged")),
+        "{err:?}"
     );
 }
 

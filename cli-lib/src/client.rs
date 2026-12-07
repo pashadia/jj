@@ -49,10 +49,12 @@ const CLIENT_CAPABILITIES: &[&str] = &["interaction.edit_text"];
 /// the user's editor.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long jj waits for `FetchWorkspace`: jj-daemon waits up to 30 s for
-/// a command in the workspace to finish, then up to two minutes for jjfsd
-/// to check the latest head out.
-pub const FETCH_TIMEOUT: Duration = Duration::from_secs(240);
+/// How long jj waits for `FetchWorkspace`: longer than jj-daemon may take.
+/// jj-daemon waits up to 30 s for a command in the workspace to finish, up
+/// to five minutes for jjfsd's snapshot, then up to two minutes for jjfsd
+/// to check the latest head out; a minute more covers the rest. jj-daemon's
+/// tests check this against its limits.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30 + 5 * 60 + 2 * 60 + 60);
 
 /// Waits for the answer to a unary call, at most [`ANSWER_TIMEOUT`].
 async fn answer<T>(

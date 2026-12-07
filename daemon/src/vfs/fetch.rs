@@ -46,10 +46,12 @@ use std::time::Duration;
 use futures::TryStreamExt as _;
 use jj_daemon_api::v1alpha as api;
 use jj_lib::backend::CommitId;
+use jj_lib::config::StackedConfig;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
+use jj_lib::settings::UserSettings;
 use jj_lib::working_copy::LockedWorkingCopy as _;
 use jj_lib::workspace::Workspace;
 use pollster::FutureExt as _;
@@ -62,7 +64,8 @@ use super::WorkspaceKey;
 use super::control::ControlFailure;
 use super::flatten::flatten;
 use super::flow;
-use super::working_copy::LockedVfsWorkingCopy;
+use super::flow::backend;
+use super::flow::vfs_locked;
 use crate::engine;
 use crate::error::DaemonError;
 use crate::invocation::Invocation;
@@ -170,10 +173,6 @@ pub(crate) enum Fetched {
     },
 }
 
-fn backend(err: impl std::fmt::Display) -> DaemonError {
-    DaemonError::internal(err)
-}
-
 /// What a fetch did, and what to tell the user.
 #[derive(Clone, Debug)]
 pub(crate) struct FetchReport {
@@ -268,12 +267,13 @@ fn fetch_inner(
     // jjfsd's tree too. A client that gave up must not find its fetch
     // applied much later, so the wait is bounded.
     let lock = daemon.vfs.command_lock_of(key);
-    let _command = lock_within(lock, lock_wait)?.ok_or_else(|| {
-        DaemonError::precondition(
+    let _command = lock_within(lock, lock_wait)?.ok_or_else(|| DaemonError {
+        hints: vec!["Run `jj workspace fetch` again once they finish.".to_owned()],
+        ..DaemonError::precondition(
             "VFS_BUSY",
             format!(
                 "Waited {lock_wait:?} for the commands and snapshots before it in workspace {} of \
-                 repository {} to finish; fetch again later",
+                 repository {} to finish",
                 key.1, key.0
             ),
         )
@@ -281,8 +281,16 @@ fn fetch_inner(
     let cached = daemon.workspaces.get(&invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
 
+    // Whether this fetch merged operation heads and published the merge
+    // (the head source, or loading the head, may), so that an error after
+    // it says so.
+    let merged = std::cell::Cell::new(false);
+    let heads_before = op_heads(&workspace)?;
     // The latest head, and the operation the working copy is at.
     let head = heads.latest_operation(&workspace, &invocation, notices)?;
+    if merges(&workspace, &heads_before, &head)? {
+        merged.set(true);
+    }
     let name = workspace.workspace_name().to_owned();
     let (old_operation_id, pending) = {
         // Read from disk, as the cached workspace may hold an older state.
@@ -290,10 +298,7 @@ fn fetch_inner(
             .start_working_copy_mutation()
             .block_on()
             .map_err(backend)?;
-        let wc = locked
-            .locked_wc()
-            .downcast_mut::<LockedVfsWorkingCopy>()
-            .expect("a VFS workspace has a VFS working copy");
+        let wc = vfs_locked(&mut locked);
         (wc.old_operation_id().clone(), wc.pending().is_some())
     };
     if old_operation_id == head && !pending {
@@ -311,7 +316,7 @@ fn fetch_inner(
 
     let (repo, checked_out) = if daemon.vfs.sessions.served_root(key).is_some() {
         let load_head = |workspace: &Workspace, notices: &mut Vec<String>| {
-            head_repo(workspace, &invocation, &head, notices)
+            head_repo(workspace, &invocation, &head, notices, &merged)
         };
         let done = flow::snapshot_to(
             daemon,
@@ -320,9 +325,18 @@ fn fetch_inner(
             notices,
             &load_head,
             held,
-        )?;
+        )
+        .map_err(|err| {
+            // A merge published before the snapshot or checkout failed
+            // stays published.
+            if merged.get() {
+                with_merged_hint(err)
+            } else {
+                err
+            }
+        })?;
         if done.follow_skipped {
-            return Err(DaemonError {
+            let err = DaemonError {
                 hints: vec!["Fetch again once jj-daemon has recorded the write".to_owned()],
                 ..DaemonError::new(
                     tonic::Code::Aborted,
@@ -330,6 +344,11 @@ fn fetch_inner(
                     "A file in the mount changed during the fetch, so the mount stays on its \
                      tree; jj-daemon records the write and merges it into @ at the next snapshot",
                 )
+            };
+            return Err(if merged.get() {
+                with_merged_hint(err)
+            } else {
+                err
             });
         }
         (done.repo, done.checked_out)
@@ -339,7 +358,7 @@ fn fetch_inner(
         if pending {
             return Err(not_attached());
         }
-        let repo = head_repo(&workspace, &invocation, &head, notices)?;
+        let repo = head_repo(&workspace, &invocation, &head, notices, &merged)?;
         let commit = wc_commit(&repo, &name)?;
         let mut locked = workspace
             .start_working_copy_mutation()
@@ -372,41 +391,149 @@ fn fetch_inner(
         .resolve_change_id(commit.change_id())
         .block_on()
         .map_err(backend)?;
-    if targets.is_some_and(|targets| targets.is_divergent()) {
+    if let Some(targets) = targets.filter(|targets| targets.is_divergent()) {
+        // As jj names divergent commits: the change id and the offset.
+        let change = &commit.change_id().reverse_hex()[..8];
+        let name = |id: &CommitId| {
+            let offset = targets
+                .find_offset(id)
+                .map_or(String::new(), |n| format!("/{n}"));
+            format!("{change}{offset}")
+        };
+        let others = in_words(
+            targets
+                .visible_with_offsets()
+                .map(|(_, id)| id)
+                .filter(|id| *id != commit.id())
+                .map(name),
+        );
         warnings.push(format!(
             "The working-copy commit {} is divergent at the latest head: another machine rewrote \
-             it at the same time as this one",
-            short_hex(&commit.id().hex())
+             it at the same time as this one, as {others}. They may hold changes the working copy \
+             lacks, such as files snapshotted on one of the machines",
+            name(commit.id()),
         ));
     }
     // As `jj workspace update-stale` prints it, with the user's templates.
-    // The working copy has moved already: a template that fails leaves the
-    // report empty (jj then prints the commit id), and the fetch succeeds.
-    let rendered = crate::engine::Revsets::new(&workspace, &invocation).and_then(|revsets| {
-        crate::query::render_wc_report(
-            &repo,
-            &revsets,
-            &invocation.config,
-            &invocation.settings,
-            &crate::query::Render {
-                color: "never",
-                width: 0,
-            },
-            None,
-            &name,
-            None,
-        )
-    });
-    match rendered {
-        Ok(rendered) => *report = String::from_utf8_lossy(&rendered).into_owned(),
-        Err(err) => warnings.push(format!("Couldn't render the working copy: {}", err.message)),
-    }
+    // The working copy has moved already: a template that fails is replaced
+    // with jj's default, with a warning, and the fetch succeeds.
+    let render = |config: &StackedConfig, settings: &UserSettings| {
+        crate::engine::Revsets::new(&workspace, &invocation).and_then(|revsets| {
+            crate::query::render_wc_report(
+                &repo,
+                &revsets,
+                config,
+                settings,
+                &crate::query::Render {
+                    color: "never",
+                    width: 0,
+                },
+                None,
+                &name,
+                None,
+            )
+        })
+    };
+    *report = render_with_fallback(
+        || render(&invocation.config, &invocation.settings),
+        || default_config().and_then(|(config, settings)| render(&config, &settings)),
+        warnings,
+    );
     Ok(Fetched::Updated {
         old_operation_id,
         operation_id: repo.op_id().clone(),
         working_copy_commit_id: commit.id().clone(),
         checked_out,
     })
+}
+
+/// The working copy's report from `user` (the user's templates), else from
+/// `default` (jj's), with a warning that says which. Empty if neither
+/// renders: jj then prints the commit id.
+fn render_with_fallback(
+    user: impl FnOnce() -> Result<Vec<u8>, DaemonError>,
+    default: impl FnOnce() -> Result<Vec<u8>, DaemonError>,
+    warnings: &mut Vec<String>,
+) -> String {
+    let rendered = user().or_else(|err| {
+        let fallback = default();
+        warnings.push(match &fallback {
+            Ok(_) => format!(
+                "Couldn't render the working copy: {}; used jj's default template",
+                err.message
+            ),
+            Err(_) => format!("Couldn't render the working copy: {}", err.message),
+        });
+        fallback
+    });
+    rendered
+        .map(|rendered| String::from_utf8_lossy(&rendered).into_owned())
+        .unwrap_or_default()
+}
+
+/// `names` in a sentence: "a", "a and b", "a, b and c".
+fn in_words(names: impl IntoIterator<Item = String>) -> String {
+    let mut names: Vec<String> = names.into_iter().collect();
+    match names.pop() {
+        None => String::new(),
+        Some(last) if names.is_empty() => last,
+        Some(last) => format!("{} and {last}", names.join(", ")),
+    }
+}
+
+/// jj's default configuration, without the user's: what the working copy is
+/// rendered with when the user's templates fail.
+fn default_config() -> Result<(StackedConfig, UserSettings), DaemonError> {
+    let mut config = StackedConfig::with_defaults();
+    config.extend_layers(jj_cli::config::default_config_layers());
+    let settings = UserSettings::from_config_and_home_dir(config.clone(), None).map_err(backend)?;
+    Ok((config, settings))
+}
+
+/// The operation heads of `workspace`'s repository, sorted.
+fn op_heads(workspace: &Workspace) -> Result<Vec<OperationId>, DaemonError> {
+    let mut heads = workspace
+        .repo_loader()
+        .op_heads_store()
+        .get_op_heads()
+        .block_on()
+        .map_err(backend)?;
+    heads.sort();
+    Ok(heads)
+}
+
+/// Whether `op_id` merges exactly `heads_before`, the operation heads read
+/// before it was loaded: the merge a load of several heads writes. A head
+/// another process published meanwhile is no merge of them.
+fn merges(
+    workspace: &Workspace,
+    heads_before: &[OperationId],
+    op_id: &OperationId,
+) -> Result<bool, DaemonError> {
+    if heads_before.len() < 2 || heads_before.contains(op_id) {
+        return Ok(false);
+    }
+    let op = workspace
+        .repo_loader()
+        .load_operation(op_id)
+        .block_on()
+        .map_err(backend)?;
+    let mut parents = op.parent_ids().to_vec();
+    parents.sort();
+    Ok(parents == heads_before)
+}
+
+/// `err`, from a snapshot or checkout that failed after fetch merged
+/// operation heads and published the merge, with a hint that says so.
+fn with_merged_hint(mut err: DaemonError) -> DaemonError {
+    let hint = if err.reason == flow::CHECKOUT_UNCERTAIN {
+        "The operation heads were merged, and the merge published, before the checkout."
+    } else {
+        "The operation heads were merged, and the merge published; the mount wasn't updated. Run \
+         `jj workspace fetch` again to update it."
+    };
+    err.hints.insert(0, hint.to_owned());
+    err
 }
 
 /// The error of a fetch that needs jjfsd while none is attached.
@@ -441,14 +568,20 @@ fn wc_commit(
 /// The repository at the latest head: the local operation heads (merged,
 /// as a command merges them), merged with `head` from the head source
 /// unless `head` is one of them or behind them. Like any merge of
-/// concurrent operations, that merge is written and published.
+/// concurrent operations, that merge is written and published; `merged`
+/// is then set.
 fn head_repo(
     workspace: &Workspace,
     invocation: &Invocation,
     head: &OperationId,
     notices: &mut Vec<String>,
+    merged: &std::cell::Cell<bool>,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    let heads_before = op_heads(workspace)?;
     let local = engine::load_repo_reporting(workspace, invocation, notices)?;
+    if merges(workspace, &heads_before, local.op_id())? {
+        merged.set(true);
+    }
     if local.op_id() == head {
         return Ok(local);
     }
@@ -461,7 +594,7 @@ fn head_repo(
     let loader = local.loader();
     let head = loader.load_operation(head).block_on().map_err(backend)?;
     notices.push("Concurrent modification detected, resolving automatically.".to_owned());
-    let (merged, _) = loader
+    let (reconciled, _) = loader
         .merge_operations(
             vec![local.operation().clone(), head],
             Some(workspace.workspace_name()),
@@ -473,8 +606,9 @@ fn head_repo(
         )
         .block_on()
         .map_err(backend)?;
-    crate::publish::publish_written_operation(loader, merged.op_id(), None)?;
-    Ok(merged)
+    crate::publish::publish_written_operation(loader, reconciled.op_id(), None)?;
+    merged.set(true);
+    Ok(reconciled)
 }
 
 /// Whether `head` is `ancestor` or descends from it, and how many
@@ -537,11 +671,6 @@ pub(crate) async fn descends_from(
         }
     }
     Ok((false, read))
-}
-
-/// The first 12 digits of a hex id, as jj shows ids.
-fn short_hex(hex: &str) -> &str {
-    &hex[..hex.len().min(12)]
 }
 
 /// The command lock, held for fetch by a thread of its own.
