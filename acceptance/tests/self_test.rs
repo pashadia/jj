@@ -513,25 +513,34 @@ fn process_cleanup() {
 }
 
 /// Starts, from `dir`, a grandchild that leaves the harness's process group
-/// (`setsid`), drops the environment (`env -i`, so no `HOME=<root>/home`)
-/// and names no absolute path: only its working directory ties it to the
-/// test. Returns its pid.
+/// (`setsid -f`), drops the environment (`exec -c`, so no
+/// `HOME=<root>/home`) and names no absolute path: only its working
+/// directory ties it to the test. Returns its pid.
+///
+/// The grandchild prints its own pid after the fork, then execs `sleep`,
+/// which keeps that pid. `$!` of a background `setsid` is not used: it names
+/// `setsid` itself, which forks when it leads its process group, so `sleep`
+/// may run under another pid.
 fn detached_grandchild(ctx: &Ctx, dir: &std::path::Path) -> libc::pid_t {
     let output = launch::bash(
         ctx,
         dir,
-        "setsid env -i sleep 600 </dev/null >/dev/null 2>&1 & echo $!",
+        "setsid -f bash -c 'echo $$ >&3; exec 3>&-; exec -c sleep 600' 3>&1 </dev/null >/dev/null \
+         2>&1",
         Duration::from_secs(10),
     );
     assert!(output.success(), "{}", output.describe());
     let pid = output.stdout_str().trim().parse().unwrap();
-    // `env` execs `sleep`: wait until it has dropped the environment.
+    let cmdline = || {
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
+    };
     assert!(
         poll_until(Duration::from_secs(5), || {
-            std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
-                .is_ok_and(|cmdline| cmdline.starts_with("sleep"))
+            cmdline().is_ok_and(|cmdline| cmdline.starts_with("sleep"))
         }),
-        "the grandchild {pid} did not start"
+        "the grandchild {pid} did not exec sleep; its command line: {:?}",
+        cmdline()
     );
     pid
 }
