@@ -194,7 +194,7 @@ fn body(backend: Backend) {
 
     // The new commit's tree equals the described one's: the mount still
     // serves the fixture.
-    check_mount_matches_manifest(&stack);
+    check_mount_matches_manifest(&stack, &stack.mount);
 
     // A later edit goes into the new commit.
     let path = fixture::paths::LIB;

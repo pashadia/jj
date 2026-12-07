@@ -20,5 +20,6 @@ mod daemon_unavailable;
 mod jj_commands_in_mount;
 mod read_through_mount;
 mod saved_file_snapshot;
+mod second_mount_fetch;
 mod self_test;
 mod status_in_mount;

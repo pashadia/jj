@@ -244,7 +244,7 @@ pub fn expect_red(reason: &str, expected: &str, body: impl FnOnce()) {
 
 /// Writes `line` to stderr directly: libtest's output capture only takes
 /// `eprintln!`, so a skip shows even in a passing `cargo test` run.
-fn loud(line: &str) {
+pub fn loud(line: &str) {
     std::io::stderr()
         .write_all(format!("{line}\n").as_bytes())
         .ok();

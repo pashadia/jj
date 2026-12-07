@@ -403,6 +403,42 @@ pub fn daemon_serve(
     registry: &Path,
     server: Option<&str>,
 ) -> Result<ManagedChild, LaunchError> {
+    daemon_serve_as(
+        ctx,
+        "jj-daemon",
+        socket,
+        registry,
+        server,
+        None,
+        HeadPoll::Default,
+    )
+}
+
+/// Whether a jj-daemon follows changes made elsewhere without a command:
+/// `serve --head-poll-interval` (fork PR #55).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadPoll {
+    /// jj-daemon's default interval (1 s on a local repository).
+    Default,
+    /// `--head-poll-interval 0`: the mount's `@` moves only with a command.
+    Off,
+}
+
+/// [`daemon_serve`] for one of several jj-daemons of a test: `name` names
+/// the process and its log (`logs/<name>.log`), and `state_home`, if given,
+/// is its `XDG_STATE_HOME`, kept apart from the other jj-daemons' as on
+/// another machine. With `--registry` jj-daemon keeps its transaction
+/// ledger next to the registry, not there: `registry-b.toml`'s in
+/// `registry-b.transactions` (fork PR #57).
+pub fn daemon_serve_as(
+    ctx: &Ctx,
+    name: &str,
+    socket: &Path,
+    registry: &Path,
+    server: Option<&str>,
+    state_home: Option<&Path>,
+    head_poll: HeadPoll,
+) -> Result<ManagedChild, LaunchError> {
     if let Some(url) = server {
         let mut help = command(ctx, Bin::JjDaemon);
         help.args(["serve", "--help"]);
@@ -440,8 +476,14 @@ pub fn daemon_serve(
     if let Some(url) = server {
         command.args(["--server", url]);
     }
-    let mut child = ManagedChild::spawn("jj-daemon", command, ctx.logs.join("jj-daemon.log"))
-        .map_err(|err| LaunchError::Failed(format!("cannot start jj-daemon: {err}")))?;
+    if head_poll == HeadPoll::Off {
+        command.args(["--head-poll-interval", "0"]);
+    }
+    if let Some(state_home) = state_home {
+        command.env("XDG_STATE_HOME", state_home);
+    }
+    let mut child = ManagedChild::spawn(name, command, ctx.logs.join(format!("{name}.log")))
+        .map_err(|err| LaunchError::Failed(format!("cannot start {name}: {err}")))?;
     let up = poll_until(STARTUP_TIMEOUT, || {
         UnixStream::connect(socket).is_ok() || child.exited().is_some()
     });
@@ -458,7 +500,7 @@ pub fn daemon_serve(
         )));
     }
     Err(LaunchError::Failed(format!(
-        "jj-daemon did not accept connections on {} within {STARTUP_TIMEOUT:?} (exit: {:?}):\n{}",
+        "{name} did not accept connections on {} within {STARTUP_TIMEOUT:?} (exit: {:?}):\n{}",
         socket.display(),
         child.exited(),
         child.tail(30)
@@ -477,6 +519,28 @@ pub fn jjfsd(
     mount: &Path,
     state_dir: &Path,
 ) -> Result<ManagedChild, LaunchError> {
+    jjfsd_as(
+        ctx,
+        "jjfsd",
+        socket,
+        repository_id,
+        workspace_name,
+        mount,
+        state_dir,
+    )
+}
+
+/// [`jjfsd`] for one of several jjfsds of a test: `name` names the process
+/// and its log (`logs/<name>.log`).
+pub fn jjfsd_as(
+    ctx: &Ctx,
+    name: &str,
+    socket: &Path,
+    repository_id: &str,
+    workspace_name: &str,
+    mount: &Path,
+    state_dir: &Path,
+) -> Result<ManagedChild, LaunchError> {
     let mut command = command(ctx, Bin::Jjfsd);
     command
         .arg("--daemon-socket")
@@ -487,8 +551,8 @@ pub fn jjfsd(
         .arg("--state-dir")
         .arg(state_dir)
         .env("RUST_LOG", "jjfsd=info");
-    ManagedChild::spawn("jjfsd", command, ctx.logs.join("jjfsd.log"))
-        .map_err(|err| LaunchError::Failed(format!("cannot start jjfsd: {err}")))
+    ManagedChild::spawn(name, command, ctx.logs.join(format!("{name}.log")))
+        .map_err(|err| LaunchError::Failed(format!("cannot start {name}: {err}")))
 }
 
 // --- the fork's jj, and shell commands -----------------------------------------

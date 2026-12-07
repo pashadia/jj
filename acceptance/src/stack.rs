@@ -44,6 +44,7 @@ use std::time::Duration;
 use crate::fixture;
 use crate::launch;
 use crate::launch::Backing;
+use crate::launch::HeadPoll;
 use crate::launch::JjServer;
 use crate::launch::OrRed as _;
 use crate::mount;
@@ -129,6 +130,21 @@ pub fn create_fixture_repo(ctx: &Ctx, dir: &Path, colocate: bool) -> String {
     jj(dir, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"])
 }
 
+/// A second jj-daemon and jjfsd mounting the same workspace, as another
+/// machine does: its own mount, socket, registry, jjfsd state and
+/// `XDG_STATE_HOME`. See [`Stack::start_second`].
+struct Second {
+    mount: PathBuf,
+    socket: PathBuf,
+    registry: PathBuf,
+    jjfsd_state: PathBuf,
+    state_home: PathBuf,
+    /// Its own backing directory (local backend only).
+    backing: Option<PathBuf>,
+    daemon: Option<ManagedChild>,
+    jjfsd: Option<ManagedChild>,
+}
+
 /// Where the observer reads.
 enum Observer {
     Local { dir: PathBuf },
@@ -151,6 +167,7 @@ pub struct Stack {
     daemon: Option<ManagedChild>,
     jjfsd: Option<ManagedChild>,
     observer: Option<Observer>,
+    second: Option<Second>,
     torn_down: bool,
     /// Dropped last: the temporary root outlives every process.
     pub ctx: Ctx,
@@ -175,6 +192,7 @@ impl Stack {
             daemon: None,
             jjfsd: None,
             observer: None,
+            second: None,
             torn_down: false,
             ctx,
         };
@@ -261,7 +279,7 @@ impl Stack {
     /// status` to work there (jjfsd attaches its control stream after
     /// mounting).
     fn start_jjfsd(&mut self) {
-        let mut jjfsd = launch::jjfsd(
+        let jjfsd = launch::jjfsd(
             &self.ctx,
             &self.socket,
             REPOSITORY_ID,
@@ -270,45 +288,148 @@ impl Stack {
             &self.jjfsd_state,
         )
         .or_red();
+        let jjfsd = self.jjfsd.insert(jjfsd);
+        wait_for_mount(&self.ctx, jjfsd, &self.mount);
+    }
+
+    /// Starts a second jj-daemon and jjfsd that mount the same workspace,
+    /// as another machine does: [`Stack::second_mount`]. Teardown covers
+    /// them.
+    ///
+    /// Local backend: the second jj-daemon's backing is made by
+    /// `add_second_backing`.
+    ///
+    /// Server backend: the second jj-daemon loads the same jj-server
+    /// workspace, `default`. Fetch follows the workspace's name, so a
+    /// second server workspace (such as `default-b`) would have its own
+    /// `@` and would not show the first mount's changes.
+    ///
+    /// The second jj-daemon follows changes made elsewhere at its default
+    /// interval; see [`Stack::start_second_with`].
+    pub fn start_second(&mut self) {
+        self.start_second_with(HeadPoll::Default);
+    }
+
+    /// [`Stack::start_second`], with the second jj-daemon's `head_poll`:
+    /// [`HeadPoll::Off`] keeps the second mount's `@` where it is until a
+    /// command in that mount moves it.
+    pub fn start_second_with(&mut self, head_poll: HeadPoll) {
+        assert!(self.second.is_none(), "the second mount is running already");
+        let root = &self.ctx.root;
+        let state_home = root.join("state-b");
+        std::fs::create_dir_all(&state_home).unwrap();
+        self.second = Some(Second {
+            mount: root.join("mnt-b"),
+            socket: root.join("run/b.sock"),
+            registry: root.join("registry-b.toml"),
+            jjfsd_state: root.join("jjfsd-state-b"),
+            state_home,
+            backing: None,
+            daemon: None,
+            jjfsd: None,
+        });
+        let server = self.server.as_ref().map(|server| server.url.clone());
+        let backing = match self.backend {
+            Backend::Local => Some(self.add_second_backing()),
+            Backend::Server => None,
+        };
         let ctx = &self.ctx;
-        let marker = format!(
-            "cat {}/.jj/working_copy/type",
-            self.mount.file_name().unwrap().to_str().unwrap()
+        let second = self.second.as_mut().unwrap();
+        let where_from = match (&backing, &server) {
+            (Some(backing), _) => Backing::Local(backing),
+            (None, Some(url)) => Backing::Server { url },
+            (None, None) => unreachable!("a server stack has a jj-server"),
+        };
+        launch::daemon_add_vfs(
+            ctx,
+            &second.registry,
+            REPOSITORY_ID,
+            WORKSPACE_NAME,
+            &second.mount,
+            where_from,
+        )
+        .or_red();
+        second.backing = backing;
+        second.daemon = Some(
+            launch::daemon_serve_as(
+                ctx,
+                "jj-daemon-b",
+                &second.socket,
+                &second.registry,
+                server.as_deref(),
+                Some(&second.state_home),
+                head_poll,
+            )
+            .or_red(),
         );
-        let mut last = String::new();
-        let mounted = poll_until(MOUNT_TIMEOUT, || {
-            if jjfsd.exited().is_some() {
-                return true;
+        let jjfsd = launch::jjfsd_as(
+            ctx,
+            "jjfsd-b",
+            &second.socket,
+            REPOSITORY_ID,
+            WORKSPACE_NAME,
+            &second.mount,
+            &second.jjfsd_state,
+        )
+        .or_red();
+        let jjfsd = second.jjfsd.insert(jjfsd);
+        wait_for_mount(ctx, jjfsd, &second.mount);
+    }
+
+    /// Makes `backing-b`, the second jj-daemon's backing: a second
+    /// directory of the backing repository's jj workspace `default`, which
+    /// stands in for another machine's copy of that workspace.
+    ///
+    /// jj-daemon's fetch follows the working-copy commit of the backing
+    /// workspace's own jj name, so a jj workspace with another name would
+    /// have another `@`. `jj workspace add` refuses a second `default`: it
+    /// makes the directory under a temporary name, which is then
+    /// forgotten, and the directory's `.jj/working_copy` is replaced by a
+    /// copy of the first backing directory's (lock files excepted). That
+    /// copy records the operation the first mount's working copy is at,
+    /// which is older than the head after the add and the forget.
+    fn add_second_backing(&self) -> PathBuf {
+        const TEMPORARY_NAME: &str = "second-machine";
+        let backing = self.backing.as_ref().expect("a local stack has a backing");
+        let Some(Observer::Local { dir: observer }) = &self.observer else {
+            panic!("a local stack has a local observer");
+        };
+        let second = self.ctx.root.join("backing-b");
+        // The observer is a plain workspace at the root commit: jj runs
+        // there without touching the mounted workspace.
+        for args in [
+            vec![
+                "workspace",
+                "add",
+                "--name",
+                TEMPORARY_NAME,
+                "-r",
+                "root()",
+                second.to_str().unwrap(),
+            ],
+            vec!["workspace", "forget", TEMPORARY_NAME],
+        ] {
+            let output = launch::jj(&self.ctx, observer, &args, launch::COMMAND_TIMEOUT);
+            assert!(output.success(), "{}", output.describe());
+        }
+        let from = backing.join(".jj/working_copy");
+        let to = second.join(".jj/working_copy");
+        std::fs::remove_dir_all(&to).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        for entry in std::fs::read_dir(&from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            // Lock files belong to the first jj-daemon.
+            if entry.file_type().unwrap().is_file() && !name.to_string_lossy().ends_with(".lock") {
+                std::fs::copy(entry.path(), to.join(&name)).unwrap();
             }
-            let output = launch::bash(ctx, &ctx.root, &marker, Duration::from_secs(5));
-            last = output.describe();
-            output.success() && output.stdout == b"jj_daemon"
-        });
-        if let Some(status) = jjfsd.exited() {
-            red(format!(
-                "mount not available: jjfsd exited ({status}):\n{}",
-                jjfsd.tail(30)
-            ));
         }
-        self.jjfsd = Some(jjfsd);
-        if !mounted {
-            red(format!(
-                "mount not available: .jj/working_copy/type not readable in the mount within \
-                 {MOUNT_TIMEOUT:?}; last attempt: {last}"
-            ));
-        }
-        let mount = &self.mount;
-        let ready = poll_until(MOUNT_TIMEOUT, || {
-            let output = launch::jj(ctx, mount, ["status"], Duration::from_secs(10));
-            last = output.describe();
-            output.success()
-        });
-        if !ready {
-            red(format!(
-                "jj status does not work in the mount within {MOUNT_TIMEOUT:?}; last attempt: \
-                 {last}"
-            ));
-        }
+        second
+    }
+
+    /// The second mount (after [`Stack::start_second`]).
+    pub fn second_mount(&self) -> &Path {
+        &self.second.as_ref().expect("no second mount").mount
     }
 
     /// Runs `script` with bash in the mount, killed after `timeout`.
@@ -322,6 +443,17 @@ impl Stack {
         let output = self.sh(script, Duration::from_secs(30)).no_timeout();
         if !output.success() {
             red(format!("in the mount: {}", output.describe()));
+        }
+        output.stdout_str()
+    }
+
+    /// Runs `script` in `mount`, one of the stack's mounts; a failure is
+    /// red, a timeout a failure.
+    #[track_caller]
+    pub fn sh_in(&self, mount: &Path, script: &str) -> String {
+        let output = launch::bash(&self.ctx, mount, script, Duration::from_secs(30)).no_timeout();
+        if !output.success() {
+            red(format!("in {}: {}", mount.display(), output.describe()));
         }
         output.stdout_str()
     }
@@ -343,6 +475,14 @@ impl Stack {
             self.jjfsd_state.clone(),
         ];
         dirs.extend(self.backing.clone());
+        if let Some(second) = &self.second {
+            dirs.extend([
+                second.mount.clone(),
+                second.state_home.clone(),
+                second.jjfsd_state.clone(),
+            ]);
+            dirs.extend(second.backing.clone());
+        }
         if let Some(Observer::Server { dir, .. }) = &self.observer {
             dirs.push(dir.clone());
         }
@@ -531,7 +671,12 @@ impl Stack {
         // First whatever the test started besides the stack, so that nothing
         // keeps the mount busy and the stack stops normally. (A process in
         // the mount loses its path there once the mount is detached.)
-        let managed: Vec<u32> = [&self.jjfsd, &self.daemon]
+        let second = self.second.as_mut();
+        let (second_jjfsd, second_daemon) = match second {
+            Some(second) => (second.jjfsd.take(), second.daemon.take()),
+            None => (None, None),
+        };
+        let managed: Vec<u32> = [&self.jjfsd, &self.daemon, &second_jjfsd, &second_daemon]
             .into_iter()
             .flatten()
             .chain(self.server.as_ref().map(|server| &server.child))
@@ -543,7 +688,7 @@ impl Stack {
             // pass below decides.
             eprintln!("teardown: alive after SIGKILL, before the stack stops: {survivors:?}");
         }
-        if let Some(mut jjfsd) = self.jjfsd.take() {
+        for mut jjfsd in self.jjfsd.take().into_iter().chain(second_jjfsd) {
             jjfsd.stop(Duration::from_secs(10));
         }
         match mount::mounts_under(&root) {
@@ -555,7 +700,7 @@ impl Stack {
             }
             Err(err) => problems.push(err),
         }
-        if let Some(mut daemon) = self.daemon.take() {
+        for mut daemon in self.daemon.take().into_iter().chain(second_daemon) {
             daemon.stop(Duration::from_secs(5));
         }
         if let Some(mut server) = self.server.take() {
@@ -578,7 +723,13 @@ impl Stack {
     }
 
     fn print_logs(&self) {
-        for name in ["jj-server.log", "jj-daemon.log", "jjfsd.log"] {
+        for name in [
+            "jj-server.log",
+            "jj-daemon.log",
+            "jjfsd.log",
+            "jj-daemon-b.log",
+            "jjfsd-b.log",
+        ] {
             if self.ctx.logs.join(name).exists() {
                 eprintln!(
                     "--- {name}, last lines ---\n{}",
@@ -586,6 +737,50 @@ impl Stack {
                 );
             }
         }
+    }
+}
+
+/// Waits for the `.jj` marker in `mount`, then for `jj status` to work
+/// there (jjfsd attaches its control stream after mounting). `mount` is a
+/// direct child of the temporary root.
+fn wait_for_mount(ctx: &Ctx, jjfsd: &mut ManagedChild, mount: &Path) {
+    let marker = format!(
+        "cat {}/.jj/working_copy/type",
+        mount.file_name().unwrap().to_str().unwrap()
+    );
+    let mut last = String::new();
+    let mounted = poll_until(MOUNT_TIMEOUT, || {
+        if jjfsd.exited().is_some() {
+            return true;
+        }
+        let output = launch::bash(ctx, &ctx.root, &marker, Duration::from_secs(5));
+        last = output.describe();
+        output.success() && output.stdout == b"jj_daemon"
+    });
+    if let Some(status) = jjfsd.exited() {
+        red(format!(
+            "mount not available: {} exited ({status}):\n{}",
+            jjfsd.name(),
+            jjfsd.tail(30)
+        ));
+    }
+    if !mounted {
+        red(format!(
+            "mount not available: .jj/working_copy/type not readable in {} within \
+             {MOUNT_TIMEOUT:?}; last attempt: {last}",
+            mount.display()
+        ));
+    }
+    let ready = poll_until(MOUNT_TIMEOUT, || {
+        let output = launch::jj(ctx, mount, ["status"], Duration::from_secs(10));
+        last = output.describe();
+        output.success()
+    });
+    if !ready {
+        red(format!(
+            "jj status does not work in {} within {MOUNT_TIMEOUT:?}; last attempt: {last}",
+            mount.display()
+        ));
     }
 }
 
