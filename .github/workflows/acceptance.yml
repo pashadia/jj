@@ -38,9 +38,9 @@ env:
   # jj-vcs/jj-server, branch develop.
   JJ_SERVER_REV: 89f47eda0b9701f97fcaecc21a36ee79062c91bd
   # jj-vcs/jj-vfs, the tip of the jjfsd stack.
-  JJ_VFS_REV: 2350f07f86d24b2ed0ab9dce7573ef612bdbdef7
+  JJ_VFS_REV: 5df42150026082ef40186a6e45732d9c4ddddfd0
   # pashadia/jj, the tip of the jj-daemon VFS stack.
-  FORK_DAEMON_REV: ce3383f23fcc6709ffd59e5fb0ba70bac0ac5c53
+  FORK_DAEMON_REV: 2986ee596ccc2730b3550f59e272d3dbec26847d
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # jj-server's rust-toolchain.toml says "stable"; build everything with the
