@@ -33,6 +33,8 @@
 //!   `serve` is `--server <url>`, agreed but not implemented yet; once
 //!   `add-vfs` accepts a workspace without `--backing`, a `serve` without
 //!   that flag is a harness failure, not a known red.
+//! * `jj-daemon debug stats --socket`, which prints one JSON object
+//!   (the fork's `daemon/src/stats.rs`).
 //! * `jjfsd --daemon-socket --workspace REPO/NAME --mount --state-dir`
 //!   (jj-vfs's `crates/jjfsd/src/cli.rs`).
 
@@ -505,6 +507,26 @@ pub fn daemon_serve_as(
         child.exited(),
         child.tail(30)
     )))
+}
+
+/// `jj-daemon debug stats --socket <socket>` (fork PR #58): the counters
+/// of the jj-daemon listening on `socket`, as one JSON object. They only
+/// grow; a test takes the difference of two readings.
+pub fn daemon_stats(ctx: &Ctx, socket: &Path) -> Result<serde_json::Value, LaunchError> {
+    let mut command = command(ctx, Bin::JjDaemon);
+    command.args(["debug", "stats", "--socket"]).arg(socket);
+    let output = checked(run_with_timeout(
+        ctx,
+        "jj-daemon debug stats",
+        command,
+        COMMAND_TIMEOUT,
+    ))?;
+    serde_json::from_slice(&output.stdout).map_err(|err| {
+        LaunchError::Failed(format!(
+            "`jj-daemon debug stats` printed no JSON object ({err}): {}",
+            output.describe()
+        ))
+    })
 }
 
 // --- jjfsd -------------------------------------------------------------------

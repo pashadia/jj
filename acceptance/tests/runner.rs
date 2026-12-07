@@ -20,6 +20,7 @@ mod daemon_unavailable;
 mod editor_saves;
 mod file_operations_snapshot;
 mod jj_commands_in_mount;
+mod large_file_and_directory;
 mod rapid_saves;
 mod read_through_mount;
 mod saved_file_snapshot;
