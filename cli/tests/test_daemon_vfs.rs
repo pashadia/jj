@@ -863,3 +863,179 @@ fn test_daemon_vfs_fetch_help_and_quiet() {
     assert_eq!(output.stderr.raw(), "", "{output}");
     assert!(test.jjfsd.checkouts().is_empty());
 }
+
+/// The commit id of `@` as seen from `mount`, without a snapshot.
+fn wc_commit_id(test: &VfsTest, mount: &Path) -> String {
+    test.env
+        .work_dir(mount)
+        .run_jj([
+            "log",
+            "--ignore-working-copy",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            "commit_id",
+        ])
+        .success()
+        .stdout
+        .into_raw()
+}
+
+/// Two mounts of one workspace. A saves a file and publishes it; B, with no
+/// writes of its own, runs `jj describe`: B's mount first follows A's
+/// change, then the description applies. Both mounts end at the same `@`,
+/// and later commands on either work.
+#[test]
+fn test_daemon_vfs_second_mount_follows_before_a_command() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let other = OtherMachine::new(&test, "b");
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    let a_root = test.jjfsd.root();
+
+    let output = other.jj(&test, &["describe", "-m", "x"]).success();
+    assert!(!output.stderr.raw().contains("Error"), "{output}");
+    // B's mount followed A's change (a strict checkout) before the
+    // describe, which keeps the tree.
+    let checkouts = other.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert_eq!(checkouts[0].root_tree_id, a_root);
+    assert_eq!(checkouts[0].keep_entries_after_gen, None);
+    assert_eq!(other.jjfsd.root(), a_root);
+    let output = other
+        .jj(&test, &["file", "show", "-r", "@", "hello.txt"])
+        .success();
+    assert_eq!(output.stdout.into_raw(), "hello from A\n");
+    let output = other
+        .jj(
+            &test,
+            &["log", "--no-graph", "-r", "@", "-T", "description"],
+        )
+        .success();
+    assert_eq!(output.stdout.into_raw(), "x\n");
+
+    // B's next commands work, and record B's writes.
+    let output = other.jj(&test, &["status"]).success();
+    assert!(!output.stderr.raw().contains("Error"), "{output}");
+    other.jjfsd.write("reply.txt", b"hello from B\n");
+    other.jj(&test, &["status"]).success();
+
+    // A follows B in turn, and both are at the same `@`.
+    let output = test.jj(&["status"]).success();
+    assert!(output.stdout.raw().contains("A reply.txt"), "{output}");
+    assert_eq!(test.jjfsd.root(), other.jjfsd.root());
+    assert_eq!(
+        wc_commit_id(&test, &test.env.env_root().join("mount")),
+        wc_commit_id(&test, &other.mount)
+    );
+}
+
+/// A write in B's mount made between the follow's snapshot and its
+/// checkout survives: the follow's checkout is strict, so jjfsd refuses it
+/// and keeps serving the tree the write was made on, with the write. B's
+/// next command can't record it on the moved `@` yet: it fails, names the
+/// file, and the mount keeps the write.
+#[test]
+fn test_daemon_vfs_write_during_the_follow_survives() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let other = OtherMachine::new(&test, "b");
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    let b_root = other.jjfsd.root();
+    other.jjfsd.state.lock().unwrap().during_command = Some(v1alpha::ChangedEntry {
+        repo_path: "a.txt".to_owned(),
+        kind: Some(Kind::Deleted(v1alpha::changed_entry::Deleted {})),
+    });
+    other
+        .jj(&test, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+        .success();
+    let checkouts = other.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert_eq!(checkouts[0].keep_entries_after_gen, None, "a strict follow");
+    assert_eq!(other.jjfsd.root(), b_root, "jjfsd refused the follow");
+
+    let output = other.jj(&test, &["status"]);
+    assert!(!output.status.success(), "{output}");
+    assert!(output.stderr.raw().contains("a.txt"), "{output}");
+    assert_eq!(other.jjfsd.state.lock().unwrap().pending.len(), 1);
+}
+
+/// A file that B's mount saves during a follow must not silently replace
+/// another machine's change to that file.
+///
+/// A changes a.txt and publishes. B's next command follows: it snapshots B's
+/// mount (nothing new), then checks out A's `@` on B's jjfsd. B's editor saves
+/// its own a.txt between those 2 calls, written on the old content. A strict
+/// checkout would be refused (jjfsd holds a write the snapshot didn't see),
+/// as fetch's is; with `keep_entries_after_gen`, jjfsd keeps B's file on top
+/// of A's tree, and B's next snapshot records it as a plain edit of A's
+/// content, so A's change is gone from `@` with no conflict. Stock jj keeps
+/// both sides (divergent commits after `jj workspace update-stale`).
+///
+/// Passes once the follow is strict: B's later command then fails as stale
+/// (the write stays in B's mount), or from the 3-way merge on, `@` holds a
+/// conflict at a.txt. Either way A's content is still there.
+#[test]
+fn test_daemon_vfs_write_during_the_follow_keeps_the_other_side() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let other = OtherMachine::new(&test, "b");
+
+    // Machine A changes a.txt; its command snapshots and publishes it.
+    test.jjfsd.write("a.txt", b"from A\n");
+    test.jj(&["status"]).success();
+
+    // B's editor saves a.txt, written on the old content "a\n". Move that
+    // write from `pending` to `during_command`: the scripted jjfsd then
+    // reports it only after it answered the next snapshot, with a newer
+    // generation. So the follow's snapshot sees nothing, and the write lands
+    // between that snapshot and the follow's checkout.
+    other.jjfsd.write("a.txt", b"from B\n");
+    {
+        let mut state = other.jjfsd.state.lock().unwrap();
+        let (_, entry) = state.pending.pop().unwrap();
+        state.during_command = Some(entry);
+    }
+
+    // B's next command follows A's `@`: snapshot, then checkout.
+    other
+        .jj(&test, &["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+        .success();
+    // B's following command snapshots B's write. With the follow refused,
+    // this may fail as stale; only the result in `@` matters here.
+    other.jj(&test, &["status"]);
+
+    // A's change to a.txt must still be in `@` (alone, or in a conflict).
+    let output = other
+        .jj(
+            &test,
+            &["file", "show", "--ignore-working-copy", "-r", "@", "a.txt"],
+        )
+        .success();
+    let content = output.stdout.into_raw();
+    assert!(
+        content.contains("from A"),
+        "A's change to a.txt was silently replaced by B's write: {content:?}"
+    );
+}
+
+/// B has writes that no snapshot has seen when A's change arrives: B's
+/// command fails, names the files, says they are safe, and doesn't tell
+/// the user to restart jjfsd. B's mount keeps the writes.
+#[test]
+fn test_daemon_vfs_writes_on_a_moved_at_are_kept() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let other = OtherMachine::new(&test, "b");
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    other.jjfsd.write("mine.txt", b"not snapshotted\n");
+
+    let output = other.jj(&test, &["status"]);
+    assert!(!output.status.success(), "{output}");
+    let stderr = output.stderr.raw();
+    assert!(stderr.contains("mine.txt"), "{output}");
+    assert!(stderr.contains("safe"), "{output}");
+    assert!(!stderr.to_lowercase().contains("restart"), "{output}");
+    assert!(other.jjfsd.checkouts().is_empty());
+    assert_eq!(other.jjfsd.state.lock().unwrap().pending.len(), 1);
+}
