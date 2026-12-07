@@ -64,7 +64,7 @@ fn stores() -> Vec<(tempfile::TempDir, Arc<Store>)> {
 /// Applies `entries` to `base`, which has no conflicts.
 fn apply(base: &MergedTree, entries: &[v1alpha::ChangedEntry]) -> Result<MergedTree, ApplyError> {
     let flat_tree = base.tree_ids().as_resolved().unwrap().clone();
-    apply_changes(base, &flat_tree, entries).block_on()
+    apply_changes(&crate::stats::Stats::default(), base, &flat_tree, entries).block_on()
 }
 
 /// The paths of the files in `tree`.

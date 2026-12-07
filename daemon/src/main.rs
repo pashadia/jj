@@ -32,6 +32,31 @@ enum Command {
     /// Manage the workspaces this jj-daemon serves.
     #[command(subcommand)]
     Workspace(WorkspaceCommand),
+    /// Diagnostics of a running jj-daemon. Not a stable interface.
+    #[command(subcommand)]
+    Debug(DebugCommand),
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum DebugCommand {
+    /// Print the running jj-daemon's counters as JSON: file content fetched
+    /// from the backend for jjfsd, by path, and VFS requests, by method.
+    /// They only grow; take the difference of two readings.
+    Stats {
+        /// Socket of the jj-daemon to ask, instead of the default.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+}
+
+/// `jj-daemon debug stats`.
+fn debug_stats(socket: PathBuf) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let stats = runtime.block_on(jj_daemon::stats::get_stats(&socket))?;
+    println!("{}", jj_daemon::stats::stats_json(&stats));
+    Ok(())
 }
 
 #[derive(clap::Args, Debug)]
@@ -147,6 +172,9 @@ fn main() -> ExitCode {
         Command::SocketPath => {
             println!("{}", endpoint::default_socket_path().display());
             Ok(())
+        }
+        Command::Debug(DebugCommand::Stats { socket }) => {
+            debug_stats(socket.unwrap_or_else(endpoint::default_socket_path))
         }
         Command::Workspace(WorkspaceCommand::Add { args, registry }) => {
             workspace_add::run(&args, &registry.unwrap_or_else(registry::default_path))

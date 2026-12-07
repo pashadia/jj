@@ -54,7 +54,8 @@ fn main() -> Result<()> {
 }
 
 /// Generates messages and gRPC stubs (clients and servers) for the
-/// `jj.daemon.v1alpha` interface between the jj CLI and jj-daemon.
+/// `jj.daemon.v1alpha` interface between the jj CLI and jj-daemon, and for
+/// jj-daemon's `jj.daemon.debug.v1alpha` diagnostics.
 fn compile_daemon_api(root: &Path) -> Result<()> {
     let protos_dir = root.join("daemon-api").join("src").join("protos");
     tonic_prost_build::configure()
@@ -64,6 +65,7 @@ fn compile_daemon_api(root: &Path) -> Result<()> {
         .compile_protos(
             &[
                 protos_dir.join("jj/daemon/v1alpha/daemon.proto"),
+                protos_dir.join("jj/daemon/debug/v1alpha/debug.proto"),
                 protos_dir.join("google/rpc/error_details.proto"),
             ],
             std::slice::from_ref(&protos_dir),

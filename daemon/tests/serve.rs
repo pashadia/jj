@@ -256,3 +256,81 @@ fn test_second_daemon_on_a_live_socket_refuses_to_start() {
         "the socket was replaced"
     );
 }
+
+/// Runs `jj-daemon debug stats --socket socket`, and parses its JSON.
+fn debug_stats(socket: &Path) -> serde_json::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_jj-daemon"))
+        .args(["debug", "stats", "--socket"])
+        .arg(socket)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// `jj-daemon debug stats` prints a running jj-daemon's counters as JSON,
+/// so a test in another process can take their difference around some work
+/// in a mount.
+#[test]
+fn test_debug_stats() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let socket = root.join("run/daemon.sock");
+    let registry = root.join("registry.toml");
+    let _serve = Serve::start(
+        &root.join("state"),
+        &socket,
+        &[Path::new("--registry"), &registry],
+    );
+
+    let before = debug_stats(&socket);
+    assert_eq!(before["fetches"], serde_json::json!({}));
+    assert_eq!(
+        before["fetches_other"],
+        serde_json::json!({"count": 0, "bytes": 0})
+    );
+    assert_eq!(before["capped"], false);
+    for method in [
+        "hello",
+        "list_workspaces",
+        "read_tree",
+        "stat_file",
+        "read_file",
+        "write_file",
+        "read_symlink",
+        "write_symlink",
+    ] {
+        assert_eq!(before["vfs_requests"][method], 0, "{method}");
+    }
+
+    // A VFS request, as jjfsd sends it.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let socket = socket.clone();
+            let channel = tonic::transport::Endpoint::from_static("http://jj-daemon.invalid")
+                .connect_with_connector(tower::service_fn(move |_| {
+                    let socket = socket.clone();
+                    async move {
+                        Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                            tokio::net::UnixStream::connect(socket).await?,
+                        ))
+                    }
+                }))
+                .await
+                .unwrap();
+            jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient::new(channel)
+                .list_workspaces(jjfsd_proto::v1alpha::ListWorkspacesRequest {})
+                .await
+                .unwrap();
+        });
+    let after = debug_stats(&socket);
+    assert_eq!(after["vfs_requests"]["list_workspaces"], 1);
+    assert_eq!(after["vfs_requests"]["read_file"], 0);
+}

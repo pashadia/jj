@@ -9,6 +9,11 @@ pub mod google {
 }
 pub mod jj {
     pub mod daemon {
+        pub mod debug {
+            pub mod v1alpha {
+                include!("jj.daemon.debug.v1alpha.rs");
+            }
+        }
         pub mod v1alpha {
             include!("jj.daemon.v1alpha.rs");
         }

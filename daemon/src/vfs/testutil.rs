@@ -187,7 +187,8 @@ impl Harness {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let router = tonic::transport::Server::builder()
             .add_service(super::objects::server(services.clone()))
-            .add_service(super::control::server(services.clone()));
+            .add_service(super::control::server(services.clone()))
+            .add_service(crate::stats::server(services.clone()));
         tokio::spawn(router.serve_with_incoming_shutdown(
             UnixListenerStream::new(listener),
             async {
