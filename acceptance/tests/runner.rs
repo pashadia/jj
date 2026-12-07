@@ -17,6 +17,7 @@
 //! `<flow>::server`). See `acceptance/README.md`.
 
 mod daemon_unavailable;
+mod editor_saves;
 mod file_operations_snapshot;
 mod jj_commands_in_mount;
 mod read_through_mount;
