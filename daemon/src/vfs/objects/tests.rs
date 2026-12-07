@@ -16,6 +16,7 @@
 
 use std::time::Duration;
 
+use jj_daemon_api::debug_v1alpha::debug_service_client::DebugServiceClient;
 use jj_lib::backend::TreeId;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::merge::Merge;
@@ -1062,4 +1063,168 @@ async fn test_serve_serves_vfs_objects() {
     assert_eq!(response.workspaces, vec![]);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+/// jj-daemon's counters, read as `jj-daemon debug stats` reads them.
+async fn stats(harness: &Harness) -> jj_daemon_api::debug_v1alpha::GetStatsResponse {
+    DebugServiceClient::new(harness.channel().await)
+        .get_stats(jj_daemon_api::debug_v1alpha::GetStatsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+/// The fetches of `path`, as (count, bytes).
+fn fetches_of(stats: &jj_daemon_api::debug_v1alpha::GetStatsResponse, path: &str) -> (u64, u64) {
+    stats
+        .fetches
+        .get(path)
+        .map_or((0, 0), |fetch| (fetch.count, fetch.bytes))
+}
+
+/// Every counter of `after` is at least the one of `before`.
+fn assert_monotonic(
+    before: &jj_daemon_api::debug_v1alpha::GetStatsResponse,
+    after: &jj_daemon_api::debug_v1alpha::GetStatsResponse,
+) {
+    for (path, fetch) in &before.fetches {
+        let (count, bytes) = fetches_of(after, path);
+        assert!(count >= fetch.count && bytes >= fetch.bytes, "{path}");
+    }
+    for (method, count) in &before.vfs_requests {
+        assert!(after.vfs_requests[method] >= *count, "{method}");
+    }
+}
+
+/// On the Git backend, listing and stat-ing a file fetch nothing from the
+/// backend; reading it fetches it once, with its size in bytes. A ranged
+/// read counts once more, with the bytes the store read up to the range's
+/// end. Every request is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stats_count_fetches_and_requests_on_git() {
+    let harness = Harness::new_git().await;
+    let content = incompressible(3 * jjfsd_proto::MAX_CHUNK_BYTES + 5);
+    harness.set_wc_files(&[
+        ("file", Content::File(&content)),
+        ("other", Content::File(b"other\n")),
+    ]);
+    let mut client = harness.objects().await;
+    let start = stats(&harness).await;
+    assert_eq!(start.fetches, Default::default());
+    assert_eq!(start.vfs_requests["read_file"], 0);
+
+    client
+        .hello(v1alpha::HelloRequest {
+            version: Some(jjfsd_proto::PROTOCOL_VERSION),
+            features: vec![],
+        })
+        .await
+        .unwrap();
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    assert_eq!(
+        stat_file(&harness, &mut client, "file", &file_id)
+            .await
+            .unwrap(),
+        content.len() as u64
+    );
+    let looked_up = stats(&harness).await;
+    assert_eq!(looked_up.fetches, Default::default(), "nothing was fetched");
+    assert_eq!(looked_up.vfs_requests["hello"], 1);
+    assert_eq!(looked_up.vfs_requests["list_workspaces"], 1);
+    assert_eq!(looked_up.vfs_requests["read_tree"], 1);
+    assert_eq!(looked_up.vfs_requests["stat_file"], 1);
+    assert_monotonic(&start, &looked_up);
+
+    let chunks = read_file(&harness, &mut client, &file_id, 0, None).await;
+    assert_eq!(chunks.len(), 4);
+    assert_eq!(chunks.concat(), content);
+    let read = stats(&harness).await;
+    assert_eq!(fetches_of(&read, "file"), (1, content.len() as u64));
+    assert_eq!(fetches_of(&read, "other"), (0, 0));
+    assert_eq!(read.vfs_requests["read_file"], 1);
+    assert_eq!(
+        read.fetches_other,
+        Some(jj_daemon_api::debug_v1alpha::FetchCounts::default())
+    );
+    assert_monotonic(&looked_up, &read);
+
+    let range = read_file(&harness, &mut client, &file_id, 10, Some(20)).await;
+    assert_eq!(range.concat(), &content[10..30]);
+    let ranged = stats(&harness).await;
+    assert_eq!(fetches_of(&ranged, "file"), (2, content.len() as u64 + 30));
+    assert_eq!(ranged.vfs_requests["read_file"], 2);
+    assert_monotonic(&read, &ranged);
+
+    // Unchanged by reading them, and by failed requests, which count as
+    // requests only.
+    let again = stats(&harness).await;
+    assert_eq!(again.fetches, ranged.fetches);
+    let status = stat_file(&harness, &mut client, "file", b"bad id")
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    let failed = stats(&harness).await;
+    assert_eq!(failed.fetches, ranged.fetches);
+    assert_eq!(failed.vfs_requests["stat_file"], 2);
+}
+
+/// On a backend without sizes, the first `StatFile` of a file reads it from
+/// the store, and is counted as a fetch; later ones use the cached size.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stats_count_size_reads_without_git() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("file", Content::File(b"12345"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    assert_eq!(fetches_of(&stats(&harness).await, "file"), (0, 0));
+    for _ in 0..2 {
+        assert_eq!(
+            stat_file(&harness, &mut client, "file", &file_id)
+                .await
+                .unwrap(),
+            5
+        );
+    }
+    let after = stats(&harness).await;
+    assert_eq!(fetches_of(&after, "file"), (1, 5));
+    assert_eq!(after.vfs_requests["stat_file"], 2);
+    // The counters are also readable in-process.
+    assert_eq!(harness.daemon().stats.snapshot(), after);
+}
+
+/// A `ReadFile` that fails is counted as a request, but fetches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stats_failed_read_file_fetches_nothing() {
+    let harness = Harness::new_git().await;
+    harness.set_wc_files(&[("file", Content::File(b"content\n"))]);
+    let mut client = harness.objects().await;
+    for file_id in [vec![0x11; 20], b"bad id".to_vec()] {
+        let result = async {
+            let mut stream = client
+                .read_file(v1alpha::ReadFileRequest {
+                    workspace: Some(harness.workspace.clone()),
+                    repo_path: "file".to_owned(),
+                    file_id,
+                    offset: 0,
+                    length: None,
+                })
+                .await?
+                .into_inner();
+            while stream.message().await?.is_some() {}
+            Ok::<_, tonic::Status>(())
+        }
+        .await;
+        assert!(result.is_err(), "{result:?}");
+    }
+    let after = stats(&harness).await;
+    assert_eq!(after.vfs_requests["read_file"], 2);
+    assert_eq!(after.fetches, Default::default());
+    assert_eq!(
+        after.fetches_other,
+        Some(jj_daemon_api::debug_v1alpha::FetchCounts::default())
+    );
 }

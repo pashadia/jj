@@ -1782,6 +1782,55 @@ mod conflict_markers {
             "conflict was resolved into marker text"
         );
     }
+
+    /// A snapshot's reads of uploaded files are counted as fetches: on a
+    /// backend without object headers, checking that an uploaded file
+    /// exists opens it (no bytes read), and a file saved at a conflicted
+    /// path is read again to parse its markers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_snapshot_reads_are_counted_as_fetches() {
+        let harness = Harness::new().await;
+        harness.set_conflicted_wc();
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let saved = served_conflicted(&harness)
+            .await
+            .replace("right\n", "RIGHT\n");
+        let conflicted = jjfsd.write_file(saved.as_bytes()).await;
+        let plain = jjfsd.write_file(b"plain\n").await;
+        let before = harness.daemon().stats.snapshot();
+        let snapshot = harness.snapshot();
+        let file = |file_id| {
+            Kind::File(v1alpha::changed_entry::File {
+                file_id,
+                executable: false,
+            })
+        };
+        answer_snapshot(
+            &mut jjfsd,
+            1,
+            vec![
+                changed("conflicted", file(conflicted)),
+                changed("plain", file(plain)),
+            ],
+        )
+        .await;
+        answer_checkout(&mut jjfsd).await;
+        snapshot.await.unwrap();
+        let after = harness.daemon().stats.snapshot();
+        let fetches = |stats: &jj_daemon_api::debug_v1alpha::GetStatsResponse, path: &str| {
+            stats
+                .fetches
+                .get(path)
+                .map_or((0, 0), |fetch| (fetch.count, fetch.bytes))
+        };
+        assert_eq!(fetches(&before, "conflicted"), (0, 0));
+        assert_eq!(
+            fetches(&after, "conflicted"),
+            (2, saved.len() as u64),
+            "checked, then read for its markers"
+        );
+        assert_eq!(fetches(&after, "plain"), (1, 0), "checked only");
+    }
 }
 
 /// More cases of conflicted files saved in the mount: moved directories,

@@ -536,7 +536,7 @@ fn record_writes(
                 ),
             ));
         };
-    let with_writes = apply_changes(&base_tree, &base_root, &result.entries)
+    let with_writes = apply_changes(&daemon.stats, &base_tree, &base_root, &result.entries)
         .block_on()
         .map_err(|err| match err {
             ApplyError::Invalid { .. } => DaemonError::invalid("VFS_INVALID_SNAPSHOT", err),

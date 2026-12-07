@@ -29,6 +29,7 @@ clap = { workspace = true }
 dunce = { workspace = true }
 futures = { workspace = true }
 gix = { workspace = true }
+hyper-util = { workspace = true }
 indexmap = { workspace = true }
 jj-cli = { workspace = true, default-features = false, features = ["git"] }
 jj-daemon-api = { workspace = true }
@@ -38,17 +39,17 @@ jjfsd-proto = { workspace = true }
 pollster = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "signal"] }
 tokio-stream = { workspace = true }
 toml_edit = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+tower = { workspace = true }
 
 [dev-dependencies]
-hyper-util = { workspace = true }
 tempfile = { workspace = true }
-tower = { workspace = true }
 
 [lints]
 workspace = true

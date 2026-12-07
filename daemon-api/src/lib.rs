@@ -29,6 +29,9 @@ pub mod endpoint;
 #[allow(rustdoc::invalid_html_tags)]
 pub mod protos;
 
+/// jj-daemon's diagnostics (`jj-daemon debug`), outside the
+/// `jj.daemon.v1alpha` contract: they may change without notice.
+pub use protos::jj::daemon::debug::v1alpha as debug_v1alpha;
 pub use protos::jj::daemon::v1alpha;
 
 /// Protocol version this crate implements. `CheckCompatibility` refuses a

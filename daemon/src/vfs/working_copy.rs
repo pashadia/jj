@@ -74,6 +74,8 @@ use jj_lib::working_copy::WorkingCopyStateError;
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::changed_entry::Kind;
 
+use crate::stats::Stats;
+
 /// The working-copy type of VFS workspaces, in `.jj/working_copy/type`.
 pub(crate) const VFS_WORKING_COPY_TYPE: &str = "jj_vfs";
 
@@ -574,6 +576,7 @@ fn entry_path(repo_path: &str) -> Result<RepoPathBuf, ApplyError> {
 /// file is looked up by its header, so its content isn't read again.
 async fn check_entries<'a>(
     store: &Arc<Store>,
+    stats: &Stats,
     entries: &'a [v1alpha::ChangedEntry],
 ) -> Result<Vec<(RepoPathBuf, &'a Kind)>, ApplyError> {
     // All ids of a store have the length of its empty tree's.
@@ -624,7 +627,10 @@ async fn check_entries<'a>(
                             .map(drop)
                     }
                     // Elsewhere, opening the file is the cheapest lookup.
-                    None => store.read_file(&path, &id).await.map(drop),
+                    // It reads no bytes here, but is a fetch.
+                    None => store.read_file(&path, &id).await.map(|_| {
+                        stats.fetch(path.as_internal_file_string());
+                    }),
                 };
                 // An object of another kind fails to read; a tree is the
                 // likely mistake.
@@ -676,6 +682,7 @@ async fn check_entries<'a>(
 /// served as one of its sides; saving that side resolves the conflict to the
 /// saved file. Stock jj keeps such a conflict and ignores the file instead.
 async fn saved_file_value(
+    stats: &Stats,
     base: &MergedTree,
     path: &RepoPath,
     prior: &MergedTreeValue,
@@ -704,9 +711,9 @@ async fn saved_file_value(
         return Ok(plain(id));
     };
     let mut content = vec![];
-    store
-        .read_file(path, &id)
-        .await?
+    let mut reader = store.read_file(path, &id).await?;
+    let fetched = stats.fetch(path.as_internal_file_string());
+    reader
         .read_to_end(&mut content)
         .await
         .map_err(|err| BackendError::ReadFile {
@@ -714,6 +721,7 @@ async fn saved_file_value(
             id: id.clone(),
             source: err.into(),
         })?;
+    fetched.add_bytes(content.len() as u64);
     // Parsed at the length jjfsd serves the file with now. Known limitation:
     // an editor that still holds the file as served before an earlier save
     // lengthened its markers saves shorter markers, which this doesn't parse,
@@ -772,13 +780,15 @@ async fn flattened_dirs(
 /// moved directory that held conflicts keeps them at its new path. A copied
 /// one (its source stays) gets the flattened files, as stock jj gives a
 /// copied conflicted file. `flat_tree` is the id of the flattened `base`.
+/// Reads of the uploaded files go to `stats` as fetches.
 pub(crate) async fn apply_changes(
+    stats: &Stats,
     base: &MergedTree,
     flat_tree: &TreeId,
     entries: &[v1alpha::ChangedEntry],
 ) -> Result<MergedTree, ApplyError> {
     let store = base.store().clone();
-    let entries = check_entries(&store, entries).await?;
+    let entries = check_entries(&store, stats, entries).await?;
     // The value of every path an entry touched.
     let mut changed: BTreeMap<RepoPathBuf, MergedTreeValue> = BTreeMap::new();
     // The directories of `base` by flattened tree id, once a moved subtree
@@ -857,7 +867,8 @@ pub(crate) async fn apply_changes(
             Kind::File(file) => {
                 remove_file_ancestors(base, &mut changed, &path).await?;
                 let id = FileId::new(file.file_id.clone());
-                let value = saved_file_value(base, &path, &prior, id, file.executable).await?;
+                let value =
+                    saved_file_value(stats, base, &path, &prior, id, file.executable).await?;
                 changed.insert(path, value);
             }
             Kind::Symlink(symlink) => {

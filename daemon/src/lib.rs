@@ -27,6 +27,7 @@
 //! older jj-daemon to hand over to a newer one.
 
 pub mod registry;
+pub mod stats;
 pub mod workspace_add;
 
 pub use ledger::dir_for_registry as ledger_dir_for_registry;
@@ -124,6 +125,8 @@ pub async fn serve_with_head_poll(
         .add_service(QueryServiceServer::new(services.clone()))
         .add_service(TransactionServiceServer::new(services.clone()))
         .add_service(vfs::fetch::server(services.clone()))
+        // jj.daemon.debug.v1alpha, for `jj-daemon debug`.
+        .add_service(stats::server(services.clone()))
         // jjfsd.v1alpha, for jjfsd.
         .add_service(vfs::objects::server(services.clone()))
         .add_service(vfs::control::server(services))
