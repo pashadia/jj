@@ -993,6 +993,82 @@ async fn test_only_vfs_workspaces_are_served() {
     assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
 }
 
+/// A workspace that an invalid entry also names is not listed, as `find`
+/// refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_workspace_named_by_an_invalid_entry_is_not_listed() {
+    let harness = Harness::new().await;
+    let registry_path = harness.daemon().registry_path.clone();
+    let mut client = harness.objects().await;
+    let listed = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .workspaces;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let text = format!(
+        "{}\n[[workspace]]\nrepository_id = {:?}\nworkspace_name = {:?}\nbacking_root = \
+         \"/srv/elsewhere\"\nclient_root = \"/mnt/elsewhere\"\nkind = \"fuse\"\n",
+        std::fs::read_to_string(&registry_path).unwrap(),
+        harness.workspace.repository_id,
+        harness.workspace.workspace_name
+    );
+    std::fs::write(&registry_path, text).unwrap();
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.workspaces, vec![]);
+}
+
+/// Listing and `find` agree on a workspace sharing its backing workspace
+/// with one an invalid entry also names: neither serves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_listing_and_find_agree_with_an_invalid_duplicate() {
+    let harness = Harness::new().await;
+    let registry_path = harness.daemon().registry_path.clone();
+    let mut client = harness.objects().await;
+    // The harness's workspace is served, and its repository loaded.
+    let listed = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .workspaces;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    // A valid entry `other` on the same backing workspace, and an invalid
+    // one naming `other` too.
+    let text = format!(
+        "{}\n[[workspace]]\nrepository_id = {:?}\nworkspace_name = \"other\"\nbacking_root = \
+         {:?}\nclient_root = \"/mnt/other\"\nkind = \"vfs\"\n\n[[workspace]]\nrepository_id = \
+         {:?}\nworkspace_name = \"other\"\nbacking_root = \"/srv/elsewhere\"\nclient_root = \
+         \"/mnt/elsewhere\"\nkind = \"fuse\"\n",
+        std::fs::read_to_string(&registry_path).unwrap(),
+        harness.workspace.repository_id,
+        harness.backing.to_str().unwrap(),
+        harness.workspace.repository_id,
+    );
+    std::fs::write(&registry_path, text).unwrap();
+    // `find` refuses it: it shares its backing workspace with `other`.
+    let workspace = jj_daemon_api::v1alpha::WorkspaceRef {
+        repository_id: harness.workspace.repository_id.clone(),
+        workspace_name: harness.workspace.workspace_name.clone(),
+    };
+    let err = crate::registry::find(&registry_path, &workspace).unwrap_err();
+    assert!(
+        matches!(err, crate::registry::RegistryError::SharedBacking(_)),
+        "{err}"
+    );
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.workspaces, vec![]);
+}
+
 /// No `VfsObjects` call takes the workspace lock: they all answer while a
 /// command holds it.
 #[tokio::test(flavor = "multi_thread")]

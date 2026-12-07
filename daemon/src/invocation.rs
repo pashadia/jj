@@ -232,7 +232,8 @@ pub fn resolve(
         .ok_or_else(|| DaemonError::invalid("WORKSPACE_REQUIRED", "workspace is required"))?;
     let entry = registry::find(registry_path, &workspace)
         .map_err(|err| match err {
-            registry::RegistryError::SharedBacking(_) => {
+            registry::RegistryError::SharedBacking(_)
+            | registry::RegistryError::InvalidEntry(_) => {
                 DaemonError::precondition(reason::WORKSPACE_NOT_SERVED, err)
             }
             _ => DaemonError::internal(err),
@@ -408,5 +409,36 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn test_invalid_entry_is_not_served() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        std::fs::write(
+            &registry_path,
+            r#"
+            [[workspace]]
+            repository_id = "repo-1"
+            workspace_name = "a"
+            backing_root = "/srv/backing"
+            client_root = "/home/user/a"
+            kind = "fuse"
+            "#,
+        )
+        .unwrap();
+        let request = v1alpha::ResolveInvocationRequest {
+            workspace: Some(v1alpha::WorkspaceRef {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "a".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let Err(err) = resolve(&request, "name".to_owned(), &registry_path) else {
+            panic!("resolved an invalid entry");
+        };
+        assert_eq!(err.code, tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(err.reason, reason::WORKSPACE_NOT_SERVED, "{err:?}");
+        assert!(err.message.contains("is unknown"), "{}", err.message);
     }
 }
