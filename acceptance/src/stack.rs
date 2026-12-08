@@ -463,45 +463,28 @@ impl Stack {
 
     /// Makes `backing-b`, the second jj-daemon's backing: a second
     /// directory of the backing repository's jj workspace `default`, which
-    /// stands in for another machine's copy of that workspace.
+    /// stands in for another machine's copy of that workspace, as
+    /// `OtherMachine` in `cli/tests/test_daemon_vfs.rs` makes it.
     ///
     /// jj-daemon's fetch follows the working-copy commit of the backing
     /// workspace's own jj name, so a jj workspace with another name would
-    /// have another `@`. `jj workspace add` refuses a second `default`: it
-    /// makes the directory under a temporary name, which is then
-    /// forgotten, and the directory's `.jj/working_copy` is replaced by a
-    /// copy of the first backing directory's (lock files excepted). That
-    /// copy records the operation the first mount's working copy is at,
-    /// which is older than the head after the add and the forget.
+    /// have another `@`, and `jj workspace add` refuses a second `default`.
+    /// So the directory is written by hand: `.jj/repo` names the backing
+    /// repository, and `.jj/working_copy` is a copy of the first backing
+    /// directory's (lock files excepted), which records the operation the
+    /// first mount's working copy is at. No jj command runs, so the
+    /// repository's operation log is untouched.
     fn add_second_backing(&self) -> PathBuf {
-        const TEMPORARY_NAME: &str = "second-machine";
         let backing = self.backing.as_ref().expect("a local stack has a backing");
-        let Some(Observer::Local { dir: observer }) = &self.observer else {
-            panic!("a local stack has a local observer");
-        };
         let second = self.ctx.root.join("backing-b");
-        // The observer is a plain workspace at the root commit: jj runs
-        // there without touching the mounted workspace.
-        for args in [
-            vec![
-                "workspace",
-                "add",
-                "--name",
-                TEMPORARY_NAME,
-                "-r",
-                "root()",
-                second.to_str().unwrap(),
-            ],
-            vec!["workspace", "forget", TEMPORARY_NAME],
-        ] {
-            let output = launch::jj(&self.ctx, observer, &args, launch::COMMAND_TIMEOUT);
-            assert!(output.success(), "{}", output.describe());
-        }
-        let from = backing.join(".jj/working_copy");
         let to = second.join(".jj/working_copy");
-        std::fs::remove_dir_all(&to).unwrap();
-        std::fs::create_dir(&to).unwrap();
-        for entry in std::fs::read_dir(&from).unwrap() {
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(
+            second.join(".jj/repo"),
+            backing.join(".jj/repo").to_str().unwrap(),
+        )
+        .unwrap();
+        for entry in std::fs::read_dir(backing.join(".jj/working_copy")).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
             // Lock files belong to the first jj-daemon.
