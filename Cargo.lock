@@ -3072,6 +3072,7 @@ dependencies = [
  "clap",
  "dunce",
  "futures 0.3.34",
+ "gix",
  "hyper-util",
  "indexmap",
  "jj-cli",

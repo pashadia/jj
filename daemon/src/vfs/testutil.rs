@@ -83,8 +83,19 @@ pub(crate) struct Harness {
 }
 
 impl Harness {
-    /// Starts a jj-daemon with an empty backing repository.
+    /// Starts a jj-daemon with an empty backing repository, on jj's simple
+    /// backend.
     pub async fn new() -> Self {
+        Self::with_backend(false).await
+    }
+
+    /// Starts a jj-daemon with an empty backing repository, on the Git
+    /// backend, as `jj git init` makes it.
+    pub async fn new_git() -> Self {
+        Self::with_backend(true).await
+    }
+
+    async fn with_backend(git: bool) -> Self {
         let temp_dir = tempfile::Builder::new()
             .prefix("jjd-vfs-")
             .tempdir_in("/tmp")
@@ -94,9 +105,18 @@ impl Harness {
         std::fs::create_dir(&backing).unwrap();
         std::fs::create_dir(&mount).unwrap();
         std::fs::write(temp_dir.path().join("config.toml"), USER_CONFIG).unwrap();
-        let (workspace, _) = Workspace::init_simple(&settings(), &backing, WorkspaceName::DEFAULT)
+        let (workspace, _) = if git {
+            Workspace::init_internal_git(
+                &settings(),
+                &backing,
+                WorkspaceName::DEFAULT,
+                gix::hash::Kind::Sha1,
+            )
             .block_on()
-            .unwrap();
+        } else {
+            Workspace::init_simple(&settings(), &backing, WorkspaceName::DEFAULT).block_on()
+        }
+        .unwrap();
         let repo_loader = workspace.repo_loader().clone();
         let registry_path = temp_dir.path().join("workspaces.toml");
         crate::workspace_add::run_vfs(

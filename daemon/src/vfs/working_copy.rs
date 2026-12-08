@@ -513,13 +513,17 @@ fn entry_path(repo_path: &str) -> Result<RepoPathBuf, ApplyError> {
 /// directory. A file or tree id must have the length
 /// of the store's ids and name an object of the store: the Git backend
 /// panics on an id of another length when it writes a tree, and an id of a
-/// missing object would leave a tree that names it.
+/// missing object would leave a tree that names it. On the Git backend a
+/// file is looked up by its header, so its content isn't read again.
 async fn check_entries<'a>(
     store: &Arc<Store>,
     entries: &'a [v1alpha::ChangedEntry],
 ) -> Result<Vec<(RepoPathBuf, &'a Kind)>, ApplyError> {
     // All ids of a store have the length of its empty tree's.
     let id_len = store.empty_tree_id().as_bytes().len();
+    let git_repo = store
+        .backend_impl::<jj_lib::git_backend::GitBackend>()
+        .map(|backend| backend.git_repo());
     let mut checked = Vec::with_capacity(entries.len());
     for entry in entries {
         let invalid = |message: String| ApplyError::Invalid {
@@ -555,9 +559,16 @@ async fn check_entries<'a>(
             Kind::Deleted(_) => {}
             Kind::File(file) => {
                 check_len("file_id", &file.file_id)?;
-                // Opening the file is the store's cheapest lookup by id.
                 let id = FileId::new(file.file_id.clone());
-                let exists = store.read_file(&path, &id).await.map(drop);
+                let exists = match &git_repo {
+                    // From the object's header, without reading the file.
+                    Some(repo) => {
+                        super::objects::git_object_size(repo, &id, gix::object::Kind::Blob)
+                            .map(drop)
+                    }
+                    // Elsewhere, opening the file is the cheapest lookup.
+                    None => store.read_file(&path, &id).await.map(drop),
+                };
                 // An object of another kind fails to read; a tree is the
                 // likely mistake.
                 if matches!(exists, Err(BackendError::ReadObject { .. }))
