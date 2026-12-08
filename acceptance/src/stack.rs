@@ -161,14 +161,13 @@ pub fn create_fixture_repo(ctx: &Ctx, dir: &Path, colocate: bool) -> String {
 }
 
 /// A second jj-daemon and jjfsd mounting the same workspace, as another
-/// machine does: its own mount, socket, registry, jjfsd state and
-/// `XDG_STATE_HOME`. See [`Stack::start_second`].
+/// machine does: its own mount, socket, registry (and so transaction
+/// ledger) and jjfsd state. See [`Stack::start_second`].
 struct Second {
     mount: PathBuf,
     socket: PathBuf,
     registry: PathBuf,
     jjfsd_state: PathBuf,
-    state_home: PathBuf,
     /// Its own backing directory, `backing-b`: on the local backend a second
     /// directory of workspace `default`, on the server backend a copy of
     /// `server-ws`'s `.jj`. None until `add-vfs`.
@@ -408,14 +407,11 @@ impl Stack {
     pub fn start_second_with(&mut self, head_poll: HeadPoll) {
         assert!(self.second.is_none(), "the second mount is running already");
         let root = &self.ctx.root;
-        let state_home = root.join("state-b");
-        std::fs::create_dir_all(&state_home).unwrap();
         self.second = Some(Second {
             mount: root.join("mnt-b"),
             socket: root.join("run/b.sock"),
             registry: root.join("registry-b.toml"),
             jjfsd_state: root.join("jjfsd-state-b"),
-            state_home,
             backing: None,
             daemon: None,
             jjfsd: None,
@@ -442,7 +438,6 @@ impl Stack {
                 "jj-daemon-b",
                 &second.socket,
                 &second.registry,
-                Some(&second.state_home),
                 head_poll,
             )
             .or_red(),
@@ -584,9 +579,10 @@ impl Stack {
     }
 
     /// Directories that may hold fixture content on local disk: the
-    /// mounts, jj-daemon's state, jjfsd's state, and the local backend's
-    /// backing repository. On the server backend also jj-server's SQLite
-    /// store, if it has one (it stands in for the remote server).
+    /// mounts, jj-daemon's transaction ledgers ([`launch::ledger_dirs`]),
+    /// jjfsd's state, and the local backend's backing repository. On the
+    /// server backend also jj-server's SQLite store, if it has one (it
+    /// stands in for the remote server).
     ///
     /// Not on the list: the observer, the server backend's backing
     /// workspace `server-ws`, and the second backing directory `backing-b`.
@@ -596,21 +592,15 @@ impl Stack {
     /// `server-ws`, and `backing-b` is a `.jj` that names the backing
     /// repository (local) or a copy of `server-ws`'s `.jj` (server).
     pub fn content_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = vec![
-            self.mount.clone(),
-            self.ctx.home.join("state"),
-            self.jjfsd_state.clone(),
-        ];
+        let mut dirs = vec![self.mount.clone(), self.jjfsd_state.clone()];
+        dirs.extend(launch::ledger_dirs(&self.registry));
         if self.backend == Backend::Local {
             dirs.extend(self.backing.clone());
         }
         dirs.extend(self.server_state.clone());
         if let Some(second) = &self.second {
-            dirs.extend([
-                second.mount.clone(),
-                second.state_home.clone(),
-                second.jjfsd_state.clone(),
-            ]);
+            dirs.extend([second.mount.clone(), second.jjfsd_state.clone()]);
+            dirs.extend(launch::ledger_dirs(&second.registry));
         }
         dirs
     }

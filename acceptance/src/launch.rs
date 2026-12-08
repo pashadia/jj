@@ -468,7 +468,7 @@ pub fn daemon_serve(
     socket: &Path,
     registry: &Path,
 ) -> Result<ManagedChild, LaunchError> {
-    daemon_serve_as(ctx, "jj-daemon", socket, registry, None, HeadPoll::Default)
+    daemon_serve_as(ctx, "jj-daemon", socket, registry, HeadPoll::Default)
 }
 
 /// Whether a jj-daemon follows changes made elsewhere without a command:
@@ -482,17 +482,16 @@ pub enum HeadPoll {
 }
 
 /// [`daemon_serve`] for one of several jj-daemons of a test: `name` names
-/// the process and its log (`logs/<name>.log`), and `state_home`, if given,
-/// is its `XDG_STATE_HOME`, kept apart from the other jj-daemons' as on
-/// another machine. With `--registry` jj-daemon keeps its transaction
-/// ledger next to the registry, not there: `registry-b.toml`'s in
-/// `registry-b.transactions` (fork PR #57).
+/// the process and its log (`logs/<name>.log`).
+///
+/// With `--registry`, jj-daemon keeps its transaction ledger next to the
+/// registry, not in `XDG_STATE_HOME` (fork PR #57), so jj-daemons with
+/// registries of their own never share one: see [`ledger_dirs`].
 pub fn daemon_serve_as(
     ctx: &Ctx,
     name: &str,
     socket: &Path,
     registry: &Path,
-    state_home: Option<&Path>,
     head_poll: HeadPoll,
 ) -> Result<ManagedChild, LaunchError> {
     // A killed jj-daemon leaves its socket behind.
@@ -506,9 +505,6 @@ pub fn daemon_serve_as(
         .arg(registry);
     if head_poll == HeadPoll::Off {
         command.args(["--head-poll-interval", "0"]);
-    }
-    if let Some(state_home) = state_home {
-        command.env("XDG_STATE_HOME", state_home);
     }
     let mut child = ManagedChild::spawn(name, command, ctx.logs.join(format!("{name}.log")))
         .map_err(|err| LaunchError::Failed(format!("cannot start {name}: {err}")))?;
@@ -524,6 +520,16 @@ pub fn daemon_serve_as(
         child.exited(),
         child.tail(30)
     )))
+}
+
+/// Where a jj-daemon serving `registry` keeps its transaction ledger:
+/// `registry.transactions` for `registry.toml` at the pin (2986ee59), and
+/// `registry.toml.transactions` in later revisions of fork PR #57. Both,
+/// as the harness does not know which jj-daemon it runs.
+pub fn ledger_dirs(registry: &Path) -> [PathBuf; 2] {
+    let mut appended = registry.as_os_str().to_owned();
+    appended.push(".transactions");
+    [registry.with_extension("transactions"), appended.into()]
 }
 
 /// `jj-daemon debug stats --socket <socket>` (fork PR #58): the counters
@@ -641,6 +647,17 @@ mod tests {
             Some("127.0.0.1:1".to_owned())
         );
         assert_eq!(listening_address("starting\n"), None);
+    }
+
+    #[test]
+    fn test_ledger_dirs() {
+        assert_eq!(
+            ledger_dirs(Path::new("/r/registry-b.toml")),
+            [
+                PathBuf::from("/r/registry-b.transactions"),
+                PathBuf::from("/r/registry-b.toml.transactions"),
+            ]
+        );
     }
 
     #[test]
