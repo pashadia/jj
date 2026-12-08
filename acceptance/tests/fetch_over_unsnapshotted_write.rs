@@ -12,22 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A fetch over a write that no snapshot has seen loses nothing. Two
+//! A fetch right after a write on an older `@` loses nothing. Two
 //! jj-daemons, A and B, serve the same workspace (see
 //! `Stack::start_second`). A edits `src/lib.rs`, and its snapshot lands.
 //! B, which has not fetched it, writes another file and runs `jj workspace
 //! fetch` at once. B's jj-daemon runs with `--head-poll-interval 0`: one
 //! that follows A by itself could move B before B's write, and the fetch
-//! would then not run over that write. jj-daemon's contract: the fetch never refuses; it
-//! snapshots B's writes and merges them three ways into the working-copy
-//! commit. So the fetch must succeed; B's mount must then serve its own
-//! write and A's edit; and within a bound the backend's working-copy commit
-//! must hold both.
+//! would then not run over that write. Before A's edit the test records the
+//! operation B's working copy is on. After A's snapshot lands it waits a
+//! default head poll interval and 1 s (`diverged_mount::follow_wait`),
+//! so that a B that follows by itself (the flag dropped or broken) has
+//! followed by then, and right before B's write it checks that B still
+//! serves the fixture and records that operation
+//! (`diverged_mount::check_b_is_older`), else it stops with a harness
+//! error. jj-daemon's contract: the fetch never refuses; it snapshots B's
+//! writes and merges them three ways into the working-copy commit. So the
+//! fetch must succeed; B's mount must then serve its own write and A's
+//! edit; and within a bound the backend's working-copy commit must hold
+//! both.
 //!
-//! B's write may already be snapshotted when the fetch runs, since no
-//! bound keeps its snapshot back; either way nothing may be lost. The case
-//! that proves a fetch over a write no snapshot has seen, with a timing
-//! bound, is `diverged_mount::fetch_unsnapshotted`.
+//! B's write may or may not be snapshotted when the fetch runs; either way
+//! nothing may be lost. At the pin it is: B's throttle snapshots the write
+//! before the fetch starts (the one operation after A's is that snapshot),
+//! and the snapshot merges the write into A's `@`, so the fetch prints
+//! "Nothing changed.". The fetch's output is therefore not checked for
+//! "Nothing changed." (only that the fetch succeeds). The case that proves
+//! a fetch over a write no snapshot has seen, with a timing bound, is
+//! `diverged_mount::fetch_unsnapshotted`.
 //!
 //! Any failure, a fetch that succeeds but loses or misplaces B's write
 //! included, fails the test. The server variant is known red for its
@@ -48,6 +59,9 @@ use jj_acceptance::run_test;
 use jj_acceptance::stack::SERVER_RED_EXPECTED;
 use jj_acceptance::stack::SERVER_RED_REASON;
 
+use crate::diverged_mount::b_operation;
+use crate::diverged_mount::check_b_is_older;
+use crate::diverged_mount::follow_wait;
 use crate::read_through_mount::check_mount_matches_manifest;
 
 const TEST: &str = "fetch_over_unsnapshotted_write";
@@ -60,7 +74,7 @@ const B_BYTES: &str = "written in B\n";
 /// jj-daemon snapshots a dirty mount within 2 s; the rest is margin.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
 /// Prefix of the checks from the fetch on.
-const STEP: &str = "the fetch over a write no snapshot has seen";
+const STEP: &str = "the fetch right after B's write on the older @";
 
 #[test]
 fn local() {
@@ -107,10 +121,13 @@ fn body(backend: Backend) {
     check_mount_matches_manifest(&stack, &b);
 
     // A edits; its snapshot lands.
+    let b_before = b_operation(&stack);
     stack.sh_ok(&format!("printf '%s' '{A_BYTES}' > {EDITED}"));
     wait_for_backend(&stack, "", "A's edit", &[(EDITED, A_BYTES)]);
 
-    // B writes another file and fetches at once.
+    // B, still on the older @, writes another file and fetches at once.
+    std::thread::sleep(follow_wait(backend));
+    check_b_is_older(&stack, &b, &b_before);
     stack.sh_in(&b, &format!("printf '%s' '{B_BYTES}' > {B_WRITE}"));
     let output = launch::jj(
         &stack.ctx,

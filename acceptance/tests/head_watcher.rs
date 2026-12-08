@@ -33,9 +33,10 @@
 //!
 //! The bound: jj-daemon reads the operation heads every second on a local
 //! repository and every 5 s with any other operation-heads store
-//! ([`POLL_LOCAL`], [`POLL_OTHER`]); a poll that sees a new head snapshots
-//! B's mount at once and checks `@`'s tree out on jjfsd, which takes tens
-//! of milliseconds here. [`MARGIN`] covers that and a loaded machine. The
+//! (`stack::HEAD_POLL_LOCAL`, `stack::HEAD_POLL_OTHER`); a poll that sees
+//! a new head snapshots B's mount at once and checks `@`'s tree out on
+//! jjfsd, which takes tens of milliseconds here. [`MARGIN`] covers that
+//! and a loaded machine. The
 //! clock starts when the test first reads the head with A's snapshot; the
 //! snapshot lands at most one polling round of [`wait_for_snapshot`]
 //! earlier. If checking A's operations takes past the deadline, the test
@@ -67,6 +68,7 @@ use jj_acceptance::run_test;
 use jj_acceptance::stack::SERVER_RED_EXPECTED;
 use jj_acceptance::stack::SERVER_RED_REASON;
 use jj_acceptance::stack::SNAPSHOT_INTERVAL;
+use jj_acceptance::stack::VfsState;
 
 const TEST: &str = "head_watcher";
 /// The file A edits, and the one it creates in the same directory.
@@ -76,14 +78,8 @@ const A_BYTES: &str = "pub fn answer() -> u32 {\n    46\n}\n";
 const CREATED_BYTES: &str = "pub fn from_a() {}\n";
 /// jj-daemon snapshots a dirty mount within 2 s; the rest is margin.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
-/// jj-daemon's default head poll interval on a local repository, and with
-/// any other operation-heads store (`daemon/src/vfs/heads.rs` at the pin).
-const POLL_LOCAL: Duration = Duration::from_secs(1);
-const POLL_OTHER: Duration = Duration::from_secs(5);
 /// Time for B's snapshot and checkout after the poll, and for load.
 const MARGIN: Duration = Duration::from_secs(2);
-/// B's working-copy state file, in its backing workspace.
-const VFS_STATE: &str = ".jj/working_copy/vfs_state.toml";
 
 #[test]
 fn local() {
@@ -101,25 +97,16 @@ fn server() {
     });
 }
 
-/// jj-daemon's head poll interval on `backend`. The local backend's
-/// operation heads are a local store; the server backend's are jj-server's.
-fn poll_interval(backend: Backend) -> Duration {
-    match backend {
-        Backend::Local => POLL_LOCAL,
-        Backend::Server => POLL_OTHER,
-    }
-}
-
 /// How long B may take to follow A: one poll interval and [`MARGIN`].
 fn follow_bound(backend: Backend) -> Duration {
-    poll_interval(backend) + MARGIN
+    backend.head_poll_interval() + MARGIN
 }
 
 /// How long the operations must stay A's snapshot once B follows: a
 /// snapshot interval, a poll interval and [`MARGIN`], so that a snapshot
 /// or a poll that B's following sets off falls inside it.
 fn quiet_window(backend: Backend) -> Duration {
-    SNAPSHOT_INTERVAL + poll_interval(backend) + MARGIN
+    SNAPSHOT_INTERVAL + backend.head_poll_interval() + MARGIN
 }
 
 /// A's snapshot in the backend.
@@ -227,17 +214,6 @@ fn cat(stack: &Stack, mount: &Path, path: &str) -> String {
     output.stdout_str()
 }
 
-/// The value of `key` (a string) in B's `vfs_state.toml`, if any.
-fn recorded(stack: &Stack, key: &str) -> Option<String> {
-    let path = stack.second_backing().join(VFS_STATE);
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-    text.lines().find_map(|line| {
-        let (name, value) = line.split_once('=')?;
-        (name.trim() == key).then(|| value.trim().trim_matches('"').to_owned())
-    })
-}
-
 fn body(backend: Backend) {
     let mut stack = Stack::start(backend);
     stack.start_second();
@@ -301,21 +277,19 @@ fn body(backend: Backend) {
         last.0,
         last.1
     );
-    let mut state = (None, None);
+    let mut state = VfsState::default();
     let recorded_now = poll_by(deadline, || {
-        state = (
-            recorded(&stack, "operation_id"),
-            recorded(&stack, "commit_id"),
-        );
-        state.0.as_deref() == Some(head.as_str()) && state.1.as_deref() == Some(commit.as_str())
+        state = stack.second_vfs_state();
+        state.operation_id.as_deref() == Some(head.as_str())
+            && state.commit_id.as_deref() == Some(commit.as_str())
     });
     check!(
         recorded_now == Polled::InTime,
         "by {bound:?} after A's snapshot, B's working copy must record A's operation {head} and @ \
-         {commit} ({}); {VFS_STATE} in B's backing records operation {:?} and commit {:?}",
+         {commit} ({}); vfs_state.toml in B's backing records operation {:?} and commit {:?}",
         late_or_not(recorded_now, seen),
-        state.0,
-        state.1
+        state.operation_id,
+        state.commit_id
     );
 
     // Following writes no operation.

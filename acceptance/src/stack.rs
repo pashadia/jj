@@ -81,6 +81,11 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 /// is snapshotted at once.
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
 
+/// jj-daemon's default head poll interval on a local repository, and with
+/// any other operation-heads store (`daemon/src/vfs/heads.rs` at the pin).
+pub const HEAD_POLL_LOCAL: Duration = Duration::from_secs(1);
+pub const HEAD_POLL_OTHER: Duration = Duration::from_secs(5);
+
 /// Why every server variant is red today, for `expect_red`.
 pub const SERVER_RED_REASON: &str =
     "the pinned jj-daemon cannot load a backing workspace whose repository is in jj-server";
@@ -99,6 +104,16 @@ impl Backend {
         match self {
             Self::Local => "local",
             Self::Server => "server",
+        }
+    }
+
+    /// jj-daemon's default head poll interval on this backend. The local
+    /// backend's operation heads are a local store; the server backend's
+    /// are jj-server's.
+    pub fn head_poll_interval(self) -> Duration {
+        match self {
+            Self::Local => HEAD_POLL_LOCAL,
+            Self::Server => HEAD_POLL_OTHER,
         }
     }
 
@@ -166,6 +181,16 @@ struct Second {
 enum Observer {
     Local { dir: PathBuf },
     Server { url: String, dir: PathBuf },
+}
+
+/// A mount's working-copy state as jj-daemon recorded it, from one read of
+/// its `vfs_state.toml` (see [`Stack::second_vfs_state`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VfsState {
+    /// The operation the mount was last brought to.
+    pub operation_id: Option<String>,
+    /// The mount's working-copy commit at that operation.
+    pub commit_id: Option<String>,
 }
 
 pub struct Stack {
@@ -514,6 +539,27 @@ impl Stack {
             .as_ref()
             .and_then(|second| second.backing.as_deref())
             .expect("no second backing")
+    }
+
+    /// The second mount's working-copy state, from one read of
+    /// `.jj/working_copy/vfs_state.toml` in its backing, which jj-daemon
+    /// replaces atomically (`daemon/src/vfs/working_copy.rs` at the pin).
+    pub fn second_vfs_state(&self) -> VfsState {
+        let path = self
+            .second_backing()
+            .join(".jj/working_copy/vfs_state.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        let value = |key: &str| {
+            text.lines().find_map(|line| {
+                let (name, value) = line.split_once('=')?;
+                (name.trim() == key).then(|| value.trim().trim_matches('"').to_owned())
+            })
+        };
+        VfsState {
+            operation_id: value("operation_id"),
+            commit_id: value("commit_id"),
+        }
     }
 
     /// jjfsd's state directory (`--state-dir`): its staging files, and the
