@@ -66,6 +66,13 @@ pub enum ClientError {
         /// The version jj-daemon selected.
         daemon: String,
     },
+    /// jj-daemon doesn't advertise a capability the request needs: it is
+    /// older than the client.
+    #[error("jj-daemon is older than jj: it lacks `{capability}`")]
+    MissingCapability {
+        /// The capability the request needs.
+        capability: String,
+    },
     /// jj-daemon answered with an error.
     #[error(transparent)]
     Status(Box<tonic::Status>),
@@ -116,7 +123,10 @@ impl ClientError {
                     tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::Cancelled
                 ),
             },
-            Self::Untrusted { .. } | Self::IncompatibleProtocol { .. } | Self::Protocol(_) => false,
+            Self::Untrusted { .. }
+            | Self::IncompatibleProtocol { .. }
+            | Self::MissingCapability { .. }
+            | Self::Protocol(_) => false,
         }
     }
 
@@ -131,6 +141,7 @@ impl ClientError {
             Self::Unavailable { .. }
             | Self::Untrusted { .. }
             | Self::IncompatibleProtocol { .. }
+            | Self::MissingCapability { .. }
             | Self::Protocol(_) => false,
         }
     }
@@ -223,6 +234,28 @@ pub fn check_compatibility_response(
         Err(ClientError::IncompatibleProtocol {
             client: client.to_owned(),
             daemon: daemon.clone(),
+        })
+    }
+}
+
+/// Checks that jj-daemon advertised `capability` (one of
+/// [`jj_daemon_api::capability`]) in its `CheckCompatibility` answer. A
+/// client calls this before it sends a request variant added to `v1alpha`
+/// after jj-daemon's first release, unless it can send an equivalent older
+/// request instead.
+///
+/// # Errors
+///
+/// [`ClientError::MissingCapability`] if jj-daemon doesn't advertise it.
+pub fn require_capability(
+    response: &v1alpha::CheckCompatibilityResponse,
+    capability: &str,
+) -> Result<(), ClientError> {
+    if response.daemon_capabilities.iter().any(|c| c == capability) {
+        Ok(())
+    } else {
+        Err(ClientError::MissingCapability {
+            capability: capability.to_owned(),
         })
     }
 }

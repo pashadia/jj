@@ -93,7 +93,9 @@ pub struct CheckCompatibilityRequest {
     /// Client build identity, for diagnostics.
     #[prost(string, tag = "2")]
     pub client_build: ::prost::alloc::string::String,
-    /// Action catalog version the client was built against.
+    /// Action catalog version the client was built against. It is not bumped
+    /// when a request variant is added: additions get a capability instead (see
+    /// CheckCompatibilityResponse.daemon_capabilities).
     #[prost(int32, tag = "3")]
     pub action_catalog_version: i32,
     /// Capabilities the client offers, e.g. "interaction.edit_text",
@@ -115,6 +117,23 @@ pub struct CheckCompatibilityResponse {
     #[prost(int32, tag = "3")]
     pub action_catalog_version: i32,
     /// Daemon capabilities, including extension action type URLs.
+    ///
+    /// v1alpha grows without a version bump, and a jj-daemon older than the
+    /// client rejects a request variant it doesn't know with a confusing error,
+    /// or ignores a field and does something else. So every new request
+    /// variant (an RPC, a oneof case, an action, or a field that changes what a
+    /// request does) gets a capability, listed in jj-daemon-api's `capability`
+    /// module. jj-daemon advertises it here once it implements the variant, and
+    /// a client checks it before it sends the variant: it sends an equivalent
+    /// older request if there is one, and otherwise refuses, telling the user
+    /// to restart jj-daemon. So far:
+    /// "interaction.edit_text": EditText interactions.
+    /// "revision_set.revsets": RevisionSet.revsets.
+    /// "workspace.fetch": WorkspaceService.FetchWorkspace.
+    /// "transaction.commit": a COMMIT transaction with the AdvanceBookmarks
+    /// action and DescriptionSpec.add_trailers honoured.
+    /// "description.trailers": DescriptionSpec.add_trailers honoured in
+    /// every action that takes a description.
     #[prost(string, repeated, tag = "4")]
     pub daemon_capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Identifies this daemon process instance.
@@ -333,6 +352,8 @@ pub mod revision_set {
         /// Revset expressions, one per argument, evaluated in turn: the set
         /// keeps the order of the arguments and each commit once, as jj-cli's
         /// `resolve_revsets_ordered` (`jj new A B` makes A the first parent).
+        /// Capability "revision_set.revsets". A single expression is the same as
+        /// `revset`, which every jj-daemon takes.
         #[prost(message, tag = "4")]
         Revsets(super::Revsets),
     }
@@ -5761,6 +5782,8 @@ pub mod workspace_service_client {
         /// VFS_CONTROL_FAILED (UNAVAILABLE): jjfsd failed the checkout.
         /// VFS_CHECKOUT_UNCERTAIN (UNAVAILABLE): jjfsd's answer was lost; its next
         /// attach settles it.
+        ///
+        /// Capability "workspace.fetch".
         pub async fn fetch_workspace(
             &mut self,
             request: impl tonic::IntoRequest<super::FetchWorkspaceRequest>,
@@ -5830,6 +5853,8 @@ pub mod workspace_service_server {
         /// VFS_CONTROL_FAILED (UNAVAILABLE): jjfsd failed the checkout.
         /// VFS_CHECKOUT_UNCERTAIN (UNAVAILABLE): jjfsd's answer was lost; its next
         /// attach settles it.
+        ///
+        /// Capability "workspace.fetch".
         async fn fetch_workspace(
             &self,
             request: tonic::Request<super::FetchWorkspaceRequest>,
