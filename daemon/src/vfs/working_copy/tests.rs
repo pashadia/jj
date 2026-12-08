@@ -113,6 +113,7 @@ fn assert_refused(result: Result<MergedTree, ApplyError>, path: &str, problem: &
             let ApplyError::Invalid {
                 path: refused,
                 message,
+                ..
             } = &err
             else {
                 unreachable!()

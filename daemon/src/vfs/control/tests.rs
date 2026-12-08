@@ -1,0 +1,178 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Requests on a session that jj-daemon closes around them.
+
+use std::time::Duration;
+
+use jjfsd_proto::v1alpha;
+use tokio::sync::mpsc;
+
+use super::ControlFailure;
+use super::Session;
+use super::Sessions;
+use super::ToJjfsd;
+
+/// Long enough that a request waiting for it fails the test.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a request may take to fail on a closed session.
+const FAST: Duration = Duration::from_secs(5);
+
+type Outbound = mpsc::Receiver<Result<v1alpha::ControlFromDaemon, tonic::Status>>;
+
+/// A session whose stream the test reads.
+fn session() -> (Session, Outbound) {
+    session_with_queue(16)
+}
+
+/// A session whose outbound queue holds `capacity` messages.
+fn session_with_queue(capacity: usize) -> (Session, Outbound) {
+    let (outbound, rx) = mpsc::channel(capacity);
+    let session = Session {
+        id: 0,
+        outbound,
+        pending: Default::default(),
+        one_at_a_time: Default::default(),
+        closed: tokio::sync::watch::Sender::new(false),
+        root: Default::default(),
+    };
+    (session, rx)
+}
+
+fn snapshot_request(request_id: u64) -> ToJjfsd {
+    ToJjfsd::SnapshotRequest(v1alpha::SnapshotRequest {
+        request_id,
+        workspace: None,
+    })
+}
+
+/// A request that took the session before jj-daemon closed it fails at
+/// once, without sending anything: nothing answers on a closed session.
+#[tokio::test]
+async fn test_request_on_a_closed_session_fails_at_once() {
+    let (session, mut rx) = session();
+    Sessions::close_session(&session);
+    let result = tokio::time::timeout(
+        FAST,
+        session.request(1, snapshot_request(1), REQUEST_TIMEOUT),
+    )
+    .await
+    .expect("the request waited on a closed session");
+    assert!(
+        matches!(result, Err(ControlFailure::NotAttached)),
+        "{result:?}"
+    );
+    assert!(rx.try_recv().is_err(), "a request went out");
+    assert!(session.pending.lock().unwrap().is_none());
+}
+
+/// A request sent just as jj-daemon closes the session (it cleared the
+/// pending request before this one set it) fails at once. jjfsd may have
+/// received it, so the failure is an uncertain one.
+#[tokio::test]
+async fn test_request_closed_while_waiting_fails_at_once() {
+    let (session, mut rx) = session();
+    let request = session.request(1, snapshot_request(1), REQUEST_TIMEOUT);
+    let close = async {
+        // The request went out and waits for its answer.
+        rx.recv().await.expect("the request went out").unwrap();
+        // What the race leaves: the session closed, with the request still
+        // pending.
+        assert!(session.pending.lock().unwrap().is_some());
+        session.closed.send_replace(true);
+    };
+    let (result, ()) = tokio::time::timeout(FAST, async { tokio::join!(request, close) })
+        .await
+        .expect("the request waited on a closed session");
+    let err = result.unwrap_err();
+    assert!(matches!(err, ControlFailure::Broken), "{err:?}");
+    assert!(err.is_uncertain());
+    assert!(session.pending.lock().unwrap().is_none());
+}
+
+/// An answer that came before the session closed still counts.
+#[tokio::test]
+async fn test_answer_before_close_counts() {
+    let (session, mut rx) = session();
+    let request = session.request(1, snapshot_request(1), REQUEST_TIMEOUT);
+    let answer = async {
+        rx.recv().await.expect("the request went out").unwrap();
+        session.answer(1, super::Answer::CheckoutDone);
+        session.closed.send_replace(true);
+    };
+    let (result, ()) = tokio::time::timeout(FAST, async { tokio::join!(request, answer) })
+        .await
+        .expect("the request waited");
+    assert!(
+        matches!(result, Ok(super::Answer::CheckoutDone)),
+        "{result:?}"
+    );
+}
+
+/// Fills the outbound queue, as requests that jjfsd never read do.
+async fn fill_queue(session: &Session) {
+    while session.outbound.capacity() > 0 {
+        session
+            .outbound
+            .send(Ok(v1alpha::ControlFromDaemon {
+                msg: Some(snapshot_request(0)),
+            }))
+            .await
+            .unwrap();
+    }
+}
+
+/// A request waiting for room in a full outbound queue fails at once when
+/// jj-daemon closes the session, so that a re-attach doesn't wait for it.
+/// Nothing went out.
+#[tokio::test]
+async fn test_request_on_a_full_queue_fails_when_closed() {
+    let (session, mut rx) = session_with_queue(1);
+    fill_queue(&session).await;
+    let request = session.request(1, snapshot_request(1), REQUEST_TIMEOUT);
+    let close = async {
+        // Let the request reach the full queue.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Sessions::close_session(&session);
+    };
+    let (result, ()) = tokio::time::timeout(FAST, async { tokio::join!(request, close) })
+        .await
+        .expect("the request waited for room on a closed session");
+    assert!(
+        matches!(result, Err(ControlFailure::NotAttached)),
+        "{result:?}"
+    );
+    assert!(session.pending.lock().unwrap().is_none());
+    // Only what filled the queue is in it.
+    rx.try_recv().expect("the queue was full").unwrap();
+    assert!(rx.try_recv().is_err(), "the request went out");
+}
+
+/// A request waiting for room in a full outbound queue fails at its
+/// deadline and clears its pending slot. Nothing went out, so the failure
+/// is a certain one.
+#[tokio::test]
+async fn test_request_on_a_full_queue_times_out() {
+    let (session, _rx) = session_with_queue(1);
+    fill_queue(&session).await;
+    let timeout = Duration::from_millis(200);
+    let result = tokio::time::timeout(FAST, session.request(1, snapshot_request(1), timeout))
+        .await
+        .expect("the request waited past its deadline");
+    let err = result.unwrap_err();
+    assert!(matches!(err, ControlFailure::Busy(_)), "{err:?}");
+    assert!(!err.is_uncertain());
+    assert!(session.pending.lock().unwrap().is_none());
+}

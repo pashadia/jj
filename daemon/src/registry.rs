@@ -595,11 +595,8 @@ pub fn add(path: &Path, entry: &Entry) -> Result<(), RegistryError> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(io_error)?;
     }
-    // Write a sibling and rename it, so a concurrent reader never sees a
-    // partial file.
-    let temp = path.with_extension("toml.tmp");
-    fs::write(&temp, doc.to_string()).map_err(io_error)?;
-    fs::rename(&temp, path).map_err(io_error)
+    // A concurrent reader never sees a partial file.
+    crate::fs_util::write_durably(path, doc.to_string().as_bytes()).map_err(io_error)
 }
 
 fn path_str(path: &Path) -> Result<&str, RegistryError> {

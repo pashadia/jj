@@ -303,9 +303,7 @@ impl State {
             write_pending(&mut doc, "pending_", pending);
         }
         let path = state_path.join(STATE_FILE);
-        let temp = state_path.join(format!("{STATE_FILE}.tmp"));
-        std::fs::write(&temp, doc.to_string())
-            .and_then(|()| std::fs::rename(&temp, &path))
+        crate::fs_util::write_durably(&path, doc.to_string().as_bytes())
             .map_err(|err| state_error(format!("Cannot write {}", path.display()), err))
     }
 }
@@ -373,7 +371,7 @@ impl VfsWorkingCopy {
             pending: None,
         };
         state.write(&state_path)?;
-        std::fs::write(state_path.join("type"), VFS_WORKING_COPY_TYPE)
+        crate::fs_util::write_durably(&state_path.join("type"), VFS_WORKING_COPY_TYPE.as_bytes())
             .map_err(|err| state_error("Cannot write the working-copy type", err))?;
         Ok(Self {
             store,
@@ -584,7 +582,13 @@ impl WorkingCopyFactory for VfsWorkingCopyFactory {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ApplyError {
     #[error("Invalid changed entry for {path:?}: {message}")]
-    Invalid { path: String, message: String },
+    Invalid {
+        path: String,
+        message: String,
+        /// The file or directory with a reserved name that `path` is or is
+        /// below, if that is why the entry is refused.
+        reserved: Option<String>,
+    },
     #[error(transparent)]
     Backend(#[from] BackendError),
 }
@@ -604,14 +608,16 @@ const RESERVED_MESSAGE: &str = "a `.git` or `.jj` file or directory can't be rec
 
 /// Refuses `path` if it has a reserved name (see [`RESERVED_NAMES`]).
 fn check_not_reserved(path: &RepoPath) -> Result<(), ApplyError> {
-    if path
-        .components()
-        .any(|name| RESERVED_NAMES.contains(&name.as_internal_str()))
-    {
-        return Err(ApplyError::Invalid {
-            path: path.as_internal_file_string().to_owned(),
-            message: RESERVED_MESSAGE.to_owned(),
-        });
+    let mut reserved = RepoPathBuf::root();
+    for name in path.components() {
+        reserved = reserved.join(name);
+        if RESERVED_NAMES.contains(&name.as_internal_str()) {
+            return Err(ApplyError::Invalid {
+                path: path.as_internal_file_string().to_owned(),
+                message: RESERVED_MESSAGE.to_owned(),
+                reserved: Some(reserved.as_internal_file_string().to_owned()),
+            });
+        }
     }
     Ok(())
 }
@@ -621,6 +627,7 @@ fn entry_path(repo_path: &str) -> Result<RepoPathBuf, ApplyError> {
     let invalid = |message: &str| ApplyError::Invalid {
         path: repo_path.to_owned(),
         message: message.to_owned(),
+        reserved: None,
     };
     // Git's tree encoding ends a name at NUL.
     if repo_path.contains('\0') {
@@ -656,6 +663,7 @@ async fn check_entries<'a>(
         let invalid = |message: String| ApplyError::Invalid {
             path: entry.repo_path.clone(),
             message,
+            reserved: None,
         };
         let path = entry_path(&entry.repo_path)?;
         let kind = entry

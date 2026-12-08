@@ -87,6 +87,10 @@ pub(crate) enum ControlFailure {
     /// jjfsd didn't answer in time.
     #[error("jjfsd didn't answer within {0:?}")]
     Timeout(Duration),
+    /// The request didn't go out in time: jjfsd hasn't read the earlier
+    /// ones. Nothing was sent.
+    #[error("jjfsd didn't take the request within {0:?}; it hasn't read the earlier ones")]
+    Busy(Duration),
     /// jjfsd answered with the wrong message.
     #[error("jjfsd answered a {0} request with another message")]
     Unexpected(&'static str),
@@ -124,18 +128,58 @@ impl Session {
     ) -> Result<Answer, ControlFailure> {
         let _one = self.one_at_a_time.lock().await;
         let (tx, rx) = oneshot::channel();
+        let mut closed = self.closed.subscribe();
         *self.pending.lock().expect("pending lock") = Some((request_id, tx));
-        self.outbound
-            .send(Ok(v1alpha::ControlFromDaemon { msg: Some(message) }))
-            .await
-            .map_err(|_| ControlFailure::Broken)?;
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(_)) => Err(ControlFailure::Broken),
-            Err(_) => {
-                self.pending.lock().expect("pending lock").take();
+        // The caller may have taken the session just before jj-daemon closed
+        // it, which clears the pending request first: checked after setting
+        // it, so that a close either clears it or is seen here. Nothing went
+        // out yet.
+        if *closed.borrow_and_update() {
+            self.take_pending(request_id);
+            return Err(ControlFailure::NotAttached);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Unanswered requests may fill the queue to jjfsd: wait for room,
+        // but not past the deadline or a close (a re-attach closes the
+        // session and waits for this request). Nothing went out yet.
+        let permit = tokio::select! {
+            permit = self.outbound.reserve() => permit,
+            _ = closed.wait_for(|closed| *closed) => {
+                self.take_pending(request_id);
+                return Err(ControlFailure::NotAttached);
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                self.take_pending(request_id);
+                return Err(ControlFailure::Busy(timeout));
+            }
+        };
+        let Ok(permit) = permit else {
+            self.take_pending(request_id);
+            return Err(ControlFailure::Broken);
+        };
+        permit.send(Ok(v1alpha::ControlFromDaemon { msg: Some(message) }));
+        tokio::select! {
+            // An answer that came before the close counts.
+            biased;
+            answer = rx => answer.map_err(|_| ControlFailure::Broken),
+            // No answer comes on a closed session. jjfsd may have received
+            // the request, so the outcome is unknown.
+            _ = closed.wait_for(|closed| *closed) => {
+                self.take_pending(request_id);
+                Err(ControlFailure::Broken)
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                self.take_pending(request_id);
                 Err(ControlFailure::Timeout(timeout))
             }
+        }
+    }
+
+    /// Clears the pending request if it is still `request_id`'s.
+    fn take_pending(&self, request_id: u64) {
+        let mut pending = self.pending.lock().expect("pending lock");
+        if pending.as_ref().is_some_and(|(id, _)| *id == request_id) {
+            pending.take();
         }
     }
 
@@ -444,3 +488,6 @@ impl VfsControl for Services {
         Ok(Response::new(Box::pin(stream)))
     }
 }
+
+#[cfg(test)]
+mod tests;

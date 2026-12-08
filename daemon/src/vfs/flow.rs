@@ -2105,7 +2105,22 @@ fn record_writes(
     let with_writes = apply_changes(&daemon.stats, &base_tree, &base_root, &result.entries)
         .block_on()
         .map_err(|err| match err {
-            ApplyError::Invalid { .. } => DaemonError::invalid("VFS_INVALID_SNAPSHOT", err),
+            ApplyError::Invalid { ref reserved, .. } => {
+                // jjfsd retires no entry of a refused snapshot, so every
+                // later snapshot reports this one again.
+                let hint = match reserved {
+                    Some(reserved) => format!(
+                        "Every command in this workspace fails the same way until `{reserved}` is \
+                         gone from the mount: remove or rename it"
+                    ),
+                    None => {
+                        "jjfsd sent an invalid snapshot entry; this is a bug in jjfsd".to_owned()
+                    }
+                };
+                let mut error = DaemonError::invalid("VFS_INVALID_SNAPSHOT", &err);
+                error.hints.push(hint);
+                error
+            }
             // The store failed, not jjfsd's entries.
             ApplyError::Backend(err) => backend(err),
         })?;

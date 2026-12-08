@@ -35,6 +35,7 @@ pub use ledger::dir_for_registry as ledger_dir_for_registry;
 
 mod engine;
 mod error;
+mod fs_util;
 mod invocation;
 mod ledger;
 mod publish;
