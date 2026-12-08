@@ -107,7 +107,13 @@ pub(crate) struct VfsState {
     pub(crate) stopping: tokio::sync::watch::Sender<bool>,
     /// File sizes by file id, for `StatFile` and `ReadTree`.
     pub(crate) sizes: sizes::SizeCache,
+    /// Per workspace, the notices of background snapshots, for the next
+    /// command (at most [`MAX_QUEUED_NOTICES`], the latest).
+    queued_notices: Mutex<HashMap<WorkspaceKey, Vec<String>>>,
 }
+
+/// The most notices kept for a workspace's next command.
+const MAX_QUEUED_NOTICES: usize = 20;
 
 impl VfsState {
     /// Replaces the environment of jj-daemon's own work in VFS workspaces.
@@ -133,6 +139,28 @@ impl VfsState {
     /// jjfsd reports that the workspace has changes no snapshot has seen.
     pub(crate) fn workspace_dirty(&self, daemon: &std::sync::Arc<Daemon>, key: &WorkspaceKey) {
         self.throttle.workspace_dirty(daemon, key);
+    }
+
+    /// Keeps `notices`, of a snapshot no command waits for, for the
+    /// workspace's next command.
+    pub(crate) fn queue_notices(&self, key: &WorkspaceKey, notices: Vec<String>) {
+        if notices.is_empty() {
+            return;
+        }
+        let mut queued = self.queued_notices.lock().expect("notices lock");
+        let queue = queued.entry(key.clone()).or_default();
+        queue.extend(notices);
+        let excess = queue.len().saturating_sub(MAX_QUEUED_NOTICES);
+        queue.drain(..excess);
+    }
+
+    /// The notices kept for the workspace's next command, which this takes.
+    pub(crate) fn take_notices(&self, key: &WorkspaceKey) -> Vec<String> {
+        self.queued_notices
+            .lock()
+            .expect("notices lock")
+            .remove(key)
+            .unwrap_or_default()
     }
 
     /// A snapshot of the workspace starts now.

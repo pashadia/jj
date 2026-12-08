@@ -141,9 +141,6 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, dirty: Arc<Notify
     // The delay before retrying a failed snapshot, and when that attempt
     // started, if the last one failed.
     let mut retry: Option<(Duration, Instant)> = None;
-    // Whether the last snapshot failed because the working copy is stale:
-    // then a report from jjfsd also wakes the task before the retry.
-    let mut stale = false;
     loop {
         let wake = match retry {
             None => futures::future::Either::Left(dirty.notified()),
@@ -157,7 +154,6 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, dirty: Arc<Notify
         };
         tokio::select! {
             () = wake => {}
-            () = dirty.notified(), if stale => {}
             // jj-daemon stops.
             _ = stopping.wait_for(|stopping| *stopping) => return,
         }
@@ -179,26 +175,11 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, dirty: Arc<Notify
             let key = key.clone();
             tokio::task::spawn_blocking(move || super::flow::background_snapshot(&daemon, &key))
         };
-        let (failure, is_stale) = match snapshot.await {
-            Ok(Ok(())) => (None, false),
-            Ok(Err(err)) => (Some(err.message), err.reason == "VFS_STALE"),
-            Err(err) => (Some(format!("the snapshot panicked: {err}")), false),
+        let failure = match snapshot.await {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err.message),
+            Err(err) => Some(format!("the snapshot panicked: {err}")),
         };
-        stale = is_stale;
-        if is_stale && let Some(message) = failure {
-            // Another machine moved `@`'s tree away from the one jjfsd
-            // serves: retrying fails the same way until that changes (the
-            // other machine undoes it, or this one fetches). So retry only
-            // every 30 s, and at once on jjfsd's next `WorkspaceDirty` (a
-            // later write: jjfsd re-arms its report at every snapshot walk).
-            eprintln!(
-                "jj-daemon: cannot snapshot workspace {} of repository {}: {message}; retrying in \
-                 {MAX_RETRY:?} or at the next change",
-                key.1, key.0
-            );
-            retry = Some((MAX_RETRY, attempt_start));
-            continue;
-        }
         retry = failure.map(|message| {
             let delay = retry.map_or(FIRST_RETRY, |(delay, _)| next_retry(delay));
             eprintln!(

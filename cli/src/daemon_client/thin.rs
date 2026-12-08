@@ -588,13 +588,12 @@ fn is_workspace_fetch(words: &[String]) -> bool {
 
 /// The help of `jj workspace fetch`.
 const FETCH_ABOUT: &str = "Bring the mount's files to the workspace's latest head";
-const FETCH_LONG_ABOUT: &str =
-    "Bring the mount's files to the workspace's latest head
+const FETCH_LONG_ABOUT: &str = "Bring the mount's files to the workspace's latest head
 
 Another machine that mounts the same workspace may have moved its head; jj-daemon learns of it \
-     only when asked. If the head moved, jj-daemon checks its working-copy commit out in the \
-     mount. It refuses while the mount has writes that no snapshot has seen, and never writes an \
-     operation of its own (merging several operation heads, as any jj command does, aside).
+                                only when asked. If the head moved, jj-daemon records the mount's \
+                                writes that no snapshot has seen, merged into the head's \
+                                working-copy commit, and checks that commit out in the mount.
 
 Only in VFS workspaces (mounted by jjfsd).";
 
@@ -664,9 +663,13 @@ async fn fetch_workspace(
 }
 
 /// Sends `FetchWorkspace`, starting over with back-off while jj-daemon may
-/// be restarting, as other commands do. Fetch writes no operation of its
-/// own, so sending it again is safe; but once jj-daemon may be running it
-/// (no answer in time), jj stops and says so.
+/// be restarting, as other commands do. Fetch can write operations (it
+/// snapshots the mount's writes and may merge operation heads), but sending
+/// it again is safe: jj-daemon runs it under the workspace's command lock,
+/// and a fetch that finds the working copy at the head writes nothing, so a
+/// repeat after one that already ran just reports "Nothing changed.". Once
+/// jj-daemon may still be running it (no answer in time), jj stops and says
+/// so instead of queueing another fetch behind it.
 async fn fetch_with_retries(
     workspace: &DaemonWorkspace,
 ) -> Result<v1alpha::FetchWorkspaceResponse, CommandError> {
@@ -724,7 +727,9 @@ fn fetch_not_answered(err: &ClientError, sent: bool) -> Option<CommandError> {
     }
 }
 
-/// What `jj workspace fetch` prints.
+/// What `jj workspace fetch` prints: as `jj workspace update-stale`, the
+/// new `@` and its parents (which jj-daemon renders), then the operation
+/// fetched and whether the mount's files changed.
 fn fetch_message(response: &v1alpha::FetchWorkspaceResponse) -> String {
     let short = |id: &[u8]| {
         let mut hex = jj_lib::hex_util::encode_hex(id);
@@ -732,19 +737,26 @@ fn fetch_message(response: &v1alpha::FetchWorkspaceResponse) -> String {
         hex
     };
     if !response.updated {
-        "Nothing changed.".to_owned()
-    } else if response.checked_out {
+        return "Nothing changed.".to_owned();
+    }
+    let working_copy = if response.report.is_empty() {
+        // From a jj-daemon that doesn't render the report.
         format!(
-            "Checked out the latest head of the workspace: commit {} at operation {}",
-            short(&response.working_copy_commit_id),
-            short(&response.operation_id)
+            "Working copy  (@) now at: {}\n",
+            short(&response.working_copy_commit_id)
         )
     } else {
-        format!(
-            "Moved to the latest head of the workspace, operation {}; the files didn't change",
-            short(&response.operation_id)
-        )
-    }
+        response.report.clone()
+    };
+    let files = if response.checked_out {
+        " and updated the files"
+    } else {
+        "; no files changed"
+    };
+    format!(
+        "{working_copy}Fetched operation {}{files}",
+        short(&response.operation_id)
+    )
 }
 
 /// Decides what follows an attempt that failed with `err` at `now`: `Ok`
@@ -1580,15 +1592,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(fetch_message(&response(false, false)), "Nothing changed.");
+        let report = concat!(
+            "Working copy  (@) now at: kkmpptxz 0c0c0c0c (empty) (no description set)\n",
+            "Parent commit (@-)      : qpvuntsm 12345678 first\n",
+        );
+        let rendered = |checked_out| v1alpha::FetchWorkspaceResponse {
+            report: report.to_owned(),
+            ..response(true, checked_out)
+        };
         assert_eq!(
-            fetch_message(&response(true, true)),
-            "Checked out the latest head of the workspace: commit 0c0c0c0c0c0c at operation \
-             abababababab"
+            fetch_message(&rendered(true)),
+            format!("{report}Fetched operation abababababab and updated the files")
         );
         assert_eq!(
+            fetch_message(&rendered(false)),
+            format!("{report}Fetched operation abababababab; no files changed")
+        );
+        // Without a rendered report, the commit id.
+        assert_eq!(
             fetch_message(&response(true, false)),
-            "Moved to the latest head of the workspace, operation abababababab; the files didn't \
-             change"
+            "Working copy  (@) now at: 0c0c0c0c0c0c\nFetched operation abababababab; no files \
+             changed"
         );
     }
 

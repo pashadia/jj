@@ -100,6 +100,9 @@ fn state_error(
 pub(crate) struct Pending {
     /// The operation to publish once jjfsd serves `root`, if any.
     pub operation_id: Option<OperationId>,
+    /// Without `operation_id`: the operation the working copy records once
+    /// jjfsd serves `root` (the one `commit_id` is visible at), if known.
+    pub at_operation_id: Option<OperationId>,
     /// The root tree jjfsd serves once it applied the checkout.
     pub root: Vec<u8>,
     /// The working copy's tree then.
@@ -187,6 +190,13 @@ impl State {
                             .ok_or_else(|| invalid("pending_operation_id"))?,
                     ),
                 },
+                at_operation_id: match hex("pending_at_operation_id") {
+                    None => None,
+                    Some(id) => Some(
+                        OperationId::try_from_hex(id)
+                            .ok_or_else(|| invalid("pending_at_operation_id"))?,
+                    ),
+                },
                 root: jj_lib::hex_util::decode_hex(root).ok_or_else(|| invalid("pending_root"))?,
                 tree: read_tree(store, &doc, "pending_")
                     .ok_or_else(|| invalid("pending_tree_ids"))?,
@@ -214,6 +224,9 @@ impl State {
             doc["pending_root"] = toml_edit::value(jj_lib::hex_util::encode_hex(&pending.root));
             if let Some(id) = &pending.operation_id {
                 doc["pending_operation_id"] = toml_edit::value(id.hex());
+            }
+            if let Some(id) = &pending.at_operation_id {
+                doc["pending_at_operation_id"] = toml_edit::value(id.hex());
             }
             write_tree(&mut doc, "pending_", &pending.tree);
             if let Some(id) = &pending.commit_id {
@@ -331,19 +344,6 @@ pub(crate) struct LockedVfsWorkingCopy {
 }
 
 impl LockedVfsWorkingCopy {
-    /// Applies the changed entries of jjfsd's `SnapshotResult` to the
-    /// working copy's tree and returns the new tree: the snapshot of a VFS
-    /// working copy.
-    /// `flat_tree` is the id of the flattened tree jjfsd serves for it.
-    pub(crate) async fn apply(
-        &mut self,
-        flat_tree: &TreeId,
-        entries: &[v1alpha::ChangedEntry],
-    ) -> Result<MergedTree, ApplyError> {
-        self.tree = apply_changes(&self.tree, flat_tree, entries).await?;
-        Ok(self.tree.clone())
-    }
-
     /// The pending checkout recorded when the lock was taken, if any.
     pub(crate) fn pending(&self) -> Option<&Pending> {
         self.old_state.pending.as_ref()
@@ -393,7 +393,7 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
         _options: &SnapshotOptions,
     ) -> Result<(MergedTree, SnapshotStats), SnapshotError> {
         // jj-daemon never scans the mount: jjfsd reports changes, which
-        // `apply` takes.
+        // `flow::snapshot` records with `apply_changes`.
         Ok((self.tree.clone(), SnapshotStats::default()))
     }
 
