@@ -686,7 +686,16 @@ pub fn update_working_copy(
     let stats = workspace
         .check_out(new_repo.op_id().clone(), old_tree.as_ref(), &new_commit)
         .block_on()
-        .map_err(|err| DaemonError::precondition("CHECKOUT_FAILED", err))?;
+        .map_err(|err| {
+            if crate::vfs::flow::is_vfs(workspace) {
+                DaemonError::precondition(
+                    "CHECKOUT_FAILED",
+                    format!("{err}. {}", crate::vfs::flow::RESTART_HINT),
+                )
+            } else {
+                DaemonError::precondition("CHECKOUT_FAILED", err)
+            }
+        })?;
     Ok(Some(stats))
 }
 
