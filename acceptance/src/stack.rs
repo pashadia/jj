@@ -583,18 +583,27 @@ impl Stack {
         launch::jj(&self.ctx, &self.mount, args, launch::COMMAND_TIMEOUT)
     }
 
-    /// Directories that may hold fixture content on local disk: the mount,
-    /// the local backing repository, jj-daemon's state and jjfsd's state.
-    /// On the server backend also the local workspace that created the
-    /// server workspace record (a harness artefact, see
-    /// `launch::create_server_workspace`).
+    /// Directories that may hold fixture content on local disk: the
+    /// mounts, jj-daemon's state, jjfsd's state, and the local backend's
+    /// backing repository. On the server backend also jj-server's SQLite
+    /// store, if it has one (it stands in for the remote server).
+    ///
+    /// Not on the list: the observer, the server backend's backing
+    /// workspace `server-ws`, and the second backing directory `backing-b`.
+    /// They hold only `.jj`, with no store of their own: the observer is
+    /// checked out at the root commit (on the local backend it shares the
+    /// backing repository), `set_up_server` deletes everything but `.jj` in
+    /// `server-ws`, and `backing-b` is a `.jj` that names the backing
+    /// repository (local) or a copy of `server-ws`'s `.jj` (server).
     pub fn content_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![
             self.mount.clone(),
             self.ctx.home.join("state"),
             self.jjfsd_state.clone(),
         ];
-        dirs.extend(self.backing.clone());
+        if self.backend == Backend::Local {
+            dirs.extend(self.backing.clone());
+        }
         dirs.extend(self.server_state.clone());
         if let Some(second) = &self.second {
             dirs.extend([
@@ -602,10 +611,6 @@ impl Stack {
                 second.state_home.clone(),
                 second.jjfsd_state.clone(),
             ]);
-            dirs.extend(second.backing.clone());
-        }
-        if let Some(Observer::Server { dir, .. }) = &self.observer {
-            dirs.push(dir.clone());
         }
         dirs
     }
