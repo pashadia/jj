@@ -23,6 +23,7 @@ mod diverged_mount;
 mod editor_saves;
 mod fetch_over_unsnapshotted_write;
 mod file_operations_snapshot;
+mod head_watcher;
 mod jj_commands_in_mount;
 mod jj_server_unavailable;
 mod large_file_and_directory;

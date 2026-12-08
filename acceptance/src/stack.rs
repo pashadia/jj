@@ -506,6 +506,16 @@ impl Stack {
         &self.second.as_ref().expect("no second mount").mount
     }
 
+    /// The second jj-daemon's backing workspace (after
+    /// [`Stack::start_second`]), whose `.jj/working_copy` records what its
+    /// mount serves.
+    pub fn second_backing(&self) -> &Path {
+        self.second
+            .as_ref()
+            .and_then(|second| second.backing.as_deref())
+            .expect("no second backing")
+    }
+
     /// jjfsd's state directory (`--state-dir`): its staging files, and the
     /// `lost-<unix seconds>/` directories a new jjfsd moves an earlier
     /// one's leftovers to.
