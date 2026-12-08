@@ -19,6 +19,14 @@
 //! next to `jj.daemon.v1alpha`: jjfsd connects to the socket that the mount's
 //! `.jj/daemon.sock` names, so jj and jjfsd reach the same jj-daemon.
 //!
+//! * `VfsControl` ([`control`]) holds the `Control` stream of each
+//!   workspace's jjfsd, over which jj-daemon asks for snapshots and
+//!   checkouts, one request at a time.
+//! * A VFS workspace's backing jj workspace has a [`working_copy`] of type
+//!   `jj_vfs`, which records the tree jjfsd serves. A snapshot ([`flow`])
+//!   asks jjfsd for its changed entries, applies them to that tree, writes
+//!   the commit and the operation, checks the new tree out on jjfsd, and
+//!   publishes.
 //! * `VfsObjects` ([`objects`]) reads and writes trees, files and symlinks
 //!   through the workspace's jj-lib `Store`. It never takes the workspace
 //!   lock, so jjfsd can call it while jj-daemon waits for jjfsd to answer a
@@ -28,10 +36,13 @@
 //! working-copy commit's tree with every conflict materialised as a file with
 //! conflict markers ([`flatten`]).
 
+pub(crate) mod control;
 pub(crate) mod flatten;
+pub(crate) mod flow;
 pub(crate) mod objects;
 #[cfg(test)]
 pub(crate) mod testutil;
+pub(crate) mod working_copy;
 
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt as _;
@@ -81,6 +92,11 @@ pub(crate) struct VfsState {
     environment: Mutex<Option<HashMap<String, String>>>,
     /// Loaded workspaces.
     loaded: Mutex<HashMap<WorkspaceKey, Arc<Loaded>>>,
+    /// The attached jjfsd of every workspace.
+    pub(crate) sessions: control::Sessions,
+    /// Becomes true when jj-daemon stops: the `Control` streams end, so
+    /// that the server's graceful shutdown doesn't wait for jjfsd.
+    pub(crate) stopping: tokio::sync::watch::Sender<bool>,
     /// File sizes by file id, for `StatFile` and `ReadTree`. Ids are content
     /// hashes, so an id's size never changes.
     sizes: Mutex<HashMap<FileId, u64>>,
@@ -106,6 +122,12 @@ impl VfsState {
                     .collect()
             })
     }
+
+    /// jjfsd reports that the workspace has changes no snapshot has seen.
+    pub(crate) fn workspace_dirty(&self, _daemon: &std::sync::Arc<Daemon>, _key: &WorkspaceKey) {}
+
+    /// A snapshot of the workspace starts now.
+    pub(crate) fn snapshot_started(&self, _key: &WorkspaceKey) {}
 
     /// The cached size of `id`.
     pub(crate) fn cached_size(&self, id: &FileId) -> Option<u64> {
@@ -208,4 +230,58 @@ pub(crate) fn required_workspace(
     workspace: Option<&v1alpha::WorkspaceRef>,
 ) -> Result<&v1alpha::WorkspaceRef, Status> {
     workspace.ok_or_else(|| Status::invalid_argument("workspace is required"))
+}
+
+/// The working-copy factories of jj-daemon's backing workspaces: jj's own,
+/// plus the VFS working copy.
+pub(crate) fn working_copy_factories() -> jj_lib::workspace::WorkingCopyFactories {
+    let mut factories = jj_lib::default_backend_factories::default_working_copy_factories();
+    factories.insert(
+        working_copy::VFS_WORKING_COPY_TYPE.to_owned(),
+        Box::new(working_copy::VfsWorkingCopyFactory),
+    );
+    factories
+}
+
+/// Makes the local jj workspace at `backing_root` the backing workspace of a
+/// VFS workspace: its working copy becomes a VFS working copy at the
+/// working-copy commit at head, which is what jjfsd serves first. Its files
+/// on disk are no longer used. Does nothing if it already is one.
+pub(crate) fn make_vfs_working_copy(
+    backing_root: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use jj_lib::default_backend_factories::default_backend_factories;
+    use jj_lib::default_backend_factories::default_working_copy_factories;
+    use jj_lib::default_backend_factories::default_workspace_loader_factory;
+    use jj_lib::repo::Repo as _;
+    use pollster::FutureExt as _;
+
+    let loader = default_workspace_loader_factory().create(backing_root)?;
+    if loader.get_working_copy_type()? == working_copy::VFS_WORKING_COPY_TYPE {
+        return Ok(());
+    }
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )?;
+    let workspace = loader.load(
+        &settings,
+        &default_backend_factories(),
+        &default_working_copy_factories(),
+    )?;
+    let name = workspace.workspace_name().to_owned();
+    let repo = workspace.load_at_head().block_on()?;
+    let wc_id = repo
+        .view()
+        .get_wc_commit_id(&name)
+        .ok_or_else(|| format!("{} has no working-copy commit", backing_root.display()))?;
+    let tree = repo.store().get_commit(wc_id)?.tree();
+    working_copy::VfsWorkingCopy::init(
+        repo.store().clone(),
+        backing_root.join(".jj").join("working_copy"),
+        name,
+        repo.op_id().clone(),
+        tree,
+    )?;
+    Ok(())
 }

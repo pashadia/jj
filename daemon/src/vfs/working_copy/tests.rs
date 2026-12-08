@@ -1,0 +1,273 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Validation of jjfsd's changed entries in [`apply_changes`], on jj's
+//! simple backend and on the Git backend.
+
+use std::sync::Arc;
+
+use futures::StreamExt as _;
+use jj_lib::backend::TreeValue;
+use jj_lib::matchers::EverythingMatcher;
+use jj_lib::merged_tree::MergedTree;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::ref_name::WorkspaceName;
+use jj_lib::repo::Repo as _;
+use jj_lib::store::Store;
+use jj_lib::workspace::Workspace;
+use jjfsd_proto::v1alpha;
+use jjfsd_proto::v1alpha::changed_entry::Kind;
+use pollster::FutureExt as _;
+
+use super::ApplyError;
+use super::apply_changes;
+use crate::vfs::testutil::Content;
+use crate::vfs::testutil::changed;
+use crate::vfs::testutil::settings;
+use crate::vfs::testutil::write_tree;
+
+/// A store on each backend (Git first), with the directory that holds it.
+fn stores() -> Vec<(tempfile::TempDir, Arc<Store>)> {
+    [true, false]
+        .into_iter()
+        .map(|git| {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, repo) = if git {
+                // The default hash kind: SHA-1, as `jj git init` uses.
+                Workspace::init_internal_git(
+                    &settings(),
+                    dir.path(),
+                    WorkspaceName::DEFAULT,
+                    Default::default(),
+                )
+                .block_on()
+            } else {
+                Workspace::init_simple(&settings(), dir.path(), WorkspaceName::DEFAULT).block_on()
+            }
+            .unwrap();
+            (dir, repo.store().clone())
+        })
+        .collect()
+}
+
+/// Applies `entries` to `base`, which has no conflicts.
+fn apply(base: &MergedTree, entries: &[v1alpha::ChangedEntry]) -> Result<MergedTree, ApplyError> {
+    let flat_tree = base.tree_ids().as_resolved().unwrap().clone();
+    apply_changes(base, &flat_tree, entries).block_on()
+}
+
+/// The paths of the files in `tree`.
+fn files(tree: &MergedTree) -> Vec<String> {
+    async {
+        let mut entries = tree.entries_matching(&EverythingMatcher);
+        let mut paths = vec![];
+        while let Some((path, value)) = entries.next().await {
+            value.unwrap();
+            paths.push(path.as_internal_file_string().to_owned());
+        }
+        paths
+    }
+    .block_on()
+}
+
+/// The id of a file with `content`, written to `store`.
+fn file_id(store: &Arc<Store>, content: &[u8]) -> Vec<u8> {
+    let tree = write_tree(store, &[("f", Content::File(content))]);
+    let value = tree
+        .path_value(jj_lib::repo_path::RepoPath::from_internal_string("f").unwrap())
+        .block_on()
+        .unwrap();
+    let Some(Some(TreeValue::File { id, .. })) = value.as_resolved() else {
+        panic!("f is not a file");
+    };
+    id.to_bytes()
+}
+
+fn file(file_id: Vec<u8>) -> Kind {
+    Kind::File(v1alpha::changed_entry::File {
+        file_id,
+        executable: false,
+    })
+}
+
+fn tree(tree_id: Vec<u8>) -> Kind {
+    Kind::Tree(v1alpha::TreeRef { tree_id })
+}
+
+/// Asserts that `result` refuses the entry at `path`, saying `problem`.
+#[track_caller]
+fn assert_refused(result: Result<MergedTree, ApplyError>, path: &str, problem: &str) {
+    match result {
+        Err(err @ ApplyError::Invalid { .. }) => {
+            let ApplyError::Invalid {
+                path: refused,
+                message,
+            } = &err
+            else {
+                unreachable!()
+            };
+            assert_eq!(refused, path, "{err}");
+            assert!(message.contains(problem), "{err}");
+        }
+        other => panic!("expected the entry at {path:?} to be refused, got {other:?}"),
+    }
+}
+
+/// A file id of the wrong length is refused; on the Git backend it reached
+/// `write_tree`, which panics on it.
+#[test]
+fn test_wrong_length_file_id_is_refused() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[("a", Content::File(b"a\n"))]);
+        let mut id = file_id(&store, b"b\n");
+        id.push(0);
+        let result = apply(&base, &[changed("b", file(id))]);
+        assert_refused(result, "b", "file_id");
+    }
+}
+
+/// A well-formed id of a file the store doesn't have is refused: it would
+/// write a tree that names a missing object.
+#[test]
+fn test_missing_file_is_refused() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[("a", Content::File(b"a\n"))]);
+        let mut id = file_id(&store, b"b\n");
+        id[0] ^= 0xff;
+        let result = apply(&base, &[changed("b", file(id))]);
+        assert_refused(result, "b", "file_id");
+    }
+}
+
+/// A tree id of the wrong length or of a tree the store doesn't have is
+/// refused.
+#[test]
+fn test_bad_tree_id_is_refused() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[("src/a", Content::File(b"a\n"))]);
+        let src = base.tree_ids().as_resolved().unwrap().to_bytes();
+        let mut short = src.clone();
+        short.pop();
+        let result = apply(&base, &[changed("dst", tree(short))]);
+        assert_refused(result, "dst", "tree_id");
+        let mut missing = src.clone();
+        missing[0] ^= 0xff;
+        let result = apply(&base, &[changed("dst", tree(missing))]);
+        assert_refused(result, "dst", "tree_id");
+    }
+}
+
+/// An id of an object of the wrong kind is refused: a tree id as a file's,
+/// a file id as a tree's.
+#[test]
+fn test_wrong_kind_id_is_refused() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[("src/a", Content::File(b"a\n"))]);
+        let tree_id = base.tree_ids().as_resolved().unwrap().to_bytes();
+        let blob_id = file_id(&store, b"b\n");
+        let result = apply(&base, &[changed("b", file(tree_id))]);
+        assert_refused(result, "b", "file_id");
+        let result = apply(&base, &[changed("dst", tree(blob_id))]);
+        assert_refused(result, "dst", "tree_id");
+    }
+}
+
+/// A path with a NUL byte is refused: Git's tree encoding ends a name at
+/// NUL.
+#[test]
+fn test_nul_in_path_is_refused() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[("a", Content::File(b"a\n"))]);
+        let id = file_id(&store, b"b\n");
+        let result = apply(&base, &[changed("dir/b\0c", file(id))]);
+        assert_refused(result, "dir/b\0c", "NUL");
+    }
+}
+
+/// A file or symlink under a `.git` or `.jj` directory at any depth is
+/// refused, naming the first such path, and nothing of the snapshot is
+/// applied: jjfsd retires every entry a snapshot saw, so a skipped entry
+/// would be lost from the mount.
+#[test]
+fn test_reserved_names_are_refused() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[("a", Content::File(b"a\n"))]);
+        let id = file_id(&store, b"b\n");
+        let symlink = || {
+            Kind::Symlink(v1alpha::changed_entry::Symlink {
+                target: "config".to_owned(),
+            })
+        };
+        for (reserved, kind) in [
+            ("sub/.git/config", file(id.clone())),
+            ("a/b/.jj/x", file(id.clone())),
+            ("sub/.git/link", symlink()),
+            (".git", file(id.clone())),
+            (".git/HEAD", file(id.clone())),
+            (".jj/x", file(id.clone())),
+        ] {
+            let result = apply(
+                &base,
+                &[
+                    changed("kept", file(id.clone())),
+                    changed(reserved, kind),
+                    changed(".git/later", file(id.clone())),
+                ],
+            );
+            assert_refused(result, reserved, "can't be recorded");
+        }
+    }
+}
+
+/// Deleting a `.git` or `.jj` path is accepted: it records nothing, and
+/// once the user removed such a directory from the mount, jjfsd may report
+/// its deletion.
+#[test]
+fn test_reserved_names_can_be_deleted() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[("a", Content::File(b"a\n"))]);
+        let id = file_id(&store, b"b\n");
+        let result = apply(
+            &base,
+            &[
+                changed(".git", Kind::Deleted(Default::default())),
+                changed("sub/.jj", Kind::Deleted(Default::default())),
+                changed("b", file(id)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(files(&result), ["a", "b"]);
+    }
+}
+
+/// A tree entry with a `.git` or `.jj` below it is refused too, naming the
+/// path below the entry.
+#[test]
+fn test_tree_entry_with_reserved_names_is_refused() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[("a", Content::File(b"a\n"))]);
+        for reserved in [".git/config", "d/.jj/x"] {
+            let with_reserved = write_tree(
+                &store,
+                &[
+                    ("f", Content::File(b"f\n")),
+                    (reserved, Content::File(b"x\n")),
+                ],
+            );
+            let id = with_reserved.tree_ids().as_resolved().unwrap().to_bytes();
+            let result = apply(&base, &[changed("moved", tree(id))]);
+            assert_refused(result, &format!("moved/{reserved}"), "can't be recorded");
+        }
+    }
+}

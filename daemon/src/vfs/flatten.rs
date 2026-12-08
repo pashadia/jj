@@ -21,11 +21,19 @@ use jj_lib::backend::TreeId;
 use jj_lib::backend::TreeValue;
 use jj_lib::conflicts::ConflictMarkerStyle;
 use jj_lib::conflicts::ConflictMaterializeOptions;
+use jj_lib::conflicts::MaterializedFileConflictValue;
 use jj_lib::conflicts::MaterializedTreeValue;
+use jj_lib::conflicts::choose_materialized_conflict_marker_len;
 use jj_lib::conflicts::materialize_merge_result_to_bytes;
 use jj_lib::conflicts::materialize_tree_value;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
+
+/// The length of the conflict markers [`flatten`] writes for `file`: what
+/// a snapshot parses the markers back with.
+pub(crate) fn conflict_marker_len(file: &MaterializedFileConflictValue) -> usize {
+    choose_materialized_conflict_marker_len(&file.contents)
+}
 
 /// The id of a conflict-free tree with the content of `tree`: `tree`'s own
 /// id if it has no conflict; otherwise a tree written to the store, in which
@@ -38,11 +46,6 @@ pub(crate) async fn flatten(tree: &MergedTree) -> BackendResult<TreeId> {
         return Ok(id.clone());
     }
     let store = tree.store();
-    let options = ConflictMaterializeOptions {
-        marker_style: ConflictMarkerStyle::Diff,
-        marker_len: None,
-        merge: store.merge_options().clone(),
-    };
     let mut builder = MergedTreeBuilder::new(store.empty_merged_tree());
     let mut entries = tree.entries();
     while let Some((path, value)) = entries.next().await {
@@ -51,6 +54,11 @@ pub(crate) async fn flatten(tree: &MergedTree) -> BackendResult<TreeId> {
             Err(conflict) => {
                 match materialize_tree_value(store, &path, conflict, tree.labels()).await? {
                     MaterializedTreeValue::FileConflict(file) => {
+                        let options = ConflictMaterializeOptions {
+                            marker_style: ConflictMarkerStyle::Diff,
+                            marker_len: Some(conflict_marker_len(&file)),
+                            merge: store.merge_options().clone(),
+                        };
                         let content = materialize_merge_result_to_bytes(
                             &file.contents,
                             &file.labels,

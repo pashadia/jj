@@ -332,7 +332,7 @@ fn phase_a(
         let repo = engine::load_repo_reporting(&workspace, invocation, &mut notices)?;
         (repo, notices)
     } else {
-        let (repo, info) = engine::snapshot(&mut workspace, invocation, &revsets)?;
+        let (repo, info) = engine::snapshot(daemon, &mut workspace, invocation, &revsets)?;
         (repo, info.notices)
     };
     let name = workspace.workspace_name().to_owned();

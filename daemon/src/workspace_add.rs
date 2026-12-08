@@ -160,6 +160,7 @@ pub fn run_vfs(args: &WorkspaceAddVfsArgs, registry_path: &Path) -> Result<(), B
         remove_created(&args.mount, created.as_deref());
         return Err(err.into());
     }
+    crate::vfs::make_vfs_working_copy(&entry.backing_root)?;
     println!(
         "Registered VFS workspace {} of repository {} on {}",
         entry.workspace_name,
@@ -250,11 +251,28 @@ mod tests {
         }
     }
 
+    /// Creates a real jj workspace at `path`, as `add-vfs` converts the
+    /// backing workspace's working copy.
+    fn init_backing(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
+        pollster::FutureExt::block_on(jj_lib::workspace::Workspace::init_simple(
+            &settings,
+            path,
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+        ))
+        .unwrap();
+    }
+
     #[test]
     fn test_add_vfs_registers_the_mount() {
         let temp_dir = tempfile::tempdir().unwrap();
         let backing = temp_dir.path().join("backing");
-        fs::create_dir_all(backing.join(".jj")).unwrap();
+        init_backing(&backing);
         let registry_path = temp_dir.path().join("workspaces.toml");
         run_vfs(
             &vfs_args(temp_dir.path(), Some(backing.clone())),
@@ -274,6 +292,11 @@ mod tests {
         );
         // jjfsd serves the mount's `.jj`: nothing is written into it.
         assert_eq!(fs::read_dir(&mount).unwrap().count(), 0);
+        // The backing workspace's working copy is now jjfsd's.
+        assert_eq!(
+            fs::read_to_string(backing.join(".jj/working_copy/type")).unwrap(),
+            "jj_vfs"
+        );
         // Registered once only.
         let err = run_vfs(&vfs_args(temp_dir.path(), Some(backing)), &registry_path).unwrap_err();
         assert!(err.to_string().contains("already registered"), "{err}");
@@ -283,7 +306,7 @@ mod tests {
     fn test_add_vfs_refuses_a_shared_backing_workspace() {
         let temp_dir = tempfile::tempdir().unwrap();
         let backing = temp_dir.path().join("backing");
-        fs::create_dir_all(backing.join(".jj")).unwrap();
+        init_backing(&backing);
         let registry_path = temp_dir.path().join("workspaces.toml");
         run_vfs(
             &vfs_args(temp_dir.path(), Some(backing.clone())),
@@ -315,7 +338,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let registry_path = temp_dir.path().join("workspaces.toml");
         for name in ["backing", "backing-other"] {
-            fs::create_dir_all(temp_dir.path().join(name).join(".jj")).unwrap();
+            init_backing(&temp_dir.path().join(name));
         }
         run_vfs(
             &vfs_args(temp_dir.path(), Some(temp_dir.path().join("backing"))),

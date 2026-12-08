@@ -1,0 +1,1551 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Snapshots of a VFS workspace, with a scripted jjfsd on the `Control`
+//! stream.
+
+use jj_lib::backend::TreeValue;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPath;
+use jjfsd_proto::v1alpha;
+use jjfsd_proto::v1alpha::changed_entry::Kind;
+use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+use pollster::FutureExt as _;
+use tonic::Code;
+
+use crate::vfs::testutil::Content;
+use crate::vfs::testutil::Harness;
+use crate::vfs::testutil::ScriptedJjfsd;
+use crate::vfs::testutil::changed;
+
+/// The value at `path` in `default`'s working-copy commit at head.
+fn wc_value(harness: &Harness, path: &str) -> Option<TreeValue> {
+    harness
+        .wc_commit()
+        .tree()
+        .path_value(RepoPath::from_internal_string(path).unwrap())
+        .block_on()
+        .unwrap()
+        .into_resolved()
+        .unwrap()
+}
+
+/// Answers the next request, which must be a `SnapshotRequest`, with
+/// `entries` at `snapshot_gen`, on top of the tree jjfsd serves.
+async fn answer_snapshot(
+    jjfsd: &mut ScriptedJjfsd,
+    snapshot_gen: u64,
+    entries: Vec<v1alpha::ChangedEntry>,
+) {
+    let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    assert_eq!(request.workspace, Some(jjfsd.workspace.clone()));
+    let base_root_tree_id = jjfsd.root.clone();
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: request.request_id,
+            snapshot_gen,
+            entries,
+            base_root_tree_id,
+        }))
+        .await;
+}
+
+/// Answers the next request, which must be a `CheckoutRequest`, with
+/// `CheckoutDone`, and returns it.
+async fn answer_checkout(jjfsd: &mut ScriptedJjfsd) -> v1alpha::CheckoutRequest {
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: request.request_id,
+        }))
+        .await;
+    jjfsd.root = request.root_tree_id.clone();
+    request
+}
+
+/// No changed entries: no commit, no operation, no checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_without_changes_writes_nothing() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 3, vec![]).await;
+    let repo = snapshot.await.unwrap();
+    assert_eq!(repo.op_id(), &before);
+    assert_eq!(harness.repo().op_id(), &before);
+    jjfsd.expect_no_request().await;
+}
+
+/// The changed entries become one commit, in one "snapshot working copy"
+/// operation, and the new tree is checked out on jjfsd, retiring what the
+/// snapshot saw.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_writes_one_commit() {
+    let harness = Harness::new().await;
+    let old = harness.set_wc_files(&[
+        ("kept", Content::File(b"kept\n")),
+        ("gone", Content::File(b"gone\n")),
+        ("dir/gone-too", Content::File(b"gone\n")),
+    ]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let new_file = jjfsd.write_file(b"new\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        7,
+        vec![
+            changed("gone", Kind::Deleted(Default::default())),
+            changed("dir", Kind::Deleted(Default::default())),
+            changed(
+                "new",
+                Kind::File(v1alpha::changed_entry::File {
+                    file_id: new_file.clone(),
+                    executable: true,
+                }),
+            ),
+            changed(
+                "link",
+                Kind::Symlink(v1alpha::changed_entry::Symlink {
+                    target: "new".to_owned(),
+                }),
+            ),
+        ],
+    )
+    .await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    let repo = snapshot.await.unwrap();
+
+    let operation = repo.operation();
+    assert_eq!(operation.metadata().description, "snapshot working copy");
+    assert!(operation.metadata().is_snapshot);
+    assert_eq!(operation.parent_ids(), [before]);
+    assert_eq!(harness.repo().op_id(), repo.op_id(), "published");
+
+    let wc = harness.wc_commit();
+    assert_eq!(wc.change_id(), old.change_id(), "@ was rewritten");
+    assert_eq!(
+        checkout,
+        v1alpha::CheckoutRequest {
+            request_id: checkout.request_id,
+            workspace: Some(harness.workspace.clone()),
+            root_tree_id: wc.tree().tree_ids().as_resolved().unwrap().to_bytes(),
+            keep_entries_after_gen: Some(7),
+        }
+    );
+    assert!(matches!(
+        wc_value(&harness, "kept"),
+        Some(TreeValue::File { .. })
+    ));
+    assert_eq!(wc_value(&harness, "gone"), None);
+    assert_eq!(wc_value(&harness, "dir/gone-too"), None);
+    let Some(TreeValue::File { id, executable, .. }) = wc_value(&harness, "new") else {
+        panic!("new is not a file");
+    };
+    assert_eq!(id.to_bytes(), new_file);
+    assert!(executable);
+    assert!(matches!(
+        wc_value(&harness, "link"),
+        Some(TreeValue::Symlink(_))
+    ));
+
+    // The next snapshot starts from the new tree.
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 8, vec![]).await;
+    assert_eq!(snapshot.await.unwrap().op_id(), repo.op_id());
+}
+
+/// Entries apply in order: a moved subtree, entries below it, a file that
+/// becomes a directory, and a directory that becomes a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_applies_entries_in_order() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[
+        ("src/a", Content::File(b"a\n")),
+        ("src/b", Content::File(b"b\n")),
+        ("was-file", Content::File(b"file\n")),
+        ("was-dir/x", Content::File(b"x\n")),
+    ]);
+    let src_tree = harness
+        .wc_commit()
+        .tree()
+        .path_value(RepoPath::from_internal_string("src").unwrap())
+        .block_on()
+        .unwrap()
+        .into_resolved()
+        .unwrap();
+    let Some(TreeValue::Tree(src_tree)) = src_tree else {
+        panic!("src is not a tree");
+    };
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let changed_b = jjfsd.write_file(b"b changed\n").await;
+    let file = jjfsd.write_file(b"now a file\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![
+            // `mv src dst`, then a write to dst/b.
+            changed("src", Kind::Deleted(Default::default())),
+            changed(
+                "dst",
+                Kind::Tree(v1alpha::TreeRef {
+                    tree_id: src_tree.to_bytes(),
+                }),
+            ),
+            changed(
+                "dst/b",
+                Kind::File(v1alpha::changed_entry::File {
+                    file_id: changed_b.clone(),
+                    executable: false,
+                }),
+            ),
+            // A file replaced by a directory.
+            changed("was-file", Kind::Deleted(Default::default())),
+            changed(
+                "was-file/inner",
+                Kind::File(v1alpha::changed_entry::File {
+                    file_id: file.clone(),
+                    executable: false,
+                }),
+            ),
+            // A directory replaced by a file.
+            changed(
+                "was-dir",
+                Kind::File(v1alpha::changed_entry::File {
+                    file_id: file.clone(),
+                    executable: false,
+                }),
+            ),
+        ],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    let paths: Vec<String> = harness.wc_files();
+    assert_eq!(paths, ["dst/a", "dst/b", "was-dir", "was-file/inner"]);
+    let Some(TreeValue::File { id, .. }) = wc_value(&harness, "dst/b") else {
+        panic!("dst/b is not a file");
+    };
+    assert_eq!(id.to_bytes(), changed_b);
+}
+
+/// A conflicted working copy is served flattened; a snapshot keeps the
+/// conflicts of the files it doesn't touch.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_keeps_untouched_conflicts() {
+    let harness = Harness::new().await;
+    harness.set_conflicted_wc();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let new_file = jjfsd.write_file(b"new\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed(
+            "new",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: new_file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    let tree = harness.wc_commit().tree();
+    assert!(tree.has_conflict(), "the untouched conflict stays");
+    assert!(wc_value(&harness, "new").is_some());
+    // jjfsd gets the flattened tree.
+    assert_eq!(
+        checkout.root_tree_id,
+        crate::vfs::flatten::flatten(&tree)
+            .block_on()
+            .unwrap()
+            .to_bytes()
+    );
+}
+
+/// A snapshot of another tree than the working copy's is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_refuses_another_base() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let file = jjfsd.write_file(b"b\n").await;
+    jjfsd.root = harness.repo().store().empty_tree_id().to_bytes();
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed(
+            "b",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_BASE_MISMATCH", "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before);
+    jjfsd.expect_no_request().await;
+}
+
+/// A changed entry with an id of the wrong length is refused, naming its
+/// path, and nothing is written; the workspace takes the next snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_refuses_a_bad_file_id() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let file = jjfsd.write_file(b"b\n").await;
+    let mut bad = file.clone();
+    bad.pop();
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed(
+            "dir/b",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: bad,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
+    assert_eq!(err.reason, "VFS_INVALID_SNAPSHOT", "{err:?}");
+    assert!(err.message.contains("dir/b"), "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before);
+    jjfsd.expect_no_request().await;
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        2,
+        vec![changed(
+            "dir/b",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    assert_eq!(harness.wc_files(), ["a", "dir/b"]);
+}
+
+/// A snapshot with a file in a `.git` directory is refused as a whole and
+/// checks nothing out, so jjfsd retires none of its entries: they are all
+/// reported again by the next snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_refuses_a_git_directory() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let file = jjfsd.write_file(b"b\n").await;
+    let entries = vec![
+        changed(
+            "b",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file.clone(),
+                executable: false,
+            }),
+        ),
+        changed(
+            "clone/.git/HEAD",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        ),
+    ];
+    for snapshot_gen in [1, 2] {
+        let snapshot = harness.snapshot();
+        answer_snapshot(&mut jjfsd, snapshot_gen, entries.clone()).await;
+        let err = snapshot.await.unwrap_err();
+        assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
+        assert_eq!(err.reason, "VFS_INVALID_SNAPSHOT", "{err:?}");
+        assert!(err.message.contains("clone/.git/HEAD"), "{err:?}");
+        assert!(err.message.contains("move it out of the mount"), "{err:?}");
+        jjfsd.expect_no_request().await;
+        assert_eq!(harness.repo().op_id(), &before);
+        assert_eq!(wc_value(&harness, "b"), None);
+    }
+}
+
+/// If jjfsd fails the checkout, the snapshot's operation stays unpublished.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failed_checkout_publishes_nothing() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    jjfsd
+        .send(FromJjfsd::Error(v1alpha::ControlError {
+            request_id: request.request_id,
+            code: v1alpha::ControlErrorCode::Internal.into(),
+            message: "disk full".to_owned(),
+        }))
+        .await;
+    let err = snapshot.await.unwrap_err();
+    assert!(err.message.contains("disk full"), "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before);
+    assert!(wc_value(&harness, "a").is_some());
+}
+
+/// Without an attached jjfsd, or when it fails, a snapshot fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_needs_jjfsd() {
+    let harness = Harness::new().await;
+    let err = harness.snapshot().await.unwrap_err();
+    assert_eq!(err.reason, "VFS_NOT_ATTACHED", "{err:?}");
+
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let snapshot = harness.snapshot();
+    let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    jjfsd
+        .send(FromJjfsd::Error(v1alpha::ControlError {
+            request_id: request.request_id,
+            code: v1alpha::ControlErrorCode::Internal.into(),
+            message: "upload failed".to_owned(),
+        }))
+        .await;
+    let err = snapshot.await.unwrap_err();
+    assert!(err.message.contains("upload failed"), "{err:?}");
+
+    // A broken stream fails the request in flight.
+    let snapshot = harness.snapshot();
+    let ToJjfsd::SnapshotRequest(_) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.code, tonic::Code::Unavailable, "{err:?}");
+}
+
+/// A second attach replaces the first: requests go to the newest stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reattach_replaces_the_stream() {
+    let harness = Harness::new().await;
+    let mut first = ScriptedJjfsd::attach(&harness).await;
+    let mut second = ScriptedJjfsd::attach(&harness).await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut second, 1, vec![]).await;
+    snapshot.await.unwrap();
+    first.expect_no_request().await;
+}
+
+/// The first message must attach to a workspace this jj-daemon serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_attach_errors() {
+    let harness = Harness::new().await;
+    let status = ScriptedJjfsd::try_open(
+        &harness,
+        FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
+            workspace: Some(harness.workspace.clone()),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    let status = ScriptedJjfsd::try_open(
+        &harness,
+        FromJjfsd::Attach(v1alpha::ControlAttach {
+            workspace: Some(v1alpha::WorkspaceRef {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "other".to_owned(),
+            }),
+            root_tree_id: vec![1],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+}
+
+/// The working copy's state survives a reload of the workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_working_copy_state_survives_reload() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    let repo = snapshot.await.unwrap();
+    let workspace = harness.load_backing_workspace();
+    assert_eq!(workspace.working_copy().name(), "jj_vfs");
+    assert_eq!(workspace.working_copy().operation_id(), repo.op_id());
+    assert_eq!(
+        workspace.working_copy().tree().unwrap().tree_ids(),
+        harness.wc_commit().tree().tree_ids()
+    );
+    assert_eq!(workspace.workspace_name().as_str(), "default");
+}
+
+/// jj-daemon stops while a jjfsd is attached.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_serve_stops_with_jjfsd_attached() {
+    let harness = Harness::new().await;
+    let socket = harness.socket.with_file_name("serve").join("daemon.sock");
+    let registry_path = harness.daemon().registry_path.clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(crate::serve(
+        socket.clone(),
+        registry_path.clone(),
+        Some(registry_path.with_file_name("serve-transactions")),
+        async {
+            stopped.await.ok();
+        },
+    ));
+    for _ in 0..1000 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let channel = crate::vfs::testutil::connect(&socket).await;
+    let mut client = jjfsd_proto::v1alpha::vfs_control_client::VfsControlClient::new(channel);
+    let (outbound, rx) = tokio::sync::mpsc::channel(1);
+    outbound
+        .send(v1alpha::ControlFromJjfsd {
+            msg: Some(FromJjfsd::Attach(v1alpha::ControlAttach {
+                workspace: Some(harness.workspace.clone()),
+                root_tree_id: ScriptedJjfsd::listed_root(&harness).await,
+            })),
+        })
+        .await
+        .unwrap();
+    let _inbound = client
+        .control(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    stop.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), server)
+        .await
+        .expect("jj-daemon waited for jjfsd's stream")
+        .unwrap()
+        .unwrap();
+    drop(outbound);
+}
+
+type SnapshotResult = Result<std::sync::Arc<jj_lib::repo::ReadonlyRepo>, crate::error::DaemonError>;
+
+/// Snapshots a change to `a` and waits for jj-daemon's checkout request,
+/// which the test then "applies" without answering. Returns the pending
+/// snapshot and the request.
+async fn snapshot_until_checkout(
+    harness: &Harness,
+    jjfsd: &mut ScriptedJjfsd,
+) -> (
+    impl Future<Output = SnapshotResult> + use<>,
+    v1alpha::CheckoutRequest,
+) {
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        jjfsd,
+        1,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    (snapshot, request)
+}
+
+/// The pending checkout recorded in the backing workspace's VFS state.
+fn pending_root(harness: &Harness) -> Option<Vec<u8>> {
+    let workspace = harness.load_backing_workspace();
+    workspace
+        .working_copy()
+        .downcast_ref::<crate::vfs::working_copy::VfsWorkingCopy>()
+        .unwrap()
+        .pending()
+        .map(|pending| pending.root.clone())
+}
+
+/// jjfsd applies the checkout, but the stream breaks before `CheckoutDone`.
+/// When jjfsd attaches again with the new tree, jj-daemon publishes the
+/// snapshot instead of reverting jjfsd's files.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_checkout_applied_but_answer_lost_is_published_on_reattach() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let (snapshot, request) = snapshot_until_checkout(&harness, &mut jjfsd).await;
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before, "not published yet");
+    assert_eq!(pending_root(&harness), Some(request.root_tree_id.clone()));
+
+    let mut jjfsd = ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone())
+        .await
+        .unwrap();
+    let repo = harness.repo();
+    assert_eq!(
+        repo.operation().metadata().description,
+        "snapshot working copy"
+    );
+    assert_eq!(wc_value(&harness, "a"), None);
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(
+        harness
+            .load_backing_workspace()
+            .working_copy()
+            .operation_id(),
+        repo.op_id()
+    );
+    assert_eq!(
+        ScriptedJjfsd::listed_root(&harness).await,
+        request.root_tree_id
+    );
+    // The next snapshot starts from the new tree: nothing is reverted.
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![]).await;
+    assert_eq!(snapshot.await.unwrap().op_id(), repo.op_id());
+    jjfsd.expect_no_request().await;
+}
+
+/// jjfsd applies the checkout but doesn't answer in time: jj-daemon drops
+/// the stream, and the re-attach publishes the snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_checkout_timeout_ends_the_stream() {
+    let harness = Harness::new().await;
+    harness
+        .daemon()
+        .vfs
+        .sessions
+        .set_checkout_timeout(std::time::Duration::from_millis(300));
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let (snapshot, request) = snapshot_until_checkout(&harness, &mut jjfsd).await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    assert!(jjfsd.stream_ended().await, "jj-daemon kept the stream");
+    let err = harness.snapshot().await.unwrap_err();
+    assert_eq!(err.reason, "VFS_NOT_ATTACHED", "{err:?}");
+
+    let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.repo().operation().metadata().description,
+        "snapshot working copy"
+    );
+    assert_eq!(wc_value(&harness, "a"), None);
+    assert_eq!(pending_root(&harness), None);
+}
+
+/// The checkout wasn't applied: jjfsd attaches again with the old tree, and
+/// the snapshot is dropped, to be taken again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reattach_with_the_old_root_drops_the_pending_checkout() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let old_root = jjfsd.root.clone();
+    let (snapshot, _request) = snapshot_until_checkout(&harness, &mut jjfsd).await;
+    drop(jjfsd);
+    snapshot.await.unwrap_err();
+
+    let mut jjfsd = ScriptedJjfsd::try_attach_at(&harness, old_root)
+        .await
+        .unwrap();
+    assert_eq!(harness.repo().op_id(), &before);
+    assert_eq!(pending_root(&harness), None);
+    assert!(wc_value(&harness, "a").is_some());
+    // The change is snapshotted again.
+    let (snapshot, _request) = snapshot_until_checkout(&harness, &mut jjfsd).await;
+    jjfsd.root = _request.root_tree_id.clone();
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: _request.request_id,
+        }))
+        .await;
+    snapshot.await.unwrap();
+    assert_eq!(wc_value(&harness, "a"), None);
+}
+
+/// A re-attach with a tree jj-daemon doesn't expect is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reattach_with_an_unknown_root_is_refused() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let (snapshot, _request) = snapshot_until_checkout(&harness, &mut jjfsd).await;
+    drop(jjfsd);
+    snapshot.await.unwrap_err();
+    let store = harness.repo().store().clone();
+    let other = crate::vfs::testutil::write_tree(&store, &[("x", Content::File(b"x\n"))]);
+    let other = other.tree_ids().as_resolved().unwrap().to_bytes();
+    let status = ScriptedJjfsd::try_attach_at(&harness, other)
+        .await
+        .err()
+        .expect("the attach was accepted");
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    assert!(status.message().contains("Restart jjfsd"), "{status:?}");
+}
+
+/// A snapshot of another base is reported even without changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_without_changes_checks_the_base() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    jjfsd.root = harness.repo().store().empty_tree_id().to_bytes();
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_BASE_MISMATCH", "{err:?}");
+    assert!(err.message.contains("Restart jjfsd"), "{err:?}");
+}
+
+/// A stale working copy (`@` moved behind jjfsd's back) is reported with
+/// how to recover: restarting jjfsd, which then serves `@`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restarting_jjfsd_recovers_a_stale_working_copy() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let store = harness.repo().store().clone();
+    harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("b", Content::File(b"b\n"))],
+    ));
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_STALE", "{err:?}");
+    assert!(err.message.contains("Restart jjfsd"), "{err:?}");
+    drop(jjfsd);
+
+    // A restarted jjfsd serves what ListWorkspaces gives: `@`.
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let file = jjfsd.write_file(b"c\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed(
+            "c",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    assert_eq!(harness.wc_files(), ["b", "c"]);
+}
+
+mod conflict_markers {
+    use futures::AsyncReadExt as _;
+    use jj_lib::backend::TreeValue;
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPath;
+    use jjfsd_proto::v1alpha;
+    use jjfsd_proto::v1alpha::changed_entry::Kind;
+    use pollster::FutureExt as _;
+
+    use super::answer_checkout;
+    use super::answer_snapshot;
+    use crate::vfs::testutil::Harness;
+    use crate::vfs::testutil::ScriptedJjfsd;
+    use crate::vfs::testutil::changed;
+
+    /// The bytes jjfsd serves for `conflicted`: the flattened file.
+    async fn served_conflicted(harness: &Harness) -> String {
+        let store = harness.repo().store().clone();
+        let flat_id = crate::vfs::flatten::flatten(&harness.wc_commit().tree())
+            .await
+            .unwrap();
+        let flat = MergedTree::new(
+            store.clone(),
+            jj_lib::merge::Merge::resolved(flat_id),
+            jj_lib::conflict_labels::ConflictLabels::unlabeled(),
+        );
+        let path = RepoPath::from_internal_string("conflicted").unwrap();
+        let value = flat
+            .path_value(path)
+            .await
+            .unwrap()
+            .into_resolved()
+            .unwrap();
+        let Some(TreeValue::File { id, .. }) = value else {
+            panic!("not a file: {value:?}");
+        };
+        let mut content = vec![];
+        store
+            .read_file(path, &id)
+            .await
+            .unwrap()
+            .read_to_end(&mut content)
+            .await
+            .unwrap();
+        String::from_utf8(content).unwrap()
+    }
+
+    /// Saves `content` to `conflicted` in the mount, snapshots, and returns
+    /// whether `conflicted` is still a conflict in @.
+    async fn save_conflicted(content: impl Fn(&str) -> String) -> bool {
+        let harness = Harness::new().await;
+        harness.set_conflicted_wc();
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let served = served_conflicted(&harness).await;
+        eprintln!("--- served by the mount ---\n{served}---");
+        let saved = content(&served);
+        eprintln!("--- saved by the user ---\n{saved}---");
+        let file = jjfsd.write_file(saved.as_bytes()).await;
+        let snapshot = harness.snapshot();
+        answer_snapshot(
+            &mut jjfsd,
+            1,
+            vec![changed(
+                "conflicted",
+                Kind::File(v1alpha::changed_entry::File {
+                    file_id: file,
+                    executable: false,
+                }),
+            )],
+        )
+        .await;
+        answer_checkout(&mut jjfsd).await;
+        snapshot.await.unwrap();
+        let value = harness
+            .wc_commit()
+            .tree()
+            .path_value(RepoPath::from_internal_string("conflicted").unwrap())
+            .block_on()
+            .unwrap();
+        eprintln!("--- @'s value at `conflicted` after the snapshot ---\n{value:?}");
+        !value.is_resolved()
+    }
+
+    /// Re-saving the served file unchanged (an editor's save, `touch` + rewrite).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_resave_unchanged_keeps_conflict() {
+        assert!(
+            save_conflicted(|served| served.to_owned()).await,
+            "conflict was resolved into marker text"
+        );
+    }
+
+    /// Editing one side inside the markers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_edit_one_side_keeps_conflict() {
+        assert!(
+            save_conflicted(|served| served.replace("right\n", "RIGHT\n")).await,
+            "conflict was resolved into marker text"
+        );
+    }
+}
+
+/// More cases of conflicted files saved in the mount: moved directories,
+/// resolved markers, executable files, and longer conflict markers.
+mod conflict_markers_cases {
+    use futures::AsyncReadExt as _;
+    use jj_lib::backend::MergedTreeValue;
+    use jj_lib::backend::TreeValue;
+    use jj_lib::conflict_labels::ConflictLabels;
+    use jj_lib::merge::Merge;
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPath;
+    use jjfsd_proto::v1alpha;
+    use jjfsd_proto::v1alpha::changed_entry::Kind;
+    use pollster::FutureExt as _;
+
+    use super::answer_checkout;
+    use super::answer_snapshot;
+    use crate::vfs::testutil::Content;
+    use crate::vfs::testutil::Harness;
+    use crate::vfs::testutil::ScriptedJjfsd;
+    use crate::vfs::testutil::changed;
+    use crate::vfs::testutil::write_tree;
+
+    /// Makes `default`'s working copy a three-sided conflict at `path`, with
+    /// the contents `left`, `base` and `right`, executable if `executable`.
+    fn set_conflict(
+        harness: &Harness,
+        path: &str,
+        [left, base, right]: [&[u8]; 3],
+        executable: bool,
+    ) -> MergedTree {
+        let store = harness.repo().store().clone();
+        let tree = |content: &[u8]| {
+            let content = if executable {
+                Content::Executable(content)
+            } else {
+                Content::File(content)
+            };
+            write_tree(
+                &store,
+                &[(path, content), ("same", Content::File(b"same\n"))],
+            )
+            .tree_ids()
+            .as_resolved()
+            .unwrap()
+            .clone()
+        };
+        let conflicted = MergedTree::new(
+            store.clone(),
+            Merge::from_vec(vec![tree(left), tree(base), tree(right)]),
+            ConflictLabels::unlabeled(),
+        );
+        harness.set_wc_tree(conflicted).tree()
+    }
+
+    /// The flattened tree jjfsd serves for `default`'s working copy.
+    async fn served_tree(harness: &Harness) -> MergedTree {
+        let flat_id = crate::vfs::flatten::flatten(&harness.wc_commit().tree())
+            .await
+            .unwrap();
+        MergedTree::new(
+            harness.repo().store().clone(),
+            Merge::resolved(flat_id),
+            ConflictLabels::unlabeled(),
+        )
+    }
+
+    /// The resolved value jjfsd serves at `path`.
+    async fn served_value(harness: &Harness, path: &str) -> TreeValue {
+        served_tree(harness)
+            .await
+            .path_value(RepoPath::from_internal_string(path).unwrap())
+            .await
+            .unwrap()
+            .into_resolved()
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The text jjfsd serves for the file at `path`.
+    async fn served_text(harness: &Harness, path: &str) -> String {
+        let TreeValue::File { id, .. } = served_value(harness, path).await else {
+            panic!("not a file");
+        };
+        let mut content = vec![];
+        harness
+            .repo()
+            .store()
+            .read_file(RepoPath::from_internal_string(path).unwrap(), &id)
+            .await
+            .unwrap()
+            .read_to_end(&mut content)
+            .await
+            .unwrap();
+        String::from_utf8(content).unwrap()
+    }
+
+    /// Snapshots `entries` and returns @'s value at `path` afterwards.
+    async fn snapshot(
+        harness: &Harness,
+        jjfsd: &mut ScriptedJjfsd,
+        entries: Vec<v1alpha::ChangedEntry>,
+        path: &str,
+    ) -> MergedTreeValue {
+        let snapshot = harness.snapshot();
+        answer_snapshot(jjfsd, 1, entries).await;
+        answer_checkout(jjfsd).await;
+        snapshot.await.unwrap();
+        let value = harness
+            .wc_commit()
+            .tree()
+            .path_value(RepoPath::from_internal_string(path).unwrap())
+            .block_on()
+            .unwrap();
+        eprintln!("--- @'s value at `{path}` after the snapshot ---\n{value:?}");
+        value
+    }
+
+    fn file(id: Vec<u8>, executable: bool) -> Kind {
+        Kind::File(v1alpha::changed_entry::File {
+            file_id: id,
+            executable,
+        })
+    }
+
+    /// The value at `path` in `tree`.
+    fn value_at(tree: &MergedTree, path: &str) -> MergedTreeValue {
+        tree.path_value(RepoPath::from_internal_string(path).unwrap())
+            .block_on()
+            .unwrap()
+    }
+
+    /// Renaming a directory that holds a conflicted file keeps the conflict
+    /// at the new path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_move_directory_keeps_conflict() {
+        let harness = Harness::new().await;
+        let before = set_conflict(
+            &harness,
+            "dir/conflicted",
+            [b"left\n", b"base\n", b"right\n"],
+            false,
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let TreeValue::Tree(flat_dir) = served_value(&harness, "dir").await else {
+            panic!("not a tree");
+        };
+        let value = snapshot(
+            &harness,
+            &mut jjfsd,
+            vec![
+                changed("dir", Kind::Deleted(v1alpha::changed_entry::Deleted {})),
+                changed(
+                    "moved",
+                    Kind::Tree(v1alpha::TreeRef {
+                        tree_id: flat_dir.to_bytes(),
+                    }),
+                ),
+            ],
+            "moved/conflicted",
+        )
+        .await;
+        assert!(
+            !value.is_resolved(),
+            "conflict was resolved into marker text"
+        );
+        assert_eq!(value, value_at(&before, "dir/conflicted"));
+        assert!(value_at(&harness.wc_commit().tree(), "dir/conflicted").is_absent());
+    }
+
+    /// Renaming a directory with a conflicted file, then editing one side
+    /// of the file at its new path, keeps a conflict there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_move_directory_then_edit_keeps_conflict() {
+        let harness = Harness::new().await;
+        set_conflict(
+            &harness,
+            "dir/conflicted",
+            [b"left\n", b"base\n", b"right\n"],
+            false,
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let TreeValue::Tree(flat_dir) = served_value(&harness, "dir").await else {
+            panic!("not a tree");
+        };
+        let edited = served_text(&harness, "dir/conflicted")
+            .await
+            .replace("right\n", "RIGHT\n");
+        let edited = jjfsd.write_file(edited.as_bytes()).await;
+        let value = snapshot(
+            &harness,
+            &mut jjfsd,
+            vec![
+                changed("dir", Kind::Deleted(v1alpha::changed_entry::Deleted {})),
+                changed(
+                    "moved",
+                    Kind::Tree(v1alpha::TreeRef {
+                        tree_id: flat_dir.to_bytes(),
+                    }),
+                ),
+                changed("moved/conflicted", file(edited, false)),
+            ],
+            "moved/conflicted",
+        )
+        .await;
+        assert!(
+            !value.is_resolved(),
+            "conflict was resolved into marker text"
+        );
+        assert_eq!(
+            terms(&harness, &value).await,
+            opt(&[Some("left\n"), Some("base\n"), Some("RIGHT\n")])
+        );
+    }
+
+    /// Removing the markers resolves the conflict, as in stock jj.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_remove_markers_resolves_conflict() {
+        let harness = Harness::new().await;
+        set_conflict(
+            &harness,
+            "conflicted",
+            [b"left\n", b"base\n", b"right\n"],
+            false,
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let resolved = jjfsd.write_file(b"resolved\n").await;
+        let value = snapshot(
+            &harness,
+            &mut jjfsd,
+            vec![changed("conflicted", file(resolved.clone(), false))],
+            "conflicted",
+        )
+        .await;
+        let Ok(Some(TreeValue::File { id, executable, .. })) = value.into_resolved() else {
+            panic!("not resolved to a file");
+        };
+        assert_eq!(id.to_bytes(), resolved);
+        assert!(!executable);
+    }
+
+    /// Re-saving a conflicted executable file unchanged keeps the conflict
+    /// and its executable bit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_resave_executable_keeps_conflict() {
+        let harness = Harness::new().await;
+        let before = set_conflict(
+            &harness,
+            "conflicted",
+            [b"left\n", b"base\n", b"right\n"],
+            true,
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let served = served_text(&harness, "conflicted").await;
+        let saved = jjfsd.write_file(served.as_bytes()).await;
+        let value = snapshot(
+            &harness,
+            &mut jjfsd,
+            vec![changed("conflicted", file(saved, true))],
+            "conflicted",
+        )
+        .await;
+        assert!(
+            !value.is_resolved(),
+            "conflict was resolved into marker text"
+        );
+        assert_eq!(value, value_at(&before, "conflicted"));
+    }
+
+    /// Sides that contain lines like conflict markers are served with longer
+    /// markers; editing one side keeps the conflict, with the sides read
+    /// back at that length.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_longer_markers_keep_conflict() {
+        let harness = Harness::new().await;
+        // Each side has a line like a conflict marker, inside the conflict.
+        let left: &[u8] = b"left\n<<<<<<< left\n";
+        let base: &[u8] = b"base\n======= base\n";
+        let right: &[u8] = b"right\n>>>>>>> right\n";
+        let before = set_conflict(&harness, "conflicted", [left, base, right], false);
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let served = served_text(&harness, "conflicted").await;
+        eprintln!("--- served by the mount ---\n{served}---");
+        assert!(
+            served.contains("<<<<<<<<<<< "),
+            "served with longer markers"
+        );
+        // Unchanged: the same conflict.
+        let saved = jjfsd.write_file(served.as_bytes()).await;
+        let value = snapshot(
+            &harness,
+            &mut jjfsd,
+            vec![changed("conflicted", file(saved, false))],
+            "conflicted",
+        )
+        .await;
+        assert!(
+            !value.is_resolved(),
+            "conflict was resolved into marker text"
+        );
+        assert_eq!(value, value_at(&before, "conflicted"));
+        // One side edited: still a conflict, with three sides.
+        let served = served_text(&harness, "conflicted").await;
+        let saved = jjfsd
+            .write_file(served.replacen("right\n", "RIGHT\n", 1).as_bytes())
+            .await;
+        let value = snapshot(
+            &harness,
+            &mut jjfsd,
+            vec![changed("conflicted", file(saved, false))],
+            "conflicted",
+        )
+        .await;
+        assert!(
+            !value.is_resolved(),
+            "conflict was resolved into marker text"
+        );
+        assert_eq!(
+            terms(&harness, &value).await,
+            opt(&[
+                Some("left\n<<<<<<< left\n"),
+                Some("base\n======= base\n"),
+                Some("RIGHT\n>>>>>>> right\n"),
+            ])
+        );
+    }
+
+    /// The content of each term of `value`, in order: for a three-sided
+    /// conflict, left, base, right.
+    async fn terms(harness: &Harness, value: &MergedTreeValue) -> Vec<Option<String>> {
+        let store = harness.repo().store().clone();
+        let mut terms = vec![];
+        for term in value {
+            terms.push(match term {
+                None => None,
+                Some(TreeValue::File { id, .. }) => {
+                    let mut content = vec![];
+                    store
+                        .read_file(RepoPath::root(), id)
+                        .await
+                        .unwrap()
+                        .read_to_end(&mut content)
+                        .await
+                        .unwrap();
+                    Some(String::from_utf8(content).unwrap())
+                }
+                Some(other) => panic!("not a file: {other:?}"),
+            });
+        }
+        terms
+    }
+
+    /// Makes `default`'s working copy the three-sided conflict between the
+    /// trees with `files`: left, base, right.
+    fn set_trees(harness: &Harness, files: [&[(&str, Content<'_>)]; 3]) -> MergedTree {
+        let store = harness.repo().store().clone();
+        let ids: Vec<_> = files
+            .iter()
+            .map(|files| {
+                write_tree(&store, files)
+                    .tree_ids()
+                    .as_resolved()
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        let tree = MergedTree::new(store, Merge::from_vec(ids), ConflictLabels::unlabeled());
+        harness.set_wc_tree(tree).tree()
+    }
+
+    /// Saves `content` at `path` and snapshots; returns @'s value there.
+    async fn save(
+        harness: &Harness,
+        jjfsd: &mut ScriptedJjfsd,
+        path: &str,
+        content: &str,
+    ) -> MergedTreeValue {
+        let id = jjfsd.write_file(content.as_bytes()).await;
+        snapshot(harness, jjfsd, vec![changed(path, file(id, false))], path).await
+    }
+
+    fn opt(terms: &[Option<&str>]) -> Vec<Option<String>> {
+        terms.iter().map(|term| term.map(str::to_owned)).collect()
+    }
+
+    /// Editing one side keeps the other sides as they were.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_edit_one_side_changes_only_that_side() {
+        let harness = Harness::new().await;
+        set_conflict(
+            &harness,
+            "conflicted",
+            [b"left\n", b"base\n", b"right\n"],
+            false,
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let served = served_text(&harness, "conflicted").await;
+        let value = save(
+            &harness,
+            &mut jjfsd,
+            "conflicted",
+            &served.replace("right\n", "RIGHT\n"),
+        )
+        .await;
+        assert_eq!(
+            terms(&harness, &value).await,
+            opt(&[Some("left\n"), Some("base\n"), Some("RIGHT\n")])
+        );
+    }
+
+    /// Editing, snapshotting and editing again keeps the conflict, with both
+    /// edits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_second_edit_keeps_conflict() {
+        let harness = Harness::new().await;
+        set_conflict(
+            &harness,
+            "conflicted",
+            [b"left\n", b"base\n", b"right\n"],
+            false,
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let served = served_text(&harness, "conflicted").await;
+        save(
+            &harness,
+            &mut jjfsd,
+            "conflicted",
+            &served.replace("right\n", "RIGHT\n"),
+        )
+        .await;
+        let served = served_text(&harness, "conflicted").await;
+        let value = save(
+            &harness,
+            &mut jjfsd,
+            "conflicted",
+            &served.replace("left\n", "LEFT\n"),
+        )
+        .await;
+        assert_eq!(
+            terms(&harness, &value).await,
+            opt(&[Some("LEFT\n"), Some("base\n"), Some("RIGHT\n")])
+        );
+    }
+
+    /// A modify/delete conflict keeps its absent side when re-saved
+    /// unchanged and when its present side is edited.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_modify_delete_keeps_absent_side() {
+        let harness = Harness::new().await;
+        let before = set_trees(
+            &harness,
+            [
+                &[("conflicted", Content::File(b"left\n"))],
+                &[("conflicted", Content::File(b"base\n"))],
+                &[("same", Content::File(b"same\n"))],
+            ],
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let served = served_text(&harness, "conflicted").await;
+        let value = save(&harness, &mut jjfsd, "conflicted", &served).await;
+        assert_eq!(value, value_at(&before, "conflicted"));
+        let value = save(
+            &harness,
+            &mut jjfsd,
+            "conflicted",
+            &served.replace("left\n", "LEFT\n"),
+        )
+        .await;
+        assert_eq!(
+            terms(&harness, &value).await,
+            opt(&[Some("LEFT\n"), Some("base\n"), None])
+        );
+    }
+
+    const TWO_HUNKS: [&[u8]; 3] = [
+        b"a\nleft\nb\nc\nleft2\nd\n",
+        b"a\nbase\nb\nc\nbase2\nd\n",
+        b"a\nright\nb\nc\nright2\nd\n",
+    ];
+
+    /// A broken first hunk (its start marker deleted) becomes text in every
+    /// side, as stock jj parses it; the intact second hunk stays a conflict.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_broken_marker_keeps_other_hunk() {
+        let harness = Harness::new().await;
+        set_conflict(&harness, "conflicted", TWO_HUNKS, false);
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let served = served_text(&harness, "conflicted").await;
+        let saved = served.replacen("<<<<<<< conflict 1 of 2\n", "", 1);
+        let value = save(&harness, &mut jjfsd, "conflicted", &saved).await;
+        let broken = &saved[..saved.find("b\nc\n").unwrap()];
+        assert_eq!(
+            terms(&harness, &value).await,
+            opt(&[
+                Some(&format!("{broken}b\nc\nleft2\nd\n")),
+                Some(&format!("{broken}b\nc\nbase2\nd\n")),
+                Some(&format!("{broken}b\nc\nright2\nd\n")),
+            ])
+        );
+    }
+
+    /// KNOWN LIMITATION, asserted so that a fix flips this test on purpose:
+    /// after a save that lengthens the served markers, a save of the
+    /// editor's older buffer, with the shorter markers, resolves the conflict
+    /// into that marker text. Stock jj keeps the conflict, since it parses
+    /// with the marker length it materialized; the fix is to remember the
+    /// served marker length per path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_stale_buffer_with_shorter_markers_resolves_known_limitation() {
+        let harness = Harness::new().await;
+        set_conflict(&harness, "conflicted", TWO_HUNKS, false);
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let served = served_text(&harness, "conflicted").await;
+        let buffer = served.replacen("<<<<<<< conflict 1 of 2\n", "", 1);
+        save(&harness, &mut jjfsd, "conflicted", &buffer).await;
+        assert!(
+            served_text(&harness, "conflicted")
+                .await
+                .contains("<<<<<<<<<<< "),
+            "served again with longer markers"
+        );
+        let buffer = buffer.replacen("d\n", "D\n", 1);
+        let value = save(&harness, &mut jjfsd, "conflicted", &buffer).await;
+        assert!(
+            value.is_resolved(),
+            "the limitation is fixed: flip this test"
+        );
+        assert_eq!(terms(&harness, &value).await, opt(&[Some(&buffer)]));
+    }
+
+    /// Resolving to a side that itself holds a complete conflict block with
+    /// 7-character markers (a test fixture, say), by removing the longer
+    /// served markers, resolves the file to exactly that side, as in stock
+    /// jj.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_resolve_to_side_with_marker_block() {
+        let harness = Harness::new().await;
+        let left = "x\n<<<<<<< a\nfoo\n||||||| base\nb\n=======\nbar\n>>>>>>> b\ny\n";
+        set_conflict(
+            &harness,
+            "conflicted",
+            [left.as_bytes(), b"x\nbase\ny\n", b"x\nright\ny\n"],
+            false,
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        assert!(
+            served_text(&harness, "conflicted")
+                .await
+                .contains("<<<<<<<<<<< "),
+            "served with longer markers"
+        );
+        let value = save(&harness, &mut jjfsd, "conflicted", left).await;
+        assert!(value.is_resolved(), "the conflict stayed");
+        assert_eq!(terms(&harness, &value).await, opt(&[Some(left)]));
+    }
+
+    /// Copying a conflicted directory (`cp -r`: no deletion) gives plain
+    /// files at the copy, as stock jj does for a copied file, and keeps the
+    /// original conflict.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_copy_directory_gives_plain_files() {
+        let harness = Harness::new().await;
+        let before = set_conflict(
+            &harness,
+            "dir/conflicted",
+            [b"left\n", b"base\n", b"right\n"],
+            false,
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let served = served_value(&harness, "dir/conflicted").await;
+        let TreeValue::Tree(flat_dir) = served_value(&harness, "dir").await else {
+            panic!("not a tree");
+        };
+        let value = snapshot(
+            &harness,
+            &mut jjfsd,
+            vec![changed(
+                "copy",
+                Kind::Tree(v1alpha::TreeRef {
+                    tree_id: flat_dir.to_bytes(),
+                }),
+            )],
+            "copy/conflicted",
+        )
+        .await;
+        assert_eq!(value, Merge::normal(served));
+        assert_eq!(
+            value_at(&harness.wc_commit().tree(), "dir/conflicted"),
+            value_at(&before, "dir/conflicted")
+        );
+    }
+
+    /// A clean directory with the same content as the flattened form of a
+    /// conflicted one stays clean when moved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_move_clean_lookalike_directory_stays_clean() {
+        let harness = Harness::new().await;
+        set_conflict(
+            &harness,
+            "dir/conflicted",
+            [b"left\n", b"base\n", b"right\n"],
+            false,
+        );
+        let text = served_text(&harness, "dir/conflicted").await;
+        let flat = || Content::File(text.as_bytes());
+        set_trees(
+            &harness,
+            [
+                &[
+                    ("dir/conflicted", Content::File(b"left\n")),
+                    ("copy/conflicted", flat()),
+                ],
+                &[
+                    ("dir/conflicted", Content::File(b"base\n")),
+                    ("copy/conflicted", flat()),
+                ],
+                &[
+                    ("dir/conflicted", Content::File(b"right\n")),
+                    ("copy/conflicted", flat()),
+                ],
+            ],
+        );
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let TreeValue::Tree(copy_dir) = served_value(&harness, "copy").await else {
+            panic!("not a tree");
+        };
+        let TreeValue::Tree(flat_dir) = served_value(&harness, "dir").await else {
+            panic!("not a tree");
+        };
+        assert_eq!(copy_dir, flat_dir, "the lookalike has the flattened id");
+        let value = snapshot(
+            &harness,
+            &mut jjfsd,
+            vec![
+                changed("copy", Kind::Deleted(v1alpha::changed_entry::Deleted {})),
+                changed(
+                    "moved",
+                    Kind::Tree(v1alpha::TreeRef {
+                        tree_id: copy_dir.to_bytes(),
+                    }),
+                ),
+            ],
+            "moved/conflicted",
+        )
+        .await;
+        assert_eq!(terms(&harness, &value).await, opt(&[Some(&text)]));
+        assert!(!value_at(&harness.wc_commit().tree(), "dir/conflicted").is_resolved());
+    }
+}
