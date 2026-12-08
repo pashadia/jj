@@ -58,6 +58,8 @@ use crate::process::tail_file;
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hard timeout of one jj or jj-server CLI command.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard timeout of `jj-daemon debug stats`, which only reads counters.
+pub const STATS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Hard timeout of commands that write or import the whole fixture.
 pub const FIXTURE_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -526,19 +528,25 @@ pub fn daemon_serve_as(
 
 /// `jj-daemon debug stats --socket <socket>` (fork PR #58): the counters
 /// of the jj-daemon listening on `socket`, as one JSON object. They only
-/// grow; a test takes the difference of two readings.
+/// grow; a test takes the difference of two readings. The command has no
+/// deadline of its own on the connection or the request, so it runs with
+/// [`STATS_TIMEOUT`]; running out of it is an error that names the socket.
 pub fn daemon_stats(ctx: &Ctx, socket: &Path) -> Result<serde_json::Value, LaunchError> {
     let mut command = command(ctx, Bin::JjDaemon);
     command.args(["debug", "stats", "--socket"]).arg(socket);
-    let output = checked(run_with_timeout(
-        ctx,
-        "jj-daemon debug stats",
-        command,
-        COMMAND_TIMEOUT,
-    ))?;
+    // The socket is in `what`, so every error below names it.
+    let what = format!("jj-daemon debug stats --socket {}", socket.display());
+    let output = run_with_timeout(ctx, &what, command, STATS_TIMEOUT);
+    if output.timed_out() {
+        return Err(LaunchError::Failed(format!(
+            "`{what}` did not return within {STATS_TIMEOUT:?}: the jj-daemon on that socket does \
+             not answer"
+        )));
+    }
+    let output = checked(output)?;
     serde_json::from_slice(&output.stdout).map_err(|err| {
         LaunchError::Failed(format!(
-            "`jj-daemon debug stats` printed no JSON object ({err}): {}",
+            "no JSON object in the output ({err}) of {}",
             output.describe()
         ))
     })
