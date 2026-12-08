@@ -358,18 +358,22 @@ pub struct SnapshotInfo {
 /// is no snapshot, only the load at head (or at `--at-operation`). In a VFS
 /// workspace (Demo 3), jjfsd reports the changes (see `vfs::flow`). Caller
 /// holds the workspace mutex.
-pub fn snapshot(
+///
+/// The notices the snapshot hands the command go into `held`, which the
+/// command gives back when it ends (see `VfsState::command_ended`).
+pub(crate) fn snapshot(
     daemon: &crate::service::Daemon,
     workspace: &mut Workspace,
     invocation: &Invocation,
     _revsets: &Revsets,
+    held: &mut crate::vfs::HeldNotices,
 ) -> Result<(Arc<ReadonlyRepo>, SnapshotInfo), DaemonError> {
     let mut notices = Vec::new();
     // As stock jj: no snapshot at another operation than head.
     if crate::vfs::flow::is_vfs(workspace)
         && matches!(invocation.at_operation.as_deref(), None | Some("@"))
     {
-        let repo = crate::vfs::flow::snapshot(daemon, workspace, invocation, &mut notices)?;
+        let repo = crate::vfs::flow::snapshot(daemon, workspace, invocation, &mut notices, held)?;
         return Ok((repo, SnapshotInfo { notices }));
     }
     let repo = load_repo_reporting(workspace, invocation, &mut notices)?;

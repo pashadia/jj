@@ -52,6 +52,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use jj_lib::backend::ChangeId;
 use jj_lib::backend::FileId;
 use jj_lib::ref_name::WorkspaceNameBuf;
 use jj_lib::repo::RepoLoader;
@@ -109,7 +110,48 @@ pub(crate) struct VfsState {
     pub(crate) sizes: sizes::SizeCache,
     /// Per workspace, the notices of background snapshots, for the next
     /// command (at most [`MAX_QUEUED_NOTICES`], the latest).
-    queued_notices: Mutex<HashMap<WorkspaceKey, Vec<String>>>,
+    queued_notices: Mutex<HashMap<WorkspaceKey, Vec<KeptNotice>>>,
+}
+
+/// A notice kept for a later command.
+#[derive(Clone, Debug)]
+pub(crate) struct KeptNotice {
+    /// What the command prints.
+    pub text: String,
+    /// For the warning that `@` has new conflicts: the change the writes
+    /// were merged into. [`flow::fresh`] drops the warning once no visible
+    /// commit of that change has conflicts.
+    pub conflicts_in: Option<ChangeId>,
+}
+
+impl KeptNotice {
+    /// A notice that stays true.
+    pub(crate) fn plain(text: String) -> Self {
+        Self {
+            text,
+            conflicts_in: None,
+        }
+    }
+}
+
+/// The notices that a command's snapshot handed to the command: the
+/// queued ones it took, and its own warnings. The request that snapshotted
+/// owns them, and no other request touches them: when it ends, it gives
+/// them to [`VfsState::command_ended`], which queues them again if the
+/// command failed.
+#[derive(Debug, Default)]
+pub(crate) struct HeldNotices {
+    key: Option<WorkspaceKey>,
+    notices: Vec<KeptNotice>,
+}
+
+impl HeldNotices {
+    /// Adds `notices`, which a snapshot of workspace `key` handed to the
+    /// command.
+    pub(crate) fn hold(&mut self, key: &WorkspaceKey, notices: Vec<KeptNotice>) {
+        self.key = Some(key.clone());
+        self.notices.extend(notices);
+    }
 }
 
 /// The most notices kept for a workspace's next command.
@@ -143,7 +185,7 @@ impl VfsState {
 
     /// Keeps `notices`, of a snapshot no command waits for, for the
     /// workspace's next command.
-    pub(crate) fn queue_notices(&self, key: &WorkspaceKey, notices: Vec<String>) {
+    pub(crate) fn queue_notices(&self, key: &WorkspaceKey, notices: Vec<KeptNotice>) {
         if notices.is_empty() {
             return;
         }
@@ -155,12 +197,30 @@ impl VfsState {
     }
 
     /// The notices kept for the workspace's next command, which this takes.
-    pub(crate) fn take_notices(&self, key: &WorkspaceKey) -> Vec<String> {
+    pub(crate) fn take_notices(&self, key: &WorkspaceKey) -> Vec<KeptNotice> {
         self.queued_notices
             .lock()
             .expect("notices lock")
             .remove(key)
             .unwrap_or_default()
+    }
+
+    /// Whether notices wait for the workspace's next command.
+    pub(crate) fn has_notices(&self, key: &WorkspaceKey) -> bool {
+        self.queued_notices
+            .lock()
+            .expect("notices lock")
+            .get(key)
+            .is_some_and(|queue| !queue.is_empty())
+    }
+
+    /// A command ended, and gives back the notices its snapshot handed it
+    /// (none if it failed before its snapshot). If it failed, the client
+    /// didn't get them: they wait for the next command.
+    pub(crate) fn command_ended(&self, held: HeldNotices, succeeded: bool) {
+        if let (Some(key), false) = (held.key, succeeded) {
+            self.queue_notices(&key, held.notices);
+        }
     }
 
     /// A snapshot of the workspace starts now.

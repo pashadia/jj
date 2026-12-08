@@ -19,7 +19,10 @@
 
 use std::sync::Arc;
 
+use jj_lib::backend::BackendError;
+use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
+use jj_lib::backend::TreeId;
 use jj_lib::commit::Commit;
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
@@ -30,12 +33,16 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::store::Store;
 use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::LockedWorkingCopy as _;
 use jj_lib::workspace::LockedWorkspace;
 use jj_lib::workspace::Workspace;
 use pollster::FutureExt as _;
 
+use super::HeldNotices;
+use super::KeptNotice;
 use super::WorkspaceKey;
 use super::control;
 use super::control::ControlFailure;
@@ -212,8 +219,8 @@ pub(crate) fn settle_pending(
                     // the same way: drop the record, and say what is lost.
                     log_unpublishable(key, id, &err);
                     notices.push(format!(
-                        "Operation {}, whose checkout the mount applied, can't be published ({}); \
-                         the mount follows @",
+                        "Warning: Operation {}, whose checkout the mount applied, can't be \
+                         published ({}); the mount follows @",
                         short_hex(&id.hex()),
                         err.message
                     ));
@@ -278,7 +285,13 @@ fn is_lost(repo_loader: &jj_lib::repo::RepoLoader, id: &OperationId) -> bool {
 /// writes; they are merged three ways into `@` (`@`'s tree, `wc_tree` as the
 /// base, `pending.tree`) in a new "snapshot working copy" operation, which
 /// is published. Returns that operation (or the head's, if `@` has the
-/// writes already) and `@`.
+/// writes already) and the commit the working copy records with
+/// `pending.tree` (what jjfsd serves): the lost snapshot's commit, if its
+/// change has exactly one visible commit at the head (`@`, which may have
+/// moved since), so that the next snapshot merges later writes into `@`
+/// against that tree and brings the mount to `@`. Otherwise (another mount
+/// abandoned the change, or it is divergent), the new `@`: later writes go
+/// into `@`, not into a commit of that change.
 ///
 /// Returns None if the record isn't a snapshot of the working copy's change
 /// (its commit is another change, or unknown, as for a command such as `jj
@@ -318,13 +331,25 @@ fn record_lost_writes(
     ]))
     .block_on()
     .map_err(backend)?;
+    let one_visible = head
+        .resolve_change_id(pending_commit.change_id())
+        .block_on()
+        .map_err(backend)?
+        .is_some_and(|targets| targets.visible_with_offsets().count() == 1);
+    let recorded = |at: &CommitId| {
+        if one_visible {
+            pending_id.clone()
+        } else {
+            at.clone()
+        }
+    };
     if new_tree.tree_ids_and_labels() == head_wc.tree().tree_ids_and_labels() {
-        return Ok(Some((head.op_id().clone(), head_wc.id().clone())));
+        return Ok(Some((head.op_id().clone(), recorded(head_wc.id()))));
     }
     let mut tx = head.start_transaction();
     tx.set_is_snapshot(true);
-    let new_commit = async {
-        let new_commit = tx
+    let new_at = async {
+        let new_at = tx
             .repo_mut()
             .rewrite_commit(&head_wc)
             .await
@@ -332,7 +357,7 @@ fn record_lost_writes(
             .write()
             .await?;
         tx.repo_mut().rebase_descendants().await?;
-        Ok::<_, jj_lib::backend::BackendError>(new_commit)
+        Ok::<_, jj_lib::backend::BackendError>(new_at)
     }
     .block_on()
     .map_err(backend)?;
@@ -341,7 +366,7 @@ fn record_lost_writes(
         .block_on()
         .map_err(backend)?;
     let repo = crate::publish::publish_operation(unpublished)?;
-    Ok(Some((repo.op_id().clone(), new_commit.id().clone())))
+    Ok(Some((repo.op_id().clone(), recorded(new_at.id()))))
 }
 
 /// Logs a pending checkout whose operation can't be published: jjfsd
@@ -400,13 +425,23 @@ pub(crate) fn reconcile_attach(
     let _command = super::lock_command(&lock);
     let cached = daemon.workspaces.get(&invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
-    if !settle_pending(
+    // No command to tell: the next one gets the notices.
+    let mut notices = vec![];
+    let settled = settle_pending(
         &mut workspace,
         &workspace_key,
         root,
         &invocation.settings,
-        &mut vec![],
-    )? {
+        &mut notices,
+    );
+    daemon.vfs.queue_notices(
+        &workspace_key,
+        notices
+            .iter()
+            .map(|notice| KeptNotice::plain(earlier(notice)))
+            .collect(),
+    );
+    if !settled? {
         drop_unsettled(&mut workspace, &workspace_key)?;
     }
     let repo = engine::load_repo_reporting(&workspace, &invocation, &mut vec![])?;
@@ -478,8 +513,71 @@ fn written_paths(entries: &[jjfsd_proto::v1alpha::ChangedEntry]) -> String {
 }
 
 /// The reason a snapshot fails with when its writes are on a tree
-/// jj-daemon doesn't know.
+/// jj-daemon doesn't know and the store doesn't have.
 pub(crate) const UNKNOWN_BASE: &str = "VFS_UNKNOWN_BASE";
+
+/// The tree a snapshot's writes are on, when it is neither the tree
+/// jj-daemon last checked out on jjfsd nor `@`'s: read from the store as a
+/// resolved tree (jjfsd only serves conflict-free trees), so that the writes
+/// can be merged into `@` with it as the base.
+///
+/// # Errors
+///
+/// `VFS_UNKNOWN_BASE` if the store doesn't have it: jj-daemon can't tell
+/// what the writes change. jjfsd keeps them, and only stopping jjfsd and
+/// starting it again drops them (a checkout from jj-daemon would retire them, but jj-daemon
+/// checks out over writes only once it has recorded them), so the hint says
+/// to copy the files out, stop jjfsd and start it again, and copy them back.
+fn unknown_base_tree(
+    store: &Arc<Store>,
+    result: &jjfsd_proto::v1alpha::SnapshotResult,
+) -> Result<MergedTree, DaemonError> {
+    let id = TreeId::new(result.base_root_tree_id.clone());
+    match store.get_tree(RepoPathBuf::root(), &id).block_on() {
+        Ok(_) => Ok(MergedTree::resolved(store.clone(), id)),
+        Err(BackendError::ObjectNotFound { .. }) => Err(DaemonError {
+            hints: vec![
+                "To record them: copy these files out of the mount, then stop jjfsd and start it \
+                 again on the same mount. It starts on @ and drops the writes (it moves their \
+                 bytes to a `lost-*` folder in its state directory). Then copy the files back: \
+                 they are writes on @, which the next command records"
+                    .to_owned(),
+            ],
+            ..DaemonError::precondition(
+                UNKNOWN_BASE,
+                format!(
+                    "The mount has writes on an unknown tree, which is neither the tree jj-daemon \
+                     last checked out there nor @'s, and isn't in the repository, so jj-daemon \
+                     can't tell what they change: {}. The writes are safe in the mount, which \
+                     keeps them as they are",
+                    written_paths(&result.entries)
+                ),
+            )
+        }),
+        Err(err) => Err(backend(err)),
+    }
+}
+
+/// The notice that a snapshot's writes on a tree jj-daemon didn't know
+/// there were merged into `@`.
+fn merged_from_unknown_base(
+    entries: &[jjfsd_proto::v1alpha::ChangedEntry],
+    conflicts: bool,
+) -> String {
+    let conflicts = if conflicts {
+        format!(
+            ", and they conflict with @'s changes: {CONFLICTS}, which the mount shows with markers"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{WARNING}The mount's writes ({}) were on a tree jj-daemon hadn't checked out there \
+         (neither the last tree it checked out nor @'s); they were merged into @, with that tree \
+         as the base{conflicts}",
+        written_paths(entries)
+    )
+}
 
 /// What a snapshot did.
 pub(crate) struct Snapshotted {
@@ -515,38 +613,58 @@ pub(crate) type LoadHead<'a> =
 /// against the tree they were written on and merged into the current `@`
 /// (see [`record_writes`]).
 ///
+/// A command's snapshot: the notices it hands the command go into `held`,
+/// which the command gives back when it ends (see
+/// [`super::VfsState::command_ended`]).
+///
 /// Caller holds the workspace lock and the workspace's command lock.
 pub(crate) fn snapshot(
     daemon: &Daemon,
     workspace: &mut Workspace,
     invocation: &Invocation,
     notices: &mut Vec<String>,
+    held: &mut HeldNotices,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
     let load_head = |workspace: &Workspace, notices: &mut Vec<String>| {
         engine::load_repo_reporting(workspace, invocation, notices)
     };
-    snapshot_to(daemon, workspace, invocation, notices, &load_head).map(|done| done.repo)
+    snapshot_to(daemon, workspace, invocation, notices, &load_head, held).map(|done| done.repo)
 }
 
 /// [`snapshot`], to the head that `load_head` loads.
 ///
 /// The notices of earlier background snapshots, which had no command to
-/// tell, come first (see [`background_snapshot`]).
+/// tell, come first (see [`background_snapshot`]). They and the snapshot's
+/// own warnings go into `held`, the command's: if the command fails, it
+/// queues them again, and no other request touches them meanwhile.
 pub(crate) fn snapshot_to(
     daemon: &Daemon,
     workspace: &mut Workspace,
     invocation: &Invocation,
     notices: &mut Vec<String>,
     load_head: &LoadHead<'_>,
+    held: &mut HeldNotices,
 ) -> Result<Snapshotted, DaemonError> {
     let key = key_of_invocation(invocation);
     let queued = daemon.vfs.take_notices(&key);
     let mut own = vec![];
     let result = snapshot_once(daemon, workspace, invocation, &mut own, load_head);
-    if result.is_ok() {
-        notices.extend(queued);
-    } else {
-        daemon.vfs.queue_notices(&key, queued);
+    let name = workspace.workspace_name();
+    let own_warnings = own
+        .iter()
+        .filter(|notice| notice.starts_with(WARNING))
+        .cloned();
+    match &result {
+        Ok(done) => {
+            let queued = fresh(queued, &done.repo);
+            notices.extend(queued.iter().map(|notice| notice.text.clone()));
+            held.hold(&key, queued);
+            held.hold(&key, kept(own_warnings, Some(&done.repo), name));
+        }
+        Err(_) => {
+            held.hold(&key, queued);
+            held.hold(&key, kept(own_warnings, None, name));
+        }
     }
     notices.extend(own);
     result
@@ -674,8 +792,12 @@ impl Recorded {
 /// and jjfsd's view to the resulting `@`:
 ///
 /// 1. The writes' base is the commit C whose tree jjfsd's base names: the
-///    working copy's commit (normally), or `@` at head. Any other base is an
-///    error that names the problem, and jjfsd keeps the writes.
+///    working copy's commit (normally), or `@` at head. On any other tree
+///    in the store, the writes are applied to that tree and merged into
+///    `@`'s tree three ways, with that tree as the base, with a notice; from
+///    there on they are writes on `@` (C is `@`). A tree the store doesn't
+///    have is an error that names the problem, and jjfsd keeps the writes
+///    (see [`unknown_base_tree`]).
 /// 2. The writes are applied to C's tree.
 /// 3. If C's change has exactly one visible commit S at head (C itself, or
 ///    another mount's rewrite of C), the writes are merged into a target T:
@@ -726,7 +848,7 @@ fn record_writes(
     let recorded_tree = wc.old_tree().clone();
     let recorded_root = flatten(&recorded_tree).block_on().map_err(backend)?;
     let head_root = flatten(&head_wc.tree()).block_on().map_err(backend)?;
-    let (base_commit, base_tree, base_root, base_operation) =
+    let (base_commit, base_tree, base_root, base_operation, unknown_base) =
         if result.base_root_tree_id == recorded_root.to_bytes() {
             let operation_id = wc.old_operation_id().clone();
             let commit = match wc.old_commit_id() {
@@ -748,32 +870,52 @@ fn record_writes(
                     store.get_commit(id).map_err(backend)?
                 }
             };
-            (commit, recorded_tree, recorded_root, operation_id)
+            (commit, recorded_tree, recorded_root, operation_id, None)
         } else if result.base_root_tree_id == head_root.to_bytes() {
             (
                 head_wc.clone(),
                 head_wc.tree(),
                 head_root,
                 head.op_id().clone(),
+                None,
             )
         } else {
-            return Err(DaemonError::precondition(
-                UNKNOWN_BASE,
-                format!(
-                    "The mount has writes on an unknown tree, which is neither the tree jj-daemon \
-                     last checked out there nor @'s, so jj-daemon can't tell what they change: \
-                     {}. The writes are safe in the mount, which keeps them as they are",
-                    written_paths(&result.entries)
-                ),
-            ));
+            // A third tree: merged into `@` below, they are writes on `@`.
+            let tree = unknown_base_tree(&store, result)?;
+            (
+                head_wc.clone(),
+                head_wc.tree(),
+                head_root,
+                head.op_id().clone(),
+                Some(tree),
+            )
         };
-    let with_writes = apply_changes(&base_tree, &base_root, &result.entries)
-        .block_on()
-        .map_err(|err| match err {
-            ApplyError::Invalid { .. } => DaemonError::invalid("VFS_INVALID_SNAPSHOT", err),
-            // The store failed, not jjfsd's entries.
-            ApplyError::Backend(err) => backend(err),
-        })?;
+    let apply = |base: &MergedTree, root: &TreeId| {
+        apply_changes(base, root, &result.entries)
+            .block_on()
+            .map_err(|err| match err {
+                ApplyError::Invalid { .. } => DaemonError::invalid("VFS_INVALID_SNAPSHOT", err),
+                // The store failed, not jjfsd's entries.
+                ApplyError::Backend(err) => backend(err),
+            })
+    };
+    let with_writes = match &unknown_base {
+        None => apply(&base_tree, &base_root)?,
+        Some(unknown) => {
+            let unknown_root = TreeId::new(result.base_root_tree_id.clone());
+            let written = apply(unknown, &unknown_root)?;
+            MergedTree::merge(Merge::from_vec(vec![
+                (head_wc.tree(), head_wc.conflict_label()),
+                (unknown.clone(), "the mount's base".to_owned()),
+                (written, "the mount's writes".to_owned()),
+            ]))
+            .block_on()
+            .map_err(backend)?
+        }
+    };
+    // New conflicts in `@` from merging writes on an unknown base.
+    let unknown_base_conflicts =
+        unknown_base.is_some() && with_writes.has_conflict() && !head_wc.tree().has_conflict();
 
     // Record them, unpublished.
     let visible: Vec<CommitId> = head
@@ -852,10 +994,14 @@ fn record_writes(
                     .map_err(backend)?;
                 (Recorded::Linear(unpublished), written_to, wc_id)
             };
-        if at && new_tree_conflicts && !matches!(recorded, Recorded::Nothing) {
+        if at
+            && new_tree_conflicts
+            && unknown_base.is_none()
+            && !matches!(recorded, Recorded::Nothing)
+        {
             notice = Some(format!(
                 "{WARNING}The mount's writes ({}) conflict with changes made to @ in another \
-                 mount or workspace: @ now has conflicts, which the mount shows with markers",
+                 mount or workspace: {CONFLICTS}, which the mount shows with markers",
                 written_paths(&result.entries),
             ));
         }
@@ -978,6 +1124,13 @@ fn record_writes(
             (Recorded::Merged(merged), wc_id)
         }
     };
+
+    if unknown_base.is_some() && notice.is_none() && recorded.operation().is_some() {
+        notice = Some(merged_from_unknown_base(
+            &result.entries,
+            unknown_base_conflicts,
+        ));
+    }
 
     // In jj-server, the record must be at an operation this one builds on,
     // checked before jjfsd changes anything.
@@ -1167,6 +1320,69 @@ fn choose_target(
 /// How a notice that is a warning starts: unlike status lines, `--quiet`
 /// keeps it.
 pub(crate) const WARNING: &str = "Warning: ";
+
+/// What the warning about new conflicts in `@` says; [`fresh`] drops it
+/// once the change the writes were merged into has none.
+pub(crate) const CONFLICTS: &str = "@ now has conflicts";
+
+/// A notice of a snapshot no command waited for, as the next command shows
+/// it: a warning says that it happened before that command.
+fn earlier(notice: &str) -> String {
+    match notice.strip_prefix(WARNING) {
+        Some(rest) if !rest.starts_with(EARLIER) => format!("{WARNING}{EARLIER}{rest}"),
+        _ => notice.to_owned(),
+    }
+}
+
+/// How [`earlier`] marks a warning.
+const EARLIER: &str = "Before this command, in the background: ";
+
+/// `queued`, without the warnings that are no longer true in `repo`: new
+/// conflicts in the change the writes were merged into, when no visible
+/// commit of that change has conflicts any more (the mount resolved them,
+/// or the change was abandoned). The change may not be `@` any more: `@`
+/// may have moved on since, and the conflicts are still there.
+pub(crate) fn fresh(queued: Vec<KeptNotice>, repo: &ReadonlyRepo) -> Vec<KeptNotice> {
+    let conflicted = |change_id: &ChangeId| {
+        let Ok(targets) = repo.resolve_change_id(change_id).block_on() else {
+            // Can't tell: keep the warning.
+            return true;
+        };
+        targets.is_some_and(|targets| {
+            targets.visible_with_offsets().any(|(_, id)| {
+                repo.store()
+                    .get_commit(id)
+                    .map_or(true, |commit| commit.has_conflict())
+            })
+        })
+    };
+    queued
+        .into_iter()
+        .filter(|notice| notice.conflicts_in.as_ref().is_none_or(conflicted))
+        .collect()
+}
+
+/// `notices`, kept for a later command. The warning about new conflicts in
+/// `@` keeps the change of `@` in `repo` (the repository after the snapshot
+/// that merged the writes into `@`), for [`fresh`]; without `repo` (the
+/// snapshot failed), it stays until a command shows it.
+fn kept(
+    notices: impl IntoIterator<Item = String>,
+    repo: Option<&ReadonlyRepo>,
+    name: &WorkspaceName,
+) -> Vec<KeptNotice> {
+    let change_of_at = repo.and_then(|repo| {
+        let id = repo.view().get_wc_commit_id(name)?;
+        Some(repo.store().get_commit(id).ok()?.change_id().clone())
+    });
+    notices
+        .into_iter()
+        .map(|text| KeptNotice {
+            conflicts_in: change_of_at.clone().filter(|_| text.contains(CONFLICTS)),
+            text,
+        })
+        .collect()
+}
 
 /// The notice for writes that went into `written_to`, at `place`, instead
 /// of `@`.
@@ -1372,11 +1588,23 @@ pub(crate) fn background_snapshot(daemon: &Daemon, key: &WorkspaceKey) -> Result
     let _command = super::lock_command(&lock);
     let cached = daemon.workspaces.get(&invocation)?;
     let mut locked = daemon.workspaces.lock(&cached)?;
-    // No command to tell: the next one gets the notices.
+    // No command to tell: the next one gets the notices. The queued ones
+    // stay as they are, for that command: they aren't this snapshot's.
     let mut notices = vec![];
-    let result = snapshot(daemon, &mut locked, &invocation, &mut notices).map(drop);
+    let load_head = |workspace: &Workspace, notices: &mut Vec<String>| {
+        engine::load_repo_reporting(workspace, &invocation, notices)
+    };
+    let result = snapshot_once(daemon, &mut locked, &invocation, &mut notices, &load_head);
+    // Also if the snapshot failed: what it did before (say, it recorded a
+    // pending checkout's writes again) stays done.
+    let repo = result.as_ref().ok().map(|done| done.repo.as_ref());
+    let notices = kept(
+        notices.iter().map(|notice| earlier(notice)),
+        repo,
+        locked.workspace_name(),
+    );
     daemon.vfs.queue_notices(key, notices);
-    result
+    result.map(drop)
 }
 
 #[cfg(test)]

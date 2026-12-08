@@ -5756,7 +5756,7 @@ pub mod workspace_service_client {
         /// VFS_NOT_ATTACHED: the tree must change (or a checkout is pending) and
         /// no jjfsd is attached.
         /// VFS_UNKNOWN_BASE: the writes in the mount are on a tree jj-daemon
-        /// doesn't know; they are kept in the mount.
+        /// doesn't know and the repository doesn't have; they are kept in the mount.
         /// VFS_INVALID_SNAPSHOT (INVALID_ARGUMENT): jjfsd reported an entry that can't be recorded.
         /// VFS_CONTROL_FAILED (UNAVAILABLE): jjfsd failed the checkout.
         /// VFS_CHECKOUT_UNCERTAIN (UNAVAILABLE): jjfsd's answer was lost; its next
@@ -5825,7 +5825,7 @@ pub mod workspace_service_server {
         /// VFS_NOT_ATTACHED: the tree must change (or a checkout is pending) and
         /// no jjfsd is attached.
         /// VFS_UNKNOWN_BASE: the writes in the mount are on a tree jj-daemon
-        /// doesn't know; they are kept in the mount.
+        /// doesn't know and the repository doesn't have; they are kept in the mount.
         /// VFS_INVALID_SNAPSHOT (INVALID_ARGUMENT): jjfsd reported an entry that can't be recorded.
         /// VFS_CONTROL_FAILED (UNAVAILABLE): jjfsd failed the checkout.
         /// VFS_CHECKOUT_UNCERTAIN (UNAVAILABLE): jjfsd's answer was lost; its next
