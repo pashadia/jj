@@ -124,13 +124,18 @@ pub(crate) fn registry_entry(
     daemon: &Daemon,
     workspace: &v1alpha::WorkspaceRef,
 ) -> Result<registry::Entry, Status> {
-    registry::load(&daemon.registry_path)
-        .map_err(|err| Status::internal(err.to_string()))?
-        .into_iter()
-        .find(|entry| {
-            entry.repository_id == workspace.repository_id
-                && entry.workspace_name == workspace.workspace_name
-        })
+    let api_workspace = jj_daemon_api::v1alpha::WorkspaceRef {
+        repository_id: workspace.repository_id.clone(),
+        workspace_name: workspace.workspace_name.clone(),
+    };
+    registry::find(&daemon.registry_path, &api_workspace)
+        .map_err(|err| match err {
+            registry::RegistryError::SharedBacking(_) => {
+                Status::failed_precondition(err.to_string())
+            }
+            _ => Status::internal(err.to_string()),
+        })?
+        .filter(|entry| entry.kind == registry::Kind::Vfs)
         .ok_or_else(|| {
             Status::failed_precondition(format!(
                 "This jj-daemon doesn't serve workspace {} of repository {}",

@@ -2286,6 +2286,7 @@ mod tests {
                     workspace_name: "default".to_owned(),
                     backing_root: backing.clone(),
                     client_root: backing,
+                    kind: crate::registry::Kind::Local,
                 },
             )
             .unwrap();

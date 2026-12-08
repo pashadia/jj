@@ -229,7 +229,12 @@ pub fn resolve(
         .filter(|w| !w.repository_id.is_empty() && !w.workspace_name.is_empty())
         .ok_or_else(|| DaemonError::invalid("WORKSPACE_REQUIRED", "workspace is required"))?;
     let entry = registry::find(registry_path, &workspace)
-        .map_err(DaemonError::internal)?
+        .map_err(|err| match err {
+            registry::RegistryError::SharedBacking(_) => {
+                DaemonError::precondition(reason::WORKSPACE_NOT_SERVED, err)
+            }
+            _ => DaemonError::internal(err),
+        })?
         .ok_or_else(|| {
             DaemonError::precondition(
                 reason::WORKSPACE_NOT_SERVED,
@@ -355,4 +360,50 @@ pub fn resolve(
         },
         wire,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shared_backing_workspace_is_not_served() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        // Two workspaces on one backing workspace, as written by hand.
+        std::fs::write(
+            &registry_path,
+            r#"
+            [[workspace]]
+            repository_id = "repo-1"
+            workspace_name = "a"
+            backing_root = "/srv/backing"
+            client_root = "/home/user/a"
+
+            [[workspace]]
+            repository_id = "repo-1"
+            workspace_name = "b"
+            backing_root = "/srv/backing"
+            client_root = "/home/user/b"
+            "#,
+        )
+        .unwrap();
+        let request = v1alpha::ResolveInvocationRequest {
+            workspace: Some(v1alpha::WorkspaceRef {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "a".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let Err(err) = resolve(&request, "name".to_owned(), &registry_path) else {
+            panic!("resolved a workspace sharing its backing workspace");
+        };
+        assert_eq!(err.code, tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(err.reason, reason::WORKSPACE_NOT_SERVED, "{err:?}");
+        assert!(
+            err.message.contains("remove one of them from"),
+            "{}",
+            err.message
+        );
+    }
 }

@@ -484,6 +484,53 @@ async fn test_errors() {
     }
 }
 
+/// Only VFS workspaces are listed and served: a workspace registered with
+/// `workspace add` has no mount.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_only_vfs_workspaces_are_served() {
+    let harness = Harness::new().await;
+    let registry_path = harness.daemon().registry_path.clone();
+    let local_dir = registry_path.parent().unwrap().join("local");
+    std::fs::create_dir(&local_dir).unwrap();
+    crate::registry::add(
+        &registry_path,
+        &crate::registry::Entry {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: "local".to_owned(),
+            // A backing workspace serves one workspace only.
+            backing_root: harness.backing.with_file_name("local-backing"),
+            client_root: local_dir,
+            kind: crate::registry::Kind::Local,
+        },
+    )
+    .unwrap();
+    let mut client = harness.objects().await;
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let listed: Vec<_> = response
+        .workspaces
+        .iter()
+        .map(|info| info.workspace.clone().unwrap())
+        .collect();
+    assert_eq!(listed, vec![harness.workspace.clone()]);
+    let local = v1alpha::WorkspaceRef {
+        repository_id: "repo-1".to_owned(),
+        workspace_name: "local".to_owned(),
+    };
+    let status = client
+        .write_symlink(v1alpha::WriteSymlinkRequest {
+            workspace: Some(local),
+            repo_path: "link".to_owned(),
+            target: "target".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+}
+
 /// No `VfsObjects` call takes the workspace lock: they all answer while a
 /// command holds it.
 #[tokio::test(flavor = "multi_thread")]

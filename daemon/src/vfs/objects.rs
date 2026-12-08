@@ -194,7 +194,30 @@ impl VfsObjects for Services {
             let entries = registry::load(&daemon.registry_path)
                 .map_err(|err| Status::internal(err.to_string()))?;
             let mut workspaces = vec![];
-            for entry in &entries {
+            let served = registry::served(&daemon.registry_path, &entries);
+            for (index, (entry, served)) in entries.iter().zip(served).enumerate() {
+                if entry.kind != registry::Kind::Vfs {
+                    continue;
+                }
+                // A workspace sharing its backing workspace mustn't be
+                // served, nor hide the others. A VFS partner names the same
+                // pair: report it once, from the first of the two.
+                if let Err(err) = served {
+                    let reported_by_partner = match &err {
+                        registry::RegistryError::SharedBacking(shared) => {
+                            entries[..index].iter().any(|e| {
+                                e.kind == registry::Kind::Vfs
+                                    && e.repository_id == shared.other_repository_id
+                                    && e.workspace_name == shared.other_workspace_name
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !reported_by_partner {
+                        eprintln!("jj-daemon: {err}");
+                    }
+                    continue;
+                }
                 match workspace_info(&daemon, entry) {
                     Ok(info) => workspaces.push(info),
                     // One broken workspace mustn't hide the others.
