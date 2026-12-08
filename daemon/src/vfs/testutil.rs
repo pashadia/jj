@@ -526,3 +526,36 @@ impl ScriptedJjfsd {
             .file_id
     }
 }
+
+/// A clock that moves only when the test says so.
+pub(crate) struct ManualClock {
+    now: tokio::sync::watch::Sender<std::time::Instant>,
+}
+
+impl ManualClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: tokio::sync::watch::Sender::new(std::time::Instant::now()),
+        })
+    }
+
+    pub fn advance(&self, by: std::time::Duration) {
+        self.now.send_modify(|now| *now += by);
+    }
+}
+
+impl super::throttle::Clock for ManualClock {
+    fn now(&self) -> std::time::Instant {
+        *self.now.borrow()
+    }
+
+    fn sleep_until(
+        &self,
+        deadline: std::time::Instant,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        let mut now = self.now.subscribe();
+        Box::pin(async move {
+            now.wait_for(|now| *now >= deadline).await.ok();
+        })
+    }
+}
