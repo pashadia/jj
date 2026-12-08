@@ -35,6 +35,7 @@ mod invocation;
 mod ledger;
 mod publish;
 mod query;
+mod server;
 mod service;
 mod vfs;
 

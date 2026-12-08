@@ -135,6 +135,8 @@ hegeltest = { workspace = true }
 hyper-util = { workspace = true }
 insta = { workspace = true }
 jj-daemon = { workspace = true }
+jj-server-common = { workspace = true }
+jj-server-lib = { workspace = true }
 jjfsd-proto = { workspace = true }
 jsonschema = { workspace = true }
 prost = { workspace = true }

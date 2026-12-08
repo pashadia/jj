@@ -2114,11 +2114,23 @@ fn execute(
     // `--ignore-working-copy`.
     let may_update_working_copy = matches!(invocation.at_operation.as_deref(), None | Some("@"))
         && spec.snapshot_policy() != v1alpha::SnapshotPolicy::Skip;
+    // In jj-server, an operation that moves the workspace's `@` (in the
+    // working copy, or only in the view, as with `--ignore-working-copy`)
+    // first moves the workspace's record there: it must be at an operation
+    // this one builds on.
+    let moves_wc = tx.base_repo().view().get_wc_commit_id(&ws_name)
+        != tx.repo().view().get_wc_commit_id(&ws_name);
+    let claim = if may_update_working_copy || moves_wc {
+        crate::server::Claim::of(&workspace, &invocation.settings)?
+    } else {
+        None
+    };
     let published = publish::publish(
         tx,
         &op_description,
         &workspace,
         invocation,
+        claim.as_ref(),
         // A VFS workspace checks the new `@` out on jjfsd before publishing.
         |operation| {
             crate::vfs::flow::check_out_before_publish(

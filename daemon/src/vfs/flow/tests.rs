@@ -1589,6 +1589,7 @@ async fn test_command_checkout_answer_lost_is_published_on_reattach() {
             "new empty commit",
             &workspace,
             &invocation,
+            None,
             |operation| {
                 super::check_out_before_publish(&daemon, &workspace, &invocation, true, operation)
             },
@@ -1625,4 +1626,87 @@ async fn test_command_checkout_answer_lost_is_published_on_reattach() {
             .operation_id(),
         repo.op_id()
     );
+}
+
+/// In jj-server: a snapshot's checkout is applied but its answer lost, and
+/// jj-daemon's own work then runs as another user (a command from another
+/// environment came in meanwhile). The re-attach with the new tree still
+/// publishes the snapshot and moves the record: the record is still where
+/// the snapshot found it, whichever user publishes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_reattach_as_another_user_publishes_the_pending_checkout() {
+    let harness = Harness::new_server().await;
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let file = jjfsd.write_file(b"a\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed(
+            "a",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before, "not published yet");
+
+    harness.set_user_email("another.user@example.com");
+    let attached = ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone()).await;
+    assert!(attached.is_ok(), "{:?}", attached.err());
+    assert_eq!(
+        harness.repo().operation().metadata().description,
+        "snapshot working copy"
+    );
+    assert_eq!(pending_root(&harness), None);
+}
+
+/// In jj-server: the snapshot checked the record, then failed before it
+/// asked jjfsd to check out (recording the pending checkout failed). The
+/// record doesn't move: nothing was published.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_failure_after_the_check_leaves_the_record() {
+    let harness = Harness::new_server().await;
+    let before = harness.repo().op_id().clone();
+    let record = harness.record_operation();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let file = jjfsd.write_file(b"a\n").await;
+    // Writing the VFS state goes through this temporary file.
+    std::fs::create_dir(
+        harness
+            .backing
+            .join(".jj")
+            .join("working_copy")
+            .join("vfs_state.toml.tmp"),
+    )
+    .unwrap();
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed(
+            "a",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    let err = snapshot.await.unwrap_err();
+    assert!(err.message.contains("vfs_state.toml"), "{err:?}");
+    jjfsd.expect_no_request().await;
+    assert_eq!(harness.repo().op_id(), &before);
+    assert_eq!(harness.record_operation(), record);
 }

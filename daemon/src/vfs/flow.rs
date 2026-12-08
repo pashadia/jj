@@ -131,6 +131,7 @@ pub(crate) fn reconcile_attach(
     let repo = engine::load_repo_reporting(&workspace, &invocation, &mut vec![])?;
     let name = workspace.workspace_name().to_owned();
     let repo_loader = workspace.repo_loader().clone();
+    let claim = crate::server::Claim::of(&workspace, &invocation.settings)?;
     let mut locked = workspace
         .start_working_copy_mutation()
         .block_on()
@@ -143,7 +144,22 @@ pub(crate) fn reconcile_attach(
     {
         let operation_id = match &pending.operation_id {
             Some(id) => {
-                crate::publish::publish_written_operation(&repo_loader, id)?;
+                if let Err(err) =
+                    crate::publish::publish_written_operation(&repo_loader, id, claim.as_ref())
+                {
+                    if err.reason == crate::server::WORKSPACE_MOVED_ON_SERVER {
+                        // Another client moved the record meanwhile: the
+                        // snapshot can't be published, and jjfsd must serve
+                        // @ again.
+                        log_dropped(&workspace_key, &pending);
+                        wc.clear_pending().map_err(backend)?;
+                        return Err(DaemonError {
+                            hints: vec![RESTART_HINT.to_owned()],
+                            ..err
+                        });
+                    }
+                    return Err(err);
+                }
                 id.clone()
             }
             None => old_operation,
@@ -213,6 +229,8 @@ pub(crate) fn snapshot(
     let result = control::snapshot(daemon, &key).map_err(control_error)?;
     let repo = engine::load_repo_reporting(workspace, invocation, notices)?;
     let name = workspace.workspace_name().to_owned();
+    // In jj-server, the snapshot moves the workspace's record there first.
+    let claim = crate::server::Claim::of(workspace, &invocation.settings)?;
     let mut locked = workspace
         .start_working_copy_mutation()
         .block_on()
@@ -275,6 +293,24 @@ pub(crate) fn snapshot(
                 .map_err(backend)?,
         )
     };
+    // In jj-server, the record must be at an operation this snapshot builds
+    // on, checked before jjfsd changes anything. The record moves with the
+    // publish below, in one jj-server call.
+    let checked = match claim
+        .as_ref()
+        .zip(unpublished.as_ref())
+        .map(|(claim, written)| claim.check(written.operation()))
+        .transpose()
+    {
+        Ok(checked) => checked,
+        Err(err) => {
+            if let Some(unpublished) = unpublished {
+                // Kept in the stores, but not published.
+                drop(unpublished.leave_unpublished());
+            }
+            return Err(err);
+        }
+    };
     // Check out the new tree on jjfsd: it retires the entries the snapshot
     // saw, and keeps later ones.
     let root = flatten(&new_tree).block_on().map_err(backend)?.to_bytes();
@@ -295,15 +331,36 @@ pub(crate) fn snapshot(
             drop(unpublished.leave_unpublished());
         }
         if err.is_uncertain() {
+            // The re-attach publishes it.
             return Err(uncertain_checkout(err));
         }
         vfs_locked(&mut locked).clear_pending().map_err(backend)?;
         return Err(control_error(err));
     }
     // Publish.
-    let repo = match unpublished {
-        Some(unpublished) => crate::publish::publish_operation(unpublished)?,
-        None => repo,
+    let repo = match (unpublished, claim.as_ref().zip(checked.as_ref())) {
+        (Some(unpublished), Some((claim, checked))) => {
+            let written = unpublished.leave_unpublished();
+            if let Err(err) = claim.publish(checked, written.operation()) {
+                if err.reason == crate::server::WORKSPACE_MOVED_ON_SERVER {
+                    // Another client moved the record after the check: jjfsd
+                    // serves the new tree, but its operation can't be
+                    // published. The working copy stays where it was.
+                    if let Some(pending) = vfs_locked(&mut locked).pending().cloned() {
+                        log_dropped(&key, &pending);
+                    }
+                    vfs_locked(&mut locked).clear_pending().map_err(backend)?;
+                    return Err(DaemonError {
+                        hints: vec![RESTART_HINT.to_owned()],
+                        ..err
+                    });
+                }
+                return Err(err);
+            }
+            written
+        }
+        (Some(unpublished), None) => crate::publish::publish_operation(unpublished)?,
+        (None, _) => repo,
     };
     locked
         .finish(repo.op_id().clone())

@@ -98,9 +98,11 @@ pub(crate) trait HeadSource: Send + Sync {
     ) -> Result<OperationId, DaemonError>;
 }
 
-/// The latest head in the local backing repository: its operation heads,
-/// merged as a command merges them. Another jj-daemon or jj process that
-/// publishes to the same repository stands in for another machine.
+/// The latest head of the backing repository: its operation heads, merged as
+/// a command merges them. With jj-server's stores, those are the server's:
+/// another machine's operations show up there. With local stores, another
+/// jj-daemon or jj process that publishes to the same repository stands in
+/// for another machine.
 pub(crate) struct LocalHeads;
 
 impl HeadSource for LocalHeads {
@@ -117,12 +119,12 @@ impl HeadSource for LocalHeads {
     }
 }
 
-/// The latest head on jj-server: the operation the server records for the
-/// workspace. Not wired yet: jj-daemon doesn't link jj-server's client
-/// library yet.
+/// The workspace's head on jj-server: the operation its record names, rather
+/// than the repository's latest. Not wired yet: [`LocalHeads`] already reads
+/// jj-server's operation heads when the stores are jj-server's.
 ///
-/// TODO(jj-server): once jj-daemon loads its workspaces from jj-server's
-/// stores, implement `latest_operation` as:
+/// TODO(jj-server): if fetch should follow the record instead, implement
+/// `latest_operation` as:
 ///
 /// 1. `commit_cloud.workspace.WorkspaceService/GetWorkspace` with
 ///    `GetWorkspaceRequest { repo_id: invocation.workspace.repository_id,
@@ -136,12 +138,9 @@ impl HeadSource for LocalHeads {
 /// operation store, which with jj-server's store factories calls
 /// `commit_cloud.op_store.OpStoreService/ReadOperation` and `ReadView`, and
 /// the trees through the backend (`ReadTree`). Nothing else in fetch
-/// changes; [`default_head_source`] picks this source for workspaces whose
-/// stores are jj-server's.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used once jj-daemon links jj-server's client")
-)]
+/// changes; [`default_head_source`] would pick this source for workspaces
+/// whose stores are jj-server's.
+#[cfg_attr(not(test), expect(dead_code, reason = "not wired yet"))]
 pub(crate) struct JjServerHeads;
 
 impl HeadSource for JjServerHeads {
@@ -157,9 +156,8 @@ impl HeadSource for JjServerHeads {
     }
 }
 
-/// The head source of jj-daemon's workspaces: the local backing repository,
-/// until jj-daemon stores its workspaces in jj-server (then
-/// [`JjServerHeads`]).
+/// The head source of jj-daemon's workspaces: the backing repository's
+/// operation heads, local or jj-server's.
 pub(crate) fn default_head_source() -> &'static dyn HeadSource {
     &LocalHeads
 }

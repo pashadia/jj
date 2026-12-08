@@ -28,6 +28,8 @@ mod test_copy_detection;
 #[cfg(all(unix, feature = "jj-daemon"))]
 mod test_daemon_contract;
 #[cfg(all(unix, feature = "jj-daemon"))]
+mod test_daemon_server;
+#[cfg(all(unix, feature = "jj-daemon"))]
 mod test_daemon_vfs;
 #[cfg(all(unix, feature = "jj-daemon"))]
 mod test_daemon_workspace;
