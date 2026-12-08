@@ -29,10 +29,13 @@
 //! that writes go to the new change: it lands there, on top of the
 //! described commit.
 //!
-//! Not checked: that jj-server sees connections from jj-daemon only.
-//! jj-server logs a peer address only for `DeleteRepository` (its audit
-//! log), so the harness cannot tell which processes connected; sampling
-//! its TCP connections from `/proc` would miss short-lived ones.
+//! On the server backend, the test also needs jj-server to see connections
+//! from jj-daemon only, which it cannot check: jj-server logs a peer
+//! address only for `DeleteRepository` (its audit log), so the harness
+//! cannot tell which processes connected, and sampling its TCP connections
+//! from `/proc` would miss short-lived ones. That last step is a known red,
+//! "not implemented: jj-server connection log", so that it shows in the
+//! report.
 
 use std::time::Duration;
 
@@ -43,6 +46,7 @@ use jj_acceptance::check_eq;
 use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::launch;
+use jj_acceptance::launch::NotAvailable;
 use jj_acceptance::process::CmdOutput;
 use jj_acceptance::process::poll_until;
 use jj_acceptance::run_test;
@@ -60,6 +64,10 @@ const COMMANDS: [&[&str]; 4] = [&["log"], &["describe", "-m", MESSAGE], &["new"]
 const EDITED: &str = "pub fn answer() -> u32 {\n    45\n}\n";
 /// jj-daemon snapshots a dirty mount within 2 s; the rest is margin.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
+/// What the server variant's last step reports, and why.
+const CONNECTION_LOG: &str = "jj-server connection log";
+const CONNECTION_LOG_REASON: &str = "jj-server records no peer address per connection, so the \
+                                     harness cannot check that only jj-daemon connects";
 
 #[test]
 fn local() {
@@ -231,4 +239,14 @@ fn body(backend: Backend) {
         format!("M {path}\n"),
         "the edited commit must change {path} only"
     );
+
+    if backend == Backend::Server {
+        let expected = format!("not implemented: {CONNECTION_LOG}");
+        expect_red(CONNECTION_LOG_REASON, &expected, || {
+            panic!(
+                "{}: cannot check that jj-server saw connections from jj-daemon only",
+                NotAvailable::NotImplemented(CONNECTION_LOG.to_owned()).red_message()
+            );
+        });
+    }
 }
