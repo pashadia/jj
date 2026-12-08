@@ -176,6 +176,7 @@ store in the temporary root (`jj-server-state/`).
 | `self_test::jj_server` | jj-server on a free port, fixture import, workspace record read back with `GetWorkspace`, files read at its commit from the server (the read fails once it is stopped), clean teardown |
 | `self_test::fuse` | a trivial in-process `fuser` file system mounts, serves a file, unmounts |
 | `self_test::teardown` | the local stack with jjfsd killed by SIGKILL: teardown leaves no mount |
+| `self_test::teardown_after_panic` | a panic inside a local stack's scope, under `catch_unwind`, with a detached grandchild in the mount: the teardown during the unwind leaves no mount and no process of the test |
 | `self_test::sweep` | the startup sweep kills the processes of a dead test's root and keeps the root, marked `kept` |
 | `self_test::process_cleanup` | the process scan kills a grandchild known only by its working directory, and spares an own process that names another root |
 | `rapid_saves` | after 5 s without an operation, five saves of one file within 1 s make one or two operations (jj-daemon snapshots at most every 2 s), counted by walking the op log back to the head before them, started at least 1 s (half the interval) apart, and the newest holds the fifth save's bytes; saving the same bytes again makes no operation within 5 s |

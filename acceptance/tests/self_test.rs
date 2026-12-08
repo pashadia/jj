@@ -29,6 +29,10 @@
 //!   of the test, and a detached grandchild whose only tie to the test is
 //!   its working directory in the mount; teardown must leave no mount and
 //!   kill the grandchild.
+//! * `teardown_after_panic`: a panic inside a `Stack`'s scope, under
+//!   `catch_unwind`, with a detached grandchild in the mount: the unwind's
+//!   teardown must leave no mount and no process of the test (a teardown
+//!   problem it records fails the test too, in `run_test`).
 //! * `sweep`: the startup sweep kills the processes of a root whose test
 //!   process is gone, and keeps the root (marked `kept`) for its logs.
 //! * `process_cleanup`: the `/proc` scan kills a grandchild known only by its
@@ -401,6 +405,59 @@ fn teardown_body() {
     assert_eq!(
         mount::mounts_under(&stack.ctx.root).unwrap(),
         Vec::<std::path::PathBuf>::new()
+    );
+}
+
+#[test]
+fn teardown_after_panic() {
+    run_test(
+        "self_test::teardown_after_panic",
+        "local",
+        Backend::Local.needs(),
+        teardown_after_panic_body,
+    );
+}
+
+const PANIC_MESSAGE: &str = "self-test panic inside the stack's scope";
+
+fn teardown_after_panic_body() {
+    let mut root = None;
+    let mut grandchild = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let stack = Stack::start(Backend::Local);
+        root = Some(stack.ctx.root.clone());
+        grandchild = Some(detached_grandchild(&stack.ctx, &stack.mount));
+        panic!("{PANIC_MESSAGE}");
+    }));
+    let message = jj_acceptance::red::panic_message(&*result.expect_err("the scope must panic"));
+    assert_eq!(
+        message, PANIC_MESSAGE,
+        "the scope panicked for another reason"
+    );
+    let root = root.expect("the stack started");
+    let grandchild = grandchild.expect("the grandchild started");
+    // Whatever the unwind left, so that this test cleans up either way.
+    let grandchild_dead = poll_until(Duration::from_secs(5), || process_dead(grandchild));
+    let left = kill_root_processes(&root);
+    let mounts = mount::mounts_under(&root);
+    for mount_point in mounts.iter().flatten() {
+        mount::unmount(mount_point);
+    }
+    if mounts.as_ref().is_ok_and(Vec::is_empty) {
+        std::fs::remove_dir_all(&root).ok();
+    }
+    assert!(
+        grandchild_dead,
+        "the teardown after a panic left the grandchild {grandchild} whose cwd is in the mount"
+    );
+    assert_eq!(
+        left.killed, 0,
+        "the teardown after a panic left processes of the test (killed now: {left:?})"
+    );
+    assert_eq!(
+        mounts.unwrap(),
+        Vec::<std::path::PathBuf>::new(),
+        "the teardown after a panic left mounts"
     );
 }
 
