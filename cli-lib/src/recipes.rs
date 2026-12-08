@@ -97,7 +97,8 @@ fn description(paragraphs: Option<&[String]>) -> v1alpha::DescriptionSpec {
     };
     v1alpha::DescriptionSpec {
         source: Some(source),
-        add_trailers: false,
+        // As stock jj commit, describe and new.
+        add_trailers: true,
     }
 }
 
@@ -148,6 +149,8 @@ pub fn commit(context: &Context, paragraphs: Option<&[String]>) -> v1alpha::Tran
             A::Rewrite(v1alpha::RewriteAction {
                 commits: Some(revset("@")),
                 description: Some(description(paragraphs)),
+                // As stock jj: @ is rewritten even if nothing changes.
+                force_rewrite: true,
                 ..Default::default()
             }),
         ),

@@ -699,6 +699,40 @@ pub fn update_working_copy(
     Ok(Some(stats))
 }
 
+/// The bookmarks `experimental-advance-branches` lets `jj commit` move, as
+/// jj-cli's `load_advance_bookmarks_matcher`: None if no bookmark is
+/// enabled.
+pub fn advance_bookmarks_matcher(
+    settings: &jj_lib::settings::UserSettings,
+) -> Result<Option<jj_lib::str_util::StringMatcher>, DaemonError> {
+    let get = |key: &str| -> Result<Vec<String>, DaemonError> {
+        settings
+            .get(jj_lib::config::ConfigNamePathBuf::from_iter([
+                "experimental-advance-branches",
+                key,
+            ]))
+            .map_err(|err| {
+                DaemonError::from_command_error("CONFIG", &jj_cli::command_error::config_error(err))
+            })
+    };
+    let enabled = get("enabled-branches")?;
+    let disabled = get("disabled-branches")?;
+    // Both are parsed first, so that an invalid pattern fails even when no
+    // bookmark is enabled.
+    let ui = jj_cli::ui::Ui::null();
+    let parse = |names: &[String]| {
+        jj_cli::revset_util::parse_union_name_patterns(&ui, names)
+            .map_err(|err| DaemonError::from_command_error("CONFIG", &err))
+    };
+    let enabled_expression = parse(&enabled)?;
+    let disabled_expression = parse(&disabled)?;
+    if enabled.is_empty() {
+        return Ok(None);
+    }
+    let expression = enabled_expression.intersection(disabled_expression.negated());
+    Ok(Some(expression.to_matcher()))
+}
+
 #[cfg(test)]
 mod tests {
     use jj_lib::revset::RevsetEvaluationError;

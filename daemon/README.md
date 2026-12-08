@@ -64,7 +64,8 @@ Defaults:
 
 Supported:
 - `jj log` (without paths or `-p`), `jj status`, `jj op log`, `jj file show` (without `-T`);
-- `jj new` (without `-A`/`-B`), `jj edit`, `jj describe -m`, and `jj describe` with the editor;
+- `jj new` (without `-A`/`-B`, with `templates.new_description`), `jj edit`, `jj describe -m`, and `jj describe` with the editor;
+- `jj commit -m` and `jj commit` with the editor, with `templates.commit_trailers` (also for `jj describe` and `jj new -m`) and `experimental-advance-branches`. Not yet: paths (a partial commit), `-i`/`--interactive`, `--tool`, and `--editor` together with `-m`. In a VFS workspace the new `@` has the committed tree, so jjfsd needs no checkout, and a write made during the command stays in jjfsd for the next snapshot, which puts it in the new `@`;
 - `jj version` (jj's version, then jj-daemon's) and `jj --version`, also with jj-daemon down.
 - `jj workspace fetch`, in VFS workspaces only (see "The VFS protocol"). Stock jj has no such command. Of the global flags it honours `-R`/`--repository` (which workspace) and `--quiet`, ignores `--color`, `--no-pager` and `--debug`, and refuses the rest. It resolves no configuration, so `ui.quiet = true` in a config file is ignored. Neither `jj help workspace fetch` nor `jj workspace --help` lists it, and it is recognised only as the literal words `workspace fetch`: an alias for `workspace` doesn't reach it.
 

@@ -423,6 +423,8 @@ pub enum ReportLine {
     Text(String),
     /// A "Warning: " line.
     Warning(String),
+    /// A "Hint: " line, a status message (none with `--quiet`).
+    Hint(String),
     /// `prefix` followed by `templates.commit_summary` of `commit`.
     Commit { prefix: String, commit: Commit },
     /// `prefix` followed by `templates.op_summary` of `operation`.
@@ -477,6 +479,9 @@ pub fn render_report_lines(
                     formatter.labeled("warning").with_heading("Warning: "),
                     "{text}"
                 )
+            }
+            ReportLine::Hint(text) => {
+                writeln!(formatter.labeled("hint").with_heading("Hint: "), "{text}")
             }
             ReportLine::Commit { prefix, commit } => write!(formatter, "{prefix}")
                 .and_then(|()| commit_template.format(commit, formatter.as_mut()))
@@ -1090,6 +1095,53 @@ fn write_file_value(
             )),
     }
     Ok(())
+}
+
+/// `commit`'s description with the trailers of `templates.commit_trailers`
+/// added, as jj-cli's `add_trailers_with_template`; None if that template is
+/// empty.
+pub fn add_trailers(
+    repo: &ReadonlyRepo,
+    revsets: &Revsets,
+    config: &StackedConfig,
+    commit: &Commit,
+) -> Result<Option<String>, DaemonError> {
+    let text = config
+        .get::<String>("templates.commit_trailers")
+        .map_err(DaemonError::internal)?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let templates = Templates::new(repo, revsets, config)?;
+    let template = templates.commit_template(&text, &[])?;
+    jj_cli::description_util::add_trailers_with_template(&template, commit)
+        .map(Some)
+        .map_err(|err| DaemonError::from_command_error("TRAILERS", &err))
+}
+
+/// `templates.new_description` rendered for `commit`, as stock jj new
+/// without `-m` describes its commit; None if that template is empty.
+pub fn render_new_description(
+    repo: &ReadonlyRepo,
+    revsets: &Revsets,
+    config: &StackedConfig,
+    commit: &Commit,
+) -> Result<Option<String>, DaemonError> {
+    let text = config
+        .get::<String>("templates.new_description")
+        .map_err(DaemonError::internal)?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let templates = Templates::new(repo, revsets, config)?;
+    let template = templates.commit_template(&text, &[])?;
+    let mut output = Vec::new();
+    template
+        .format(commit, &mut PlainTextFormatter::new(&mut output))
+        .map_err(DaemonError::internal)?;
+    Ok(Some(jj_cli::text_util::complete_newline(
+        String::from_utf8_lossy(&output).into_owned(),
+    )))
 }
 
 /// The text stock jj opens the editor with to describe `commit`:
