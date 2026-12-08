@@ -153,7 +153,10 @@ An observer reads the backend from outside the stack: on `local`, the fork's
 repository; on `server`, jj-server's CLI in another workspace of the
 repository (`observer`, its own `server clone` at the root commit). Neither
 reads the backing workspace: `add-vfs` makes its working copy jj-daemon's
-own type, which neither CLI can load. The head operation is the operation
+own type, which neither CLI can load. Every observer read is at one
+operation (`--at-op @` unless it names one), so observing writes no
+operation; with several operation heads, where jj would write their merge,
+the read fails as a harness error. The head operation is the operation
 head `jj op log` shows, on both backends, so a check that no operation was
 made sees every published operation. On `server`, jj-server's workspace
 record of `default` (`GetWorkspace`) moves only with an operation that

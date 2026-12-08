@@ -34,15 +34,15 @@
 //!   itself: `workspace add-vfs` makes its working copy jj-daemon's own type
 //!   (`jj_vfs`), which only jj-daemon can load. Not the mount: reading
 //!   through jj-daemon would observe the system under test with itself.
-//!   `--ignore-working-copy` never snapshots, so observing changes nothing,
-//!   unless the repository has several operation heads, which jj merges.
 //! * Server: jj-server's CLI with `--ignore-working-copy` in another
 //!   workspace of the repository (`observer`, its own `server clone` at the
-//!   root commit), for the same reason as on the local backend. These reads
-//!   write no operation, unless jj-server has several operation heads: the
-//!   CLI then merges them and publishes the merge operation, which a test
-//!   counts as one more operation. A red about an extra merge operation has
-//!   that cause.
+//!   root commit), for the same reason as on the local backend.
+//!
+//! Observing writes no operation: `--ignore-working-copy` never snapshots,
+//! and every read is at one operation, `--at-op @` unless it names one. jj
+//! would merge several operation heads into a new operation; with `--at-op
+//! @` it fails instead ("resolved to more than one operation"), which the
+//! observer reports as a harness error.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -618,19 +618,32 @@ impl Stack {
     }
 
     /// The observer's command with `args`, killed after `timeout`; `Err`
-    /// says how it failed.
+    /// says how it failed. Read-only: at `--at-op @` unless `args` name an
+    /// operation. Panics, as a harness error, if the repository has
+    /// several operation heads.
     fn try_observe(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
         let mut all = vec!["--ignore-working-copy"];
+        if !args.contains(&"--at-op") {
+            all.extend(["--at-op", "@"]);
+        }
         all.extend_from_slice(args);
         let output = match self.observer.as_ref().expect("the stack has no observer") {
             Observer::Local { dir } => launch::jj(&self.ctx, dir, &all, timeout),
             Observer::Server { dir, .. } => launch::server_cli(&self.ctx, dir, &all, timeout),
         };
         if output.success() {
-            Ok(output.stdout)
-        } else {
-            Err(format!("observer: {}", output.describe()))
+            return Ok(output.stdout);
         }
+        // jj's error for `--at-op @` on several operation heads.
+        assert!(
+            !output
+                .stderr_str()
+                .contains("resolved to more than one operation"),
+            "the repository has several operation heads; the observer reads at one operation and \
+             would otherwise write their merge: {}",
+            output.describe()
+        );
+        Err(format!("observer: {}", output.describe()))
     }
 
     fn try_observe_str(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
