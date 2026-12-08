@@ -640,6 +640,25 @@ fn entry_path(repo_path: &str) -> Result<RepoPathBuf, ApplyError> {
     Ok(path)
 }
 
+/// Whether jj-server has file `id`: reads at most its first byte, which
+/// jj-server answers with `NotFound` (`ObjectNotFound`) for a missing file.
+/// A file jj-server's client still holds unsent is found without a call.
+/// The read counts as one fetch of the file in `stats`, with the bytes read.
+async fn server_file_exists(
+    server: &jj_server_lib::backend::JjServerBackend,
+    stats: &Stats,
+    path: &RepoPath,
+    id: &FileId,
+) -> Result<(), BackendError> {
+    use futures::StreamExt as _;
+    let mut chunks = server.read_file_range(path, id, 0, Some(1)).await?;
+    let fetched = stats.fetch(path.as_internal_file_string());
+    if let Some(chunk) = chunks.next().await.transpose()? {
+        fetched.add_bytes(chunk.len() as u64);
+    }
+    Ok(())
+}
+
 /// Checks every changed entry before any is applied, and returns them with
 /// their parsed paths. Only a deletion may have a reserved name: it records
 /// nothing, and jjfsd may report one once the user removed such a
@@ -647,7 +666,8 @@ fn entry_path(repo_path: &str) -> Result<RepoPathBuf, ApplyError> {
 /// of the store's ids and name an object of the store: the Git backend
 /// panics on an id of another length when it writes a tree, and an id of a
 /// missing object would leave a tree that names it. On the Git backend a
-/// file is looked up by its header, so its content isn't read again.
+/// file is looked up by its header, and in jj-server by its first byte, so
+/// its content isn't read again.
 async fn check_entries<'a>(
     store: &Arc<Store>,
     stats: &Stats,
@@ -658,6 +678,7 @@ async fn check_entries<'a>(
     let git_repo = store
         .backend_impl::<jj_lib::git_backend::GitBackend>()
         .map(|backend| backend.git_repo());
+    let server = store.backend_impl::<jj_server_lib::backend::JjServerBackend>();
     let mut checked = Vec::with_capacity(entries.len());
     for entry in entries {
         let invalid = |message: String| ApplyError::Invalid {
@@ -695,15 +716,18 @@ async fn check_entries<'a>(
             Kind::File(file) => {
                 check_len("file_id", &file.file_id)?;
                 let id = FileId::new(file.file_id.clone());
-                let exists = match &git_repo {
+                let exists = match (&git_repo, server) {
                     // From the object's header, without reading the file.
-                    Some(repo) => {
+                    (Some(repo), _) => {
                         super::objects::git_object_size(repo, &id, gix::object::Kind::Blob)
                             .map(drop)
                     }
+                    // jj-lib's `read_file` downloads the whole file: ask for
+                    // its first byte instead.
+                    (None, Some(server)) => server_file_exists(server, stats, &path, &id).await,
                     // Elsewhere, opening the file is the cheapest lookup.
                     // It reads no bytes here, but is a fetch.
-                    None => store.read_file(&path, &id).await.map(|_| {
+                    (None, None) => store.read_file(&path, &id).await.map(|_| {
                         stats.fetch(path.as_internal_file_string());
                     }),
                 };
