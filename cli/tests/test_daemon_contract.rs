@@ -348,6 +348,28 @@ fn test_reads() {
     ");
 }
 
+/// Output larger than gRPC's default 4 MiB message limit reaches the client
+/// whole: jj-daemon sends rendered output in chunks.
+#[test]
+fn test_large_output() {
+    let mut contract = Contract::new();
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+    let big = line.repeat(6 * 1024 * 1024 / line.len());
+    contract.write_and_run(
+        &[("big.txt", &big)],
+        &[
+            "--config",
+            "snapshot.max-new-file-size=16MiB",
+            "commit",
+            "-m",
+            "big",
+        ],
+    );
+    let output = contract.run(&["file", "show", "-r", "@-", "big.txt"]);
+    assert_eq!(output.stdout.raw().len(), big.len());
+    assert!(output.stdout.raw() == big);
+}
+
 #[test]
 fn test_writes() {
     let mut contract = Contract::new();

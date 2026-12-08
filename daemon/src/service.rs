@@ -367,7 +367,8 @@ impl QueryService for Services {
             run_query(&daemon, &invocation, &query)
         })
         .await?;
-        let (tx, rx) = tokio::sync::mpsc::channel(notices.len() + 1);
+        let chunks = rendered_chunks(bytes);
+        let (tx, rx) = tokio::sync::mpsc::channel(notices.len() + chunks.len());
         for message in notices {
             tx.send(Ok(v1alpha::RunQueryResponse {
                 payload: Some(v1alpha::run_query_response::Payload::Diagnostic(
@@ -381,13 +382,31 @@ impl QueryService for Services {
             .await
             .map_err(|_| Status::cancelled("client went away"))?;
         }
-        tx.send(Ok(v1alpha::RunQueryResponse {
-            payload: Some(v1alpha::run_query_response::Payload::Rendered(bytes)),
-        }))
-        .await
-        .map_err(|_| Status::cancelled("client went away"))?;
+        for chunk in chunks {
+            tx.send(Ok(v1alpha::RunQueryResponse {
+                payload: Some(v1alpha::run_query_response::Payload::Rendered(chunk)),
+            }))
+            .await
+            .map_err(|_| Status::cancelled("client went away"))?;
+        }
         Ok(Response::new(ReceiverStream::new(rx)))
     }
+}
+
+/// The most rendered bytes in one `RunQueryResponse`: well below gRPC's
+/// default 4 MiB message limit, which the client keeps.
+const MAX_RENDERED_CHUNK: usize = 1024 * 1024;
+
+/// Rendered output in messages of at most [`MAX_RENDERED_CHUNK`] bytes; the
+/// client writes them out in order. Empty output is still one message.
+fn rendered_chunks(bytes: Vec<u8>) -> Vec<Vec<u8>> {
+    if bytes.len() <= MAX_RENDERED_CHUNK {
+        return vec![bytes];
+    }
+    bytes
+        .chunks(MAX_RENDERED_CHUNK)
+        .map(<[u8]>::to_vec)
+        .collect()
 }
 
 /// Refuses to tell one workspace about another's transaction.
@@ -2041,6 +2060,19 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rendered_chunks() {
+        assert_eq!(rendered_chunks(vec![]), vec![Vec::<u8>::new()]);
+        assert_eq!(rendered_chunks(b"abc".to_vec()), vec![b"abc".to_vec()]);
+        let big: Vec<u8> = (0..2 * MAX_RENDERED_CHUNK + 5).map(|i| i as u8).collect();
+        let chunks = rendered_chunks(big.clone());
+        assert_eq!(
+            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            [MAX_RENDERED_CHUNK, MAX_RENDERED_CHUNK, 5]
+        );
+        assert_eq!(chunks.concat(), big);
+    }
 
     #[test]
     fn test_unknown_invocation_reasons() {
