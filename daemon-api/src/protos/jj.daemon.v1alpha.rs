@@ -312,7 +312,7 @@ pub mod commit_selector {
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RevisionSet {
     /// Exactly one form.
-    #[prost(oneof = "revision_set::Selector", tags = "1, 2, 3")]
+    #[prost(oneof = "revision_set::Selector", tags = "1, 2, 3, 4")]
     pub selector: ::core::option::Option<revision_set::Selector>,
 }
 /// Nested message and enum types in `RevisionSet`.
@@ -330,7 +330,20 @@ pub mod revision_set {
         /// Output of an earlier step.
         #[prost(message, tag = "3")]
         StepOutput(super::StepOutputRef),
+        /// Revset expressions, one per argument, evaluated in turn: the set
+        /// keeps the order of the arguments and each commit once, as jj-cli's
+        /// `resolve_revsets_ordered` (`jj new A B` makes A the first parent).
+        #[prost(message, tag = "4")]
+        Revsets(super::Revsets),
     }
+}
+/// Revset expressions in the order given.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Revsets {
+    /// The expressions.
+    #[prost(string, repeated, tag = "1")]
+    pub revsets: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// A list of full commit IDs.
 #[allow(clippy::all)]

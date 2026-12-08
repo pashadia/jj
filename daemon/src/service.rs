@@ -1032,6 +1032,14 @@ impl Context<'_> {
                 .map(|b| CommitId::new(b.clone()))
                 .collect(),
             v1alpha::revision_set::Selector::StepOutput(output) => vec![self.step_commit(output)?],
+            v1alpha::revision_set::Selector::Revsets(list) => {
+                // jj-cli's `resolve_revsets_ordered`.
+                let mut ids = indexmap::IndexSet::new();
+                for text in &list.revsets {
+                    ids.extend(self.revsets.evaluate(self.base.as_ref(), text)?);
+                }
+                ids.into_iter().collect()
+            }
         };
         ids.iter()
             .map(|id| {
@@ -1041,6 +1049,21 @@ impl Context<'_> {
                     .map_err(DaemonError::internal)
             })
             .collect()
+    }
+
+    /// The commits of `set`, as new parents: like stock jj
+    /// (`compute_commit_location`), at least one, or a user error. jj-lib
+    /// asserts that a commit has parents. Send `Revsets` to keep the order
+    /// of the arguments, as stock jj does.
+    fn parents(&self, set: Option<&v1alpha::RevisionSet>) -> Result<Vec<Commit>, DaemonError> {
+        let parents = self.commits(set)?;
+        if parents.is_empty() {
+            return Err(DaemonError::invalid(
+                "NO_PARENTS",
+                "No revisions found to use as parent",
+            ));
+        }
+        Ok(parents)
     }
 }
 
@@ -1184,6 +1207,14 @@ fn execute(
         let value = match action {
             v1alpha::action::Action::Rewrite(rewrite) => {
                 let commits = context.commits(rewrite.commits.as_ref())?;
+                // As `jj describe` does: no transaction, and no "Nothing
+                // changed."
+                if commits.is_empty() && kind == v1alpha::CommandKind::Describe {
+                    base_lines.push(query::ReportLine::Text(
+                        "No revisions to describe.".to_owned(),
+                    ));
+                    early_exit = true;
+                }
                 if kind != v1alpha::CommandKind::Commit && !spec.ignore_immutable {
                     revsets.check_rewritable(
                         base.as_ref(),
@@ -1228,7 +1259,7 @@ fn execute(
                     ));
                 }
                 let parents = if location.onto.is_some() {
-                    context.commits(location.onto.as_ref())?
+                    context.parents(location.onto.as_ref())?
                 } else {
                     vec![context.commit(Some(&v1alpha::CommitSelector {
                         selector: Some(v1alpha::commit_selector::Selector::Revset("@".to_owned())),
@@ -1527,11 +1558,13 @@ fn execute(
                 let hexes =
                     |ids: &[CommitId]| ids.iter().map(CommitId::hex).collect::<Vec<_>>().join("|");
                 let short = |id: &CommitId| id.hex()[..12].to_owned();
-                let new_parent_ids: Vec<CommitId> = context
-                    .commits(location.onto.as_ref())?
-                    .iter()
-                    .map(|c| c.id().clone())
-                    .collect();
+                let destination = || -> Result<Vec<CommitId>, DaemonError> {
+                    Ok(context
+                        .parents(location.onto.as_ref())?
+                        .iter()
+                        .map(|c| c.id().clone())
+                        .collect())
+                };
                 let ids_of =
                     |set: Option<&v1alpha::RevisionSet>| -> Result<Vec<CommitId>, DaemonError> {
                         Ok(context
@@ -1541,58 +1574,65 @@ fn execute(
                             .collect())
                     };
                 // rebase.rs check_rebase_destinations.
-                let check_destinations = |roots: &[CommitId]| -> Result<(), DaemonError> {
-                    for root in roots {
-                        for parent in &new_parent_ids {
-                            if parent == root {
-                                return Err(DaemonError::invalid(
-                                    "REBASE_ONTO_ITSELF",
-                                    format!("Cannot rebase {} onto itself", short(root)),
-                                ));
-                            }
-                            if base
-                                .index()
-                                .is_ancestor(root, parent)
-                                .block_on()
-                                .map_err(DaemonError::internal)?
-                            {
-                                return Err(DaemonError::invalid(
-                                    "REBASE_ONTO_DESCENDANT",
-                                    format!(
-                                        "Cannot rebase {} onto descendant {}",
-                                        short(root),
-                                        short(parent)
-                                    ),
-                                ));
+                let check_destinations =
+                    |roots: &[CommitId], new_parent_ids: &[CommitId]| -> Result<(), DaemonError> {
+                        for root in roots {
+                            for parent in new_parent_ids {
+                                if parent == root {
+                                    return Err(DaemonError::invalid(
+                                        "REBASE_ONTO_ITSELF",
+                                        format!("Cannot rebase {} onto itself", short(root)),
+                                    ));
+                                }
+                                if base
+                                    .index()
+                                    .is_ancestor(root, parent)
+                                    .block_on()
+                                    .map_err(DaemonError::internal)?
+                                {
+                                    return Err(DaemonError::invalid(
+                                        "REBASE_ONTO_DESCENDANT",
+                                        format!(
+                                            "Cannot rebase {} onto descendant {}",
+                                            short(root),
+                                            short(parent)
+                                        ),
+                                    ));
+                                }
                             }
                         }
-                    }
-                    Ok(())
-                };
-                let target = match &mv.target {
+                        Ok(())
+                    };
+                // As rebase.rs plan_rebase_revisions, plan_rebase_source and
+                // plan_rebase_branch: the commits to move, then the
+                // destination, so that their errors come in that order.
+                let (target, new_parent_ids) = match &mv.target {
                     Some(v1alpha::move_commits_action::Target::Revisions(set)) => {
                         let ids = ids_of(Some(set))?;
                         if !spec.ignore_immutable {
                             revsets.check_rewritable(base.as_ref(), &ids)?;
                         }
+                        let new_parent_ids = destination()?;
                         if let Some(id) = ids.iter().find(|id| new_parent_ids.contains(id)) {
                             return Err(DaemonError::invalid(
                                 "REBASE_ONTO_ITSELF",
                                 format!("Cannot rebase {} onto itself", short(id)),
                             ));
                         }
-                        MoveCommitsTarget::Commits(ids)
+                        (MoveCommitsTarget::Commits(ids), new_parent_ids)
                     }
                     Some(v1alpha::move_commits_action::Target::Sources(set)) => {
                         let ids = ids_of(Some(set))?;
                         if !spec.ignore_immutable {
                             revsets.check_rewritable(base.as_ref(), &ids)?;
                         }
-                        check_destinations(&ids)?;
-                        MoveCommitsTarget::Roots(ids)
+                        let new_parent_ids = destination()?;
+                        check_destinations(&ids, &new_parent_ids)?;
+                        (MoveCommitsTarget::Roots(ids), new_parent_ids)
                     }
                     Some(v1alpha::move_commits_action::Target::Branches(set)) => {
                         let branch = ids_of(Some(set))?;
+                        let new_parent_ids = destination()?;
                         let roots = revsets.evaluate(
                             base.as_ref(),
                             &format!("roots(({})..({}))", hexes(&new_parent_ids), hexes(&branch)),
@@ -1600,8 +1640,8 @@ fn execute(
                         if !spec.ignore_immutable {
                             revsets.check_rewritable(base.as_ref(), &roots)?;
                         }
-                        check_destinations(&roots)?;
-                        MoveCommitsTarget::Roots(roots)
+                        check_destinations(&roots, &new_parent_ids)?;
+                        (MoveCommitsTarget::Roots(roots), new_parent_ids)
                     }
                     None => {
                         return Err(DaemonError::invalid(
@@ -2655,6 +2695,91 @@ mod tests {
         let transaction = result.transaction.as_ref().unwrap();
         assert_eq!(transaction.state(), v1alpha::TransactionState::Succeeded);
         assert_eq!(transaction.operation_ids.len(), 1, "{result:?}");
+    }
+
+    /// A destination revset that matches nothing is a user error, as in
+    /// stock jj (`compute_commit_location`), for `jj new` and `jj rebase`
+    /// alike: neither may reach jj-lib with no parents.
+    #[tokio::test]
+    async fn test_no_parents_is_a_user_error() {
+        let served = Served::new();
+        let onto = || {
+            Some(v1alpha::Location {
+                onto: Some(v1alpha::RevisionSet {
+                    selector: Some(v1alpha::revision_set::Selector::Revset("none()".to_owned())),
+                }),
+                ..Default::default()
+            })
+        };
+        let new = v1alpha::action::Action::NewCommit(v1alpha::NewCommitAction {
+            location: onto(),
+            ..Default::default()
+        });
+        let rebase = v1alpha::action::Action::MoveCommits(v1alpha::MoveCommitsAction {
+            location: onto(),
+            target: Some(v1alpha::move_commits_action::Target::Revisions(
+                v1alpha::RevisionSet {
+                    selector: Some(v1alpha::revision_set::Selector::Revset("@".to_owned())),
+                },
+            )),
+            ..Default::default()
+        });
+        for (id, command, action) in [
+            ("t1", v1alpha::CommandKind::New, new),
+            ("t2", v1alpha::CommandKind::Rebase, rebase),
+        ] {
+            let result = served.run(id, command, vec![action]).await;
+            let transaction = result.transaction.as_ref().unwrap();
+            assert_eq!(
+                transaction.state(),
+                v1alpha::TransactionState::Failed,
+                "{result:?}"
+            );
+            let error = transaction.error.as_ref().unwrap();
+            assert_eq!(error.message, "No revisions found to use as parent");
+            assert_eq!(error.code, i32::from(tonic::Code::InvalidArgument));
+        }
+    }
+
+    /// As stock jj's `plan_rebase_revisions`, `plan_rebase_source` and
+    /// `plan_rebase_branch`: the commits to rebase are resolved before the
+    /// destination, so their error comes first.
+    #[tokio::test]
+    async fn test_rebase_resolves_the_target_first() {
+        let served = Served::new();
+        let revset = |text: &str| v1alpha::RevisionSet {
+            selector: Some(v1alpha::revision_set::Selector::Revset(text.to_owned())),
+        };
+        for (id, target) in [
+            (
+                "t1",
+                v1alpha::move_commits_action::Target::Revisions(revset("nonexistent")),
+            ),
+            (
+                "t2",
+                v1alpha::move_commits_action::Target::Sources(revset("nonexistent")),
+            ),
+            (
+                "t3",
+                v1alpha::move_commits_action::Target::Branches(revset("nonexistent")),
+            ),
+        ] {
+            let rebase = v1alpha::action::Action::MoveCommits(v1alpha::MoveCommitsAction {
+                location: Some(v1alpha::Location {
+                    onto: Some(revset("none()")),
+                    ..Default::default()
+                }),
+                target: Some(target),
+                ..Default::default()
+            });
+            let result = served
+                .run(id, v1alpha::CommandKind::Rebase, vec![rebase])
+                .await;
+            let transaction = result.transaction.as_ref().unwrap();
+            assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
+            let message = &transaction.error.as_ref().unwrap().message;
+            assert!(message.contains("`nonexistent`"), "{message}");
+        }
     }
 
     #[tokio::test]
