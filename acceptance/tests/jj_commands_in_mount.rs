@@ -81,10 +81,12 @@ fn body(backend: Backend) {
     let stack = Stack::start(backend);
     let ctx = &stack.ctx;
 
-    // The plain checkout has the local backing repository's shape: the
+    // The plain checkout has the shape of both backends' repositories: the
     // fixture commit, `@` on it, and a second workspace `observer` at the
-    // root commit (`jj log` shows that workspace's `@`). This mirrors the
-    // local backend's observer workspace; the server backend has none.
+    // root commit (`jj log` shows that workspace's `@`), which is the
+    // stack's observer. The server backend makes the observer's `@` first;
+    // `jj log` prints the same either way (checked with the server variant
+    // running, at fork 9be15e03 and jj-server 48d11e81).
     let plain = ctx.root.join("plain");
     create_fixture_repo(ctx, &plain, false);
     let plain_observer = ctx.root.join("plain-observer");
