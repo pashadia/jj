@@ -599,12 +599,15 @@ message RenderOptions {
   OutputFormat format = 1;
   // Colour mode chosen by the client after terminal detection.
   ColorMode color = 2;
-  // Terminal width in columns, 0 if not a terminal.
+  // Terminal width in columns; 0 for jj-daemon's own.
   int32 terminal_width = 3;
   // Template text or config key (e.g. "templates.log").
   string template = 4;
   // Draw the graph.
   bool graph = 5;
+  // Time zone of `.local()` timestamps, in minutes east of UTC; unset for
+  // jj-daemon's own.
+  optional int32 local_tz_offset_minutes = 6;
 }
 
 // Client -> daemon messages of RunQuery.

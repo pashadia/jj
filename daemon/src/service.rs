@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use jj_cli::template_builder::with_local_tz_offset;
 use jj_daemon_api::capability;
 use jj_daemon_api::reason;
 use jj_daemon_api::v1alpha;
@@ -215,6 +216,25 @@ fn render_of(options: Option<&v1alpha::RenderOptions>) -> Render {
         color,
         width: options.map_or(0, |o| o.terminal_width),
     }
+}
+
+/// The first offset past what jiff accepts (±25:59:59): stock jj renders
+/// any offset beyond in UTC, and so does this one.
+const OUT_OF_RANGE_TZ_OFFSET_MINUTES: i32 = 26 * 60;
+
+/// The client's time zone for `.local()` timestamps, if it gave one;
+/// otherwise `.local()` uses jj-daemon's own. Offsets jiff rejects render in
+/// UTC, as in stock jj; they are clamped so that converting them to seconds
+/// can't overflow.
+fn local_tz_offset_of(options: Option<&v1alpha::RenderOptions>) -> Option<i32> {
+    options
+        .and_then(|o| o.local_tz_offset_minutes)
+        .map(|offset| {
+            offset.clamp(
+                -OUT_OF_RANGE_TZ_OFFSET_MINUTES,
+                OUT_OF_RANGE_TZ_OFFSET_MINUTES,
+            )
+        })
 }
 
 async fn blocking<T: Send + 'static>(
@@ -537,7 +557,10 @@ fn run_query(
         notices.extend(warnings);
         return Ok((notices, bytes));
     }
-    render_query(&repo, &name, &revsets, invocation, query).map(|bytes| (notices, bytes))
+    with_local_tz_offset(local_tz_offset_of(query.render.as_ref()), || {
+        render_query(&repo, &name, &revsets, invocation, query)
+    })
+    .map(|bytes| (notices, bytes))
 }
 
 /// jj's diff format flags for a `DiffQuery` (parsed daemon-side by jj's own
@@ -884,14 +907,17 @@ fn run_transaction(
                 // The notices its snapshot handed it, which this request
                 // owns.
                 let mut held = crate::vfs::HeldNotices::default();
-                let result = execute(
-                    &daemon,
-                    &invocation,
-                    &spec,
-                    &progress,
-                    &mut interact,
-                    &mut held,
-                );
+                let result =
+                    with_local_tz_offset(local_tz_offset_of(spec.report_render.as_ref()), || {
+                        execute(
+                            &daemon,
+                            &invocation,
+                            &spec,
+                            &progress,
+                            &mut interact,
+                            &mut held,
+                        )
+                    });
                 daemon.vfs.command_ended(held, result.is_ok());
                 result
             }
@@ -2340,6 +2366,23 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_local_tz_offset_of() {
+        let with = |offset| v1alpha::RenderOptions {
+            local_tz_offset_minutes: offset,
+            ..Default::default()
+        };
+        assert_eq!(local_tz_offset_of(None), None);
+        assert_eq!(local_tz_offset_of(Some(&with(None))), None);
+        assert_eq!(local_tz_offset_of(Some(&with(Some(0)))), Some(0));
+        assert_eq!(local_tz_offset_of(Some(&with(Some(137)))), Some(137));
+        assert_eq!(local_tz_offset_of(Some(&with(Some(-1080)))), Some(-1080));
+        assert_eq!(local_tz_offset_of(Some(&with(Some(1200)))), Some(1200));
+        assert_eq!(local_tz_offset_of(Some(&with(Some(-1559)))), Some(-1559));
+        assert_eq!(local_tz_offset_of(Some(&with(Some(99999)))), Some(1560));
+        assert_eq!(local_tz_offset_of(Some(&with(Some(i32::MIN)))), Some(-1560));
+    }
 
     #[test]
     fn test_rendered_chunks() {

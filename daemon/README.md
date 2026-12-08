@@ -206,7 +206,7 @@ The contract tests (`cli/tests/test_daemon_contract.rs`) run each command in two
 
 ## Known gaps
 
-- Time zone: jj-daemon renders local times in its own time zone, not the client's. The contract tests show UTC.
+- Time zone: jj-daemon renders `.local()` times in the client's time zone, but three things still use jj-daemon's own: the working-copy report of a VFS workspace fetch (`render_wc_report` in `src/vfs/fetch.rs`), the `after:`/`before:` date patterns of templates and revsets, and the timestamps that new commits and operations record (stock jj records the client's offset).
 - Unix only.
 - `RepositoryService` is in the interface but jj-daemon doesn't implement it.
 - No `jj-daemon workspace remove`: adding a workspace with the same name again fails with "already registered". To start over, pass a fresh `--registry PATH` to both `serve` and `workspace add`, or delete the entry from `workspaces.toml`.

@@ -218,6 +218,7 @@ pub struct Ui {
     progress_indicator: bool,
     formatter_factory: FormatterFactory,
     output: UiOutput,
+    term_width: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, clap::ValueEnum)]
@@ -348,6 +349,7 @@ impl Ui {
             progress_indicator: false,
             formatter_factory: FormatterFactory::plain_text(),
             output: UiOutput::Null,
+            term_width: None,
         }
     }
 
@@ -359,6 +361,7 @@ impl Ui {
             pager: PagerConfig::from_config(config)?,
             progress_indicator: config.get("ui.progress-indicator")?,
             output: UiOutput::new_terminal(),
+            term_width: None,
         })
     }
 
@@ -690,7 +693,14 @@ impl Ui {
     }
 
     pub fn term_width(&self) -> usize {
-        term_width().unwrap_or(80).into()
+        self.term_width
+            .unwrap_or_else(|| term_width().unwrap_or(80).into())
+    }
+
+    /// Makes [`Self::term_width`] return `width` instead of the width of
+    /// this process's terminal, for output rendered for another terminal.
+    pub fn set_term_width(&mut self, width: usize) {
+        self.term_width = Some(width);
     }
 }
 

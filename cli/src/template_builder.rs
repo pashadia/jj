@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::assert_matches;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io;
@@ -2204,6 +2205,36 @@ where
     );
 }
 
+thread_local! {
+    static LOCAL_TZ_OFFSET_MINS: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with templates built on this thread rendering `.local()`
+/// timestamps at `offset_mins` minutes east of UTC, instead of
+/// `JJ_TZ_OFFSET_MINS` or the system time zone. `None` keeps the default.
+///
+/// For servers that build templates for clients in other time zones.
+pub fn with_local_tz_offset<T>(offset_mins: Option<i32>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<i32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL_TZ_OFFSET_MINS.set(self.0);
+        }
+    }
+    let _restore = Restore(LOCAL_TZ_OFFSET_MINS.replace(offset_mins));
+    f()
+}
+
+/// The offset of `.local()` timestamps, in minutes east of UTC.
+pub fn local_tz_offset_mins() -> i32 {
+    LOCAL_TZ_OFFSET_MINS.get().unwrap_or_else(|| {
+        std::env::var("JJ_TZ_OFFSET_MINS")
+            .ok()
+            .and_then(|tz_string| tz_string.parse::<i32>().ok())
+            .unwrap_or_else(|| jiff::ZonedDateTime::now().offset().seconds() / 60)
+    })
+}
+
 fn register_timestamp_methods<'a, L>(table: &mut TemplateSymbolTable<'a, L>)
 where
     L: TemplateLanguage<'a> + ?Sized,
@@ -2267,10 +2298,7 @@ where
         "local",
         |_language, _diagnostics, _build_ctx, self_property, function| {
             function.expect_no_arguments()?;
-            let tz_offset = std::env::var("JJ_TZ_OFFSET_MINS")
-                .ok()
-                .and_then(|tz_string| tz_string.parse::<i32>().ok())
-                .unwrap_or_else(|| jiff::ZonedDateTime::now().offset().seconds() / 60);
+            let tz_offset = local_tz_offset_mins();
             let out_property = self_property.map(move |mut timestamp| {
                 timestamp.tz_offset = tz_offset;
                 timestamp
