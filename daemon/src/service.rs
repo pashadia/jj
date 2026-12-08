@@ -1192,9 +1192,7 @@ fn preset_description(spec: Option<&v1alpha::DescriptionSpec>) -> Option<String>
 /// first trailer would become the subject, and an undescribed commit can be
 /// discarded).
 fn add_trailers(
-    base: &jj_lib::repo::ReadonlyRepo,
-    revsets: &Revsets,
-    config: &jj_lib::config::StackedConfig,
+    templates: &query::CommitTemplates<'_>,
     spec: Option<&v1alpha::DescriptionSpec>,
     builder: &mut jj_lib::commit_builder::DetachedCommitBuilder,
 ) -> Result<(), DaemonError> {
@@ -1208,7 +1206,7 @@ fn add_trailers(
         .write_hidden()
         .block_on()
         .map_err(DaemonError::internal)?;
-    if let Some(text) = query::add_trailers(base, revsets, config, &temp)? {
+    if let Some(text) = templates.add_trailers(&temp)? {
         builder.set_description(text);
     }
     Ok(())
@@ -1267,11 +1265,22 @@ fn execute(
     }
     // Stock jj commit reads `experimental-advance-branches` before it opens
     // the editor, so an invalid pattern fails first.
+    // Command status lines, rendered like jj-cli does: against the base repo
+    // (abandon, undo) or the transaction's repo (bookmarks). The warnings of
+    // the advance-bookmarks patterns come first, as in stock jj.
+    let mut base_lines: Vec<query::ReportLine> = Vec::new();
     let commit_advance_matcher = if kind == v1alpha::CommandKind::Commit {
-        Some(engine::advance_bookmarks_matcher(&invocation.settings)?)
+        Some(engine::advance_bookmarks_matcher(
+            &invocation.settings,
+            &mut base_lines,
+        )?)
     } else {
         None
     };
+    // The templates of the commits the steps write, parsed once for all.
+    let templates_cell = std::cell::OnceCell::new();
+    let commit_templates =
+        query::CommitTemplates::new(&base, &revsets, &invocation.config, &templates_cell);
     // Phase B.
     let mut tx = engine::start_transaction(&base, invocation, &ws_name);
     let mut outputs: Vec<StepValue> = Vec::with_capacity(spec.steps.len());
@@ -1282,9 +1291,6 @@ fn execute(
     // Commands that stop early without a transaction (e.g. "No revisions to
     // rebase.") print no "Nothing changed." line, as in jj.
     let mut early_exit = false;
-    // Command status lines, rendered like jj-cli does: against the base repo
-    // (abandon, undo) or the transaction's repo (bookmarks).
-    let mut base_lines: Vec<query::ReportLine> = Vec::new();
     let mut tx_lines: Vec<query::ReportLine> = Vec::new();
     for (index, step) in spec.steps.iter().enumerate() {
         let step_index = i32::try_from(index).map_err(DaemonError::internal)?;
@@ -1317,6 +1323,14 @@ fn execute(
                 }
                 let mut value = StepValue::default();
                 let spec_description = rewrite.description.as_ref();
+                // As stock jj describe: a broken trailers template fails
+                // even when no description gets trailers (`-m ""`).
+                if kind == v1alpha::CommandKind::Describe
+                    && !commits.is_empty()
+                    && spec_description.is_some_and(|spec| spec.add_trailers)
+                {
+                    commit_templates.check_trailers()?;
+                }
                 let from_editor = is_editor(spec_description);
                 for commit in &commits {
                     description_subject.push(commit.id().clone());
@@ -1327,13 +1341,7 @@ fn execute(
                     if let Some(text) = preset_description(spec_description) {
                         builder.set_description(text);
                     }
-                    add_trailers(
-                        &base,
-                        &revsets,
-                        &invocation.config,
-                        spec_description,
-                        &mut builder,
-                    )?;
+                    add_trailers(&commit_templates, spec_description, &mut builder)?;
                     let draft = || {
                         let temp = builder
                             .write_hidden()
@@ -1427,32 +1435,28 @@ fn execute(
                 if let Some(text) = preset_description(spec_description) {
                     builder.set_description(text);
                 }
-                add_trailers(
-                    &base,
-                    &revsets,
-                    &invocation.config,
-                    spec_description,
-                    &mut builder,
-                )?;
+                add_trailers(&commit_templates, spec_description, &mut builder)?;
                 let edited = description(spec_description, &draft, step_index, interact)?;
                 if is_editor(spec_description) {
                     builder.set_description(edited.unwrap_or_default());
                 }
-                // As stock jj new without -m: `templates.new_description`,
-                // then the trailers.
-                if kind == v1alpha::CommandKind::New && spec_description.is_none() {
+                // Without a description, as stock jj new without -m:
+                // `templates.new_description`, then the trailers. Whatever
+                // the command, for a client that sends an empty description
+                // where it wants none (as jj commit for its new `@`). An
+                // older client's jj commit sends none, so for it only jj new
+                // gets the template.
+                if spec_description.is_none()
+                    && (spec.uniform_default_description || kind == v1alpha::CommandKind::New)
+                {
                     let temp = builder
                         .write_hidden()
                         .block_on()
                         .map_err(DaemonError::internal)?;
-                    if let Some(text) =
-                        query::render_new_description(&base, &revsets, &invocation.config, &temp)?
-                    {
+                    if let Some(text) = commit_templates.render_new_description(&temp)? {
                         builder.set_description(text);
                         add_trailers(
-                            &base,
-                            &revsets,
-                            &invocation.config,
+                            &commit_templates,
                             Some(&v1alpha::DescriptionSpec {
                                 add_trailers: true,
                                 ..Default::default()
@@ -1644,7 +1648,10 @@ fn execute(
                 let matcher = match &commit_advance_matcher {
                     Some(matcher) => matcher.as_ref(),
                     None => {
-                        loaded = engine::advance_bookmarks_matcher(&invocation.settings)?;
+                        loaded = engine::advance_bookmarks_matcher(
+                            &invocation.settings,
+                            &mut base_lines,
+                        )?;
                         loaded.as_ref()
                     }
                 };
@@ -2061,7 +2068,12 @@ fn execute(
         if quiet {
             lines
                 .into_iter()
-                .filter(|line| matches!(line, query::ReportLine::Warning(_)))
+                .filter(|line| {
+                    matches!(
+                        line,
+                        query::ReportLine::Warning(_) | query::ReportLine::WarningDetail(_)
+                    )
+                })
                 .collect()
         } else {
             lines
@@ -2705,8 +2717,20 @@ mod tests {
             command: v1alpha::CommandKind,
             steps: Vec<v1alpha::action::Action>,
         ) -> v1alpha::TransactionResult {
+            self.run_with(id, command, steps, |_| {}).await
+        }
+
+        /// [`Self::run`], with the spec changed by `edit` first.
+        async fn run_with(
+            &self,
+            id: &str,
+            command: v1alpha::CommandKind,
+            steps: Vec<v1alpha::action::Action>,
+            edit: impl FnOnce(&mut v1alpha::TransactionSpec),
+        ) -> v1alpha::TransactionResult {
             let invocation = self.invocation().await;
-            let spec = self.spec(&invocation, id, command, steps);
+            let mut spec = self.spec(&invocation, id, command, steps);
+            edit(&mut spec);
             let daemon = &self.services.0;
             assert_eq!(
                 daemon.ledger.begin(id, &self.workspace).unwrap(),
@@ -2865,6 +2889,94 @@ mod tests {
         vec![v1alpha::action::Action::NewCommit(
             v1alpha::NewCommitAction::default(),
         )]
+    }
+
+    /// The description of the commit that step `step` of `result` output.
+    fn output_description(
+        served: &Served,
+        result: &v1alpha::TransactionResult,
+        step: usize,
+    ) -> String {
+        use jj_lib::default_backend_factories::default_backend_factories;
+        use jj_lib::default_backend_factories::default_working_copy_factories;
+        use jj_lib::default_backend_factories::default_workspace_loader_factory;
+        use jj_lib::repo::Repo as _;
+
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
+        let workspace = default_workspace_loader_factory()
+            .create(&served.temp_dir.path().join("backing"))
+            .unwrap()
+            .load(
+                &settings,
+                &default_backend_factories(),
+                &default_working_copy_factories(),
+            )
+            .unwrap();
+        let repo = workspace.load_at_head().block_on().unwrap();
+        let id = CommitId::new(result.step_outputs[step].commit_id.clone());
+        repo.store()
+            .get_commit(&id)
+            .unwrap()
+            .description()
+            .to_owned()
+    }
+
+    /// A new commit without a description gets `templates.new_description`,
+    /// as daemon.proto says, whatever the command kind, from a client that
+    /// sets `uniform_default_description`; one with an explicit description
+    /// keeps it. From an older client, which doesn't set it, only a NEW
+    /// transaction gets it: its jj commit sends no description for the new
+    /// `@` and must leave it undescribed.
+    #[tokio::test]
+    async fn test_new_commit_default_description() {
+        use v1alpha::CommandKind::Commit;
+        use v1alpha::CommandKind::Custom;
+        use v1alpha::CommandKind::New;
+        let served = Served::new();
+        std::fs::write(
+            served.temp_dir.path().join("config.toml"),
+            "templates.new_description = '\"started\"'\n",
+        )
+        .unwrap();
+        let explicit = vec![v1alpha::action::Action::NewCommit(
+            v1alpha::NewCommitAction {
+                description: Some(v1alpha::DescriptionSpec {
+                    source: Some(v1alpha::description_spec::Source::Exact(String::new())),
+                    add_trailers: false,
+                }),
+                ..Default::default()
+            },
+        )];
+        for (id, uniform, kind, steps, expected) in [
+            ("t1", true, New, new_commit(), "started\n"),
+            ("t2", true, Custom, new_commit(), "started\n"),
+            ("t3", true, New, explicit.clone(), ""),
+            ("t4", true, Custom, explicit.clone(), ""),
+            ("t5", false, New, new_commit(), "started\n"),
+            ("t6", false, Commit, new_commit(), ""),
+            ("t7", false, Custom, new_commit(), ""),
+            ("t8", false, Custom, explicit, ""),
+        ] {
+            let result = served
+                .run_with(id, kind, steps, |spec| {
+                    spec.uniform_default_description = uniform;
+                })
+                .await;
+            assert_eq!(
+                result.transaction.as_ref().unwrap().state(),
+                v1alpha::TransactionState::Succeeded,
+                "{result:?}"
+            );
+            assert_eq!(
+                output_description(&served, &result, 0),
+                expected,
+                "{id} ({kind:?}, uniform: {uniform})"
+            );
+        }
     }
 
     /// "Already editing that commit." is about the invocation's workspace:

@@ -1107,6 +1107,14 @@ message TransactionSpec {
   // Cancel interactions that get no answer within this many seconds;
   // 0 = daemon default (900 s).
   int32 interaction_timeout_seconds = 13;
+  // Set by a client that sends an explicit description wherever it wants
+  // none: a NewCommitAction without a description then gets
+  // `templates.new_description` whatever the command kind (see
+  // NewCommitAction.description). Without it (an older client), only a
+  // NEW transaction gets it, and an absent description elsewhere leaves
+  // the commit undescribed: an older client's `jj commit` sends none for
+  // its new `@`.
+  bool uniform_default_description = 14;
   // The workspace; must match the invocation's.
   WorkspaceRef workspace = 20 [(google.api.field_behavior) = REQUIRED];
 }
@@ -1218,7 +1226,12 @@ message NewCommitAction {
   Location location = 1 [(google.api.field_behavior) = REQUIRED];
   // Content; default is the merge of the parents' trees.
   TreeRef tree = 2;
-  // Description; default is `templates.new_description` with trailers.
+  // Description. When absent, `templates.new_description`, then
+  // `templates.commit_trailers` if the result isn't empty, as `jj new`
+  // without `-m`, whatever the command kind if the transaction sets
+  // `uniform_default_description`, and otherwise only in a NEW transaction.
+  // To leave the commit undescribed, as `jj commit` does for its new `@`,
+  // send `exact` with an empty string.
   DescriptionSpec description = 3;
 }
 

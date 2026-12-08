@@ -89,6 +89,10 @@ pub mod reason {
     /// lease expired. The CLI checks compatibility and resolves the
     /// invocation again.
     pub const INVOCATION_EXPIRED: &str = "INVOCATION_EXPIRED";
+    /// `INVALID_ARGUMENT`: a config value can't be read (for example, it
+    /// has the wrong type). Stock jj reports it as a config error, and so
+    /// does the CLI.
+    pub const CONFIG: &str = "CONFIG";
     /// `UNAVAILABLE`: jj-daemon can't reach the server. The CLI retries with
     /// back-off while it has printed nothing.
     pub const SERVER_UNAVAILABLE: &str = "SERVER_UNAVAILABLE";

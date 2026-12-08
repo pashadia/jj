@@ -81,6 +81,12 @@ impl DaemonError {
         }
     }
 
+    /// A config value that can't be read (missing, or of the wrong type),
+    /// which stock jj reports as a config error with its hints.
+    pub fn config(err: jj_lib::config::ConfigGetError) -> Self {
+        Self::from_command_error(jj_daemon_api::reason::CONFIG, &CommandError::from(err))
+    }
+
     /// INTERNAL from a displayable error.
     pub fn internal(err: impl fmt::Display) -> Self {
         Self::new(tonic::Code::Internal, "INTERNAL", err)
