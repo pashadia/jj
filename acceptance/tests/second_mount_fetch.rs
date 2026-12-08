@@ -64,7 +64,7 @@ use jj_acceptance::launch;
 use jj_acceptance::launch::HeadPoll;
 use jj_acceptance::process::CmdOutput;
 use jj_acceptance::process::poll_until;
-use jj_acceptance::red::loud;
+use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
 use jj_acceptance::stack::SERVER_RED_EXPECTED;
 use jj_acceptance::stack::SERVER_RED_REASON;
@@ -197,6 +197,11 @@ fn body(backend: Backend) {
         format!("{}\n", CREATED_BYTES.len()),
         "stat {CREATED} in B, the first command after the fetch"
     );
+    measure(
+        "from the stat before the fetch to the end of the one after it",
+        between,
+        NEGATIVE_TTL,
+    );
     // As in checkout_in_mount: a negative entry that may have expired
     // tests nothing, so the test stops with a harness error.
     assert!(
@@ -204,9 +209,6 @@ fn body(backend: Backend) {
         "too slow to test negative entries: from the stat before the fetch to the end of the one \
          after it took {between:?}, and jjfsd's negative entries last {NEGATIVE_TTL:?}"
     );
-    loud(&format!(
-        "{TEST}: {between:?} from the stat before the fetch to the end of the one after it"
-    ));
     check_eq!(
         stack.sh_in(&b, &format!("cat {EDITED}")),
         A_BYTES,

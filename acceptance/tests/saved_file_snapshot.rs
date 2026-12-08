@@ -29,6 +29,7 @@ use jj_acceptance::check_eq;
 use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::process::poll_until;
+use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
 use jj_acceptance::stack::SERVER_RED_EXPECTED;
 use jj_acceptance::stack::SERVER_RED_REASON;
@@ -71,16 +72,19 @@ fn body(backend: Backend) {
         head = stack.head_operation();
         head != before_op
     });
+    let landed_after = saved_at.elapsed();
+    if landed {
+        measure(
+            "the snapshot landed after the save",
+            landed_after,
+            SNAPSHOT_WINDOW,
+        );
+    }
     check!(
         landed,
         "no new operation in the backend within {SNAPSHOT_WINDOW:?} of saving {path} (head stays \
          {before_op})"
     );
-    eprintln!(
-        "the snapshot landed {:?} after the save",
-        saved_at.elapsed()
-    );
-
     check_eq!(
         stack.operation_parents(&head),
         vec![before_op.clone()],

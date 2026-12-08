@@ -30,13 +30,17 @@
 //!   (a backend not loadable yet) and, behind it, for an inner one.
 //! * Each test appends JSON lines `{test, backend, outcome, message}` to
 //!   `$JJ_ACCEPTANCE_REPORT` when set: `started` first, then one of `green`,
-//!   `known_red`, `fixed`, `skipped`, `failed`. The `acceptance-report`
-//!   binary turns them into a Markdown table.
+//!   `known_red`, `fixed`, `skipped`, `failed`. The outcome's line also has
+//!   `measurements`, the timings the test recorded with [`measure`]
+//!   (`{name, seconds, bound_seconds}`), so that a timing creeping towards
+//!   its bound shows before it fails. The `acceptance-report` binary turns
+//!   them into Markdown tables.
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::io::Write as _;
 use std::panic::AssertUnwindSafe;
+use std::time::Duration;
 
 use crate::launch::Bin;
 
@@ -71,6 +75,8 @@ thread_local! {
     static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
     static KNOWN_RED: RefCell<Option<String>> = const { RefCell::new(None) };
     static TEARDOWN_PROBLEMS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The timings recorded with [`measure`] by the running test.
+    static MEASUREMENTS: RefCell<Vec<serde_json::Value>> = const { RefCell::new(Vec::new()) };
     /// How many `expect_red` calls enclose the running code.
     static EXPECT_RED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -162,6 +168,7 @@ pub fn run_test(test: &str, backend: &str, needs: &[Need], body: impl FnOnce()) 
     CURRENT.with(|current| *current.borrow_mut() = Some(full_name.clone()));
     KNOWN_RED.with(|known| known.borrow_mut().take());
     TEARDOWN_PROBLEMS.with(|problems| problems.borrow_mut().clear());
+    MEASUREMENTS.with(|measurements| measurements.borrow_mut().clear());
 
     // First, so that a test killed while probing its prerequisites (a hung
     // probe hit by nextest's timeout) shows as "started" in the report.
@@ -258,6 +265,22 @@ pub fn expect_red(reason: &str, expected: &str, body: impl FnOnce()) {
     }
 }
 
+/// Records a timing of the running test for the report: `name` says what
+/// was timed, `bound` is the most the test allows (a check or a harness
+/// error enforces it, not this function). Also prints it on stderr.
+pub fn measure(name: &str, value: Duration, bound: Duration) {
+    let test = CURRENT.with(|current| current.borrow().clone().unwrap_or_default());
+    loud(&format!(
+        "MEASURED {test}: {name}: {value:?} (bound {bound:?})"
+    ));
+    let entry = serde_json::json!({
+        "name": name,
+        "seconds": value.as_secs_f64(),
+        "bound_seconds": bound.as_secs_f64(),
+    });
+    MEASUREMENTS.with(|measurements| measurements.borrow_mut().push(entry));
+}
+
 /// Writes `line` to stderr directly: libtest's output capture only takes
 /// `eprintln!`, so a skip shows even in a passing `cargo test` run.
 pub fn loud(line: &str) {
@@ -282,12 +305,16 @@ fn report(test: &str, backend: &str, outcome: &str, message: &str) {
     else {
         return;
     };
-    let line = serde_json::json!({
+    let mut line = serde_json::json!({
         "test": test,
         "backend": backend,
         "outcome": outcome,
         "message": message,
     });
+    let measurements = MEASUREMENTS.with(|measurements| measurements.borrow().clone());
+    if !measurements.is_empty() {
+        line["measurements"] = serde_json::Value::Array(measurements);
+    }
     // One write per line, with O_APPEND: lines of concurrent tests do not
     // interleave.
     let result = std::fs::OpenOptions::new()

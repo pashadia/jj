@@ -109,9 +109,16 @@ keep the body. A `FIXED` failure in CI tells you which one.
 
 Each test appends JSON lines `{test, backend, outcome, message}` to
 `$JJ_ACCEPTANCE_REPORT`: `started`, then `green`, `known_red`, `fixed`,
-`skipped` or `failed`. `acceptance-report` prints them as a Markdown table
-(CI appends it to the job summary) and exits 1 on `fixed`, `failed`, or a
-test that has no outcome after `started` (killed by nextest's timeout).
+`skipped` or `failed`. The outcome's line also lists the timings the test
+recorded with `red::measure` (`measurements`: `{name, seconds,
+bound_seconds}`): the snapshot latency against `saved_file_snapshot`'s 3 s
+window, and the timing preconditions of `second_mount_fetch`,
+`head_watcher` and `diverged_mount::fetch_unsnapshotted`, so that a timing
+creeping towards its bound shows before it fails. `acceptance-report`
+prints the outcomes and the timings (each with the share of its bound) as
+Markdown tables (CI appends them to the job summary) and exits 1 on
+`fixed`, `failed`, or a test that has no outcome after `started` (killed by
+nextest's timeout).
 
 ## Backends
 

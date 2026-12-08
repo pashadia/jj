@@ -77,7 +77,7 @@ use jj_acceptance::launch;
 use jj_acceptance::launch::HeadPoll;
 use jj_acceptance::process::CmdOutput;
 use jj_acceptance::process::poll_until;
-use jj_acceptance::red::loud;
+use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
 use jj_acceptance::stack::SERVER_RED_EXPECTED;
 use jj_acceptance::stack::SERVER_RED_REASON;
@@ -398,10 +398,12 @@ fn body(backend: Backend, then: Then) {
     // a harness error.
     if let (Some(x_written), Some(started)) = (x_written, started) {
         let returned = x_written.elapsed();
-        loud(&format!(
-            "{TEST}: from X's write, the fetch started after {started:?} and returned after \
-             {returned:?}"
-        ));
+        measure("the fetch started after X's write", started, X_TO_FETCH);
+        measure(
+            "the fetch returned after X's write",
+            returned,
+            X_TO_FETCH_DONE,
+        );
         assert!(
             returned < X_TO_FETCH_DONE,
             "too slow: from X's write, the fetch started after {started:?} and returned after \

@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Turns the acceptance tests' JSON-lines report into a Markdown table.
+//! Turns the acceptance tests' JSON-lines report into a Markdown table of
+//! outcomes, and one of the timings the tests measured, each with its
+//! bound and the share of the bound it used.
 //!
 //! Usage: `acceptance-report [REPORT]` (default: `$JJ_ACCEPTANCE_REPORT`).
-//! Prints the table to stdout (append it to `$GITHUB_STEP_SUMMARY` in CI).
+//! Prints the tables to stdout (append them to `$GITHUB_STEP_SUMMARY` in
+//! CI).
 //! Exits 1 if a test is `fixed` or `failed`, or has no outcome after
 //! `started` (killed, for example by nextest's timeout); 2 if the report
 //! cannot be read.
@@ -27,6 +30,8 @@ use std::process::ExitCode;
 struct Row {
     outcome: String,
     message: String,
+    /// `{name, seconds, bound_seconds}` objects.
+    measurements: Vec<serde_json::Value>,
 }
 
 fn main() -> ExitCode {
@@ -64,6 +69,10 @@ fn main() -> ExitCode {
             Row {
                 outcome: field("outcome"),
                 message: field("message"),
+                measurements: value["measurements"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
             },
         );
     }
@@ -89,6 +98,10 @@ fn main() -> ExitCode {
         .map(|(outcome, count)| format!("{count} {outcome}"))
         .collect();
     println!("## Acceptance tests\n\n{}\n\n{table}", summary.join(", "));
+    let timings = timings_table(&rows);
+    if !timings.is_empty() {
+        println!("### Timings\n\n{timings}");
+    }
     let bad =
         counts.get("fixed").copied().unwrap_or(0) + counts.get("failed").copied().unwrap_or(0);
     if bad > 0 {
@@ -97,6 +110,33 @@ fn main() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// The timings the tests measured, one row each, or nothing if none did.
+fn timings_table(rows: &BTreeMap<(String, String), Row>) -> String {
+    let mut table = String::new();
+    for ((test, backend), row) in rows {
+        for measurement in &row.measurements {
+            let seconds = measurement["seconds"].as_f64().unwrap_or_default();
+            let bound = measurement["bound_seconds"].as_f64().unwrap_or_default();
+            let share = if bound > 0.0 {
+                format!("{:.0}%", 100.0 * seconds / bound)
+            } else {
+                String::new()
+            };
+            writeln!(
+                table,
+                "| {test} | {backend} | {} | {seconds:.3} s | {bound:.3} s | {share} |",
+                cell(measurement["name"].as_str().unwrap_or_default())
+            )
+            .unwrap();
+        }
+    }
+    if table.is_empty() {
+        return table;
+    }
+    let header = "| test | backend | timing | measured | bound | of bound |\n";
+    format!("{header}|---|---|---|---|---|---|\n{table}")
 }
 
 /// One table cell: one line, no pipes, at most 300 characters.

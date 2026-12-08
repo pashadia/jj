@@ -81,7 +81,7 @@ use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::launch;
 use jj_acceptance::process::poll_until;
-use jj_acceptance::red::loud;
+use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
 use jj_acceptance::stack::SERVER_RED_EXPECTED;
 use jj_acceptance::stack::SERVER_RED_REASON;
@@ -382,11 +382,11 @@ fn body(backend: Backend) {
     let commit = &snapshot.commit;
 
     if served.polled == Polled::InTime {
-        loud(&format!(
-            "{TEST}: B served A's change {:?} after the test first read a new head (bound \
-             {bound:?})",
-            served.elapsed
-        ));
+        measure(
+            "B served A's change after the test first read a new head",
+            served.elapsed,
+            bound,
+        );
     }
     check!(
         served.polled == Polled::InTime,
