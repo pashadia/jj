@@ -24,6 +24,17 @@ acceptance/docker/dev.sh shell    # a shell in the same environment
 `dev.sh` expects the pinned checkouts next to this workspace (see the top of
 the script); its report lands in `target/acceptance/report.jsonl`.
 
+In CI (`.github/workflows/acceptance.yml`), FUSE on GitHub's
+`ubuntu-latest` runner needs `sudo modprobe fuse` and the `fuse3` package,
+and the job deletes a `fusermount3` in `/usr/local/bin` that is not setuid
+root, as it shadows the setuid one from `fuse3`. `user_allow_other` in
+`/etc/fuse.conf` is not needed: jjfsd mounts without `allow_other`. The
+build caches are saved only by runs on `main` (pushes; a manual run never
+saves one); a pull request's run restores what `main` saved and saves
+nothing. Each component's cache is keyed by its commit, so a pull request
+that moves a pin, or that runs before a run on `main` has saved the
+caches, rebuilds those components from scratch.
+
 On Linux, directly:
 
 ```sh
