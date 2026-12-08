@@ -78,7 +78,7 @@ pub struct Daemon {
     next_id: AtomicU64,
     invocations: Mutex<HashMap<String, Arc<Invocation>>>,
     pub(crate) workspaces: WorkspaceCache,
-    ledger: Ledger,
+    pub(crate) ledger: Ledger,
     active: AtomicUsize,
     pub(crate) shutdown: Arc<Notify>,
     /// The workspace registry file.
@@ -2117,20 +2117,28 @@ fn execute(
     // `--ignore-working-copy`.
     let may_update_working_copy = matches!(invocation.at_operation.as_deref(), None | Some("@"))
         && spec.snapshot_policy() != v1alpha::SnapshotPolicy::Skip;
+    // The operation, once `before_publish` let it be published, and the
+    // notices of a snapshot it took.
+    let mut ready = None;
+    let mut late_notices = vec![];
     let published = publish::publish(
         tx,
         &op_description,
-        &workspace,
+        &mut workspace,
         invocation,
         // A VFS workspace checks the new `@` out on jjfsd before publishing.
-        |operation| {
+        |workspace, operation| {
             crate::vfs::flow::check_out_before_publish(
                 daemon,
-                &workspace,
+                workspace,
                 invocation,
                 may_update_working_copy,
                 operation,
-            )
+                Some(spec.transaction_id.as_str()).filter(|id| !id.is_empty()),
+                &mut late_notices,
+            )?;
+            ready = Some(operation.id().clone());
+            Ok(())
         },
         || {
             set_progress(Progress::Publishing);
@@ -2147,7 +2155,33 @@ fn execute(
     } else {
         published
     };
-    let published = published?;
+    let published = match published {
+        Ok(published) => published,
+        // The publish failed after jjfsd may have checked the new `@` out:
+        // bring the mount and the working copy back in line, and say whether
+        // the command was applied.
+        Err(err) => {
+            let Some(operation_id) = ready else {
+                return Err(err);
+            };
+            let failed = crate::vfs::flow::settle_failed_publish(
+                daemon,
+                &mut workspace,
+                invocation,
+                &operation_id,
+            );
+            match failed {
+                crate::vfs::flow::FailedPublish::Applied => set_progress(Progress::Published {
+                    operation_ids: vec![operation_id.as_bytes().to_vec()],
+                    outcome: v1alpha::IntegrationOutcome::Accepted,
+                }),
+                crate::vfs::flow::FailedPublish::Reverted => set_progress(Progress::NotPublished),
+                crate::vfs::flow::FailedPublish::Untouched
+                | crate::vfs::flow::FailedPublish::Unsettled => {}
+            }
+            return Err(failed.error(err));
+        }
+    };
     set_progress(Progress::Published {
         operation_ids: published.operation_ids.clone(),
         outcome: published.outcome,
@@ -2157,7 +2191,11 @@ fn execute(
         panic!("test panic after publish");
     }
     // As stock jj prints when it merges concurrent operations.
-    for notice in published.notices.iter().filter(|_| !quiet) {
+    for notice in late_notices
+        .iter()
+        .chain(&published.notices)
+        .filter(|_| !quiet)
+    {
         rendered.extend_from_slice(notice.as_bytes());
         rendered.push(b'\n');
     }
@@ -3049,6 +3087,318 @@ mod tests {
             transaction.error.unwrap().message,
             "cannot write the operation"
         );
+    }
+
+    /// `jj edit` in a VFS workspace whose publish fails at the head update,
+    /// after jjfsd checked the new `@` out: jj-daemon checks the old tree out
+    /// again, and the ledger records the transaction as failed, with an error
+    /// that says nothing changed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vfs_publish_failure_after_checkout_is_failed() {
+        use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+        use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+
+        use crate::vfs::testutil::Content;
+        use crate::vfs::testutil::Harness;
+        use crate::vfs::testutil::ScriptedJjfsd;
+
+        let harness = Harness::new().await;
+        harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+        // A commit `other` beside `@`, which also makes the head unique.
+        let repo = harness.repo();
+        let mut tx = repo.start_transaction();
+        let tree = crate::vfs::testutil::write_tree(repo.store(), &[("b", Content::File(b"b\n"))]);
+        tx.repo_mut()
+            .new_commit(vec![repo.store().root_commit_id().clone()], tree)
+            .set_description(format!("other {}", harness.backing.display()))
+            .write()
+            .block_on()
+            .unwrap();
+        tx.commit("test: other").block_on().unwrap();
+        let before = harness.repo().op_id().clone();
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let old_root = jjfsd.root.clone();
+        let daemon = harness.daemon().clone();
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        let invocation = Arc::new(crate::vfs::background_invocation(&daemon, &entry).unwrap());
+        let workspace = v1alpha::WorkspaceRef {
+            repository_id: harness.workspace.repository_id.clone(),
+            workspace_name: harness.workspace.workspace_name.clone(),
+        };
+        let spec = v1alpha::TransactionSpec {
+            workspace: Some(workspace.clone()),
+            transaction_id: "t1".to_owned(),
+            command: v1alpha::CommandKind::Edit.into(),
+            integration: v1alpha::IntegrationPolicy::Publish.into(),
+            end: v1alpha::TransactionEnd::Finish.into(),
+            // `jj edit` of another commit, with another tree.
+            steps: vec![v1alpha::Step {
+                label: String::new(),
+                action: Some(v1alpha::Action {
+                    action: Some(v1alpha::action::Action::SetWorkingCopy(
+                        v1alpha::SetWorkingCopyAction {
+                            commit: Some(v1alpha::CommitSelector {
+                                selector: Some(v1alpha::commit_selector::Selector::Revset(
+                                    r#"description(substring:"other /")"#.to_owned(),
+                                )),
+                            }),
+                            mode: v1alpha::WorkingCopyMode::Edit.into(),
+                            workspaces: Some(
+                                v1alpha::set_working_copy_action::Workspaces::Current(
+                                    v1alpha::Selected {},
+                                ),
+                            ),
+                        },
+                    )),
+                }),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            daemon.ledger.begin("t1", &workspace).unwrap(),
+            Lookup::Unknown
+        );
+        crate::publish::fail_head_updates(before.clone(), 1);
+        let (out, _out_rx) = tokio::sync::mpsc::channel(16);
+        let (_answer_tx, answers) = mpsc::channel();
+        let run = tokio::spawn(run_transaction(
+            daemon.clone(),
+            invocation,
+            spec,
+            workspace,
+            out,
+            answers,
+        ));
+        // The command's snapshot: nothing changed.
+        let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+            panic!("expected a snapshot request");
+        };
+        jjfsd
+            .send(FromJjfsd::SnapshotResult(
+                jjfsd_proto::v1alpha::SnapshotResult {
+                    request_id: request.request_id,
+                    snapshot_gen: 1,
+                    entries: vec![],
+                    base_root_tree_id: old_root.clone(),
+                },
+            ))
+            .await;
+        // The strict checkout of the new `@`, then the one back.
+        for expected_old in [false, true] {
+            let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+                panic!("expected a checkout request");
+            };
+            assert_eq!(request.root_tree_id == old_root, expected_old);
+            jjfsd
+                .send(FromJjfsd::CheckoutDone(
+                    jjfsd_proto::v1alpha::CheckoutDone {
+                        request_id: request.request_id,
+                    },
+                ))
+                .await;
+        }
+        let result = run.await.unwrap();
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
+        let message = &transaction.error.as_ref().unwrap().message;
+        assert!(message.contains("changed nothing"), "{message}");
+        assert_eq!(harness.repo().op_id(), &before);
+    }
+
+    /// Runs transaction `t1`, `jj edit` of a commit with another tree, in a
+    /// VFS workspace whose publish fails at the head update after jjfsd
+    /// checked the new `@` out, and jjfsd refuses the checkout back (a write
+    /// came in). Returns jjfsd, the old root, the new one, and the result.
+    async fn edit_with_a_refused_revert(
+        harness: &crate::vfs::testutil::Harness,
+    ) -> (
+        crate::vfs::testutil::ScriptedJjfsd,
+        Vec<u8>,
+        Vec<u8>,
+        v1alpha::TransactionResult,
+    ) {
+        use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+        use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+
+        use crate::vfs::testutil::Content;
+        use crate::vfs::testutil::ScriptedJjfsd;
+
+        harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+        let repo = harness.repo();
+        let mut tx = repo.start_transaction();
+        let tree = crate::vfs::testutil::write_tree(repo.store(), &[("b", Content::File(b"b\n"))]);
+        tx.repo_mut()
+            .new_commit(vec![repo.store().root_commit_id().clone()], tree)
+            .set_description(format!("other {}", harness.backing.display()))
+            .write()
+            .block_on()
+            .unwrap();
+        tx.commit("test: other").block_on().unwrap();
+        let before = harness.repo().op_id().clone();
+        let mut jjfsd = ScriptedJjfsd::attach(harness).await;
+        let old_root = jjfsd.root.clone();
+        let daemon = harness.daemon().clone();
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        let invocation = Arc::new(crate::vfs::background_invocation(&daemon, &entry).unwrap());
+        let workspace = v1alpha::WorkspaceRef {
+            repository_id: harness.workspace.repository_id.clone(),
+            workspace_name: harness.workspace.workspace_name.clone(),
+        };
+        let spec = v1alpha::TransactionSpec {
+            workspace: Some(workspace.clone()),
+            transaction_id: "t1".to_owned(),
+            command: v1alpha::CommandKind::Edit.into(),
+            integration: v1alpha::IntegrationPolicy::Publish.into(),
+            end: v1alpha::TransactionEnd::Finish.into(),
+            steps: vec![v1alpha::Step {
+                label: String::new(),
+                action: Some(v1alpha::Action {
+                    action: Some(v1alpha::action::Action::SetWorkingCopy(
+                        v1alpha::SetWorkingCopyAction {
+                            commit: Some(v1alpha::CommitSelector {
+                                selector: Some(v1alpha::commit_selector::Selector::Revset(
+                                    r#"description(substring:"other /")"#.to_owned(),
+                                )),
+                            }),
+                            mode: v1alpha::WorkingCopyMode::Edit.into(),
+                            workspaces: Some(
+                                v1alpha::set_working_copy_action::Workspaces::Current(
+                                    v1alpha::Selected {},
+                                ),
+                            ),
+                        },
+                    )),
+                }),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            daemon.ledger.begin("t1", &workspace).unwrap(),
+            Lookup::Unknown
+        );
+        // The command's publish fails; a later one works.
+        crate::publish::fail_head_updates(before.clone(), 1);
+        let (out, _out_rx) = tokio::sync::mpsc::channel(16);
+        let (_answer_tx, answers) = mpsc::channel();
+        let run = tokio::spawn(run_transaction(
+            daemon.clone(),
+            invocation,
+            spec,
+            workspace,
+            out,
+            answers,
+        ));
+        let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+            panic!("expected a snapshot request");
+        };
+        jjfsd
+            .send(FromJjfsd::SnapshotResult(
+                jjfsd_proto::v1alpha::SnapshotResult {
+                    request_id: request.request_id,
+                    snapshot_gen: 1,
+                    entries: vec![],
+                    base_root_tree_id: old_root.clone(),
+                },
+            ))
+            .await;
+        let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+            panic!("expected a checkout request");
+        };
+        let new_root = request.root_tree_id.clone();
+        jjfsd
+            .send(FromJjfsd::CheckoutDone(
+                jjfsd_proto::v1alpha::CheckoutDone {
+                    request_id: request.request_id,
+                },
+            ))
+            .await;
+        jjfsd.root = new_root.clone();
+        let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+            panic!("expected a checkout request");
+        };
+        assert_eq!(request.root_tree_id, old_root);
+        jjfsd
+            .send(FromJjfsd::Error(jjfsd_proto::v1alpha::ControlError {
+                request_id: request.request_id,
+                code: jjfsd_proto::v1alpha::ControlErrorCode::Dirty.into(),
+                message: "dirty".to_owned(),
+            }))
+            .await;
+        let result = run.await.unwrap();
+        assert_eq!(
+            result.transaction.as_ref().unwrap().state(),
+            v1alpha::TransactionState::Unresolved
+        );
+        (jjfsd, old_root, new_root, result)
+    }
+
+    /// The state the ledger records for `t1`.
+    fn ledger_state(daemon: &Daemon) -> (v1alpha::TransactionState, Vec<Vec<u8>>) {
+        let Lookup::Done(_, result) = daemon.ledger.lookup("t1").unwrap() else {
+            panic!("t1 isn't done");
+        };
+        let transaction = result.transaction.unwrap();
+        (transaction.state(), transaction.operation_ids)
+    }
+
+    /// A transaction left unresolved by a failed publish and a refused
+    /// revert, whose operation a later snapshot publishes after all: the
+    /// ledger then records it as applied, with its operation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unresolved_vfs_command_published_later_is_succeeded() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let (mut jjfsd, _, new_root, _) = edit_with_a_refused_revert(&harness).await;
+        let snapshot = harness.snapshot();
+        let jjfsd_proto::v1alpha::control_from_daemon::Msg::SnapshotRequest(request) =
+            jjfsd.next_request().await
+        else {
+            panic!("expected a snapshot request");
+        };
+        jjfsd
+            .send(
+                jjfsd_proto::v1alpha::control_from_jjfsd::Msg::SnapshotResult(
+                    jjfsd_proto::v1alpha::SnapshotResult {
+                        request_id: request.request_id,
+                        snapshot_gen: 2,
+                        entries: vec![],
+                        base_root_tree_id: new_root,
+                    },
+                ),
+            )
+            .await;
+        let repo = snapshot.await.unwrap();
+        assert!(
+            repo.operation()
+                .metadata()
+                .description
+                .starts_with("edit commit")
+        );
+        let (state, operation_ids) = ledger_state(harness.daemon());
+        assert!(
+            matches!(
+                state,
+                v1alpha::TransactionState::Succeeded
+                    | v1alpha::TransactionState::SucceededWithErrors
+            ),
+            "{state:?}"
+        );
+        assert_eq!(operation_ids, [repo.op_id().as_bytes().to_vec()]);
+    }
+
+    /// As above, but jjfsd attaches again with the old tree: the command's
+    /// operation is dropped, and the ledger records the transaction as
+    /// failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unresolved_vfs_command_dropped_later_is_failed() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let (jjfsd, old_root, _, _) = edit_with_a_refused_revert(&harness).await;
+        drop(jjfsd);
+        let _jjfsd = crate::vfs::testutil::ScriptedJjfsd::try_attach_at(&harness, old_root)
+            .await
+            .unwrap();
+        let (state, operation_ids) = ledger_state(harness.daemon());
+        assert_eq!(state, v1alpha::TransactionState::Failed);
+        assert!(operation_ids.is_empty());
     }
 
     /// The publish returns an error after the operation became a head, as

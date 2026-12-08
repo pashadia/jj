@@ -348,6 +348,18 @@ impl Harness {
         async move { handle.await.unwrap() }
     }
 
+    /// Publishes an operation that changes nothing, with a description no
+    /// other test uses. Operation ids are otherwise the same in every test
+    /// (timestamps are fixed), and `crate::publish::fail_head_updates`
+    /// picks operations by their parent: call this before attaching jjfsd.
+    pub fn unique_head(&self) {
+        let repo = self.repo();
+        let tx = repo.start_transaction();
+        tx.commit(format!("test: unique head {}", self.backing.display()))
+            .block_on()
+            .unwrap();
+    }
+
     /// Writes `files` as the tree of `default`'s working-copy commit.
     pub fn set_wc_files(&self, files: &[(&str, Content<'_>)]) -> Commit {
         let tree = write_tree(&self.repo().store().clone(), files);

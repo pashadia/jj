@@ -85,6 +85,32 @@ static ALL_PATHS: [RepoPathBuf; 1] = [RepoPathBuf::root()];
 /// The state file, in the working copy's state directory.
 const STATE_FILE: &str = "vfs_state.toml";
 
+/// State directories whose next `clear_pending` fails. For tests.
+#[cfg(test)]
+static CLEAR_FAILURES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Makes the next `clear_pending` of the working copy in `state_path` fail.
+#[cfg(test)]
+pub(crate) fn fail_next_clear(state_path: PathBuf) {
+    CLEAR_FAILURES.lock().unwrap().push(state_path);
+}
+
+/// The failure [`fail_next_clear`] asks for, if any.
+#[cfg(test)]
+fn injected_clear_failure(state_path: &Path) -> Result<(), WorkingCopyStateError> {
+    let mut failures = CLEAR_FAILURES.lock().unwrap();
+    match failures.iter().position(|path| path == state_path) {
+        Some(index) => {
+            failures.remove(index);
+            Err(state_error(
+                "test failure clearing the pending checkout",
+                "injected",
+            ))
+        }
+        None => Ok(()),
+    }
+}
+
 fn state_error(
     message: impl Into<String>,
     err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -100,6 +126,8 @@ fn state_error(
 /// applied it.
 #[derive(Clone, Debug)]
 pub(crate) struct Pending {
+    /// What sent the checkout.
+    pub kind: PendingKind,
     /// The operation to publish once jjfsd serves `root`, if any.
     pub operation_id: Option<OperationId>,
     /// Without `operation_id`: the operation the working copy records once
@@ -111,6 +139,68 @@ pub(crate) struct Pending {
     pub tree: MergedTree,
     /// The working-copy commit then, if known.
     pub commit_id: Option<CommitId>,
+    /// A snapshot's: the writes its operation records. `tree` may lack them
+    /// (they went into a commit other than `@`), and jjfsd retires them once
+    /// it applies the checkout, so until the operation is published they
+    /// exist only here and in the operation.
+    pub writes: Option<Writes>,
+    /// A command's: the transaction it runs in, if any, whose ledger record
+    /// is updated once the checkout is settled.
+    pub transaction_id: Option<String>,
+}
+
+/// Writes the mount made that no published operation records yet: what `to`
+/// changes from `from`, made on commit `commit_id` (visible at
+/// `operation_id`).
+#[derive(Clone, Debug)]
+pub(crate) struct Writes {
+    pub commit_id: CommitId,
+    pub operation_id: OperationId,
+    pub from: MergedTree,
+    pub to: MergedTree,
+}
+
+impl Writes {
+    fn read(
+        store: &Arc<Store>,
+        doc: &toml_edit::DocumentMut,
+        prefix: &str,
+    ) -> Result<Option<Self>, &'static str> {
+        let hex = |key: &str| {
+            doc.get(&format!("{prefix}{key}"))
+                .and_then(|item| item.as_str())
+        };
+        let Some(commit_id) = hex("commit_id") else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            commit_id: CommitId::try_from_hex(commit_id).ok_or("writes commit_id")?,
+            operation_id: hex("operation_id")
+                .and_then(OperationId::try_from_hex)
+                .ok_or("writes operation_id")?,
+            from: read_tree(store, doc, &format!("{prefix}from_")).ok_or("writes from")?,
+            to: read_tree(store, doc, &format!("{prefix}to_")).ok_or("writes to")?,
+        }))
+    }
+
+    fn write(&self, doc: &mut toml_edit::DocumentMut, prefix: &str) {
+        doc[&format!("{prefix}commit_id")] = toml_edit::value(self.commit_id.hex());
+        doc[&format!("{prefix}operation_id")] = toml_edit::value(self.operation_id.hex());
+        write_tree(doc, &format!("{prefix}from_"), &self.from);
+        write_tree(doc, &format!("{prefix}to_"), &self.to);
+    }
+}
+
+/// What sent a pending checkout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingKind {
+    /// A snapshot (its operation records writes the mount reported), or a
+    /// follow of `@`. A state written before kinds were recorded counts as
+    /// this.
+    Snapshot,
+    /// A command's strict checkout of its new `@`, before its operation is
+    /// published.
+    Command,
 }
 
 /// What a VFS working copy records.
@@ -123,6 +213,14 @@ struct State {
     /// written before jj-daemon recorded it, or right after `add-vfs`, has
     /// none.
     commit_id: Option<CommitId>,
+    /// Whether `tree` is the tree of a command whose operation couldn't be
+    /// published, which jjfsd serves: writes on it count from it, not from
+    /// the commit's tree, and the mount then follows `@`.
+    command_base: bool,
+    /// Writes the mount made that `tree` and the commit lack (a snapshot's
+    /// whose operation couldn't be published): the next snapshot records
+    /// them with the mount's new ones.
+    unrecorded: Option<Writes>,
     pending: Option<Pending>,
 }
 
@@ -185,6 +283,11 @@ impl State {
         let pending = match hex("pending_root") {
             None => None,
             Some(root) => Some(Pending {
+                kind: match hex("pending_kind") {
+                    None | Some("snapshot") => PendingKind::Snapshot,
+                    Some("command") => PendingKind::Command,
+                    Some(_) => return Err(invalid("pending_kind")),
+                },
                 operation_id: match hex("pending_operation_id") {
                     None => None,
                     Some(id) => Some(
@@ -203,6 +306,8 @@ impl State {
                 tree: read_tree(store, &doc, "pending_")
                     .ok_or_else(|| invalid("pending_tree_ids"))?,
                 commit_id: commit_id("pending_commit_id")?,
+                writes: Writes::read(store, &doc, "pending_writes_").map_err(invalid)?,
+                transaction_id: hex("pending_transaction_id").map(str::to_owned),
             }),
         };
         Ok(Self {
@@ -210,6 +315,11 @@ impl State {
             operation_id,
             tree,
             commit_id: commit_id("commit_id")?,
+            command_base: doc
+                .get("command_base")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false),
+            unrecorded: Writes::read(store, &doc, "writes_").map_err(invalid)?,
             pending,
         })
     }
@@ -222,8 +332,18 @@ impl State {
         if let Some(id) = &self.commit_id {
             doc["commit_id"] = toml_edit::value(id.hex());
         }
+        if self.command_base {
+            doc["command_base"] = toml_edit::value(true);
+        }
+        if let Some(writes) = &self.unrecorded {
+            writes.write(&mut doc, "writes_");
+        }
         if let Some(pending) = &self.pending {
             doc["pending_root"] = toml_edit::value(jj_lib::hex_util::encode_hex(&pending.root));
+            doc["pending_kind"] = toml_edit::value(match pending.kind {
+                PendingKind::Snapshot => "snapshot",
+                PendingKind::Command => "command",
+            });
             if let Some(id) = &pending.operation_id {
                 doc["pending_operation_id"] = toml_edit::value(id.hex());
             }
@@ -233,6 +353,12 @@ impl State {
             write_tree(&mut doc, "pending_", &pending.tree);
             if let Some(id) = &pending.commit_id {
                 doc["pending_commit_id"] = toml_edit::value(id.hex());
+            }
+            if let Some(writes) = &pending.writes {
+                writes.write(&mut doc, "pending_writes_");
+            }
+            if let Some(id) = &pending.transaction_id {
+                doc["pending_transaction_id"] = toml_edit::value(id.as_str());
             }
         }
         let path = state_path.join(STATE_FILE);
@@ -269,6 +395,21 @@ pub(crate) struct VfsWorkingCopy {
 }
 
 impl VfsWorkingCopy {
+    /// The working-copy commit the working copy records, if known.
+    pub(crate) fn commit_id(&self) -> Option<&CommitId> {
+        self.state.commit_id.as_ref()
+    }
+
+    /// Whether the recorded tree is a command's base (see `State`).
+    pub(crate) fn command_base(&self) -> bool {
+        self.state.command_base
+    }
+
+    /// Writes no published operation records yet (see `State`).
+    pub(crate) fn unrecorded(&self) -> Option<&Writes> {
+        self.state.unrecorded.as_ref()
+    }
+
     /// The pending checkout, if any.
     #[cfg(test)]
     pub(crate) fn pending(&self) -> Option<&Pending> {
@@ -284,6 +425,8 @@ impl VfsWorkingCopy {
 
     /// Forgets a checkout that jjfsd certainly didn't apply.
     pub(crate) fn clear_pending(&self) -> Result<(), WorkingCopyStateError> {
+        #[cfg(test)]
+        injected_clear_failure(&self.state_path)?;
         let mut state = State::read(&self.store, &self.state_path)?;
         state.pending = None;
         state.write(&self.state_path)
@@ -303,6 +446,8 @@ impl VfsWorkingCopy {
             operation_id,
             tree,
             commit_id: None,
+            command_base: false,
+            unrecorded: None,
             pending: None,
         };
         state.write(&state_path)?;
@@ -348,6 +493,8 @@ impl WorkingCopy for VfsWorkingCopy {
             workspace_name: state.workspace_name.clone(),
             tree: state.tree.clone(),
             commit_id: state.commit_id.clone(),
+            command_base: false,
+            unrecorded: state.unrecorded.clone(),
             old_state: state,
         }))
     }
@@ -361,9 +508,34 @@ pub(crate) struct LockedVfsWorkingCopy {
     old_state: State,
     tree: MergedTree,
     commit_id: Option<CommitId>,
+    command_base: bool,
+    unrecorded: Option<Writes>,
 }
 
 impl LockedVfsWorkingCopy {
+    /// Whether the recorded tree was a command's base (see `State`).
+    pub(crate) fn old_command_base(&self) -> bool {
+        self.old_state.command_base
+    }
+
+    /// Makes [`LockedWorkingCopy::finish`] record its tree as a command's
+    /// base (see `State`). Off unless set.
+    pub(crate) fn set_command_base(&mut self, command_base: bool) {
+        self.command_base = command_base;
+    }
+
+    /// The unrecorded writes when the lock was taken (see `State`).
+    pub(crate) fn old_unrecorded(&self) -> Option<&Writes> {
+        self.old_state.unrecorded.as_ref()
+    }
+
+    /// Sets the unrecorded writes [`LockedWorkingCopy::finish`] records.
+    /// They stay as they were unless set: only recording them in a published
+    /// operation clears them.
+    pub(crate) fn set_unrecorded(&mut self, unrecorded: Option<Writes>) {
+        self.unrecorded = unrecorded;
+    }
+
     /// The pending checkout recorded when the lock was taken, if any.
     pub(crate) fn pending(&self) -> Option<&Pending> {
         self.old_state.pending.as_ref()
@@ -393,6 +565,8 @@ impl LockedVfsWorkingCopy {
 
     /// Forgets a checkout that jjfsd certainly didn't apply.
     pub(crate) fn clear_pending(&mut self) -> Result<(), WorkingCopyStateError> {
+        #[cfg(test)]
+        injected_clear_failure(&self.state_path)?;
         self.old_state.pending = None;
         self.old_state.write(&self.state_path)
     }
@@ -463,6 +637,8 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             operation_id,
             tree: self.tree,
             commit_id: self.commit_id,
+            command_base: self.command_base,
+            unrecorded: self.unrecorded,
             pending: None,
         };
         state.write(&self.state_path)?;

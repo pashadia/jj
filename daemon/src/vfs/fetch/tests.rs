@@ -998,11 +998,14 @@ async fn test_fetch_settles_a_pending_record_while_attached() {
         .downcast_ref::<crate::vfs::working_copy::VfsWorkingCopy>()
         .unwrap()
         .record_pending(crate::vfs::working_copy::Pending {
+            kind: crate::vfs::working_copy::PendingKind::Snapshot,
             operation_id: None,
             at_operation_id: None,
             root: root_of(&wc),
             tree: wc.tree(),
             commit_id: None,
+            writes: None,
+            transaction_id: None,
         })
         .unwrap();
     let new_wc = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
