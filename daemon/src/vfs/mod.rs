@@ -41,6 +41,7 @@ pub(crate) mod fetch;
 pub(crate) mod flatten;
 pub(crate) mod flow;
 pub(crate) mod objects;
+pub(crate) mod sizes;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub(crate) mod throttle;
@@ -104,9 +105,8 @@ pub(crate) struct VfsState {
     /// Becomes true when jj-daemon stops: the `Control` streams end, so
     /// that the server's graceful shutdown doesn't wait for jjfsd.
     pub(crate) stopping: tokio::sync::watch::Sender<bool>,
-    /// File sizes by file id, for `StatFile` and `ReadTree`. Ids are content
-    /// hashes, so an id's size never changes.
-    sizes: Mutex<HashMap<FileId, u64>>,
+    /// File sizes by file id, for `StatFile` and `ReadTree`.
+    pub(crate) sizes: sizes::SizeCache,
 }
 
 impl VfsState {
@@ -142,12 +142,12 @@ impl VfsState {
 
     /// The cached size of `id`.
     pub(crate) fn cached_size(&self, id: &FileId) -> Option<u64> {
-        self.sizes.lock().expect("size cache lock").get(id).copied()
+        self.sizes.get(id)
     }
 
     /// Records the size of `id`.
     pub(crate) fn cache_size(&self, id: FileId, size: u64) {
-        self.sizes.lock().expect("size cache lock").insert(id, size);
+        self.sizes.insert(id, size);
     }
 }
 

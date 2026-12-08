@@ -1063,3 +1063,31 @@ async fn test_serve_serves_vfs_objects() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// In jj-server: `ReadTree` gives the sizes jj-server stores with the tree,
+/// and `ReadFile` reads the range asked for.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_read_tree_has_sizes_and_read_file_reads_a_range() {
+    let harness = Harness::new_server().await;
+    harness.set_wc_files(&[
+        ("a-file", Content::File(b"hello world\n")),
+        ("b-exec", Content::Executable(b"#!/bin/sh\n")),
+    ]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let sizes: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), file_of(entry).size))
+        .collect();
+    assert_eq!(sizes, [("a-file", Some(12)), ("b-exec", Some(10))]);
+
+    let file_id = file_of(&entries[0]).file_id.clone();
+    let range = read_file(&harness, &mut client, &file_id, 6, Some(5)).await;
+    assert_eq!(range.concat(), b"world");
+    let whole = read_file(&harness, &mut client, &file_id, 0, None).await;
+    assert_eq!(whole.concat(), b"hello world\n");
+    let past_the_end = read_file(&harness, &mut client, &file_id, 99, None).await;
+    assert_eq!(past_the_end.concat(), b"");
+}

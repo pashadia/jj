@@ -37,6 +37,7 @@ use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::store::Store;
 use jj_lib::tree::Tree;
+use jj_server_lib::backend::JjServerBackend;
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjects;
 use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjectsServer;
@@ -286,6 +287,7 @@ pub(super) fn tree_entries(
     tree: &Tree,
     mut in_budget: impl FnMut() -> bool,
 ) -> Vec<v1alpha::TreeEntry> {
+    cache_server_sizes(daemon, store, tree, &mut in_budget);
     let sizes = Sizes::new(daemon, store);
     // A jj tree's entries are sorted by name, in byte order.
     let mut entries = vec![];
@@ -329,6 +331,158 @@ pub(super) fn tree_entries(
         });
     }
     entries
+}
+
+/// Caches the sizes of `tree`'s files, if the store is in jj-server and some
+/// aren't cached yet. jj-server sends a size with every file entry of a tree,
+/// but jj-lib's tree has no place for it, so they are read with another
+/// `ReadTree` call. Without them, every size would cost reading the file.
+///
+/// A tree is asked for once: files jj-server has no size for (jj-server-daemon
+/// passes such entries on) stay without one, unless sizes the tree had were
+/// evicted since. The call counts against the lookup budget and is given at
+/// most [`READ_TREE_LOOKUP_BUDGET`]; a failed or late call leaves the sizes
+/// out, and jjfsd asks with `StatFile`.
+fn cache_server_sizes(
+    daemon: &Daemon,
+    store: &Store,
+    tree: &Tree,
+    in_budget: &mut impl FnMut() -> bool,
+) {
+    let Some(server) = store.backend_impl::<JjServerBackend>() else {
+        return;
+    };
+    let (mut files, mut cached) = (0, 0);
+    for entry in tree.entries_non_recursive() {
+        if let TreeValue::File { id, .. } = entry.value() {
+            files += 1;
+            if daemon.vfs.cached_size(id).is_some() {
+                cached += 1;
+            }
+        }
+    }
+    let known = daemon.vfs.sizes.tree_size_count(tree.id());
+    if cached == files || known.is_some_and(|known| cached >= known) || !in_budget() {
+        return;
+    }
+    let sizes = server.read_tree_file_sizes(tree.dir(), tree.id());
+    let sizes = match tokio::runtime::Handle::try_current() {
+        // A blocking thread of jj-daemon's runtime, as `ReadTree` runs on.
+        Ok(runtime) => runtime
+            .block_on(tokio::time::timeout(READ_TREE_LOOKUP_BUDGET, sizes))
+            .unwrap_or_else(|_| {
+                Err(BackendError::Other(
+                    format!("no answer within {READ_TREE_LOOKUP_BUDGET:?}").into(),
+                ))
+            }),
+        Err(_) => sizes.block_on(),
+    };
+    match sizes {
+        Ok(sizes) => daemon.vfs.sizes.insert_tree_sizes(tree.id().clone(), sizes),
+        Err(err) => eprintln!(
+            "jj-daemon: cannot read the file sizes of tree {} in jj-server: {err}",
+            tree.id().hex()
+        ),
+    }
+}
+
+/// Sends `length` bytes of file `id` from byte `offset`, or to the end of the
+/// file if `length` is `None`, as jj-server streams them: only that range is
+/// fetched, and the first chunk goes out before the last arrives. Chunks that
+/// are ready together go out in one message of up to `MAX_CHUNK_BYTES`. Stops
+/// as soon as the receiver goes away, even while jj-server sends nothing.
+async fn send_server_range(
+    server: &JjServerBackend,
+    path: &RepoPath,
+    id: &FileId,
+    offset: u64,
+    length: Option<u64>,
+    tx: tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
+) -> Result<(), Status> {
+    let chunks = server
+        .read_file_range(path, id, offset, length)
+        .await
+        .map_err(backend_status)?;
+    let mut chunks = std::pin::pin!(coalesce(chunks));
+    loop {
+        let chunk = tokio::select! {
+            // jjfsd gave up: dropping `chunks` ends the read from jj-server.
+            () = tx.closed() => return Ok(()),
+            chunk = chunks.next() => chunk,
+        };
+        let Some(chunk) = chunk else {
+            return Ok(());
+        };
+        let chunk = chunk.map_err(backend_status)?;
+        for data in chunk.chunks(jjfsd_proto::MAX_CHUNK_BYTES) {
+            let response = v1alpha::ReadFileResponse {
+                data: data.to_vec(),
+            };
+            if tx.send(Ok(response)).await.is_err() {
+                // The client went away.
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Merges the chunks of `chunks` that are ready together into chunks of up to
+/// `MAX_CHUNK_BYTES` (jj-server sends 64 KiB ones), so that a large read
+/// takes fewer messages. A chunk goes out as soon as no more is ready, so
+/// nothing waits for a full message. An error comes after the chunks before
+/// it.
+fn coalesce(
+    chunks: impl futures::Stream<Item = Result<Vec<u8>, BackendError>> + Unpin + Send,
+) -> impl futures::Stream<Item = Result<Vec<u8>, BackendError>> + Send {
+    use futures::FutureExt as _;
+
+    struct State<S> {
+        chunks: S,
+        /// A ready chunk that didn't fit in the last message.
+        carried: Option<Vec<u8>>,
+        /// What came after the last message: an error, or the end.
+        after: Option<Option<BackendError>>,
+    }
+    let state = State {
+        chunks,
+        carried: None,
+        after: None,
+    };
+    futures::stream::unfold(state, |mut state| async move {
+        let mut buffer = match state.carried.take() {
+            Some(chunk) => chunk,
+            None => match state.after.take() {
+                Some(Some(err)) => return Some((Err(err), state)),
+                Some(None) => return None,
+                None => match state.chunks.next().await? {
+                    Ok(chunk) => chunk,
+                    Err(err) => return Some((Err(err), state)),
+                },
+            },
+        };
+        while buffer.len() < jjfsd_proto::MAX_CHUNK_BYTES {
+            match state.chunks.next().now_or_never() {
+                // Nothing more is ready.
+                None => break,
+                Some(None) => {
+                    state.after = Some(None);
+                    break;
+                }
+                Some(Some(Err(err))) => {
+                    state.after = Some(Some(err));
+                    break;
+                }
+                Some(Some(Ok(chunk))) => {
+                    if buffer.len() + chunk.len() > jjfsd_proto::MAX_CHUNK_BYTES {
+                        state.carried = Some(chunk);
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk);
+                }
+            }
+        }
+        Some((Ok(buffer), state))
+    })
 }
 
 /// How long an upload may send nothing before `WriteFile` gives up on it.
@@ -570,6 +724,21 @@ impl VfsObjects for Services {
         .await?;
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let offset = request.offset;
+        if store.backend_impl::<JjServerBackend>().is_some() {
+            // jj-lib's `read_file` reads from the start of the file: ask
+            // jj-server for the range instead.
+            tokio::spawn(async move {
+                let server = store
+                    .backend_impl::<JjServerBackend>()
+                    .expect("checked above");
+                let sent =
+                    send_server_range(server, &path, &id, offset, request.length, tx.clone()).await;
+                if let Err(status) = sent {
+                    tx.send(Err(status)).await.ok();
+                }
+            });
+            return Ok(Response::new(ReceiverStream::new(rx)));
+        }
         let mut remaining = request.length.unwrap_or(u64::MAX);
         tokio::task::spawn_blocking(move || {
             let result = async {
@@ -703,3 +872,6 @@ impl VfsObjects for Services {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod server_tests;
