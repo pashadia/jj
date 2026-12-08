@@ -18,30 +18,48 @@
 //! at its default interval (fork PR #55).
 //!
 //! B reads `src/lib.rs`, lists `src/` and stats a file that does not exist
-//! yet. A edits `src/lib.rs` and creates that file, and the test waits
-//! until A's snapshot is in the backend: every operation since the head
-//! before A's edit must change the working-copy commit's tree (one
-//! operation, or two if jj-daemon's throttle snapshotted the first write
-//! alone), so an operation B writes while it follows is not taken for A's.
-//! Then, with no jj command run in B (only `cat` there), by
-//! [`follow_bound`] after seeing A's snapshot B must serve A's bytes and the
-//! new file, and B's working copy must record A's operation and `@`
-//! (`vfs_state.toml` in B's backing workspace); a check that succeeds only
-//! after that deadline fails. After a further [`quiet_window`], the
-//! operations since the head before A's edit must still be A's snapshot:
-//! following writes no operation.
+//! yet. A runs `jj status`, the test records the head and waits up to
+//! [`follow_bound`] for B's working copy to record it (a harness error
+//! otherwise, since a B on an older operation would seem to have
+//! followed at once), A edits
+//! `src/lib.rs` and creates that file, and the test reads the head until
+//! it moves. The `jj status` starts a snapshot in A, so jj-daemon's
+//! throttle, which snapshots at once only when the last snapshot started 2
+//! s or more ago, defers the snapshot of the writes until both are done:
+//! they land as one operation. Then, with no jj command run in B (only
+//! `cat` there), by [`follow_bound`] after that read B must serve A's
+//! bytes and the new file, and B's working copy (`vfs_state.toml` in B's
+//! backing workspace, read whole each time) must record an operation after
+//! the recorded head. The test polls both in one loop and keeps the time
+//! and state at which each first held; each must be found holding by a
+//! check that ended by that deadline, or the test fails with a RED. A
+//! check that ends after the deadline and finds its condition holding is
+//! a harness error: the test cannot tell whether B was in time.
+//!
+//! Only then does the test check A's snapshot, so that no other observer
+//! command runs between the head read and B's probes: the working-copy
+//! commit at the head must have both of A's files with A's bytes, every
+//! operation since the recorded head must change the working-copy
+//! commit's tree, so an operation B writes while it follows is not taken
+//! for A's, and there must be exactly one such operation; two mean the
+//! throttle snapshotted the first write alone, and the test stops with a
+//! harness error, since its clock may then have started at the first. The
+//! results of B's checks are reported after this: the operation and `@`
+//! B's working copy recorded by the deadline must be that head and its
+//! working-copy commit. After a further [`quiet_window`], the operations
+//! since the recorded head must still be A's snapshot: following writes no
+//! operation.
 //!
 //! The bound: jj-daemon reads the operation heads every second on a local
 //! repository and every 5 s with any other operation-heads store
 //! (`stack::HEAD_POLL_LOCAL`, `stack::HEAD_POLL_OTHER`); a poll that sees
 //! a new head snapshots B's mount at once and checks `@`'s tree out on
 //! jjfsd, which takes tens of milliseconds here. [`MARGIN`] covers that
-//! and a loaded machine. The
-//! clock starts when the test first reads the head with A's snapshot; the
-//! snapshot lands at most one polling round of [`wait_for_snapshot`]
-//! earlier. If checking A's operations takes past the deadline, the test
-//! stops with a harness error rather than blame B. The time B took is
-//! printed.
+//! and a loaded machine. The clock starts right after the head read that
+//! first shows a new head; A's snapshot lands at most one round of that
+//! polling (one `jj op log` and 50 ms) earlier. If the deadline has passed
+//! before B's first probe, the test stops with a harness error rather
+//! than blame B. The time B took is printed.
 //!
 //! B's first stat of the new file leaves a negative entry in the kernel,
 //! which jjfsd gives a 1 s timeout; the test reads the file with `cat`,
@@ -109,28 +127,41 @@ fn quiet_window(backend: Backend) -> Duration {
     SNAPSHOT_INTERVAL + backend.head_poll_interval() + MARGIN
 }
 
+/// Reads the head until it is not `base`, the head before A's edit, and
+/// returns when that read returned.
+fn wait_for_new_head(stack: &Stack, base: &str) -> Instant {
+    let mut seen = Instant::now();
+    let moved = poll_until(SNAPSHOT_WAIT, || {
+        let head = stack.head_operation();
+        seen = Instant::now();
+        head != base
+    });
+    check!(
+        moved,
+        "A's snapshot is not in the backend within {SNAPSHOT_WAIT:?}: the head is still {base}"
+    );
+    seen
+}
+
 /// A's snapshot in the backend.
 struct Snapshot {
     /// The operations since the head before A's edit, newest first.
     operations: Vec<String>,
     /// The working-copy commit at the newest.
     commit: String,
-    /// When the round that found the snapshot read the head.
-    seen: Instant,
 }
 
 /// Waits until the backend's working-copy commit at the head has `EDITED`
 /// with `A_BYTES` and `CREATED` with `CREATED_BYTES`, then checks that
 /// every operation since `base`, the head before A's edit, changes the
-/// working-copy tree.
-fn wait_for_snapshot(stack: &Stack, base: &str) -> Snapshot {
+/// working-copy tree (red), and that there is one (a harness error: A's
+/// writes were to land as one snapshot).
+fn check_snapshot(stack: &Stack, base: &str) -> Snapshot {
     let mut head = String::new();
     let mut commit = String::new();
     let mut last = String::new();
-    let mut seen = Instant::now();
     let landed = poll_until(SNAPSHOT_WAIT, || {
         head = stack.head_operation();
-        seen = Instant::now();
         commit = stack.working_copy_commit(&head);
         last = stack.changes_in(&commit);
         // `file_at` needs both files to exist in the commit.
@@ -158,48 +189,97 @@ fn wait_for_snapshot(stack: &Stack, base: &str) -> Snapshot {
             stack.operation_description(op)
         );
     }
-    Snapshot {
-        operations,
-        commit,
-        seen,
-    }
+    assert_eq!(
+        operations.len(),
+        1,
+        "A's writes landed as {} operations that each change the working-copy tree, not one: the \
+         jj command in A before the writes did not keep jj-daemon's throttle from snapshotting \
+         the first write alone, and the test cannot measure B from the first new head; operations \
+         since the head before A's edit: {operations:?}",
+        operations.len()
+    );
+    Snapshot { operations, commit }
 }
 
-/// How a [`poll_by`] ended.
+/// How one condition of a [`poll_together`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Polled {
     /// The condition held at a call that ended by the deadline.
     InTime,
-    /// It held only at a call that ended after the deadline.
-    Late,
-    /// It never held.
+    /// No call that ended by the deadline found it holding.
     Never,
 }
 
-/// Calls `condition` every 50 ms until it holds or `deadline` passes.
-fn poll_by(deadline: Instant, mut condition: impl FnMut() -> bool) -> Polled {
+/// When one condition of a [`poll_together`] first held, or the poll
+/// ended without it.
+#[derive(Clone, Copy, Debug)]
+struct Outcome {
+    polled: Polled,
+    /// From the first read of a new head to the end of the call at which
+    /// the condition first held, or to the end of the poll if it never did.
+    elapsed: Duration,
+}
+
+/// Calls each of `conditions` every 50 ms, in turn and in one loop, until
+/// each has held once or `deadline` passes; a condition that has held is
+/// not called again, so what it recorded stays as it was then. `seen` is
+/// when the test first read a new head.
+///
+/// Both conditions only ever go from false to true: once B serves A's
+/// bytes or records a later operation, it keeps doing so. A condition is
+/// in time if a call that ended by `deadline` found it holding. Every
+/// round calls every pending condition, even if an earlier call in it ran
+/// past `deadline`; the last round is the one that starts at or just after
+/// `deadline`, since the sleep before it ends there. A call that ends
+/// after `deadline` and finds the condition false shows it was false at
+/// most one call before `deadline`, within the poll's granularity, so it
+/// is not in time. A call that ends after `deadline` and finds it holding
+/// cannot tell when it began to hold, so it stops the test with a harness
+/// error instead of a verdict on B. Like any poll, this sees a condition
+/// up to one round (50 ms and the calls) after it first holds.
+fn poll_together<const N: usize>(
+    seen: Instant,
+    deadline: Instant,
+    mut conditions: [(&str, &mut dyn FnMut() -> bool); N],
+) -> [Outcome; N] {
+    let mut held: [Option<Outcome>; N] = [None; N];
     loop {
-        let held = condition();
+        for (slot, (name, condition)) in held.iter_mut().zip(conditions.iter_mut()) {
+            if slot.is_some() || !condition() {
+                continue;
+            }
+            let now = Instant::now();
+            assert!(
+                now <= deadline,
+                "{name}: a check that ended after the deadline found it holding ({:?} after the \
+                 test first read a new head): the test cannot tell whether it held in time",
+                now - seen
+            );
+            *slot = Some(Outcome {
+                polled: Polled::InTime,
+                elapsed: now - seen,
+            });
+        }
         let now = Instant::now();
-        match (held, now > deadline) {
-            (true, false) => return Polled::InTime,
-            (true, true) => return Polled::Late,
-            (false, true) => return Polled::Never,
-            (false, false) => {}
+        if held.iter().all(Option::is_some) || now > deadline {
+            return held.map(|slot| {
+                slot.unwrap_or(Outcome {
+                    polled: Polled::Never,
+                    elapsed: now - seen,
+                })
+            });
         }
         std::thread::sleep(Duration::from_millis(50).min(deadline - now));
     }
 }
 
 /// What a check that did not hold in time says about it.
-fn late_or_not(polled: Polled, seen: Instant) -> String {
-    match polled {
-        Polled::Late => format!(
-            "it held only after the deadline, {:?} after A's snapshot",
-            seen.elapsed()
-        ),
-        _ => format!("it did not hold {:?} after A's snapshot", seen.elapsed()),
-    }
+fn not_in_time(outcome: Outcome) -> String {
+    format!(
+        "no check that ended by the deadline found it holding; the poll ended {:?} after the test \
+         first read a new head",
+        outcome.elapsed
+    )
 }
 
 /// `cat` of `path` in `mount`: its bytes, or cat's error.
@@ -238,56 +318,98 @@ fn body(backend: Backend) {
         "stat {CREATED} in B before A creates it must fail with ENOENT: {missing}"
     );
 
-    // A edits one file and creates another; its snapshot lands.
+    // A edits one file and creates another; its snapshot lands. The jj
+    // command in A right before the writes starts a snapshot there, so
+    // jj-daemon's throttle defers the snapshot of the writes to the end of
+    // its interval, by which time both writes are done: one operation.
+    let status = stack.jj(&["status"]).no_timeout();
+    assert!(
+        status.success(),
+        "jj status in A, before A's writes: {}",
+        status.describe()
+    );
     let base = stack.head_operation();
+    // B records `base` before A writes, so that "B records a new
+    // operation" below can only hold once B has followed A's snapshot.
+    let mut before = VfsState::default();
+    assert!(
+        poll_until(follow_bound(backend), || {
+            before = stack.second_vfs_state();
+            before.operation_id.as_deref() == Some(base.as_str())
+        }),
+        "B must record the head {base} before A's writes; vfs_state.toml in B's backing records \
+         operation {:?}: the test cannot tell B's follow of A's snapshot from an earlier one",
+        before.operation_id
+    );
     stack.sh_ok(&format!(
         "printf '%s' '{A_BYTES}' > {EDITED} && printf '%s' '{CREATED_BYTES}' > {CREATED}"
     ));
-    let snapshot = wait_for_snapshot(&stack, &base);
-    let seen = snapshot.seen;
-    let head = &snapshot.operations[0];
-    let commit = &snapshot.commit;
+    let seen = wait_for_new_head(&stack, &base);
 
-    // B follows without a command, by one deadline for both checks.
+    // B follows without a command, by one deadline for both checks. No
+    // observer command runs until they are done.
     let bound = follow_bound(backend);
     let deadline = seen + bound;
     assert!(
         Instant::now() < deadline,
-        "checking A's snapshot took {:?}, past B's follow deadline of {bound:?}: the test cannot \
-         measure B",
+        "{:?} passed after the test first read a new head, past B's follow deadline of {bound:?}: \
+         the test cannot measure B",
         seen.elapsed()
     );
+    // Both conditions are polled in one loop, each judged by the end of
+    // its own call.
     let mut last = (String::new(), String::new());
-    let served = poll_by(deadline, || {
-        last = (cat(&stack, &b, EDITED), cat(&stack, &b, CREATED));
-        last.0 == A_BYTES && last.1 == CREATED_BYTES
-    });
-    if served == Polled::InTime {
+    let mut state = VfsState::default();
+    let [served, recorded] = poll_together(
+        seen,
+        deadline,
+        [
+            ("B serves A's change", &mut || {
+                last = (cat(&stack, &b, EDITED), cat(&stack, &b, CREATED));
+                last.0 == A_BYTES && last.1 == CREATED_BYTES
+            }),
+            ("B records a new operation", &mut || {
+                state = stack.second_vfs_state();
+                state.operation_id.as_deref().is_some_and(|op| op != base)
+            }),
+        ],
+    );
+
+    // A's snapshot. It is checked before B's results are reported, since
+    // a snapshot split in two would make them meaningless.
+    let snapshot = check_snapshot(&stack, &base);
+    let head = &snapshot.operations[0];
+    let commit = &snapshot.commit;
+
+    if served.polled == Polled::InTime {
         loud(&format!(
-            "{TEST}: B served A's change {:?} after the test first read the head with A's \
-             snapshot (bound {bound:?})",
-            seen.elapsed()
+            "{TEST}: B served A's change {:?} after the test first read a new head (bound \
+             {bound:?})",
+            served.elapsed
         ));
     }
     check!(
-        served == Polled::InTime,
-        "by {bound:?} after A's snapshot, with no jj command in B, B must serve A's {EDITED} and \
-         {CREATED} ({}); B serves {EDITED}:\n{}\nand {CREATED}:\n{}",
-        late_or_not(served, seen),
+        served.polled == Polled::InTime,
+        "by {bound:?} after the test first read a new head, with no jj command in B, B must serve \
+         A's {EDITED} and {CREATED} ({}); B serves {EDITED}:\n{}\nand {CREATED}:\n{}",
+        not_in_time(served),
         last.0,
         last.1
     );
-    let mut state = VfsState::default();
-    let recorded_now = poll_by(deadline, || {
-        state = stack.second_vfs_state();
-        state.operation_id.as_deref() == Some(head.as_str())
-            && state.commit_id.as_deref() == Some(commit.as_str())
-    });
     check!(
-        recorded_now == Polled::InTime,
-        "by {bound:?} after A's snapshot, B's working copy must record A's operation {head} and @ \
-         {commit} ({}); vfs_state.toml in B's backing records operation {:?} and commit {:?}",
-        late_or_not(recorded_now, seen),
+        recorded.polled == Polled::InTime,
+        "by {bound:?} after the test first read a new head, B's working copy must record an \
+         operation after the head before A's edit, {base} ({}); vfs_state.toml in B's backing \
+         records operation {:?}",
+        not_in_time(recorded),
+        state.operation_id
+    );
+    check!(
+        state.operation_id.as_deref() == Some(head.as_str())
+            && state.commit_id.as_deref() == Some(commit.as_str()),
+        "by {bound:?} after the test first read a new head, B's working copy must record A's \
+         operation {head} and @ {commit}; vfs_state.toml in B's backing recorded operation {:?} \
+         and commit {:?}",
         state.operation_id,
         state.commit_id
     );
