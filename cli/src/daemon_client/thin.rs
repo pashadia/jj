@@ -460,6 +460,12 @@ fn reset_ui(
 /// How long jj keeps retrying while jj-daemon is unreachable (it may be
 /// restarting) and nothing has been printed yet.
 const RETRY_BUDGET: Duration = Duration::from_secs(5);
+/// How long jj keeps trying to reach a jj-daemon it hasn't reached yet in
+/// this command: one that is starting up (or being replaced by a newer one)
+/// binds its socket within this, and longer only delays the error when
+/// jj-daemon isn't running. jj tries until the deadline itself: the last
+/// wait is cut to what is left.
+const STARTUP_BUDGET: Duration = Duration::from_secs(1);
 /// How long jj waits for a transaction that jj-daemon is still running,
 /// for example after the connection broke and jj reconnected. Publishing
 /// can take longer than reconnecting.
@@ -524,6 +530,9 @@ pub async fn run(
         check_config_args(&globals)?;
         return print_version(ui, workspace, &args, version).await;
     }
+    if is_workspace_fetch(&rest) {
+        return fetch_workspace(ui, workspace, &globals, &rest).await;
+    }
     check_globals(&globals)?;
     let mut backoff = FIRST_BACKOFF;
     let mut state = AttemptState {
@@ -544,6 +553,177 @@ pub async fn run(
             }
             Err(err) => return Err(err),
         }
+    }
+}
+
+/// Whether the command is `jj workspace fetch`, which exists only in
+/// jj-daemon workspaces: stock jj has no such command, so jj's parser doesn't
+/// know it.
+fn is_workspace_fetch(words: &[String]) -> bool {
+    matches!(
+        words,
+        [workspace, fetch, ..] if workspace == "workspace" && fetch == "fetch"
+    )
+}
+
+/// The help of `jj workspace fetch`.
+const FETCH_ABOUT: &str = "Bring the mount's files to the workspace's latest head";
+const FETCH_LONG_ABOUT: &str =
+    "Bring the mount's files to the workspace's latest head
+
+Another machine that mounts the same workspace may have moved its head; jj-daemon learns of it \
+     only when asked. If the head moved, jj-daemon checks its working-copy commit out in the \
+     mount. It refuses while the mount has writes that no snapshot has seen, and never writes an \
+     operation of its own (merging several operation heads, as any jj command does, aside).
+
+Only in VFS workspaces (mounted by jjfsd).";
+
+/// `jj workspace fetch`: brings the workspace's files to its latest head,
+/// which another machine may have moved. jj-daemon learns of other machines'
+/// operations only when asked: there are no server subscriptions yet.
+///
+/// Of the global flags, `-R` picks the workspace (as for every command) and
+/// `--quiet` hides the status line; `--color`, `--no-pager` and `--debug`
+/// change nothing (the output is a line or two of plain text); the others
+/// are refused. No configuration is resolved, so `ui.quiet` from a config
+/// file is ignored.
+async fn fetch_workspace(
+    ui: &mut Ui,
+    workspace: &DaemonWorkspace,
+    globals: &Globals,
+    words: &[String],
+) -> Result<(), CommandError> {
+    check_config_args(globals)?;
+    let args = &words[2..];
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let mut command = clap::Command::new("fetch")
+            .bin_name("jj workspace fetch")
+            .about(FETCH_ABOUT)
+            .long_about(FETCH_LONG_ABOUT);
+        let help = if args.iter().any(|arg| arg == "--help") {
+            command.render_long_help()
+        } else {
+            command.render_help()
+        };
+        write!(ui.stdout(), "{help}").map_err(internal_error)?;
+        return Ok(());
+    }
+    if !args.is_empty() {
+        return Err(user_error(format!(
+            "`jj workspace fetch` takes no arguments, got `{}`",
+            args.join(" ")
+        )));
+    }
+    if globals.ignore_working_copy || globals.at_operation.is_some() {
+        return Err(user_error(
+            "`jj workspace fetch` moves the working copy to the latest operation; drop \
+             --ignore-working-copy and --at-operation",
+        ));
+    }
+    if globals.no_integrate_operation || globals.ignore_immutable || !globals.config_args.is_empty()
+    {
+        return Err(user_error(
+            "`jj workspace fetch` takes no --no-integrate-operation, --ignore-immutable, --config \
+             or --config-file",
+        ));
+    }
+    let quiet = globals.words.iter().any(|word| word == "--quiet");
+    let response = fetch_with_retries(workspace).await?;
+    for notice in &response.notices {
+        if !quiet {
+            writeln!(ui.status(), "{notice}").map_err(internal_error)?;
+        }
+    }
+    for warning in &response.warnings {
+        writeln!(ui.warning_default(), "{warning}").map_err(internal_error)?;
+    }
+    if !quiet {
+        writeln!(ui.status(), "{}", fetch_message(&response)).map_err(internal_error)?;
+    }
+    Ok(())
+}
+
+/// Sends `FetchWorkspace`, starting over with back-off while jj-daemon may
+/// be restarting, as other commands do. Fetch writes no operation of its
+/// own, so sending it again is safe; but once jj-daemon may be running it
+/// (no answer in time), jj stops and says so.
+async fn fetch_with_retries(
+    workspace: &DaemonWorkspace,
+) -> Result<v1alpha::FetchWorkspaceResponse, CommandError> {
+    let start = Instant::now();
+    // Until jj reaches jj-daemon, it may be starting up, but only briefly.
+    let mut deadline = start + STARTUP_BUDGET;
+    let mut backoff = FIRST_BACKOFF;
+    loop {
+        // Whether `FetchWorkspace` went out: connecting or the handshake may
+        // time out too, before any fetch.
+        let mut sent = false;
+        let mut reached = false;
+        let result = async {
+            let client = Client::connect(&workspace.socket).await?;
+            reached = true;
+            client.check_compatibility().await?;
+            sent = true;
+            client
+                .fetch_workspace(&workspace.workspace, allowed_environment())
+                .await
+        }
+        .await;
+        let err = match result {
+            Ok(response) => return Ok(response),
+            Err(err) => err,
+        };
+        if let Some(err) = fetch_not_answered(&err, sent) {
+            return Err(err);
+        }
+        if reached {
+            // jj-daemon was there: it may be restarting.
+            deadline = deadline.max(start + RETRY_BUDGET);
+        }
+        let now = Instant::now();
+        if !err.is_retryable() || now >= deadline {
+            return Err(super::client_error(err));
+        }
+        tokio::time::sleep(backoff.min(deadline - now)).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// The error for a `FetchWorkspace` call that got no answer in time: jj-daemon
+/// may still be running it, so jj doesn't send it again. `None` for any
+/// other failure, including a timeout before the call went out.
+fn fetch_not_answered(err: &ClientError, sent: bool) -> Option<CommandError> {
+    match err {
+        ClientError::NoAnswer(timeout) if sent => Some(
+            user_error(format!(
+                "jj-daemon didn't finish the fetch within {timeout:?}; it may still be applied"
+            ))
+            .hinted("Run `jj workspace fetch` again to see where the workspace is."),
+        ),
+        _ => None,
+    }
+}
+
+/// What `jj workspace fetch` prints.
+fn fetch_message(response: &v1alpha::FetchWorkspaceResponse) -> String {
+    let short = |id: &[u8]| {
+        let mut hex = jj_lib::hex_util::encode_hex(id);
+        hex.truncate(12);
+        hex
+    };
+    if !response.updated {
+        "Nothing changed.".to_owned()
+    } else if response.checked_out {
+        format!(
+            "Checked out the latest head of the workspace: commit {} at operation {}",
+            short(&response.working_copy_commit_id),
+            short(&response.operation_id)
+        )
+    } else {
+        format!(
+            "Moved to the latest head of the workspace, operation {}; the files didn't change",
+            short(&response.operation_id)
+        )
     }
 }
 
@@ -1345,6 +1525,50 @@ mod tests {
         assert_eq!(
             edit_text(&editor, &edit, Some("written before\n")).unwrap(),
             "written before\n"
+        );
+    }
+
+    #[test]
+    fn test_is_workspace_fetch() {
+        let words = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        assert!(is_workspace_fetch(&words(&["workspace", "fetch"])));
+        assert!(is_workspace_fetch(&words(&["workspace", "fetch", "x"])));
+        assert!(!is_workspace_fetch(&words(&["workspace", "update-stale"])));
+        assert!(!is_workspace_fetch(&words(&["git", "fetch"])));
+        assert!(!is_workspace_fetch(&words(&["workspace"])));
+    }
+
+    #[test]
+    fn test_fetch_not_answered() {
+        let timeout = ClientError::NoAnswer(Duration::from_secs(240));
+        let err = fetch_not_answered(&timeout, true).unwrap();
+        assert!(err.error.to_string().contains("may still be applied"));
+        // A timeout while connecting: no fetch went out.
+        assert!(fetch_not_answered(&timeout, false).is_none());
+        let lost = ClientError::ConnectionLost("gone".to_owned());
+        assert!(fetch_not_answered(&lost, true).is_none());
+    }
+
+    #[test]
+    fn test_fetch_message() {
+        let response = |updated, checked_out| v1alpha::FetchWorkspaceResponse {
+            updated,
+            old_operation_id: vec![0x11; 64],
+            operation_id: vec![0xab; 64],
+            working_copy_commit_id: if updated { vec![0x0c; 20] } else { vec![] },
+            checked_out,
+            ..Default::default()
+        };
+        assert_eq!(fetch_message(&response(false, false)), "Nothing changed.");
+        assert_eq!(
+            fetch_message(&response(true, true)),
+            "Checked out the latest head of the workspace: commit 0c0c0c0c0c0c at operation \
+             abababababab"
+        );
+        assert_eq!(
+            fetch_message(&response(true, false)),
+            "Moved to the latest head of the workspace, operation abababababab; the files didn't \
+             change"
         );
     }
 

@@ -75,8 +75,9 @@ fn backend(err: impl std::fmt::Display) -> DaemonError {
 }
 
 /// How to recover from a working copy and a jjfsd that disagree.
-pub(crate) const RESTART_HINT: &str =
-    "Restart jjfsd: it then serves @ (writes it hasn't reported in a snapshot are lost)";
+pub(crate) const RESTART_HINT: &str = "Restart jjfsd: it then serves @, and writes it hasn't \
+                                       reported in a snapshot are lost; to keep them, copy the \
+                                       changed files out of the mount first";
 
 /// The VFS working copy of a locked VFS workspace.
 fn vfs_locked<'a>(locked: &'a mut LockedWorkspace<'_>) -> &'a mut LockedVfsWorkingCopy {

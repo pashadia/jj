@@ -31,6 +31,8 @@ use std::path::PathBuf;
 #[cfg(unix)]
 pub use client::ANSWER_TIMEOUT;
 pub use client::Client;
+#[cfg(unix)]
+pub use client::FETCH_TIMEOUT;
 use jj_daemon_api::v1alpha;
 use thiserror::Error;
 

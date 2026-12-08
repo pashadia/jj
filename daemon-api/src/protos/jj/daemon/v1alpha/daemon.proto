@@ -103,6 +103,37 @@ service RepositoryService {
       returns (UntrackRepositoryResponse);
 }
 
+// A workspace's files, kept at the workspace's latest head. Another machine
+// may move that head (it publishes to the same server), and this jj-daemon
+// learns of it only when asked: there are no server subscriptions yet.
+service WorkspaceService {
+  // Brings a VFS workspace's working copy to the latest head of the
+  // workspace: refuses while a checkout on jjfsd is unsettled (an answer was
+  // lost), gets the latest head (merging several operation heads into one,
+  // as any jj command does, which writes that merge operation), compares it
+  // with the operation the working copy is at, loads it, refuses it unless
+  // it descends from that operation, and checks its working-copy commit out
+  // through jjfsd when its tree differs from the one jjfsd serves. Does
+  // nothing when the working copy is already at the head. Writes no other
+  // operation, and never snapshots. Only VFS workspaces are supported.
+  //
+  // Reasons, all FAILED_PRECONDITION unless noted:
+  // VFS_NOT_SERVED: not a VFS workspace this jj-daemon serves.
+  // VFS_BUSY: a command or snapshot held the workspace for too long.
+  // VFS_CHECKOUT_UNSETTLED: jjfsd's answer to an earlier checkout was lost;
+  //   jjfsd's next attach settles it.
+  // VFS_HEAD_NOT_DESCENDANT: the head doesn't descend from the working
+  //   copy's operation; fetching it would undo this machine's operations.
+  // NO_WORKING_COPY: the workspace has no working-copy commit at the head.
+  // VFS_NOT_ATTACHED: the tree must change and no jjfsd is attached.
+  // VFS_UNSNAPSHOTTED_CHANGES: jjfsd holds writes no snapshot has seen;
+  //   nothing changes.
+  // VFS_CONTROL_FAILED (UNAVAILABLE): jjfsd failed the checkout.
+  // VFS_CHECKOUT_UNCERTAIN (UNAVAILABLE): jjfsd's answer was lost; its next
+  //   attach settles it.
+  rpc FetchWorkspace(FetchWorkspaceRequest) returns (FetchWorkspaceResponse);
+}
+
 // ===========================================================================
 // Shared value types
 // ===========================================================================
@@ -2131,3 +2162,37 @@ message UntrackRepositoryRequest {
 
 // Response for RepositoryService.UntrackRepository.
 message UntrackRepositoryResponse {}
+
+// ===========================================================================
+// Workspaces
+// ===========================================================================
+
+// Request for WorkspaceService.FetchWorkspace.
+message FetchWorkspaceRequest {
+  // The workspace to fetch.
+  WorkspaceRef workspace = 1 [(google.api.field_behavior) = REQUIRED];
+  // The client's environment (allowlisted names only), as in
+  // ResolveInvocationRequest: it selects the user's configuration.
+  map<string, string> environment = 2;
+}
+
+// Response for WorkspaceService.FetchWorkspace.
+message FetchWorkspaceResponse {
+  // Whether the working copy moved to another operation. False: it was
+  // already at the latest head, and nothing changed.
+  bool updated = 1;
+  // The operation the working copy was at before.
+  bytes old_operation_id = 2;
+  // The operation the working copy is at now: the latest head.
+  bytes operation_id = 3;
+  // The workspace's working-copy commit at that operation, when `updated`.
+  bytes working_copy_commit_id = 4;
+  // Whether the files changed: the new working-copy commit has another tree,
+  // which was checked out. False when only the operation moved.
+  bool checked_out = 5;
+  // Status lines, as stock jj prints them (e.g. when several operation heads
+  // were merged).
+  repeated string notices = 6;
+  // Warnings (e.g. the working-copy commit is divergent at the head).
+  repeated string warnings = 7;
+}

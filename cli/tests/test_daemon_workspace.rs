@@ -135,3 +135,30 @@ fn test_daemon_workspace_no_address() {
     [exit status: 1]
     "#);
 }
+
+/// With jj-daemon down, `jj workspace fetch` fails after about a second: a
+/// jj-daemon that is starting up gets that long to bind its socket, not the
+/// 5 s that one restarting in the middle of a command gets.
+#[test]
+fn test_daemon_workspace_fetch_not_running_fails_fast() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+
+    let start = std::time::Instant::now();
+    let output = work_dir.run_jj(["workspace", "fetch"]);
+    let elapsed = start.elapsed();
+    insta::assert_snapshot!(output.normalize_stderr_with(|s| s.lines().next().unwrap().to_owned()), @r"
+    ------- stderr -------
+    Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)[EOF]
+    [exit status: 1]
+    ");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(900),
+        "took {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "took {elapsed:?}"
+    );
+}

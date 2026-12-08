@@ -31,6 +31,7 @@ use jj_daemon_api::v1alpha::query_service_client::QueryServiceClient;
 use jj_daemon_api::v1alpha::run_query_request;
 use jj_daemon_api::v1alpha::run_query_response;
 use jj_daemon_api::v1alpha::transaction_service_client::TransactionServiceClient;
+use jj_daemon_api::v1alpha::workspace_service_client::WorkspaceServiceClient;
 use tokio::net::UnixStream;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
@@ -48,13 +49,26 @@ const CLIENT_CAPABILITIES: &[&str] = &["interaction.edit_text"];
 /// the user's editor.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long jj waits for `FetchWorkspace`: jj-daemon waits up to 30 s for
+/// a command in the workspace to finish, then up to two minutes for jjfsd
+/// to check the latest head out.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(240);
+
 /// Waits for the answer to a unary call, at most [`ANSWER_TIMEOUT`].
 async fn answer<T>(
     call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
 ) -> Result<T, ClientError> {
-    match tokio::time::timeout(ANSWER_TIMEOUT, call).await {
+    answer_within(ANSWER_TIMEOUT, call).await
+}
+
+/// Waits for the answer to a unary call, at most `timeout`.
+async fn answer_within<T>(
+    timeout: Duration,
+    call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<T, ClientError> {
+    match tokio::time::timeout(timeout, call).await {
         Ok(response) => Ok(response?.into_inner()),
-        Err(_) => Err(ClientError::NoAnswer(ANSWER_TIMEOUT)),
+        Err(_) => Err(ClientError::NoAnswer(timeout)),
     }
 }
 
@@ -286,6 +300,33 @@ impl Client {
             workspace: Some(workspace.clone()),
         };
         answer(TransactionServiceClient::new(self.channel.clone()).get_transaction(request)).await
+    }
+}
+
+impl Client {
+    /// `FetchWorkspace`: brings `workspace`'s working copy to the
+    /// workspace's latest head, which another machine may have moved. It
+    /// writes no operation of its own (only the merge of several operation
+    /// heads, as any command does), so sending it again is safe.
+    ///
+    /// # Errors
+    ///
+    /// jj-daemon's error, or [`ClientError::NoAnswer`] after
+    /// [`FETCH_TIMEOUT`].
+    pub async fn fetch_workspace(
+        &self,
+        workspace: &v1alpha::WorkspaceRef,
+        environment: std::collections::HashMap<String, String>,
+    ) -> Result<v1alpha::FetchWorkspaceResponse, ClientError> {
+        let request = v1alpha::FetchWorkspaceRequest {
+            workspace: Some(workspace.clone()),
+            environment,
+        };
+        answer_within(
+            FETCH_TIMEOUT,
+            WorkspaceServiceClient::new(self.channel.clone()).fetch_workspace(request),
+        )
+        .await
     }
 }
 
