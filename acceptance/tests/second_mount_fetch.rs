@@ -22,9 +22,13 @@
 //! B reads `src/lib.rs` and lists `src/`. A edits `src/lib.rs` and creates
 //! a file there. Once A's snapshot is in the backend, B still serves the
 //! old bytes, and a stat of the new file in B fails with ENOENT (so it is
-//! the fetch that changes B). `jj workspace fetch` in B, run at once, makes
-//! B serve A's bytes and the new file, and writes no operation. A second
-//! fetch prints "Nothing changed." and changes nothing.
+//! the fetch that changes B). That check holds for the fetch-only design:
+//! B learns of A's operations only when asked (no head polling here, and
+//! jj-server pushes nothing). If server subscriptions come back, B may
+//! follow A before the fetch, and the check must change with them. `jj
+//! workspace fetch` in B, run at once, makes B serve A's bytes and the new
+//! file, and writes no operation. A second fetch prints "Nothing changed."
+//! and changes nothing.
 //!
 //! Kernel caches: jjfsd gives negative entries a 1 s timeout and does not
 //! let the kernel cache directory listings, so `ls` always asks jjfsd. B's
@@ -158,8 +162,9 @@ fn body(backend: Backend) {
     ));
     let head = wait_for_snapshot(&stack, EDITED, A_BYTES);
 
-    // Before the fetch B still serves the fixture; the stat of the new file
-    // is B's first lookup of it and the last command before the fetch.
+    // Before the fetch B still serves the fixture (the fetch-only design;
+    // see the module doc); the stat of the new file is B's first lookup of
+    // it and the last command before the fetch.
     check_eq!(
         stack.sh_in(&b, &format!("cat {EDITED}")),
         fixture_bytes,
