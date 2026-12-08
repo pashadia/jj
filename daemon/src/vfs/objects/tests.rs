@@ -651,6 +651,182 @@ async fn test_write_file_round_trip() {
     );
 }
 
+/// A 64 MiB upload, in chunks of the protocol's largest size, round-trips
+/// on the Git backend.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_file_large_round_trip_on_git() {
+    let harness = Harness::new_git().await;
+    let mut client = harness.objects().await;
+    let big = incompressible(64 << 20);
+    let chunks: Vec<&[u8]> = big.chunks(jjfsd_proto::MAX_CHUNK_BYTES).collect();
+    let id = write_file(&harness, &mut client, &chunks).await;
+    let size = stat_file(&harness, &mut client, "dir/new", &id)
+        .await
+        .unwrap();
+    assert_eq!(size, 64 << 20);
+    let content = read_file(&harness, &mut client, &id, 0, None)
+        .await
+        .concat();
+    assert!(content == big, "the content differs");
+}
+
+/// `WriteFile` streams the upload into the store as it arrives: jj's simple
+/// backend, which writes a file to a temporary file as it reads it, holds
+/// the first chunk on disk while the client still holds the stream open.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_file_streams_into_the_store() {
+    let harness = Harness::new().await;
+    let mut client = harness.objects().await;
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let call = tokio::spawn(async move {
+        client
+            .write_file(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .map(|response| response.into_inner().file_id)
+    });
+    tx.send(v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Header(
+            v1alpha::WriteFileHeader {
+                workspace: Some(harness.workspace.clone()),
+                repo_path: "dir/new".to_owned(),
+            },
+        )),
+    })
+    .await
+    .unwrap();
+    let first = vec![b'a'; 1 << 20];
+    tx.send(v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Data(first.clone())),
+    })
+    .await
+    .unwrap();
+
+    // The simple backend's temporary files are in the store's directory.
+    let store_dir = harness.backing.join(".jj").join("repo").join("store");
+    let largest_file = || {
+        std::fs::read_dir(&store_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .max()
+            .unwrap_or(0)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while largest_file() < first.len() as u64 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first chunk didn't reach the store before the upload ended"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tx.send(v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Data(b"end".to_vec())),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let id = call.await.unwrap().unwrap();
+    let mut client = harness.objects().await;
+    let content = read_file(&harness, &mut client, &id, 0, None)
+        .await
+        .concat();
+    assert_eq!(content, [first.as_slice(), b"end"].concat());
+}
+
+/// The Git blob id of `content`.
+fn git_blob_id(content: &[u8]) -> Vec<u8> {
+    gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content)
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+}
+
+/// An upload whose call is dropped part-way, as hyper drops a call whose
+/// stream is reset, stores nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_file_dropped_upload_stores_nothing_on_git() {
+    let harness = Harness::new_git().await;
+    let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(4);
+    let mut inbound = tokio_stream::wrappers::ReceiverStream::new(inbound_rx);
+    let partial = b"the first part of a file";
+    inbound_tx
+        .send(Ok(v1alpha::WriteFileRequest {
+            msg: Some(v1alpha::write_file_request::Msg::Data(partial.to_vec())),
+        }))
+        .await
+        .unwrap();
+    let store = harness.repo().store().clone();
+    let path = jj_lib::repo_path::RepoPathBuf::from_internal_string("dir/new").unwrap();
+    // The upload goes on, without its end, until the call is dropped.
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        super::write_upload(store, path, &mut inbound, Duration::from_secs(60)),
+    )
+    .await
+    .unwrap_err();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut client = harness.objects().await;
+    let status = stat_file(&harness, &mut client, "dir/new", &git_blob_id(partial))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound, "{status:?}");
+    drop(inbound_tx);
+}
+
+/// An upload that sends nothing for the idle timeout fails, and frees the
+/// blocking thread that the backend reads it on.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_file_idle_upload_times_out() {
+    let (_inbound_tx, inbound_rx) =
+        tokio::sync::mpsc::channel::<Result<v1alpha::WriteFileRequest, tonic::Status>>(1);
+    let mut inbound = tokio_stream::wrappers::ReceiverStream::new(inbound_rx);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let forwarded = tokio::time::timeout(
+        Duration::from_secs(20),
+        super::forward_upload(&mut inbound, &tx, Duration::from_millis(50)),
+    )
+    .await
+    .expect("the idle timeout didn't fire");
+    let status = forwarded.unwrap_err();
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    drop(tx);
+    assert!(rx.recv().await.is_none(), "nothing was forwarded");
+}
+
+/// A header after data is refused, as before streaming, and leaves the
+/// service working.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_file_refuses_a_second_header_on_git() {
+    let harness = Harness::new_git().await;
+    let mut client = harness.objects().await;
+    let header = v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Header(
+            v1alpha::WriteFileHeader {
+                workspace: Some(harness.workspace.clone()),
+                repo_path: "dir/new".to_owned(),
+            },
+        )),
+    };
+    let data = v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Data(b"data".to_vec())),
+    };
+    let status = client
+        .write_file(tokio_stream::iter([header.clone(), data, header]))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    // The data before the second header isn't stored.
+    let status = stat_file(&harness, &mut client, "dir/new", &git_blob_id(b"data"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound, "{status:?}");
+    let id = write_file(&harness, &mut client, &[b"after"]).await;
+    let content = read_file(&harness, &mut client, &id, 0, None).await;
+    assert_eq!(content.concat(), b"after");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_file_needs_header() {
     let harness = Harness::new().await;

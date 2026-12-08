@@ -18,10 +18,13 @@
 //! No call takes the workspace lock: the stores come from [`super::loaded`].
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
 use futures::AsyncReadExt as _;
+use futures::TryStreamExt as _;
 use jj_lib::backend::BackendError;
 use jj_lib::backend::FileId;
 use jj_lib::backend::SymlinkId;
@@ -328,6 +331,107 @@ pub(super) fn tree_entries(
     entries
 }
 
+/// How long an upload may send nothing before `WriteFile` gives up on it.
+/// Each upload holds a blocking thread while the backend reads it.
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Forwards the data of an upload, after its header, to the backend's
+/// reader, and returns its size. Fails if a message is not data, or if none
+/// comes for `idle_timeout`.
+pub(super) async fn forward_upload(
+    inbound: &mut (impl futures::Stream<Item = Result<v1alpha::WriteFileRequest, Status>> + Unpin),
+    tx: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+    idle_timeout: Duration,
+) -> Result<u64, Status> {
+    let mut size = 0u64;
+    loop {
+        let Ok(next) = tokio::time::timeout(idle_timeout, inbound.next()).await else {
+            return Err(Status::deadline_exceeded(format!(
+                "the upload sent nothing for {} s",
+                idle_timeout.as_secs_f64()
+            )));
+        };
+        let Some(message) = next.transpose()? else {
+            break;
+        };
+        match message.msg {
+            Some(v1alpha::write_file_request::Msg::Data(data)) => {
+                size += data.len() as u64;
+                if tx.send(Ok(data)).await.is_err() {
+                    // The backend stopped reading: its error is the answer.
+                    break;
+                }
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "only the first WriteFile message may be a header",
+                ));
+            }
+        }
+    }
+    Ok(size)
+}
+
+/// Writes the data of an upload, after its header, to the store, as it
+/// arrives. Returns the file's id and size.
+pub(super) async fn write_upload(
+    store: Arc<Store>,
+    path: RepoPathBuf,
+    inbound: &mut (impl futures::Stream<Item = Result<v1alpha::WriteFileRequest, Status>> + Unpin),
+    idle_timeout: Duration,
+) -> Result<(FileId, u64), Status> {
+    // The backend reads the upload as it arrives, through a channel: no
+    // copy of the whole file is kept here. (The Git backend still
+    // buffers the file itself, as Git hashes a blob before writing it.)
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(4);
+    // Spawned now, not when awaited, so that it reads while the upload
+    // arrives.
+    //
+    // The reader fails at the end unless the upload is known complete: if
+    // this future is dropped, `tx` just goes away, and the backend must not
+    // store the part it got. (A client that goes away mid-upload can also
+    // reach jj-daemon as a clean end of the request body: tonic then can't
+    // tell it from a complete upload, which needs the length in the header.)
+    let complete = Arc::new(AtomicBool::new(false));
+    let end = {
+        let complete = complete.clone();
+        // Polled once the channel is closed. It sets the flag, so that
+        // the stream ends after the error.
+        futures::stream::poll_fn(move |_| {
+            std::task::Poll::Ready((!complete.swap(true, Ordering::AcqRel)).then(|| {
+                Err(std::io::Error::other(
+                    "the upload ended before it was complete",
+                ))
+            }))
+        })
+    };
+    let write = tokio::task::spawn_blocking(move || {
+        let mut reader = ReceiverStream::new(rx).chain(end).into_async_read();
+        store
+            .write_file(&path, &mut reader)
+            .block_on()
+            .map_err(backend_status)
+    });
+    let forwarded = forward_upload(inbound, &tx, idle_timeout).await;
+    if forwarded.is_ok() {
+        complete.store(true, Ordering::Release);
+    } else {
+        // Make the backend fail rather than store a truncated file.
+        tx.send(Err(std::io::Error::other("the upload was aborted")))
+            .await
+            .ok();
+    }
+    drop(tx);
+    let written = write
+        .await
+        .map_err(|err| Status::internal(format!("request panicked: {err}")))?;
+    // A broken or invalid upload is the answer, not the backend's error
+    // that follows from it.
+    let size = forwarded?;
+    let file_id = written?;
+    Ok((file_id, size))
+}
+
 #[tonic::async_trait]
 impl VfsObjects for Services {
     type ReadFileStream = ReceiverStream<Result<v1alpha::ReadFileResponse, Status>>;
@@ -550,27 +654,8 @@ impl VfsObjects for Services {
         let path = parse_repo_path(&header.repo_path)?;
         let workspace = header.workspace;
         let store = blocking(move || store_of(&daemon, workspace.as_ref())).await?;
-        let mut content = Vec::new();
-        while let Some(message) = inbound.next().await.transpose()? {
-            match message.msg {
-                Some(v1alpha::write_file_request::Msg::Data(data)) => content.extend(data),
-                _ => {
-                    return Err(Status::invalid_argument(
-                        "only the first WriteFile message may be a header",
-                    ));
-                }
-            }
-        }
-        let daemon = self.0.clone();
-        let file_id = blocking(move || {
-            let id = store
-                .write_file(&path, &mut content.as_slice())
-                .block_on()
-                .map_err(backend_status)?;
-            daemon.vfs.cache_size(id.clone(), content.len() as u64);
-            Ok(id)
-        })
-        .await?;
+        let (file_id, size) = write_upload(store, path, &mut inbound, UPLOAD_IDLE_TIMEOUT).await?;
+        self.0.vfs.cache_size(file_id.clone(), size);
         Ok(Response::new(v1alpha::WriteFileResponse {
             file_id: file_id.to_bytes(),
         }))
