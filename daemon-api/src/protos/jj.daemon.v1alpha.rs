@@ -269,6 +269,10 @@ pub struct Invocation {
     /// Non-fatal diagnostics (deprecated config, alias warnings).
     #[prost(message, repeated, tag = "7")]
     pub warnings: ::prost::alloc::vec::Vec<Diagnostic>,
+    /// The resolved `ui.quiet` (--quiet, --config or a config file). The client
+    /// applies it to what it prints itself, such as hints.
+    #[prost(bool, tag = "8")]
+    pub quiet: bool,
 }
 /// Output of an earlier step in the same transaction, e.g. step 0's commit.
 #[allow(clippy::all)]

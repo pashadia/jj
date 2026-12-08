@@ -1600,7 +1600,10 @@ fn with_stub_routes<T>(socket: &Path, routes: tonic::service::Routes, f: impl Fn
 /// with a diagnostic, each followed by hints, as no real jj-daemon command
 /// does yet.
 #[derive(Clone)]
-struct HintingStub;
+struct HintingStub {
+    /// The `ui.quiet` that jj-daemon resolved.
+    quiet: bool,
+}
 
 #[tonic::async_trait]
 impl jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleService for HintingStub {
@@ -1642,6 +1645,7 @@ impl jj_daemon_api::v1alpha::invocation_service_server::InvocationService for Hi
         Ok(tonic::Response::new(jj_daemon_api::v1alpha::Invocation {
             name: "invocations/stub".to_owned(),
             expanded_args: request.into_inner().args,
+            quiet: self.quiet,
             warnings: vec![jj_daemon_api::v1alpha::Diagnostic {
                 reason: "STUB_WARNING".to_owned(),
                 message: "A warning from ResolveInvocation".to_owned(),
@@ -1685,13 +1689,14 @@ impl jj_daemon_api::v1alpha::query_service_server::QueryService for HintingStub 
     }
 }
 
-/// Runs `jj log` against a [`HintingStub`].
-fn run_against_hinting_stub(contract: &mut Contract) -> CommandOutput {
+/// Runs `jj log` against a [`HintingStub`] that resolved `ui.quiet` to
+/// `quiet`.
+fn run_against_hinting_stub(contract: &mut Contract, quiet: bool) -> CommandOutput {
     use jj_daemon_api::v1alpha::invocation_service_server::InvocationServiceServer;
     use jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleServiceServer;
     use jj_daemon_api::v1alpha::query_service_server::QueryServiceServer;
     contract.daemon.stop();
-    let stub = HintingStub;
+    let stub = HintingStub { quiet };
     let routes = tonic::service::Routes::new(LifecycleServiceServer::new(stub.clone()))
         .add_service(InvocationServiceServer::new(stub.clone()))
         .add_service(QueryServiceServer::new(stub));
@@ -1704,7 +1709,7 @@ fn test_hints_after_warnings_and_diagnostics() {
     let mut contract = Contract::new();
     // Each hint follows its message with the "Hint: " heading, as stock jj
     // prints hints after a warning.
-    insta::assert_snapshot!(run_against_hinting_stub(&mut contract), @r"
+    insta::assert_snapshot!(run_against_hinting_stub(&mut contract, false), @r"
     output
     [EOF]
     ------- stderr -------
@@ -1715,6 +1720,57 @@ fn test_hints_after_warnings_and_diagnostics() {
     Hint: Its second hint
     [EOF]
     ");
+    // With `ui.quiet`, stock jj hides the hints but not the messages.
+    insta::assert_snapshot!(run_against_hinting_stub(&mut contract, true), @r"
+    output
+    [EOF]
+    ------- stderr -------
+    Warning: A warning from ResolveInvocation
+    A diagnostic from RunQuery
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_quiet_reaches_the_client() {
+    use jj_daemon_api::v1alpha;
+    let contract = Contract::new();
+    let client_root = contract.daemon_env.env_root().join("client");
+    // `--quiet` and `--config ui.quiet=true` both arrive as this override.
+    let quiet = v1alpha::ConfigOverride {
+        source: Some(v1alpha::config_override::Source::NameValue(
+            v1alpha::NameValue {
+                name: "ui.quiet".to_owned(),
+                value: "true".to_owned(),
+            },
+        )),
+    };
+    let settings = block_on(async {
+        let client = connect(&client_root).await;
+        let mut settings = vec![];
+        for config_overrides in [vec![], vec![quiet]] {
+            let invocation = client
+                .resolve_invocation(v1alpha::ResolveInvocationRequest {
+                    cwd: Some(v1alpha::NativePath {
+                        encoding: Some(v1alpha::native_path::Encoding::UnixBytes(
+                            client_root.as_os_str().as_encoded_bytes().to_vec(),
+                        )),
+                    }),
+                    workspace: Some(v1alpha::WorkspaceRef {
+                        repository_id: "repo-1".to_owned(),
+                        workspace_name: "default".to_owned(),
+                    }),
+                    config_overrides,
+                    args: vec!["log".to_owned()],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            settings.push(invocation.quiet);
+        }
+        settings
+    });
+    assert_eq!(settings, [false, true]);
 }
 
 #[test]

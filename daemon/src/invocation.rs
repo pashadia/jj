@@ -339,6 +339,7 @@ pub fn resolve(
         }),
         expanded_args,
         client_settings,
+        quiet: config.get::<bool>("ui.quiet").unwrap_or(false),
         warnings: Vec::new(),
     };
     let at_operation = (!request.at_operation.is_empty()).then(|| request.at_operation.clone());
