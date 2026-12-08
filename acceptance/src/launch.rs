@@ -330,7 +330,8 @@ pub const SERVER_STORE_NOT_LOADED: &str =
     "jj-daemon cannot load a backing workspace whose repository is in jj-server";
 
 /// The jj-daemon revision known to lack jj-server's store factories: the
-/// pin `FORK_DAEMON_REV` of the harness's CI. Only there is "Cannot read
+/// pin `FORK_DAEMON_REV` in `.github/workflows/acceptance.yml`, which it
+/// must equal (move both together). Only there is "Cannot read
 /// the repo" on a jj-server backing a known red. Delete it, and the known
 /// red with it, when the pin moves to a jj-daemon that loads jj-server
 /// repositories (fork PR #51).

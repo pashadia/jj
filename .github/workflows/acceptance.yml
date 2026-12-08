@@ -69,7 +69,9 @@ env:
   JJ_SERVER_REV: 89f47eda0b9701f97fcaecc21a36ee79062c91bd
   # jj-vcs/jj-vfs, the tip of the jjfsd stack.
   JJ_VFS_REV: 5df42150026082ef40186a6e45732d9c4ddddfd0
-  # pashadia/jj, the tip of the jj-daemon VFS stack.
+  # pashadia/jj, the tip of the jj-daemon VFS stack. Until jj-daemon loads
+  # workspaces from jj-server, DAEMON_REV_WITHOUT_SERVER_STORES in
+  # acceptance/src/launch.rs must equal it, or every server test fails.
   FORK_DAEMON_REV: 2986ee596ccc2730b3550f59e272d3dbec26847d
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -86,7 +88,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The revisions to build: a manual run's inputs, else the pins. The
@@ -120,19 +122,19 @@ jobs:
           choose server "$IN_SERVER_REPO" "$IN_SERVER_REV" jj-vcs/jj-server "$JJ_SERVER_REV"
           choose vfs "$IN_VFS_REPO" "$IN_VFS_REV" jj-vcs/jj-vfs "$JJ_VFS_REV"
           choose fork "$IN_FORK_REPO" "$IN_FORK_REV" pashadia/jj "$FORK_DAEMON_REV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.revs.outputs.server_repo }}
           ref: ${{ steps.revs.outputs.server_rev }}
           path: ext/jj-server
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.revs.outputs.vfs_repo }}
           ref: ${{ steps.revs.outputs.vfs_rev }}
           path: ext/jj-vfs
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.revs.outputs.fork_repo }}
           ref: ${{ steps.revs.outputs.fork_rev }}
@@ -166,7 +168,7 @@ jobs:
             echo "| jj-daemon and jj | \`$FORK_REPO\` | \`$fork\` | $(pinned "$fork" "$FORK_DAEMON_REV") |"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.97.1
       # One cache per repository: their target directories never mix. A
