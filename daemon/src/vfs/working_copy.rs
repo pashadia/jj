@@ -85,6 +85,32 @@ static ALL_PATHS: [RepoPathBuf; 1] = [RepoPathBuf::root()];
 /// The state file, in the working copy's state directory.
 const STATE_FILE: &str = "vfs_state.toml";
 
+/// State directories whose next `clear_pending` fails. For tests.
+#[cfg(test)]
+static CLEAR_FAILURES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Makes the next `clear_pending` of the working copy in `state_path` fail.
+#[cfg(test)]
+pub(crate) fn fail_next_clear(state_path: PathBuf) {
+    CLEAR_FAILURES.lock().unwrap().push(state_path);
+}
+
+/// The failure [`fail_next_clear`] asks for, if any.
+#[cfg(test)]
+fn injected_clear_failure(state_path: &Path) -> Result<(), WorkingCopyStateError> {
+    let mut failures = CLEAR_FAILURES.lock().unwrap();
+    match failures.iter().position(|path| path == state_path) {
+        Some(index) => {
+            failures.remove(index);
+            Err(state_error(
+                "test failure clearing the pending checkout",
+                "injected",
+            ))
+        }
+        None => Ok(()),
+    }
+}
+
 fn state_error(
     message: impl Into<String>,
     err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -118,6 +144,9 @@ pub(crate) struct Pending {
     /// made on (`tree` is that tree with the writes), so that they can be
     /// merged into another `@` again.
     pub base_tree: Option<MergedTree>,
+    /// A command's: the transaction it runs in, if any, whose ledger record
+    /// is updated once the checkout is settled.
+    pub transaction_id: Option<String>,
 }
 
 /// What wrote a pending checkout's operation.
@@ -181,6 +210,7 @@ fn read_pending(
                 tree => tree,
             }
         },
+        transaction_id: hex("transaction_id").map(str::to_owned),
     }))
 }
 
@@ -209,6 +239,9 @@ fn write_pending(doc: &mut toml_edit::DocumentMut, prefix: &str, pending: &Pendi
     write_tree(doc, prefix, &pending.tree);
     if let Some(tree) = &pending.base_tree {
         write_tree(doc, &format!("{prefix}base_"), tree);
+    }
+    if let Some(id) = &pending.transaction_id {
+        doc[&format!("{prefix}transaction_id")] = toml_edit::value(id.as_str());
     }
 }
 
@@ -349,6 +382,8 @@ impl VfsWorkingCopy {
 
     /// Forgets a checkout that jjfsd certainly didn't apply.
     pub(crate) fn clear_pending(&self) -> Result<(), WorkingCopyStateError> {
+        #[cfg(test)]
+        injected_clear_failure(&self.state_path)?;
         let mut state = State::read(&self.store, &self.state_path)?;
         state.pending = None;
         state.write(&self.state_path)
@@ -458,6 +493,8 @@ impl LockedVfsWorkingCopy {
 
     /// Forgets a checkout that jjfsd certainly didn't apply.
     pub(crate) fn clear_pending(&mut self) -> Result<(), WorkingCopyStateError> {
+        #[cfg(test)]
+        injected_clear_failure(&self.state_path)?;
         self.old_state.pending = None;
         self.old_state.write(&self.state_path)
     }

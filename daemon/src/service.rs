@@ -80,7 +80,7 @@ pub struct Daemon {
     next_id: AtomicU64,
     invocations: Mutex<HashMap<String, Arc<Invocation>>>,
     pub(crate) workspaces: WorkspaceCache,
-    ledger: Ledger,
+    pub(crate) ledger: Ledger,
     active: AtomicUsize,
     pub(crate) shutdown: Arc<Notify>,
     /// The workspace registry file.
@@ -96,6 +96,10 @@ pub struct Daemon {
     /// operation became a head.
     #[cfg(test)]
     fail_after_head_update: std::sync::atomic::AtomicBool,
+    /// Makes the next transaction's publish error, if it fails, say what
+    /// jj-server answers when another machine moved the workspace's record.
+    #[cfg(test)]
+    fail_as_moved_on_server: std::sync::atomic::AtomicBool,
     /// Runs once at the start of the next transaction's work, on its
     /// blocking thread.
     #[cfg(test)]
@@ -136,6 +140,8 @@ impl Daemon {
             panic_after_publish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_after_head_update: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_as_moved_on_server: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             pause_work: Mutex::new(None),
         })
@@ -1246,7 +1252,7 @@ fn names_symbol(names: &[String]) -> String {
 /// lock, may interact), phase C (publish + working-copy update, locked).
 #[expect(clippy::too_many_lines)]
 fn execute(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     invocation: &Invocation,
     spec: &v1alpha::TransactionSpec,
     progress: &Mutex<Progress>,
@@ -2205,23 +2211,38 @@ fn execute(
     } else {
         None
     };
+    // The operation, once `before_publish` let it be published, and the
+    // notices of a snapshot it took.
+    let mut ready = None;
+    let mut late_notices = vec![];
     let published = publish::publish(
         tx,
         &op_description,
-        &workspace,
+        &mut workspace,
         invocation,
         claim.as_ref(),
         // A VFS workspace checks the new `@` out on jjfsd before publishing.
-        |operation| {
+        |workspace, operation| {
             crate::vfs::flow::check_out_before_publish(
                 daemon,
-                &workspace,
+                workspace,
                 invocation,
                 may_update_working_copy,
                 operation,
-            )
+                Some(spec.transaction_id.as_str()).filter(|id| !id.is_empty()),
+                &mut late_notices,
+                held,
+            )?;
+            ready = Some(operation.id().clone());
+            Ok(())
         },
         || {
+            // A settlement recorded while the command was running (a retried
+            // snapshot dropped a refused checkout's record) is about
+            // another checkout: this publish decides the result.
+            if let Some(id) = Some(spec.transaction_id.as_str()).filter(|id| !id.is_empty()) {
+                daemon.ledger.discard_settled(id);
+            }
             set_progress(Progress::Publishing);
         },
     );
@@ -2236,7 +2257,49 @@ fn execute(
     } else {
         published
     };
-    let published = published?;
+    #[cfg(test)]
+    let published = if daemon.fail_as_moved_on_server.swap(false, Ordering::SeqCst) {
+        published.map_err(|err| DaemonError {
+            reason: crate::server::WORKSPACE_MOVED_ON_SERVER,
+            ..err
+        })
+    } else {
+        published
+    };
+    let published = match published {
+        Ok(published) => published,
+        // The publish failed after jjfsd may have checked the new `@` out:
+        // bring the mount and the working copy back in line, and say whether
+        // the command was applied.
+        Err(err) => {
+            let Some(operation_id) = ready else {
+                return Err(err);
+            };
+            let failed = crate::vfs::flow::settle_failed_publish(
+                daemon,
+                &mut workspace,
+                invocation,
+                &operation_id,
+                &err,
+            );
+            match failed {
+                crate::vfs::flow::FailedPublish::Applied => set_progress(Progress::Published {
+                    operation_ids: vec![operation_id.as_bytes().to_vec()],
+                    outcome: v1alpha::IntegrationOutcome::Accepted,
+                }),
+                crate::vfs::flow::FailedPublish::Reverted => set_progress(Progress::NotPublished),
+                crate::vfs::flow::FailedPublish::Untouched => {}
+                // Nothing else settles an idle mount's record: wake the
+                // snapshot task, which retries with a backoff.
+                crate::vfs::flow::FailedPublish::Unsettled => {
+                    daemon
+                        .vfs
+                        .workspace_follow(daemon, &crate::vfs::flow::key_of_invocation(invocation));
+                }
+            }
+            return Err(failed.error(err));
+        }
+    };
     set_progress(Progress::Published {
         operation_ids: published.operation_ids.clone(),
         outcome: published.outcome,
@@ -2246,7 +2309,11 @@ fn execute(
         panic!("test panic after publish");
     }
     // As stock jj prints when it merges concurrent operations.
-    for notice in published.notices.iter().filter(|_| !quiet) {
+    for notice in late_notices
+        .iter()
+        .chain(&published.notices)
+        .filter(|_| !quiet)
+    {
         rendered.extend_from_slice(notice.as_bytes());
         rendered.push(b'\n');
     }
@@ -3255,6 +3322,334 @@ mod tests {
             transaction.error.unwrap().message,
             "cannot write the operation"
         );
+    }
+
+    /// How [`edit_with_a_failed_publish`]'s publish fails.
+    #[derive(Clone, Copy)]
+    enum EditFailure {
+        /// At the head update, before the operation becomes a head.
+        BeforeHead,
+        /// After the operation became a head.
+        AfterHead,
+        /// As `BeforeHead`, with the error jj-server answers when another
+        /// machine moved the workspace's record.
+        MovedOnServer,
+    }
+
+    /// Runs transaction `t1`, `jj edit` of a commit with another tree, in a
+    /// VFS workspace whose publish fails (`failure`) after jjfsd checked the
+    /// new `@` out; jjfsd answers the checkouts. Returns jjfsd, the old root,
+    /// the new one, the result, and the head operation before the command.
+    async fn edit_with_a_failed_publish(
+        harness: &crate::vfs::testutil::Harness,
+        failure: EditFailure,
+    ) -> (
+        crate::vfs::testutil::ScriptedJjfsd,
+        Vec<u8>,
+        Vec<u8>,
+        v1alpha::TransactionResult,
+        jj_lib::op_store::OperationId,
+    ) {
+        use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
+        use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
+
+        use crate::vfs::testutil::Content;
+        use crate::vfs::testutil::ScriptedJjfsd;
+
+        harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+        // A commit `other` beside `@`, which also makes the head unique.
+        let repo = harness.repo();
+        let mut tx = repo.start_transaction();
+        let tree = crate::vfs::testutil::write_tree(repo.store(), &[("b", Content::File(b"b\n"))]);
+        tx.repo_mut()
+            .new_commit(vec![repo.store().root_commit_id().clone()], tree)
+            .set_description(format!("other {}", harness.backing.display()))
+            .write()
+            .block_on()
+            .unwrap();
+        tx.commit("test: other").block_on().unwrap();
+        let before = harness.repo().op_id().clone();
+        let mut jjfsd = ScriptedJjfsd::attach(harness).await;
+        let old_root = jjfsd.root.clone();
+        let daemon = harness.daemon().clone();
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        let invocation = Arc::new(crate::vfs::background_invocation(&daemon, &entry).unwrap());
+        let workspace = v1alpha::WorkspaceRef {
+            repository_id: harness.workspace.repository_id.clone(),
+            workspace_name: harness.workspace.workspace_name.clone(),
+        };
+        let spec = v1alpha::TransactionSpec {
+            workspace: Some(workspace.clone()),
+            transaction_id: "t1".to_owned(),
+            command: v1alpha::CommandKind::Edit.into(),
+            integration: v1alpha::IntegrationPolicy::Publish.into(),
+            end: v1alpha::TransactionEnd::Finish.into(),
+            // `jj edit` of another commit, with another tree.
+            steps: vec![v1alpha::Step {
+                label: String::new(),
+                action: Some(v1alpha::Action {
+                    action: Some(v1alpha::action::Action::SetWorkingCopy(
+                        v1alpha::SetWorkingCopyAction {
+                            commit: Some(v1alpha::CommitSelector {
+                                selector: Some(v1alpha::commit_selector::Selector::Revset(
+                                    r#"description(substring:"other /")"#.to_owned(),
+                                )),
+                            }),
+                            mode: v1alpha::WorkingCopyMode::Edit.into(),
+                            workspaces: Some(
+                                v1alpha::set_working_copy_action::Workspaces::Current(
+                                    v1alpha::Selected {},
+                                ),
+                            ),
+                        },
+                    )),
+                }),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            daemon.ledger.begin("t1", &workspace).unwrap(),
+            Lookup::Unknown
+        );
+        match failure {
+            EditFailure::BeforeHead => crate::publish::fail_head_updates(before.clone(), 1),
+            EditFailure::AfterHead => daemon.fail_after_head_update.store(true, Ordering::SeqCst),
+            EditFailure::MovedOnServer => {
+                crate::publish::fail_head_updates(before.clone(), 1);
+                daemon.fail_as_moved_on_server.store(true, Ordering::SeqCst);
+            }
+        }
+        let (out, _out_rx) = tokio::sync::mpsc::channel(16);
+        let (_answer_tx, answers) = mpsc::channel();
+        let run = tokio::spawn(run_transaction(
+            daemon.clone(),
+            invocation,
+            spec,
+            workspace,
+            out,
+            answers,
+        ));
+        // The command's snapshot: nothing changed.
+        let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+            panic!("expected a snapshot request");
+        };
+        jjfsd
+            .send(FromJjfsd::SnapshotResult(
+                jjfsd_proto::v1alpha::SnapshotResult {
+                    request_id: request.request_id,
+                    snapshot_gen: 1,
+                    entries: vec![],
+                    base_root_tree_id: old_root.clone(),
+                },
+            ))
+            .await;
+        // The strict checkout of the new `@`.
+        let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+            panic!("expected a checkout request");
+        };
+        assert_ne!(request.root_tree_id, old_root);
+        let new_root = request.root_tree_id.clone();
+        jjfsd
+            .send(FromJjfsd::CheckoutDone(
+                jjfsd_proto::v1alpha::CheckoutDone {
+                    request_id: request.request_id,
+                },
+            ))
+            .await;
+        jjfsd.root = new_root.clone();
+        if matches!(failure, EditFailure::MovedOnServer) {
+            // Refused as moved: the old tree is checked out again.
+            let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+                panic!("expected a checkout request back");
+            };
+            assert_eq!(request.root_tree_id, old_root);
+            jjfsd
+                .send(FromJjfsd::CheckoutDone(
+                    jjfsd_proto::v1alpha::CheckoutDone {
+                        request_id: request.request_id,
+                    },
+                ))
+                .await;
+            jjfsd.root = old_root.clone();
+        }
+        let result = run.await.unwrap();
+        (jjfsd, old_root, new_root, result, before)
+    }
+
+    /// `jj edit` in a VFS workspace whose publish fails at the head update,
+    /// after jjfsd checked the new `@` out: the failure doesn't say that the
+    /// operation didn't become a head, so the record stays, the mount keeps
+    /// the new tree, and the transaction is unresolved, not failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vfs_publish_failure_after_checkout_is_unresolved() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let (mut jjfsd, _, _, result, before) =
+            edit_with_a_failed_publish(&harness, EditFailure::BeforeHead).await;
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Unresolved);
+        let message = &transaction.error.as_ref().unwrap().message;
+        assert!(message.contains("couldn't settle"), "{message}");
+        // Nothing was published, and no checkout back: jj-daemon wakes the
+        // snapshot task instead, which settles the record.
+        assert_eq!(harness.repo().op_id(), &before);
+        let jjfsd_proto::v1alpha::control_from_daemon::Msg::SnapshotRequest(_) =
+            jjfsd.next_request().await
+        else {
+            panic!("expected the woken snapshot task's request, not a checkout");
+        };
+    }
+
+    /// The publish fails and can't be settled, and the mount stays idle:
+    /// nothing else would settle the ledger's unresolved record, so jj-daemon
+    /// wakes the snapshot task, whose snapshot publishes the operation after
+    /// all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unsettled_publish_wakes_the_snapshot_task() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let (mut jjfsd, _, new_root, result, _) =
+            edit_with_a_failed_publish(&harness, EditFailure::BeforeHead).await;
+        assert_eq!(
+            result.transaction.unwrap().state(),
+            v1alpha::TransactionState::Unresolved
+        );
+        answer_woken_snapshot(&mut jjfsd, new_root).await;
+        wait_for_ledger_state(
+            harness.daemon(),
+            v1alpha::TransactionState::SucceededWithErrors,
+        )
+        .await;
+    }
+
+    /// Answers the snapshot request of the snapshot task that jj-daemon
+    /// woke, with no changes on top of `base`.
+    async fn answer_woken_snapshot(jjfsd: &mut crate::vfs::testutil::ScriptedJjfsd, base: Vec<u8>) {
+        let jjfsd_proto::v1alpha::control_from_daemon::Msg::SnapshotRequest(request) =
+            jjfsd.next_request().await
+        else {
+            panic!("expected a snapshot request");
+        };
+        jjfsd
+            .send(
+                jjfsd_proto::v1alpha::control_from_jjfsd::Msg::SnapshotResult(
+                    jjfsd_proto::v1alpha::SnapshotResult {
+                        request_id: request.request_id,
+                        snapshot_gen: 2,
+                        entries: vec![],
+                        base_root_tree_id: base,
+                    },
+                ),
+            )
+            .await;
+    }
+
+    /// Waits until the ledger records `t1` as done, in `state`.
+    async fn wait_for_ledger_state(daemon: &Daemon, state: v1alpha::TransactionState) {
+        for _ in 0..200 {
+            if let Lookup::Done(_, result) = daemon.ledger.lookup("t1").unwrap()
+                && result.transaction.unwrap().state() == state
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the ledger doesn't record t1 as {state:?}");
+    }
+
+    /// The publish fails after the operation became a head: the command was
+    /// applied, and its result says so, with its operation, and an error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vfs_failure_after_the_head_update_is_succeeded_with_errors() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let (mut jjfsd, _, _, result, _) =
+            edit_with_a_failed_publish(&harness, EditFailure::AfterHead).await;
+        let transaction = result.transaction.unwrap();
+        assert_eq!(
+            transaction.state(),
+            v1alpha::TransactionState::SucceededWithErrors
+        );
+        let repo = harness.repo();
+        assert!(
+            repo.operation()
+                .metadata()
+                .description
+                .starts_with("edit commit")
+        );
+        assert_eq!(
+            transaction.operation_ids,
+            [repo.op_id().as_bytes().to_vec()]
+        );
+        jjfsd.expect_no_request().await;
+    }
+
+    /// The publish is refused as moved by jj-server: the old tree is checked
+    /// out again, and the command failed and changed nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vfs_command_refused_as_moved_is_failed() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let (mut jjfsd, _, _, result, _) =
+            edit_with_a_failed_publish(&harness, EditFailure::MovedOnServer).await;
+        let transaction = result.transaction.unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
+        assert!(transaction.operation_ids.is_empty());
+        let message = &transaction.error.as_ref().unwrap().message;
+        assert!(message.contains("changed nothing"), "{message}");
+        assert_eq!(
+            harness.repo().operation().metadata().description,
+            "test: other"
+        );
+        jjfsd.expect_no_request().await;
+    }
+
+    /// The state the ledger records for `t1`.
+    fn ledger_state(daemon: &Daemon) -> (v1alpha::TransactionState, Vec<Vec<u8>>) {
+        let Lookup::Done(_, result) = daemon.ledger.lookup("t1").unwrap() else {
+            panic!("t1 isn't done");
+        };
+        let transaction = result.transaction.unwrap();
+        (transaction.state(), transaction.operation_ids)
+    }
+
+    /// A transaction left unresolved by a failed publish, whose operation a later snapshot publishes after all: the
+    /// ledger then records it as applied, with its operation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unresolved_vfs_command_published_later_is_succeeded() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let (mut jjfsd, _, new_root, _, _) =
+            edit_with_a_failed_publish(&harness, EditFailure::BeforeHead).await;
+        // The woken snapshot task's snapshot settles the record.
+        answer_woken_snapshot(&mut jjfsd, new_root).await;
+        wait_for_ledger_state(
+            harness.daemon(),
+            v1alpha::TransactionState::SucceededWithErrors,
+        )
+        .await;
+        let repo = harness.repo();
+        assert!(
+            repo.operation()
+                .metadata()
+                .description
+                .starts_with("edit commit")
+        );
+        let (state, operation_ids) = ledger_state(harness.daemon());
+        assert_eq!(state, v1alpha::TransactionState::SucceededWithErrors);
+        assert_eq!(operation_ids, [repo.op_id().as_bytes().to_vec()]);
+    }
+
+    /// As above, but jjfsd attaches again with the old tree: the command's
+    /// operation is dropped, and the ledger records the transaction as
+    /// failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unresolved_vfs_command_dropped_later_is_failed() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let (jjfsd, old_root, _, _, _) =
+            edit_with_a_failed_publish(&harness, EditFailure::BeforeHead).await;
+        drop(jjfsd);
+        let _jjfsd = crate::vfs::testutil::ScriptedJjfsd::try_attach_at(&harness, old_root)
+            .await
+            .unwrap();
+        let (state, operation_ids) = ledger_state(harness.daemon());
+        assert_eq!(state, v1alpha::TransactionState::Failed);
+        assert!(operation_ids.is_empty());
     }
 
     /// The publish returns an error after the operation became a head, as

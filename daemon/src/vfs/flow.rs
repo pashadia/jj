@@ -57,6 +57,7 @@ use super::working_copy::apply_changes;
 use crate::engine;
 use crate::error::DaemonError;
 use crate::invocation::Invocation;
+use crate::publish::BeforePublishError;
 use crate::service::Daemon;
 
 /// Whether `workspace` is a VFS workspace.
@@ -193,9 +194,23 @@ fn check_out_recorded(
         Ok(()) => Ok(()),
         Err(err) if err.is_uncertain() => Err(uncertain_checkout(err)),
         Err(err) => {
-            wc.clear()?;
+            clear_refused(key, wc.clear());
             Err(control_error(err))
         }
+    }
+}
+
+/// Forgets a pending checkout that jjfsd refused. If that fails, the failure
+/// is only logged: the caller returns jjfsd's refusal, which is what the user
+/// needs to see. jjfsd still serves the working copy's tree, so the next
+/// snapshot or attach drops the record left behind.
+fn clear_refused(key: &WorkspaceKey, cleared: Result<(), DaemonError>) {
+    if let Err(err) = cleared {
+        eprintln!(
+            "jj-daemon: workspace {} of repository {}: cannot forget the checkout jjfsd refused \
+             ({}); the next snapshot or attach drops it",
+            key.1, key.0, err.message
+        );
     }
 }
 
@@ -214,7 +229,9 @@ pub(crate) const CHECKOUT_UNCERTAIN: &str = "VFS_CHECKOUT_UNCERTAIN";
 /// Returns whether nothing is pending any more. Caller holds the workspace
 /// lock and the workspace's command lock.
 ///
-/// What to tell the user goes to `notices`.
+/// What to tell the user goes to `notices`. A command's checkout that is
+/// settled also settles its transaction in the ledger, which may have
+/// recorded it as unresolved (see [`settle_transaction`]).
 ///
 /// # Errors
 ///
@@ -228,6 +245,7 @@ pub(crate) const CHECKOUT_UNCERTAIN: &str = "VFS_CHECKOUT_UNCERTAIN";
 ///   abandon`, `jj util gc`): the writes, which are in the tree jjfsd
 ///   serves, are recorded again (see [`record_lost_writes`]).
 pub(crate) fn settle_pending(
+    daemon: &Daemon,
     workspace: &mut Workspace,
     key: &WorkspaceKey,
     served: &[u8],
@@ -263,14 +281,23 @@ pub(crate) fn settle_pending(
             },
             notices,
         )?;
+        // The operation is published if the settle returned it: it found it
+        // published or published it. None is a refusal (jj-server answered
+        // that another machine moved the workspace, or the local operation
+        // is gone), so the command changed nothing.
+        let published = matches!(
+            &settled,
+            Some((operation_id, _)) if Some(operation_id) == applied.operation_id.as_ref()
+        );
         match settled {
             Some((operation_id, commit_id)) => {
-                wc.set_tree(applied.tree);
+                wc.set_tree(applied.tree.clone());
                 wc.set_commit_id(commit_id);
                 locked.finish(operation_id).block_on().map_err(backend)?;
             }
             None => wc.clear_pending().map_err(backend)?,
         }
+        settle_transaction(daemon, key, &applied, Some(published));
         return Ok(true);
     }
     if flatten(wc.old_tree())
@@ -279,11 +306,81 @@ pub(crate) fn settle_pending(
         .to_bytes()
         == served
     {
+        // Read before the record goes: if that fails, the record stays.
+        let outcome = dropped_outcome(&repo_loader, claim.is_none(), &pending)?;
         log_dropped(key, &pending);
         wc.clear_pending().map_err(backend)?;
+        settle_transaction(daemon, key, &pending, outcome);
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Whether the command transaction of a pending checkout that is dropped
+/// (jjfsd serves another tree than the checkout's) was applied, for
+/// [`settle_transaction`]: `Some(true)` if its operation is published, and
+/// `Some(false)` if it isn't and that is certain, which it is only with the
+/// local stores. With jj-server, the operation heads may be read from a
+/// store that lags, so an unpublished operation proves nothing (see
+/// [`settle_failed_publish`]): the outcome stays unknown (None), and the
+/// ledger keeps the transaction unresolved. Not a command's transaction:
+/// None.
+///
+/// Call before the record is cleared: an error reading the operation heads
+/// leaves the record, as in [`settle_applied_with`].
+fn dropped_outcome(
+    repo_loader: &jj_lib::repo::RepoLoader,
+    local_stores: bool,
+    pending: &Pending,
+) -> Result<Option<bool>, DaemonError> {
+    let (PendingKind::Command, Some(_), Some(operation_id)) =
+        (pending.kind, &pending.transaction_id, &pending.operation_id)
+    else {
+        return Ok(None);
+    };
+    Ok(if is_published(repo_loader, operation_id)? {
+        Some(true)
+    } else {
+        local_stores.then_some(false)
+    })
+}
+
+/// Records in the ledger what became of the transaction of a command's
+/// pending checkout, once it is settled (published, or dropped): the
+/// command was applied if its operation is published (`published` is
+/// `Some(true)`), and changed nothing if it isn't (`Some(false)`). With
+/// None, the outcome is unknown and the ledger is left as it is. Only a
+/// transaction recorded as unresolved changes. A failure is logged: the
+/// checkout is settled either way.
+fn settle_transaction(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    pending: &Pending,
+    published: Option<bool>,
+) {
+    let (PendingKind::Command, Some(id), Some(operation_id), Some(applied)) = (
+        pending.kind,
+        &pending.transaction_id,
+        &pending.operation_id,
+        published,
+    ) else {
+        return;
+    };
+    let result = if applied {
+        crate::ledger::applied_later(id, operation_id.to_bytes())
+    } else {
+        crate::ledger::dropped_later(
+            id,
+            "its checkout was not applied, or its operation couldn't be published",
+        )
+    };
+    if let Err(err) = daemon.ledger.settle(id, result) {
+        eprintln!(
+            "jj-daemon: workspace {} of repository {}: cannot record the outcome of transaction \
+             {id}: {}",
+            key.1, key.0, err.message
+        );
+    }
 }
 
 /// Which commits are immutable, for merging a pending snapshot's writes
@@ -1283,6 +1380,40 @@ fn settle_on_snapshot_base(
 /// hold writes; the working copy then records the tree jjfsd serves, if the
 /// store has it, with `@` at head, by the same rule.
 fn drop_unsettled(
+    daemon: &Daemon,
+    workspace: &mut Workspace,
+    key: &WorkspaceKey,
+    invocation: &Invocation,
+    served: &[u8],
+    notices: &mut Vec<String>,
+) -> Result<(), DaemonError> {
+    let repo_loader = workspace.repo_loader().clone();
+    let pending = {
+        let mut locked = workspace
+            .start_working_copy_mutation()
+            .block_on()
+            .map_err(backend)?;
+        vfs_locked(&mut locked).pending().cloned()
+    };
+    // A command's transaction, which the ledger may have as unresolved. Its
+    // outcome is read before the record goes: if that fails, the record
+    // stays.
+    let outcome = match &pending {
+        Some(pending) => {
+            let local_stores = crate::server::Claim::of(workspace, &invocation.settings)?.is_none();
+            dropped_outcome(&repo_loader, local_stores, pending)?
+        }
+        None => None,
+    };
+    drop_unsettled_record(workspace, key, invocation, served, notices)?;
+    if let Some(pending) = &pending {
+        settle_transaction(daemon, key, pending, outcome);
+    }
+    Ok(())
+}
+
+/// [`drop_unsettled`], without the ledger.
+fn drop_unsettled_record(
     workspace: &mut Workspace,
     key: &WorkspaceKey,
     invocation: &Invocation,
@@ -1439,6 +1570,7 @@ pub(crate) fn reconcile_attach(
     // No command to tell: the next one gets the notices.
     let mut notices = vec![];
     let mut settled = settle_pending(
+        daemon,
         &mut workspace,
         &workspace_key,
         root,
@@ -1455,6 +1587,7 @@ pub(crate) fn reconcile_attach(
                 Ok(true)
             }
             Ok(_) => drop_unsettled(
+                daemon,
                 &mut workspace,
                 &workspace_key,
                 &invocation,
@@ -1507,23 +1640,38 @@ pub(crate) fn reconcile_attach(
 }
 
 /// Logs a pending checkout that jjfsd didn't apply and that is dropped (a
-/// re-attach, a snapshot or `drop_unsettled` shows it). Its operation, left
-/// unpublished, may hold writes that jjfsd reported and then lost in a
-/// crash; the log line lets someone recover them by hand.
+/// re-attach, a snapshot or `drop_unsettled` shows it), with its operation,
+/// left unpublished, so that someone can look at it by hand:
+///
+/// * a snapshot's operation may hold writes that jjfsd reported and then
+///   lost in a crash;
+/// * a command's operation is what the command would have done: the command
+///   failed, and nothing of it was applied.
 fn log_dropped(key: &WorkspaceKey, pending: &Pending) {
-    let Some(id) = &pending.operation_id else {
-        return;
-    };
-    eprintln!(
-        "jj-daemon: workspace {} of repository {}: dropping unpublished operation {}, whose \
-         checkout jjfsd didn't apply. It may hold writes jjfsd reported and then lost; inspect it \
-         with `jj op show {}` or bring it back with `jj op restore {}`",
-        key.1,
-        key.0,
-        id.hex(),
-        id.hex(),
-        id.hex()
-    );
+    if let Some(message) = dropped_message(pending) {
+        eprintln!(
+            "jj-daemon: workspace {} of repository {}: {message}",
+            key.1, key.0
+        );
+    }
+}
+
+/// What [`log_dropped`] logs, if anything.
+fn dropped_message(pending: &Pending) -> Option<String> {
+    let id = pending.operation_id.as_ref()?.hex();
+    Some(match pending.kind {
+        // An older jj-daemon wrote no kind: the operation may hold writes.
+        PendingKind::Snapshot | PendingKind::Unrecorded => format!(
+            "dropping unpublished operation {id}, whose checkout jjfsd didn't apply. It may hold \
+             writes jjfsd reported and then lost; inspect it with `jj op show {id}` or bring it \
+             back with `jj op restore {id}`"
+        ),
+        PendingKind::Command => format!(
+            "dropping unpublished operation {id} of a command whose checkout jjfsd didn't apply: \
+             the command failed and changed nothing. `jj op show {id}` shows what it would have \
+             done"
+        ),
+    })
 }
 
 /// The most paths an error lists.
@@ -1782,6 +1930,7 @@ fn snapshot_once(
     // snapshot's writes were made on, the entries do.
     let mut dropped = None;
     if !settle_pending(
+        daemon,
         workspace,
         &key,
         &result.base_root_tree_id,
@@ -1796,6 +1945,7 @@ fn snapshot_once(
         )? {
             OnSnapshotBase::Dropped(written) => dropped = written,
             OnSnapshotBase::No | OnSnapshotBase::Left => drop_unsettled(
+                daemon,
                 workspace,
                 &key,
                 invocation,
@@ -2533,6 +2683,7 @@ fn record_writes(
                 commit_id: Some(wc_id.clone()),
                 kind: crate::vfs::working_copy::PendingKind::Snapshot,
                 base_tree: redo_base,
+                transaction_id: None,
             })
             .map_err(backend)?;
         // Retire the entries the snapshot saw, keeping later ones on top of W
@@ -2549,7 +2700,7 @@ fn record_writes(
                     // The re-attach publishes it.
                     return Err(uncertain_checkout(err));
                 }
-                vfs_locked(&mut locked).clear_pending().map_err(backend)?;
+                clear_refused(key, vfs_locked(&mut locked).clear());
                 return Err(control_error(err));
             }
             retired = true;
@@ -2876,6 +3027,7 @@ fn follow(
             commit_id: Some(wc_commit.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         };
         match check_out_recorded(daemon, key, wc, pending, None) {
             Ok(()) => {}
@@ -2912,66 +3064,304 @@ fn wc_commit_of(view: &jj_lib::view::View, name: &WorkspaceName) -> Result<Commi
 /// Before a command's operation is published: checks the new `@` out on
 /// jjfsd, if its tree differs from the one jjfsd serves. The checkout is
 /// strict: if jjfsd holds changes that the command's snapshot didn't see,
-/// it refuses, and the command fails with "files changed during the
-/// command; retry" without publishing.
+/// it refuses.
+///
+/// Then jj-daemon snapshots the mount again and, if that snapshot leaves the
+/// head where the command started (the writes changed nothing, as a file
+/// saved unchanged or a temporary file created and deleted again), retries
+/// the checkout once. Writes that the snapshot records move the head: the
+/// command's `@` doesn't have them, so it isn't checked out. The snapshot's
+/// notices go to `notices`, or into the error's hints. If the checkout
+/// still isn't applied, the command fails with "files changed during the
+/// command; retry" without publishing, and a hint about writers that keep
+/// writing.
 ///
 /// Does nothing outside VFS workspaces, or when the command doesn't update
 /// the working copy (`--at-operation`, `--ignore-working-copy`).
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn check_out_before_publish(
     daemon: &Daemon,
-    workspace: &Workspace,
+    workspace: &mut Workspace,
     invocation: &Invocation,
     may_update_working_copy: bool,
     operation: &Operation,
-) -> Result<(), DaemonError> {
+    transaction_id: Option<&str>,
+    notices: &mut Vec<String>,
+    held: &mut HeldNotices,
+) -> Result<(), BeforePublishError> {
     if !may_update_working_copy || !is_vfs(workspace) {
         return Ok(());
     }
-    let view = operation.view().block_on().map_err(backend)?;
-    let Some(wc_id) = view.get_wc_commit_id(workspace.workspace_name()) else {
+    let not_applied = BeforePublishError::NotApplied;
+    let view = operation
+        .view()
+        .block_on()
+        .map_err(|err| not_applied(backend(err)))?;
+    let Some(wc_id) = view.get_wc_commit_id(workspace.workspace_name()).cloned() else {
         return Ok(());
     };
-    let store = workspace.repo_loader().store();
-    let tree = store.get_commit(wc_id).map_err(backend)?.tree();
-    let root = flatten(&tree).block_on().map_err(backend)?.to_bytes();
+    let store = workspace.repo_loader().store().clone();
+    let tree = store
+        .get_commit(&wc_id)
+        .map_err(|err| not_applied(backend(err)))?
+        .tree();
+    let root = flatten(&tree)
+        .block_on()
+        .map_err(|err| not_applied(backend(err)))?
+        .to_bytes();
     let key = key_of_invocation(invocation);
-    let served = match daemon.vfs.sessions.served_root(&key) {
-        Some(served) => served,
-        None => {
-            let current = workspace.working_copy().tree().map_err(backend)?;
-            flatten(current).block_on().map_err(backend)?.to_bytes()
+    let checkout = |workspace: &Workspace| -> Result<(), DaemonError> {
+        let served = match daemon.vfs.sessions.served_root(&key) {
+            Some(served) => served,
+            None => {
+                let current = workspace.working_copy().tree().map_err(backend)?;
+                flatten(current).block_on().map_err(backend)?.to_bytes()
+            }
+        };
+        if served == root {
+            return Ok(());
         }
+        // In jj-server, the command's objects and operation go to the server
+        // before jjfsd serves its tree, which a re-attach would otherwise
+        // publish without them.
+        if let Some(config) = crate::server::config_of(workspace)? {
+            crate::server::flush_staged_writes(
+                &config,
+                &wc_id,
+                Some(operation.id()),
+                std::slice::from_ref(&root),
+                crate::server::CLAIM_TIMEOUT,
+            )?;
+        }
+        let wc = workspace
+            .working_copy()
+            .downcast_ref::<VfsWorkingCopy>()
+            .expect("a VFS workspace has a VFS working copy");
+        // As for a snapshot: a re-attach settles a lost answer.
+        let pending = Pending {
+            operation_id: Some(operation.id().clone()),
+            at_operation_id: None,
+            root: root.clone(),
+            tree: tree.clone(),
+            commit_id: Some(wc_id.clone()),
+            kind: PendingKind::Command,
+            base_tree: None,
+            transaction_id: transaction_id.map(str::to_owned),
+        };
+        check_out_recorded(daemon, &key, &mut { wc }, pending, None)
     };
-    if served == root {
-        return Ok(());
-    }
-    // In jj-server, the command's objects and operation go to the server
-    // before jjfsd serves its tree, which a re-attach would otherwise
-    // publish without them.
-    if let Some(config) = crate::server::config_of(workspace)? {
-        crate::server::flush_staged_writes(
-            &config,
-            wc_id,
-            Some(operation.id()),
-            std::slice::from_ref(&root),
-            crate::server::CLAIM_TIMEOUT,
-        )?;
-    }
-    let wc = workspace
-        .working_copy()
-        .downcast_ref::<VfsWorkingCopy>()
-        .expect("a VFS workspace has a VFS working copy");
-    // As for a snapshot: a re-attach settles a lost answer.
-    let pending = Pending {
-        operation_id: Some(operation.id().clone()),
-        at_operation_id: None,
-        root,
-        tree,
-        commit_id: Some(wc_id.clone()),
-        kind: crate::vfs::working_copy::PendingKind::Command,
-        base_tree: None,
+    let dirty = match checkout(workspace) {
+        Ok(()) => return Ok(()),
+        Err(err) if err.reason == FILES_CHANGED => err,
+        Err(err) => return Err(before_publish_error(err)),
     };
-    check_out_recorded(daemon, &key, &mut { wc }, pending, None)
+    // Writes since the command's snapshot. Take them in, and if they changed
+    // nothing, try once more.
+    let mut snapshot_notices = vec![];
+    let repo = snapshot(daemon, workspace, invocation, &mut snapshot_notices, held).map_err(
+        |mut err| {
+            err.hints.extend(snapshot_notices.clone());
+            not_applied(err)
+        },
+    )?;
+    if operation.parent_ids() != [repo.op_id().clone()] {
+        return Err(not_applied(files_changed(
+            dirty,
+            NotCheckedOut::HeadMoved,
+            snapshot_notices,
+        )));
+    }
+    match checkout(workspace) {
+        Ok(()) => {
+            notices.extend(snapshot_notices);
+            Ok(())
+        }
+        Err(err) if err.reason == FILES_CHANGED => Err(not_applied(files_changed(
+            err,
+            NotCheckedOut::RefusedTwice,
+            snapshot_notices,
+        ))),
+        Err(err) => Err(before_publish_error(err)),
+    }
+}
+
+/// The reason of the error for a checkout that jjfsd refused because the
+/// mount has writes (see [`control_error`]).
+const FILES_CHANGED: &str = "VFS_FILES_CHANGED";
+
+/// What `err`, from a command's strict checkout, means for the publish: an
+/// uncertain checkout may be applied, anything else wasn't.
+fn before_publish_error(err: DaemonError) -> BeforePublishError {
+    if err.reason == CHECKOUT_UNCERTAIN {
+        BeforePublishError::Uncertain(err)
+    } else {
+        BeforePublishError::NotApplied(err)
+    }
+}
+
+/// Why a command's strict checkout wasn't applied in the end.
+enum NotCheckedOut {
+    /// jjfsd refused it again after jj-daemon took the writes in.
+    RefusedTwice,
+    /// The snapshot that took the writes in left another head: it recorded
+    /// them, or another workspace or machine published meanwhile.
+    HeadMoved,
+}
+
+/// The error a command fails with when writes in the mount keep its strict
+/// checkout from being applied (`err`, jjfsd's refusal), with a hint about the
+/// cause and the remedy, and the notices of the snapshot that took the writes
+/// in.
+fn files_changed(mut err: DaemonError, why: NotCheckedOut, notices: Vec<String>) -> DaemonError {
+    err.hints.extend(notices);
+    err.hints.push(match why {
+        NotCheckedOut::RefusedTwice => {
+            "Something kept writing to the mount while the command ran, also after jj-daemon took \
+             those writes in and tried again: a program that keeps writing there (an IDE's \
+             indexer, `cargo watch`, a build) can make every command that changes the files fail. \
+             Pause it, or move its output out of the mount, and run the command again"
+                .to_owned()
+        }
+        NotCheckedOut::HeadMoved => {
+            "The repository changed while the command ran: jj-daemon recorded the mount's writes, \
+             or another workspace or machine published an operation, so the command's result is \
+             out of date. Run the command again; if a program keeps writing to the mount (an IDE's \
+             indexer, `cargo watch`, a build), pause it first"
+                .to_owned()
+        }
+    });
+    err
+}
+
+/// What became of a command whose publish failed after jjfsd checked its new
+/// `@` out (see [`settle_failed_publish`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FailedPublish {
+    /// No checkout of the operation is pending: nothing to do.
+    Untouched,
+    /// The operation is in the operation log after all: the working copy
+    /// records its `@`.
+    Applied,
+    /// jj-server refused the operation and it isn't published: jjfsd serves
+    /// the old tree again, and the command changed nothing.
+    Reverted,
+    /// The operation isn't known to be unpublished, or the failure isn't one
+    /// that is known to come before it became a head, or jj-daemon couldn't
+    /// check the old tree out again (jjfsd refused it, or its answer was
+    /// lost): the record stays, and the next snapshot or attach settles
+    /// it from the tree jjfsd then serves (see [`settle_pending`]).
+    Unsettled,
+}
+
+impl FailedPublish {
+    /// The error the command fails with, from the publish's `err`.
+    pub(crate) fn error(&self, err: DaemonError) -> DaemonError {
+        let message = match self {
+            Self::Untouched | Self::Applied => return err,
+            Self::Reverted => format!(
+                "{}. The command failed and changed nothing: the mount shows the files it showed \
+                 before",
+                err.message
+            ),
+            Self::Unsettled => format!(
+                "{}. jj-daemon couldn't settle whether the command was applied; the mount's next \
+                 snapshot or attach settles it from the files the mount then shows, and publishes \
+                 the command's operation if they are the command's result",
+                err.message
+            ),
+        };
+        DaemonError { message, ..err }
+    }
+}
+
+/// Re-syncs a VFS workspace after a command's publish of `operation_id`
+/// failed once jjfsd had checked the command's `@` out
+/// ([`check_out_before_publish`]): jjfsd serves that tree while the working
+/// copy records the old one and the pending checkout.
+///
+/// * If the operation is an operation head or an ancestor of one, the
+///   publish got far enough: the working copy records the pending tree, as
+///   [`settle_applied_with`] does for an operation found published.
+/// * If it isn't, and the failure is one that is known to come before the
+///   operation could become a head (`err`: jj-server answered that another
+///   machine moved the workspace,
+///   [`crate::server::WORKSPACE_MOVED_ON_SERVER`]), the command didn't
+///   happen: jj-daemon checks the old tree out on jjfsd (strictly, so that no
+///   write is lost) and forgets the record.
+/// * On any other error (a failed head update may come after the operation
+///   became a head, and with a remote operation-heads store the heads read
+///   may be behind), the record stays, as it does if jj-daemon can't tell
+///   whether the operation is published (the operation heads can't be read),
+///   or if the checkout back fails. The record stays, and the next
+///   snapshot or attach settles it from the tree jjfsd then serves
+///   ([`settle_pending`]): the old tree drops it; the pending tree publishes
+///   the operation, as [`settle_applied_with`] does, with its refusals (a
+///   command refused as moved is dropped and the mount follows `@`; any other
+///   failure leaves the record for the next try).
+///
+/// Caller holds the workspace lock and the workspace's command lock.
+pub(crate) fn settle_failed_publish(
+    daemon: &Daemon,
+    workspace: &mut Workspace,
+    invocation: &Invocation,
+    operation_id: &OperationId,
+    err: &DaemonError,
+) -> FailedPublish {
+    if !is_vfs(workspace) {
+        return FailedPublish::Untouched;
+    }
+    let key = key_of_invocation(invocation);
+    let settled = (|| -> Result<FailedPublish, DaemonError> {
+        let repo_loader = workspace.repo_loader().clone();
+        let mut locked = workspace
+            .start_working_copy_mutation()
+            .block_on()
+            .map_err(backend)?;
+        let wc = vfs_locked(&mut locked);
+        let Some(pending) = wc
+            .pending()
+            .filter(|pending| pending.operation_id.as_ref() == Some(operation_id))
+            .cloned()
+        else {
+            return Ok(FailedPublish::Untouched);
+        };
+        if is_published(&repo_loader, operation_id)? {
+            wc.set_tree(pending.tree);
+            wc.set_commit_id(pending.commit_id);
+            locked
+                .finish(operation_id.clone())
+                .block_on()
+                .map_err(backend)?;
+            return Ok(FailedPublish::Applied);
+        }
+        if err.reason != crate::server::WORKSPACE_MOVED_ON_SERVER {
+            return Err(DaemonError::internal(
+                "it can't tell whether the failure came before the operation became a head",
+            ));
+        }
+        let old_root = flatten(wc.old_tree())
+            .block_on()
+            .map_err(backend)?
+            .to_bytes();
+        if let Err(err) = control::checkout(daemon, &key, old_root, None) {
+            return Err(DaemonError::internal(format!(
+                "cannot check the old tree out on jjfsd again: {err}"
+            )));
+        }
+        clear_refused(&key, wc.clear());
+        Ok(FailedPublish::Reverted)
+    })();
+    settled.unwrap_or_else(|err| {
+        eprintln!(
+            "jj-daemon: workspace {} of repository {}: a command's publish of operation {} failed \
+             after jjfsd checked its tree out, and {}; the next snapshot or attach settles it",
+            key.1,
+            key.0,
+            operation_id.hex(),
+            err.message
+        );
+        FailedPublish::Unsettled
+    })
 }
 
 /// A snapshot that jjfsd's `WorkspaceDirty` causes: under the workspace's

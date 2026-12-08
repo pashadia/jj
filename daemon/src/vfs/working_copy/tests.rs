@@ -337,6 +337,7 @@ fn state_with_pending(store: &Arc<Store>, base: MergedTree) -> tempfile::TempDir
             commit_id: None,
             kind: super::PendingKind::Snapshot,
             base_tree: Some(base),
+            transaction_id: None,
         }),
     }
     .write(dir.path())
