@@ -21,6 +21,9 @@ use std::sync::Arc;
 
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
+use jj_lib::matchers::FilesMatcher;
+use jj_lib::matchers::PrefixMatcher;
+use jj_lib::matchers::UnionMatcher;
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
@@ -29,6 +32,7 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::transaction::UnpublishedOperation;
 use jj_lib::working_copy::LockedWorkingCopy as _;
 use jj_lib::working_copy::WorkingCopy as _;
@@ -118,7 +122,12 @@ const CHECKOUT_UNCERTAIN: &str = "VFS_CHECKOUT_UNCERTAIN";
 ///   working copy doesn't know, and with it the snapshot's writes, which
 ///   jjfsd retired: the next snapshot records them;
 /// * the working copy's root: jjfsd didn't apply it, and the record is
-///   dropped;
+///   dropped. An unpublished snapshot's operation is superseded, never
+///   published as it is: jjfsd may have lost its writes (it restarted) or
+///   may still hold them, perhaps changed since. Its writes are kept in the
+///   working copy as unrecorded writes, which the next snapshot records with
+///   the mount's, where the paths the mount reports again win (see
+///   [`record_writes`]);
 /// * anything else: the record stays, and this returns false.
 ///
 /// A command's checkout that is settled also settles its transaction in the
@@ -207,12 +216,41 @@ pub(crate) fn settle_pending(
         .to_bytes()
         == served
     {
+        if pending.kind == PendingKind::Snapshot
+            && let (Some(id), Some(writes)) = (&pending.operation_id, &pending.writes)
+            && !is_published(&repo_loader, id)
+        {
+            log_superseded(key, id);
+            wc.set_unrecorded(Some(writes.clone()));
+            let command_base = wc.old_command_base();
+            wc.set_command_base(command_base);
+            let operation_id = wc.old_operation_id().clone();
+            // Clears the record too.
+            locked.finish(operation_id).block_on().map_err(backend)?;
+            return Ok(true);
+        }
         log_dropped(key, &pending);
         wc.clear_pending().map_err(backend)?;
         settle_transaction(daemon, &repo_loader, key, &pending, None);
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Logs a snapshot's operation whose checkout jjfsd didn't apply, and
+/// that [`settle_pending`] supersedes: it stays unpublished, and its writes
+/// are recorded again by the next snapshot.
+fn log_superseded(key: &WorkspaceKey, id: &OperationId) {
+    eprintln!(
+        "jj-daemon: workspace {} of repository {}: superseding unpublished snapshot operation {}, \
+         whose checkout jjfsd didn't apply: its writes are kept, and the next snapshot records \
+         them with the mount's, the mount's winning on paths it reports again. The operation \
+         stays unpublished; `jj op show {}` shows it",
+        key.1,
+        key.0,
+        id.hex(),
+        id.hex()
+    );
 }
 
 /// Records in the ledger what became of the transaction of a command's
@@ -648,6 +686,46 @@ enum Recorded {
     Merged(Arc<ReadonlyRepo>),
 }
 
+/// `writes.to`, but with `writes.from`'s values at the paths `entries`
+/// report, below them, and at the files they replace above them: the
+/// earlier writes that the mount's newer ones don't supersede.
+async fn not_reported(
+    writes: &super::working_copy::Writes,
+    entries: &[jjfsd_proto::v1alpha::ChangedEntry],
+) -> jj_lib::backend::BackendResult<MergedTree> {
+    let mut prefixes = vec![];
+    let mut files = vec![];
+    for entry in entries {
+        // `apply_changes` refused the snapshot on an invalid path.
+        let Ok(path) = RepoPathBuf::from_internal_string(&entry.repo_path) else {
+            continue;
+        };
+        files.extend(
+            path.ancestors()
+                .skip(1)
+                .filter(|ancestor| !ancestor.is_root())
+                .map(ToOwned::to_owned),
+        );
+        prefixes.push(path);
+    }
+    if prefixes.is_empty() {
+        return Ok(writes.to.clone());
+    }
+    let reported = UnionMatcher::new(PrefixMatcher::new(&prefixes), FilesMatcher::new(&files));
+    MergedTree::merge(Merge::from_vec(vec![
+        (writes.to.clone(), "the mount's earlier writes".to_owned()),
+        (
+            writes.to.filtered(&reported).await?,
+            "the earlier writes the mount reports again".to_owned(),
+        ),
+        (
+            writes.from.filtered(&reported).await?,
+            "the earlier writes' base".to_owned(),
+        ),
+    ]))
+    .await
+}
+
 /// Records the writes of a snapshot (`result`) and brings the working copy
 /// and jjfsd's view to the resulting `@`:
 ///
@@ -673,7 +751,9 @@ enum Recorded {
 /// (a command's base) are merged into `@` at head instead: the three-way
 /// merge of `@`'s tree, the command's tree as the base, and that tree with
 /// the writes. Writes of an earlier snapshot whose operation couldn't be
-/// published, which the working copy keeps, are added to the mount's.
+/// published, or was superseded, which the working copy keeps, are added
+/// to the mount's, except on the paths the mount reports again: those hold
+/// newer writes, which win ([`not_reported`]).
 ///
 /// Then `@`'s tree is checked out on jjfsd, which retires the writes and
 /// keeps later ones, and only then is the operation published, as for any
@@ -775,11 +855,17 @@ fn record_writes(
         // (A tree that differs from the commit's counts as writes too.)
         (base_commit.tree(), with_writes)
     };
-    // Plus the earlier writes that no published operation records.
+    // Plus the earlier writes that no published operation records, except
+    // on the paths the mount reports again, which hold newer writes.
     let with_writes = match &unrecorded {
         None => with_writes,
         Some(earlier) => MergedTree::merge(Merge::from_vec(vec![
-            (earlier.to.clone(), "the mount's earlier writes".to_owned()),
+            (
+                not_reported(earlier, &result.entries)
+                    .block_on()
+                    .map_err(backend)?,
+                "the mount's earlier writes".to_owned(),
+            ),
             (earlier.from.clone(), "the earlier writes' base".to_owned()),
             (with_writes, "the mount's writes".to_owned()),
         ]))
