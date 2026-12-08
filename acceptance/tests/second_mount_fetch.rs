@@ -31,17 +31,20 @@
 //! negative entry for the new file is created by the stat right before the
 //! fetch, its first lookup of that name. A stale negative entry is
 //! exercised only if the stat right after the fetch comes within 1 s of
-//! it; the test prints the time from the start of the first stat to the
-//! end of the second on stderr, with a note when it is 1 s or more. The
-//! file contents B read before are cached by the kernel, so `cat` after
-//! the fetch checks that the fetch invalidated them.
+//! it: the test prints the time from the start of the first stat to the
+//! end of the second on stderr, and stops with a harness error, as
+//! `checkout_in_mount` does, when it is 1 s or more. That time includes
+//! the whole fetch, so on the server backend a fetch slower than 1 s is a
+//! harness error too. The file contents B read before are cached by the
+//! kernel, so `cat` after the fetch checks that the fetch invalidated
+//! them.
 //!
 //! No jj command runs in B between A's edit and the fetch: B's reads there
 //! are `cat`, `ls` and `stat` only (`Stack::start_second`'s `jj status`
 //! runs before A's edit). jj-daemon moves an unchanged mount to `@` at the
 //! start of any jj command in it, `jj status` included, so a command there
-//! would end B's staleness before the fetch. A fetch over a write that no
-//! snapshot has seen is `fetch_over_unsnapshotted_write`.
+//! would end B's staleness before the fetch. A fetch right after a write
+//! on an older `@` is `fetch_over_unsnapshotted_write`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -189,17 +192,16 @@ fn body(backend: Backend) {
         format!("{}\n", CREATED_BYTES.len()),
         "stat {CREATED} in B, the first command after the fetch"
     );
-    if between >= NEGATIVE_TTL {
-        loud(&format!(
-            "NOTE {TEST}: {between:?} from the stat before the fetch to the end of the one after \
-             it, not under jjfsd's negative-entry timeout of {NEGATIVE_TTL:?}: a stale negative \
-             entry was not exercised"
-        ));
-    } else {
-        loud(&format!(
-            "{TEST}: {between:?} from the stat before the fetch to the end of the one after it"
-        ));
-    }
+    // As in checkout_in_mount: a negative entry that may have expired
+    // tests nothing, so the test stops with a harness error.
+    assert!(
+        between < NEGATIVE_TTL,
+        "too slow to test negative entries: from the stat before the fetch to the end of the one \
+         after it took {between:?}, and jjfsd's negative entries last {NEGATIVE_TTL:?}"
+    );
+    loud(&format!(
+        "{TEST}: {between:?} from the stat before the fetch to the end of the one after it"
+    ));
     check_eq!(
         stack.sh_in(&b, &format!("cat {EDITED}")),
         A_BYTES,
