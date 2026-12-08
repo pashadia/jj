@@ -371,6 +371,32 @@ fn test_large_output() {
 }
 
 #[test]
+fn test_edit() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.run(&["describe", "-m", "second"]);
+    // @ is described, so it stays when left.
+    contract.run(&["edit", "@-"]);
+    contract.run(&["log"]);
+    contract.run(&["status"]);
+    // Already editing it.
+    contract.run(&["edit", "@"]);
+    // The hidden -r form, and back to the child.
+    contract.run(&["edit", "-r", "description(exact:'second\n')"]);
+    // An empty undescribed @ is abandoned when left.
+    contract.run(&["new"]);
+    contract.run(&["edit", "@-"]);
+    contract.run(&["log"]);
+    contract.run(&["op", "log", "-n", "2"]);
+    // Errors.
+    contract.run(&["edit", "root()"]);
+    contract.run(&["edit", "nonexistent"]);
+    // Not checked: `jj edit all()`. jj-daemon's error for a revset that
+    // resolves to several revisions lacks stock jj's hint listing them, as
+    // for every command that takes one revision.
+}
+
+#[test]
 fn test_writes() {
     let mut contract = Contract::new();
     contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);

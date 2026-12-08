@@ -1284,6 +1284,19 @@ fn execute(
                 if kind == v1alpha::CommandKind::Edit && !spec.ignore_immutable {
                     revsets.check_rewritable(base.as_ref(), std::slice::from_ref(target.id()))?;
                 }
+                // As `jj edit` does: no transaction, and no "Nothing changed."
+                let already_editing = kind == v1alpha::CommandKind::Edit
+                    && matches!(
+                        set_wc.workspaces,
+                        None | Some(v1alpha::set_working_copy_action::Workspaces::Current(_))
+                    )
+                    && old_wc.as_ref() == Some(target.id());
+                if already_editing {
+                    base_lines.push(query::ReportLine::Text(
+                        "Already editing that commit.".to_owned(),
+                    ));
+                    early_exit = true;
+                }
                 description_subject.push(target.id().clone());
                 let target = tx
                     .repo_mut()
@@ -1300,6 +1313,7 @@ fn execute(
                     }
                     _ => vec![ws_name.clone()],
                 };
+                let names = if already_editing { vec![] } else { names };
                 for name in names {
                     if set_wc.mode() == v1alpha::WorkingCopyMode::CheckOut {
                         tx.repo_mut()
@@ -2597,6 +2611,50 @@ mod tests {
         vec![v1alpha::action::Action::NewCommit(
             v1alpha::NewCommitAction::default(),
         )]
+    }
+
+    /// "Already editing that commit." is about the invocation's workspace:
+    /// an edit step that moves another workspace to this one's @ still runs.
+    #[tokio::test]
+    async fn test_edit_of_another_workspace_is_not_already_editing() {
+        let served = Served::new();
+        let edit = |workspaces| {
+            vec![v1alpha::action::Action::SetWorkingCopy(
+                v1alpha::SetWorkingCopyAction {
+                    commit: Some(v1alpha::CommitSelector {
+                        selector: Some(v1alpha::commit_selector::Selector::Revset("@".to_owned())),
+                    }),
+                    mode: v1alpha::WorkingCopyMode::Edit.into(),
+                    workspaces,
+                },
+            )]
+        };
+        // This workspace already edits @: no operation.
+        let result = served
+            .run(
+                "t1",
+                v1alpha::CommandKind::Edit,
+                edit(Some(v1alpha::set_working_copy_action::Workspaces::Current(
+                    v1alpha::Selected {},
+                ))),
+            )
+            .await;
+        let transaction = result.transaction.as_ref().unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Succeeded);
+        assert!(transaction.operation_ids.is_empty());
+        // Another workspace moves to it: an operation.
+        let result = served
+            .run(
+                "t2",
+                v1alpha::CommandKind::Edit,
+                edit(Some(v1alpha::set_working_copy_action::Workspaces::Named(
+                    "other".to_owned(),
+                ))),
+            )
+            .await;
+        let transaction = result.transaction.as_ref().unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Succeeded);
+        assert_eq!(transaction.operation_ids.len(), 1, "{result:?}");
     }
 
     #[tokio::test]

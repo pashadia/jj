@@ -302,6 +302,15 @@ fn translate(
                 flag(sub, "no_edit"),
             )))
         }
+        "edit" => {
+            // Exactly one of the two: clap requires the group.
+            let mut revision = raw_strings(sub, "revision_pos");
+            revision.extend(raw_strings(sub, "revision_opt"));
+            let [revision] = revision.as_slice() else {
+                return Err(unsupported("edit"));
+            };
+            Ok(Request::Transaction(recipes::edit(context, revision)))
+        }
         "describe" | "desc" => {
             // jj-daemon edits the description either from -m or in the
             // editor, not one and then the other.

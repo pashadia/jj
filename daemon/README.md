@@ -64,7 +64,7 @@ Defaults:
 
 Supported:
 - `jj log` (without paths or `-p`), `jj status`, `jj op log`, `jj file show` (without `-T`);
-- `jj new` (without `-A`/`-B`), `jj describe -m`, and `jj describe` with the editor;
+- `jj new` (without `-A`/`-B`), `jj edit`, `jj describe -m`, and `jj describe` with the editor;
 - `jj version` (jj's version, then jj-daemon's) and `jj --version`, also with jj-daemon down.
 
 Other commands fail with "not supported in jj-daemon workspaces yet". They never fall back to stock jj.
