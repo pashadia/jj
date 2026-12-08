@@ -2914,6 +2914,441 @@ async fn test_server_failure_after_the_check_leaves_the_record() {
     assert_eq!(harness.record_operation(), record);
 }
 
+/// What jj-server itself holds, read with raw RPCs that bypass the stores
+/// and their write batcher: jj-server's client library keeps small writes
+/// in memory, shared by every store of the repository in this process,
+/// until it flushes them, and the stores read them back from there. (The
+/// RPCs may share the process's connections to jj-server; what matters is
+/// that they don't go through the batcher.)
+struct OnServer(jj_server_lib::util::JjServerConfig);
+
+impl OnServer {
+    fn of(harness: &Harness) -> Self {
+        Self(harness.server_config())
+    }
+
+    /// Reads operation `id` and its view.
+    fn operation(&self, id: &jj_lib::op_store::OperationId) -> Result<(), String> {
+        let config = self.0.clone();
+        let id = id.as_bytes().to_vec();
+        jj_server_lib::util::run_async(move || async move {
+            let mut client =
+                jj_server_lib::util::connect_op_store_client(config.server_url.clone()).await?;
+            let operation = client
+                .read_operation(jj_server_common::op_store::ReadOperationRequest {
+                    repo_id: config.repo_id.clone(),
+                    operation_id: id,
+                })
+                .await?
+                .into_inner()
+                .operation
+                .ok_or("no operation")?;
+            client
+                .read_view(jj_server_common::op_store::ReadViewRequest {
+                    repo_id: config.repo_id.clone(),
+                    view_id: operation.view_id,
+                })
+                .await?;
+            Ok(())
+        })
+        .map_err(|err| err.to_string())
+    }
+
+    /// Reads commit `id` and its root trees.
+    fn commit(&self, id: &jj_lib::backend::CommitId) -> Result<(), String> {
+        let config = self.0.clone();
+        let id = id.as_bytes().to_vec();
+        jj_server_lib::util::run_async(move || async move {
+            let project_id = config.effective_project_id().to_owned();
+            let mut client =
+                jj_server_lib::util::connect_backend_client(config.server_url.clone()).await?;
+            let commit = client
+                .read_commit(jj_server_common::backend::ReadCommitRequest {
+                    project_id: project_id.clone(),
+                    commit_id: id,
+                })
+                .await?
+                .into_inner()
+                .commit
+                .ok_or("no commit")?;
+            for tree_id in commit.root_tree_id {
+                client
+                    .read_tree(jj_server_common::backend::ReadTreeRequest {
+                        project_id: project_id.clone(),
+                        tree_id,
+                        ..Default::default()
+                    })
+                    .await?;
+            }
+            Ok(())
+        })
+        .map_err(|err| err.to_string())
+    }
+
+    /// The content of file `id`.
+    fn file(&self, id: &[u8]) -> Result<Vec<u8>, String> {
+        let config = self.0.clone();
+        let id = id.to_vec();
+        jj_server_lib::util::run_async(move || async move {
+            let mut client =
+                jj_server_lib::util::connect_backend_client(config.server_url.clone()).await?;
+            let mut chunks = client
+                .read_file(jj_server_common::backend::ReadFileRequest {
+                    project_id: config.effective_project_id().to_owned(),
+                    file_id: id,
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            let mut content = vec![];
+            while let Some(chunk) = chunks.message().await? {
+                content.extend(chunk.chunk);
+            }
+            Ok(content)
+        })
+        .map_err(|err| err.to_string())
+    }
+}
+
+/// The pending checkout in the backing workspace's VFS state.
+fn pending(harness: &Harness) -> crate::vfs::working_copy::Pending {
+    let workspace = harness.load_backing_workspace();
+    workspace
+        .working_copy()
+        .downcast_ref::<crate::vfs::working_copy::VfsWorkingCopy>()
+        .unwrap()
+        .pending()
+        .expect("a pending checkout")
+        .clone()
+}
+
+/// Asserts that jj-server holds the operation and the working-copy commit
+/// of the pending checkout, which jjfsd has just been asked to apply.
+fn assert_pending_on_server(harness: &Harness) {
+    let pending = pending(harness);
+    let server = OnServer::of(harness);
+    let operation = pending.operation_id.expect("an operation to publish");
+    if let Err(err) = server.operation(&operation) {
+        panic!(
+            "operation {} isn't on jj-server when jjfsd is asked to check out: {err}",
+            operation.hex()
+        );
+    }
+    let commit = pending.commit_id.expect("a working-copy commit");
+    if let Err(err) = server.commit(&commit) {
+        panic!(
+            "commit {} isn't on jj-server when jjfsd is asked to check out: {err}",
+            commit.hex()
+        );
+    }
+}
+
+/// In jj-server: when jjfsd is asked to check the snapshot's tree out, which
+/// retires the writes the snapshot saw, everything the snapshot wrote is on
+/// jj-server already: the commit and its tree, the operation and its view.
+/// If jj-daemon died now, before its publish, nothing would be lost: jjfsd
+/// no longer has the writes, so jj-server must.
+///
+/// The file is checked too, but it would be there anyway: it is uploaded
+/// before the snapshot, whose load of the operation heads flushes it. The
+/// commit and the operation are what the snapshot writes itself.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_holds_the_snapshot_before_jjfsd_retires_the_writes() {
+    let harness = Harness::new_server().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let file_id = jjfsd.write_file(b"a\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed(
+            "a",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file_id.clone(),
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    assert_eq!(
+        OnServer::of(&harness).file(&file_id).as_deref(),
+        Ok(&b"a\n"[..]),
+        "the file is on jj-server when jjfsd is asked to check out"
+    );
+    assert_pending_on_server(&harness);
+
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: request.request_id,
+        }))
+        .await;
+    let repo = snapshot.await.unwrap();
+    assert_eq!(harness.record_operation(), repo.op_id().as_bytes());
+}
+
+/// Runs a command, on a blocking thread, that makes `@` a new commit with
+/// `files` and checks it out on jjfsd before it publishes, with the
+/// workspace's claim on jj-server.
+fn server_command(
+    harness: &Harness,
+    files: &'static [(&'static str, &'static [u8])],
+) -> tokio::task::JoinHandle<Result<(), crate::error::DaemonError>> {
+    let daemon = harness.daemon().clone();
+    let workspace_ref = harness.workspace.clone();
+    tokio::task::spawn_blocking(move || {
+        let entry = crate::vfs::registry_entry(&daemon, &workspace_ref).unwrap();
+        let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
+        let cached = daemon.workspaces.get(&invocation).unwrap();
+        let workspace = daemon.workspaces.lock(&cached).unwrap();
+        let claim = crate::server::Claim::of(&workspace, &invocation.settings)
+            .unwrap()
+            .unwrap();
+        let repo = workspace
+            .repo_loader()
+            .load_at_head(None)
+            .block_on()
+            .unwrap();
+        let name = workspace.workspace_name().to_owned();
+        let mut tx = repo.start_transaction();
+        let store = repo.store().clone();
+        let files: Vec<_> = files
+            .iter()
+            .map(|(path, content)| (*path, Content::File(content)))
+            .collect();
+        let tree = crate::vfs::testutil::write_tree(&store, &files);
+        let new = tx
+            .repo_mut()
+            .new_commit(vec![store.root_commit_id().clone()], tree)
+            .set_description("new")
+            .write()
+            .block_on()
+            .unwrap();
+        tx.repo_mut().set_wc_commit(name, new.id().clone()).unwrap();
+        tx.repo_mut().rebase_descendants().block_on().unwrap();
+        crate::publish::publish(
+            tx,
+            "new commit",
+            &workspace,
+            &invocation,
+            Some(&claim),
+            |operation| {
+                super::check_out_before_publish(&daemon, &workspace, &invocation, true, operation)
+            },
+            || {},
+        )
+        .map(drop)
+    })
+}
+
+/// Waits for `done`, during which jj-daemon must not ask jjfsd to check
+/// out. If it does, the test fails, saying first whether the pending
+/// checkout's operation and commit are on jj-server.
+async fn no_checkout<T>(
+    harness: &Harness,
+    jjfsd: &mut ScriptedJjfsd,
+    done: impl Future<Output = T>,
+) -> T {
+    match jjfsd.race(done).await {
+        Ok(output) => output,
+        Err(request) => {
+            assert_pending_on_server(harness);
+            panic!("jjfsd was asked to check out: {request:?}");
+        }
+    }
+}
+
+/// A [`crate::server::FlushFault`] for the harness's jj-server, until
+/// dropped.
+struct FaultyFlushes(String);
+
+impl FaultyFlushes {
+    fn new(harness: &Harness, fault: crate::server::FlushFault) -> Self {
+        let url = harness.server_config().server_url;
+        crate::server::FLUSH_FAULTS
+            .lock()
+            .unwrap()
+            .push((url.clone(), fault));
+        Self(url)
+    }
+}
+
+impl Drop for FaultyFlushes {
+    fn drop(&mut self) {
+        crate::server::FLUSH_FAULTS
+            .lock()
+            .unwrap()
+            .retain(|(url, _)| *url != self.0);
+    }
+}
+
+/// In jj-server: a command's checkout goes to jjfsd only once the command's
+/// commit and operation are on jj-server.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_holds_a_command_before_jjfsd_checks_it_out() {
+    let harness = Harness::new_server().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let command = server_command(&harness, &[("b", b"b\n")]);
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    assert_pending_on_server(&harness);
+
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: request.request_id,
+        }))
+        .await;
+    command.await.unwrap().unwrap();
+    assert_eq!(harness.wc_files(), ["b"]);
+}
+
+/// In jj-server: a command's objects can't be sent to jj-server, or the
+/// flush leaves them off it (`fault`). The command fails before jjfsd is
+/// asked to check out: nothing is pending or published, and the record
+/// stays.
+async fn command_with_faulty_flush(fault: crate::server::FlushFault) {
+    let harness = Harness::new_server().await;
+    let before = harness.repo().op_id().clone();
+    let record = harness.record_operation();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let faulty = FaultyFlushes::new(&harness, fault);
+    let command = server_command(&harness, &[("b", b"b\n")]);
+    let err = no_checkout(&harness, &mut jjfsd, command)
+        .await
+        .unwrap()
+        .unwrap_err();
+    drop(faulty);
+    assert_eq!(err.reason, crate::server::WRITES_NOT_ON_SERVER, "{err:?}");
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(harness.record_operation(), record, "the record stays");
+    assert_eq!(harness.repo().op_id(), &before, "nothing was published");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_failed_flush_stops_a_command_checkout() {
+    command_with_faulty_flush(crate::server::FlushFault::Fail).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_command_objects_missing_after_the_flush_stop_its_checkout() {
+    command_with_faulty_flush(crate::server::FlushFault::SendNothing).await;
+}
+
+/// In jj-server: the snapshot's objects can't be sent to jj-server, or the
+/// flush leaves them off it (`fault`). The snapshot fails before jjfsd is
+/// asked to check out, so jjfsd keeps the writes, nothing is pending or
+/// published, and the next snapshot (the throttle's retry) records them.
+async fn snapshot_with_faulty_flush(fault: crate::server::FlushFault) {
+    let harness = Harness::new_server().await;
+    let record = harness.record_operation();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    let faulty = FaultyFlushes::new(&harness, fault);
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry.clone()]).await;
+    let err = no_checkout(&harness, &mut jjfsd, snapshot)
+        .await
+        .unwrap_err();
+    drop(faulty);
+    assert_eq!(err.reason, crate::server::WRITES_NOT_ON_SERVER, "{err:?}");
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(harness.record_operation(), record, "nothing was published");
+
+    // The retry: jjfsd still has the writes, and one more made since (with
+    // the test's fixed change ids and timestamps, the same writes alone
+    // would make the very commit the failed attempt wrote).
+    let later = jjfsd.write_file(b"b\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        2,
+        vec![
+            entry,
+            changed(
+                "b",
+                Kind::File(v1alpha::changed_entry::File {
+                    file_id: later.clone(),
+                    executable: false,
+                }),
+            ),
+        ],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    let repo = snapshot.await.unwrap();
+    assert_ne!(harness.record_operation(), record, "the record moved");
+    assert_eq!(harness.record_operation(), repo.op_id().as_bytes());
+    assert_eq!(harness.wc_files(), ["a", "b"]);
+    assert_eq!(
+        OnServer::of(&harness).file(&later).as_deref(),
+        Ok(&b"b\n"[..]),
+        "the later write is on jj-server"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_failed_flush_keeps_the_writes_in_jjfsd() {
+    snapshot_with_faulty_flush(crate::server::FlushFault::Fail).await;
+}
+
+/// The flush succeeds but the snapshot's objects aren't on jj-server (as
+/// when another flush of the repository's writes in this process was
+/// refused for good and dropped them): jj-daemon finds them missing and
+/// doesn't ask jjfsd to check out.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_objects_missing_after_the_flush_keep_the_writes_in_jjfsd() {
+    snapshot_with_faulty_flush(crate::server::FlushFault::SendNothing).await;
+}
+
+/// In jj-server: another machine moves the record while jjfsd checks the
+/// snapshot's tree out, so the publish is refused and the snapshot redoes
+/// the merge on the new head; then the redo's objects can't be sent to
+/// jj-server. The redo's checkout isn't sent: jjfsd keeps serving the
+/// first tree, whose pending record stays, for the next snapshot or attach
+/// to merge into the other machine's `@` (as
+/// `test_server_reattach_on_the_refused_tree_keeps_the_writes` shows).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_failed_flush_in_the_redo_keeps_the_first_checkout() {
+    let harness = Harness::new_server().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let entry = written(&mut jjfsd, "mine", b"mine\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    let ToJjfsd::CheckoutRequest(first) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    move_record_elsewhere(&harness, &[("theirs", Content::File(b"theirs\n"))]);
+    let moved = harness.record_operation();
+    let faulty = FaultyFlushes::new(&harness, crate::server::FlushFault::Fail);
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: first.request_id,
+        }))
+        .await;
+    jjfsd.root = first.root_tree_id.clone();
+    let err = no_checkout(&harness, &mut jjfsd, snapshot)
+        .await
+        .unwrap_err();
+    drop(faulty);
+    assert_eq!(err.reason, crate::server::WRITES_NOT_ON_SERVER, "{err:?}");
+    assert_eq!(pending_root(&harness), Some(first.root_tree_id.clone()));
+    assert_eq!(
+        harness.record_operation(),
+        moved,
+        "nothing more was published"
+    );
+}
+
 /// Another machine serving `default` rewrites `@` with `files` as its tree,
 /// and publishes that together with the move of `default`'s record on
 /// jj-server, as its jj-daemon does.
@@ -6764,4 +7199,60 @@ async fn test_merged_already_stops_at_the_pending_operations_parents() {
     )
     .unwrap();
     assert!(!super::merged_already(&head, &pending).unwrap());
+}
+
+/// In jj-server: the redo's merge conflicts, so the tree jjfsd is asked to
+/// check out is the flattened one (with conflict markers), which `flatten`
+/// writes after the flush and which no commit or operation names. It must
+/// be on jj-server when jjfsd is asked to check it out, as the commit and
+/// the operation are: a jj-daemon that stops before the publish leaves
+/// jjfsd serving it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_holds_a_conflicted_redo_tree_before_jjfsd_checks_it_out() {
+    let harness = Harness::new_server().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let entry = written(&mut jjfsd, "f", b"mine\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    let ToJjfsd::CheckoutRequest(first) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    move_record_elsewhere(&harness, &[("f", Content::File(b"theirs\n"))]);
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: first.request_id,
+        }))
+        .await;
+    jjfsd.root = first.root_tree_id.clone();
+    let ToJjfsd::CheckoutRequest(redo) = jjfsd.next_request().await else {
+        panic!("expected the redo's checkout");
+    };
+
+    let config = harness.server_config();
+    let root = redo.root_tree_id.clone();
+    let on_server = jj_server_lib::util::run_async(move || async move {
+        let mut client =
+            jj_server_lib::util::connect_backend_client(config.server_url.clone()).await?;
+        client
+            .read_tree(jj_server_common::backend::ReadTreeRequest {
+                project_id: config.effective_project_id().to_owned(),
+                tree_id: root,
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
+    })
+    .map_err(|err| err.to_string());
+    assert!(
+        on_server.is_ok(),
+        "the tree jjfsd is asked to check out isn't on jj-server: {on_server:?}"
+    );
+
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: redo.request_id,
+        }))
+        .await;
+    snapshot.await.unwrap();
 }
