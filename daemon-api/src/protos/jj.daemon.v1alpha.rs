@@ -3489,7 +3489,14 @@ pub enum TransactionState {
     Failed = 4,
     /// Cancelled before anything was published.
     Cancelled = 5,
-    /// Effects could not be established (crash after write); PRD unresolved.
+    /// Effects could not be established; PRD unresolved. Either jj-daemon
+    /// crashed after writing, or a command in a VFS workspace checked its files
+    /// out on jjfsd and its publish then failed with the outcome unknown.
+    /// Not always final: for a VFS workspace, the next snapshot or jjfsd attach
+    /// settles the pending checkout, and the transaction becomes
+    /// SUCCEEDED_WITH_ERRORS (its operation was published) or FAILED (it was
+    /// not), as GetTransaction then returns. Until then the command may or may
+    /// not have taken effect.
     Unresolved = 6,
 }
 impl TransactionState {

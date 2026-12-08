@@ -574,9 +574,10 @@ fn test_daemon_vfs_commit_with_a_write_during_the_command() {
     assert!(!stdout.contains("new.txt"), "{stdout}");
 }
 
-/// Files changed during the command: jjfsd refuses the strict checkout,
-/// the command fails, and its operation is not published. The next command
-/// snapshots the change.
+/// Files changed during the command: jjfsd refuses the strict checkout.
+/// jj-daemon snapshots the change, which publishes a snapshot of its own,
+/// and as the command's `@` doesn't have it, the command fails with a hint
+/// and its operation is not published.
 #[test]
 fn test_daemon_vfs_files_changed_during_the_command() {
     let test = VfsTest::new(&[("a.txt", "a\n")]);
@@ -594,12 +595,15 @@ fn test_daemon_vfs_files_changed_during_the_command() {
             .contains("files changed during the command; retry"),
         "{output}"
     );
-    // Nothing was published: the snapshot had no changes, and `jj new` was
-    // refused.
-    assert_eq!(test.op_descriptions(), ops);
+    assert!(output.stderr.raw().contains("pause it"), "{output}");
+    // Only the snapshot of the change was published: `jj new` was refused.
+    let mut expected = vec!["snapshot working copy".to_owned()];
+    expected.extend(ops);
+    assert_eq!(test.op_descriptions(), expected);
     let checkouts = test.jjfsd.checkouts();
-    assert_eq!(checkouts.len(), 1, "{checkouts:?}");
+    assert_eq!(checkouts.len(), 2, "{checkouts:?}");
     assert_eq!(checkouts[0].keep_entries_after_gen, None);
+    assert!(checkouts[1].keep_entries_after_gen.is_some());
 
     let output = test.jj(&["status"]).success();
     assert!(output.stdout.raw().contains("D a.txt"), "{output}");

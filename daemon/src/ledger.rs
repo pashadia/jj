@@ -191,6 +191,9 @@ struct State {
     /// be written: their results, so that this jj-daemon still answers with
     /// them.
     unrecorded: HashMap<String, (v1alpha::WorkspaceRef, v1alpha::TransactionResult)>,
+    /// Running transactions whose outcome was settled before they finished
+    /// (see [`Ledger::settle`]): the results that replace an unresolved one.
+    settled: HashMap<String, v1alpha::TransactionResult>,
 }
 
 impl State {
@@ -305,8 +308,13 @@ impl Ledger {
             Ok(path) => path,
             Err(err) => return (result, Err(err)),
         };
-        let written = write(&path, workspace, Some(&result));
         let mut state = self.state.lock().expect("ledger lock");
+        let settled = state.settled.remove(id);
+        let result = match settled {
+            Some(settled) if is_unresolved(&result) => settled,
+            _ => result,
+        };
+        let written = write(&path, workspace, Some(&result));
         state.running.remove(id);
         match written {
             Ok(()) => (result, Ok(())),
@@ -318,6 +326,33 @@ impl Ledger {
                 (result, Err(err))
             }
         }
+    }
+
+    /// Records the outcome of `id` once jj-daemon established it after the
+    /// transaction ended `UNRESOLVED` (a VFS command's checkout settled by a
+    /// later snapshot or attach): `result` replaces an unresolved record. A
+    /// record with another state is kept, and so is a missing one (removed
+    /// after the retention period). If `id` is still running, `result`
+    /// replaces its result when it finishes unresolved.
+    pub fn settle(&self, id: &str, result: v1alpha::TransactionResult) -> Result<(), DaemonError> {
+        let path = self.path(id)?;
+        let mut state = self.state.lock().expect("ledger lock");
+        if state.running.contains_key(id) {
+            state.settled.insert(id.to_owned(), result);
+            return Ok(());
+        }
+        if let Some((workspace, recorded)) = state.unrecorded.get(id).cloned() {
+            if is_unresolved(&recorded) {
+                state.unrecorded.insert(id.to_owned(), (workspace, result));
+            }
+            return Ok(());
+        }
+        let workspace = match read(&path)? {
+            Lookup::Unresolved(workspace) => workspace,
+            Lookup::Done(workspace, recorded) if is_unresolved(&recorded) => workspace,
+            _ => return Ok(()),
+        };
+        write(&path, &workspace, Some(&result))
     }
 
     /// What the ledger knows about `id`.
@@ -418,6 +453,63 @@ fn not_durable(
         }
     }
     result
+}
+
+/// Whether `result` leaves its transaction `UNRESOLVED`.
+fn is_unresolved(result: &v1alpha::TransactionResult) -> bool {
+    result
+        .transaction
+        .as_ref()
+        .is_some_and(|transaction| transaction.state() == v1alpha::TransactionState::Unresolved)
+}
+
+/// The result of transaction `id`, whose operation `operation_id` was
+/// published after the transaction ended unresolved. `SUCCEEDED_WITH_ERRORS`:
+/// the command was applied, but its client got an error and no output.
+pub fn applied_later(id: &str, operation_id: Vec<u8>) -> v1alpha::TransactionResult {
+    v1alpha::TransactionResult {
+        integration_outcome: v1alpha::IntegrationOutcome::Accepted.into(),
+        transaction: Some(v1alpha::Transaction {
+            name: format!("transactions/{id}"),
+            state: v1alpha::TransactionState::SucceededWithErrors.into(),
+            operation_ids: vec![operation_id],
+            error: Some(
+                DaemonError::new(
+                    tonic::Code::Unknown,
+                    "TRANSACTION_APPLIED_LATER",
+                    "The command failed to publish its operation and was reported as unresolved; \
+                     jj-daemon published it later, when it settled the mount's checkout. The \
+                     command was applied, but its output was lost",
+                )
+                .to_rpc_status(),
+            ),
+        }),
+        ..Default::default()
+    }
+}
+
+/// The result of transaction `id`, whose operation was dropped after the
+/// transaction ended unresolved: the command changed nothing.
+pub fn dropped_later(id: &str, why: &str) -> v1alpha::TransactionResult {
+    v1alpha::TransactionResult {
+        transaction: Some(v1alpha::Transaction {
+            name: format!("transactions/{id}"),
+            state: v1alpha::TransactionState::Failed.into(),
+            operation_ids: vec![],
+            error: Some(
+                DaemonError::new(
+                    tonic::Code::Aborted,
+                    "TRANSACTION_NOT_APPLIED",
+                    format!(
+                        "The command was reported as unresolved; jj-daemon later established that \
+                         it wasn't applied ({why}). It changed nothing"
+                    ),
+                )
+                .to_rpc_status(),
+            ),
+        }),
+        ..Default::default()
+    }
 }
 
 fn read(path: &Path) -> Result<Lookup, DaemonError> {
@@ -586,6 +678,67 @@ mod tests {
             ledger.begin("interrupted", &workspace()).unwrap(),
             Lookup::Unresolved(workspace())
         );
+    }
+
+    fn unresolved() -> v1alpha::TransactionResult {
+        v1alpha::TransactionResult {
+            transaction: Some(v1alpha::Transaction {
+                name: "transactions/t1".to_owned(),
+                state: v1alpha::TransactionState::Unresolved.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// `settle` replaces an unresolved result, also one recorded before the
+    /// transaction finished, and one left running by a restart; it never
+    /// replaces a settled one.
+    #[test]
+    fn test_settle_replaces_only_unresolved_results() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let ledger = Ledger::new(dir.clone()).unwrap();
+        let applied = applied_later("t1", vec![7]);
+        let dropped = dropped_later("t1", "test");
+
+        // Finished unresolved, then settled.
+        ledger.begin("t1", &workspace()).unwrap();
+        ledger.finish("t1", &workspace(), unresolved()).1.unwrap();
+        ledger.settle("t1", applied.clone()).unwrap();
+        let done = Lookup::Done(workspace(), Box::new(applied.clone()));
+        assert_eq!(ledger.lookup("t1").unwrap(), done);
+        // Settled already: kept.
+        ledger.settle("t1", dropped.clone()).unwrap();
+        assert_eq!(ledger.lookup("t1").unwrap(), done);
+
+        // Settled while still running: its unresolved finish takes it.
+        ledger.begin("t2", &workspace()).unwrap();
+        ledger.settle("t2", dropped.clone()).unwrap();
+        let (reported, written) = ledger.finish("t2", &workspace(), unresolved());
+        written.unwrap();
+        assert_eq!(reported, dropped);
+        // A finish that isn't unresolved keeps its own result.
+        ledger.begin("t3", &workspace()).unwrap();
+        ledger.settle("t3", dropped.clone()).unwrap();
+        ledger.finish("t3", &workspace(), result()).1.unwrap();
+        assert_eq!(
+            ledger.lookup("t3").unwrap(),
+            Lookup::Done(workspace(), Box::new(result()))
+        );
+
+        // Left running by a restart.
+        ledger.begin("t4", &workspace()).unwrap();
+        drop(ledger);
+        let ledger = Ledger::new(dir).unwrap();
+        ledger.settle("t4", dropped.clone()).unwrap();
+        assert_eq!(
+            ledger.lookup("t4").unwrap(),
+            Lookup::Done(workspace(), Box::new(dropped))
+        );
+        // Unknown: nothing is written.
+        ledger.settle("t5", applied).unwrap();
+        assert_eq!(ledger.lookup("t5").unwrap(), Lookup::Unknown);
     }
 
     #[test]
