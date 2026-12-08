@@ -48,10 +48,10 @@
 //! head's `@` tree differs from the tree jjfsd serves, is stuck. That window
 //! runs from the other machine's publish until this one fetches, and a write
 //! made just before the publish (inside the 2 s throttle) falls in it too.
-//! The snapshot fails as stale and fetch refuses the dirty mount. Nothing is
-//! lost (jjfsd keeps the write), but the only way on is to copy the changed
-//! files out, restart jjfsd, and copy them back. Snapshotting onto the old
-//! `@` and letting jj merge is the proper fix, after the demo.
+//! The snapshot fails as stale (naming the written files) and fetch refuses
+//! the dirty mount. Nothing is lost: jjfsd keeps the write. Recording such
+//! writes against the tree they were made on, and letting jj merge, comes
+//! next. A mount without such writes follows `@` at every command.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -196,10 +196,9 @@ fn checkout_error(err: ControlFailure) -> DaemonError {
     match err {
         ControlFailure::Dirty(detail) => DaemonError {
             hints: vec![
-                "While the latest head's @ has another tree than the mount, jj-daemon can't \
-                 snapshot these writes either (the working copy is stale). To keep them, copy the \
-                 changed files out of the mount, restart jjfsd (it then serves the latest head, \
-                 without the writes), and copy them back."
+                "The writes are safe in the mount, which keeps them as they are. While the latest \
+                 head's @ has another tree than the mount, jj-daemon can't record them yet; it \
+                 records them once it can record writes on top of a working copy that moved."
                     .to_owned(),
             ],
             ..DaemonError::precondition(
@@ -301,16 +300,29 @@ fn fetch_inner(
     // A checkout whose answer was lost: only jjfsd's next attach can tell
     // whether it was applied, and recording over it would lose that (and,
     // for a snapshot's, the operation holding the user's writes).
+    // With jjfsd attached, the root it serves settles it now (a command's
+    // checkout succeeded, then its publish or recording the new `@` failed,
+    // leaving the record).
+    let served = daemon.vfs.sessions.served_root(key);
+    if let Some(served) = &served {
+        flow::settle_pending(
+            &mut workspace,
+            key,
+            served,
+            &invocation.settings,
+            &mut vec![],
+        )?;
+    }
     {
         let mut locked = workspace
             .start_working_copy_mutation()
             .block_on()
             .map_err(backend)?;
         if vfs_locked(&mut locked).pending().is_some() {
-            // With jjfsd attached, no attach is coming: a command's checkout
-            // succeeded and its publish failed, leaving the record.
-            let hint = if daemon.vfs.sessions.served_root(key).is_some() {
-                "Restart jjfsd: its attach settles it. Then fetch again."
+            let hint = if served.is_some() {
+                "jjfsd serves neither the tree of that checkout nor the working copy's. Run a jj \
+                 command in the mount (for example `jj status`): it brings the mount to @ and \
+                 settles the record. Then fetch again."
             } else {
                 "jjfsd's next attach settles it; if jjfsd isn't running, start it. Then fetch \
                  again."
@@ -356,8 +368,9 @@ fn fetch_inner(
         // (merging, then publishing) comes after the demo.
         return Err(DaemonError {
             hints: vec![
-                "Restart jjfsd to reset the mount to @ at the latest head (writes it hasn't \
-                 reported in a snapshot are lost: copy changed files out of the mount first)."
+                "A jj command in the mount (for example `jj status`) brings the mount to @ at \
+                 this machine's latest operation instead, as long as the mount has no writes that \
+                 no snapshot has seen."
                     .to_owned(),
             ],
             ..DaemonError::precondition(
@@ -425,6 +438,7 @@ fn fetch_inner(
                 operation_id: None,
                 root: root.clone(),
                 tree,
+                commit_id: Some(commit_id.clone()),
             })
             .map_err(backend)?;
         if let Err(err) = control::checkout(daemon, key, root, None) {

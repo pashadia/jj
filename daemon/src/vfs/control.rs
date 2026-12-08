@@ -377,15 +377,18 @@ impl VfsControl for Services {
         // The old stream's requests are void from now on, and no request
         // goes out until jjfsd's tree is reconciled with the working copy.
         daemon.vfs.sessions.close(&key);
-        {
+        // Whether jjfsd's view lags `@`: a snapshot (which never checks out
+        // over jjfsd's writes) then brings it there once the session is
+        // attached.
+        let lags = {
             let daemon = daemon.clone();
             let workspace = workspace.clone();
             let root = attach.root_tree_id.clone();
             blocking(move || {
                 super::flow::reconcile_attach(&daemon, &workspace, &root).map_err(Status::from)
             })
-            .await?;
-        }
+            .await?
+        };
         let (outbound, rx) = mpsc::channel(16);
         let session = daemon
             .vfs
@@ -394,6 +397,9 @@ impl VfsControl for Services {
         let mut reader_closed = session.closed.subscribe();
         let session_closed = session.closed.subscribe();
         let mut reader_stopping = daemon.vfs.stopping.subscribe();
+        if lags {
+            daemon.vfs.workspace_dirty(&daemon, &key);
+        }
         tokio::spawn(async move {
             loop {
                 // Stop reading when jj-daemon stops: dropping the request

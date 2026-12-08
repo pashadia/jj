@@ -721,7 +721,17 @@ pub fn update_working_copy(
         .store()
         .get_commit(&new_id)
         .map_err(DaemonError::internal)?;
-    let old_tree = match old_repo.view().get_wc_commit_id(&name) {
+    // jj-lib refuses the checkout if the working copy doesn't record
+    // `old_repo`'s `@` (`ConcurrentCheckout`). A VFS workspace skips that
+    // check: its command lock serialises everything that moves its working
+    // copy, its snapshot has just brought the working copy to `@`, and jjfsd
+    // already serves the new `@` (`check_out_before_publish`), which the
+    // working copy must record whatever it recorded before.
+    let old_tree = match old_repo
+        .view()
+        .get_wc_commit_id(&name)
+        .filter(|_| !crate::vfs::flow::is_vfs(workspace))
+    {
         Some(id) => Some(
             old_repo
                 .store()
@@ -734,16 +744,7 @@ pub fn update_working_copy(
     let stats = workspace
         .check_out(new_repo.op_id().clone(), old_tree.as_ref(), &new_commit)
         .block_on()
-        .map_err(|err| {
-            if crate::vfs::flow::is_vfs(workspace) {
-                DaemonError::precondition(
-                    "CHECKOUT_FAILED",
-                    format!("{err}. {}", crate::vfs::flow::RESTART_HINT),
-                )
-            } else {
-                DaemonError::precondition("CHECKOUT_FAILED", err)
-            }
-        })?;
+        .map_err(|err| DaemonError::precondition("CHECKOUT_FAILED", err))?;
     Ok(Some(stats))
 }
 
