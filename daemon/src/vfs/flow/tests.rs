@@ -7346,3 +7346,107 @@ async fn test_server_holds_a_conflicted_redo_tree_before_jjfsd_checks_it_out() {
         .await;
     snapshot.await.unwrap();
 }
+
+/// In jj-server: a snapshot checks that each file jjfsd uploaded exists
+/// before it records it, without downloading the file again. The file is
+/// 4 MiB, above the 1 MiB that jj-server's client keeps in memory before it
+/// sends, so a download would go over the network; the harness counts what
+/// jj-server sends. The whole snapshot (the check, the tree, the commit and
+/// the operation) must take far less than the file.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_snapshot_does_not_download_the_uploaded_files() {
+    let harness = Harness::new_server().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let size = 4 << 20;
+    let file = jjfsd.write_file(&vec![b'x'; size]).await;
+
+    let before = harness.server_bytes_sent();
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed(
+            "big",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    let sent = harness.server_bytes_sent() - before;
+
+    assert_eq!(harness.wc_files(), ["big"]);
+    assert!(
+        sent < size as u64 / 4,
+        "the snapshot downloaded {sent} bytes for a {size}-byte file"
+    );
+}
+
+/// In jj-server: an empty file that is already on jj-server, not still held
+/// by its client, passes that check. Its read has no bytes to return, so
+/// the only check is that the empty content matches the id.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_snapshot_finds_an_empty_file_already_on_jj_server() {
+    let harness = Harness::new_server().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let entry = written(&mut jjfsd, "first", b"").await;
+    let Some(Kind::File(v1alpha::changed_entry::File { file_id, .. })) = entry.kind.clone() else {
+        panic!("expected a file");
+    };
+    // The first snapshot's publish flushes the empty file to jj-server.
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        2,
+        vec![changed(
+            "second",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+
+    assert_eq!(harness.wc_files(), ["first", "second"]);
+}
+
+/// In jj-server: a file id that jj-server doesn't have is still refused by
+/// that check, before anything is recorded.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_snapshot_refuses_a_file_jj_server_does_not_have() {
+    let harness = Harness::new_server().await;
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![changed(
+            "missing",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: vec![0xab; 20],
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_INVALID_SNAPSHOT", "{err:?}");
+    assert!(err.message.contains("names no object"), "{err:?}");
+    jjfsd.expect_no_request().await;
+    assert_eq!(harness.repo().op_id(), &before);
+}
