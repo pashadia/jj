@@ -68,10 +68,10 @@ The pins are in one `env:` block at the top of
 `.github/workflows/acceptance.yml`:
 
 * `JJ_SERVER_REV`: jj-server `develop`.
-* `JJ_VFS_REV`: jj-vfs, the tip of the jjfsd stack.
-* `FORK_DAEMON_REV`: this fork, the tip of the jj-daemon VFS stack. It is not
-  necessarily this workspace's revision: the harness itself builds from here,
-  the system under test from the pin.
+* `JJ_VFS_REV`: jj-vfs `develop`.
+* `FORK_DAEMON_REV`: this fork's `main`. It is not necessarily this
+  workspace's revision: the harness itself builds from here, the system
+  under test from the pin.
 
 To test candidate revisions without a pin bump, run the workflow by hand
 (`workflow_dispatch`, for example `gh workflow run acceptance.yml --ref
@@ -105,9 +105,7 @@ When jjfsd's or jj-daemon's flags change, only that file changes.
     expect_red(...)` and is reported as `fixed`;
   * any other failure, including a `RED:` for another reason, fails the test.
   * nested, the inner `expect_red` passes a `RED:` it does not expect on to
-    the outer one: a server variant is red first because its backend
-    cannot load, and behind that for its own reason, which then stays
-    known red when the backend works.
+    the outer one.
 
   A red test fails at the first step that needs the missing piece: the
   launch adapter reports a missing feature as `RED: not implemented: ...`,
@@ -150,19 +148,6 @@ Every flow test has one body and two test functions, `<flow>::local` and
   `.jj`, as `server clone` refuses a workspace name that exists. #51 needs
   jj-server's `PublishOperation` with `workspace` (jj-server PR #170), so
   `JJ_SERVER_REV` moves with `FORK_DAEMON_REV`.
-  Today every server test is known red at `workspace add-vfs`: the pinned
-  jj-daemon has no jj-server store factories and prints "jj-daemon: Cannot
-  read the repo". That line, on a backing whose store type is `jj_server`,
-  is the known red only for the jj-daemon commit known to lack those
-  factories (`DAEMON_REV_WITHOUT_SERVER_STORES` in `src/launch.rs`, the pin
-  2986ee59). The tests read the commit under test from `JJ_DAEMON_REV`: CI
-  sets it to the commit it checked out, and `dev.sh bins` records the
-  commit of `FORK_DAEMON_DIR` (after a snapshot, so local changes give
-  another commit), which `dev.sh test` passes on. Any other revision, or
-  none, fails the test with the line. The known red
-  is reported as `RED: not implemented: jj-daemon cannot load a backing
-  workspace whose repository is in jj-server (...)`; any other failure
-  fails the test.
 
 Both backends use repository id `fixture` and workspace name `default`.
 

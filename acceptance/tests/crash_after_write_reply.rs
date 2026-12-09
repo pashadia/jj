@@ -71,8 +71,7 @@
 //! old staging files to one `lost-<unix seconds>/` directory in its state
 //! directory, one of them with the saved bytes, and logged
 //! [`LEFT_WRITES`] (quoted in the red, without colour escapes). A fixed
-//! jjfsd need not leave either. Any other failure fails the test. The
-//! server variants are known red for their backend only.
+//! jjfsd need not leave either. Any other failure fails the test.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -91,8 +90,6 @@ use jj_acceptance::red;
 use jj_acceptance::red::loud;
 use jj_acceptance::run_test;
 use jj_acceptance::stack::Process;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 use jj_acceptance::stack::SNAPSHOT_INTERVAL;
 
 const TEST: &str = "crash_after_write_reply";
@@ -161,9 +158,7 @@ fn jjfsd_server() {
         "server",
         Backend::Server.needs(),
         || {
-            expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-                jjfsd_case(Backend::Server);
-            });
+            jjfsd_case(Backend::Server);
         },
     );
 }
@@ -187,9 +182,7 @@ fn daemon_server() {
         "server",
         Backend::Server.needs(),
         || {
-            expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-                daemon_case(Backend::Server);
-            });
+            daemon_case(Backend::Server);
         },
     );
 }

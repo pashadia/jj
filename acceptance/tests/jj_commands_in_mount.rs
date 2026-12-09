@@ -50,8 +50,6 @@ use jj_acceptance::launch::NotAvailable;
 use jj_acceptance::process::CmdOutput;
 use jj_acceptance::process::poll_until;
 use jj_acceptance::run_test;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 use jj_acceptance::stack::create_fixture_repo;
 use jj_acceptance::status::normalize_ids;
 
@@ -79,9 +77,7 @@ fn local() {
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(Backend::Server);
-        });
+        body(Backend::Server);
     });
 }
 

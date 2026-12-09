@@ -66,8 +66,6 @@
 //! which meets that entry only within the timeout. The file contents B read
 //! before are cached by the kernel, so `cat` checks that following
 //! invalidated them.
-//!
-//! The server variant is known red for its backend only.
 
 use std::path::Path;
 use std::time::Duration;
@@ -77,14 +75,11 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::launch;
 use jj_acceptance::process::poll_until;
 use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 use jj_acceptance::stack::SNAPSHOT_INTERVAL;
 use jj_acceptance::stack::VfsState;
 
@@ -109,9 +104,7 @@ fn local() {
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(Backend::Server);
-        });
+        body(Backend::Server);
     });
 }
 

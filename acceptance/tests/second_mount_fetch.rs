@@ -58,7 +58,6 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::launch;
 use jj_acceptance::launch::HeadPoll;
@@ -66,8 +65,6 @@ use jj_acceptance::process::CmdOutput;
 use jj_acceptance::process::poll_until;
 use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 
 use crate::read_through_mount::check_mount_matches_manifest;
 
@@ -94,9 +91,7 @@ fn local() {
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(Backend::Server);
-        });
+        body(Backend::Server);
     });
 }
 

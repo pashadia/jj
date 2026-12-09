@@ -31,9 +31,7 @@
 //!   serve --socket --registry` (the fork's `daemon/src/main.rs` and
 //!   `daemon/src/workspace_add.rs`). `--backing` is always a local jj
 //!   workspace; on the server backend it is one made by jj-server's `server
-//!   clone`, whose repository is in jj-server (fork PR #51's model). The
-//!   pinned jj-daemon cannot load its stores: this module reports that as
-//!   [`SERVER_STORE_NOT_LOADED`].
+//!   clone`, whose repository is in jj-server (fork PR #51's model).
 //! * `jj-daemon debug stats --socket`, which prints one JSON object
 //!   (the fork's `daemon/src/stats.rs`).
 //! * `jjfsd --daemon-socket --workspace REPO/NAME --mount --state-dir`
@@ -326,46 +324,9 @@ pub fn create_server_workspace(
 
 // --- jj-daemon ---------------------------------------------------------------
 
-/// The start of the not-implemented message when jj-daemon cannot load a
-/// backing workspace whose repository is in jj-server.
-pub const SERVER_STORE_NOT_LOADED: &str =
-    "jj-daemon cannot load a backing workspace whose repository is in jj-server";
-
-/// The jj-daemon revision known to lack jj-server's store factories: the
-/// pin `FORK_DAEMON_REV` in `.github/workflows/acceptance.yml`, which it
-/// must equal (move both together). Only there is "Cannot read
-/// the repo" on a jj-server backing a known red. Delete it, and the known
-/// red with it, when the pin moves to a jj-daemon that loads jj-server
-/// repositories (fork PR #51).
-pub const DAEMON_REV_WITHOUT_SERVER_STORES: &str = "2986ee596ccc2730b3550f59e272d3dbec26847d";
-
-/// The variable that names the jj-daemon commit under test: the CI's
-/// checked-out commit, or `dev.sh bins`'s.
-pub const DAEMON_REV_VAR: &str = "JJ_DAEMON_REV";
-
-/// The store type of jj-server's backend in a workspace's
-/// `.jj/repo/store/type` (jj-server's `lib/src/backend/mod.rs`).
-const SERVER_STORE_TYPE: &str = "jj_server";
-
-/// jj-daemon's line for a backing workspace whose stores it cannot load:
-/// jj-lib's `WorkspaceLoadError::StoreLoadError`, which jj-daemon's `main`
-/// prints without its cause. A jj-daemon without jj-server's store
-/// factories (the pin) fails so on a jj-server backing.
-fn store_not_loaded_line(stderr: &str) -> Option<&str> {
-    stderr
-        .lines()
-        .map(str::trim)
-        .find(|line| *line == "jj-daemon: Cannot read the repo")
-}
-
 /// `jj-daemon workspace add-vfs`: registers a workspace that jjfsd serves
 /// on `mount`, run in the local jj workspace `backing`, whose repository
 /// is local or in jj-server.
-///
-/// On a backing whose store is jj-server's, a failure to load the stores
-/// is reported as not implemented ([`SERVER_STORE_NOT_LOADED`]) when
-/// `$JJ_DAEMON_REV` is [`DAEMON_REV_WITHOUT_SERVER_STORES`]. Any other
-/// revision, or none, fails the test with the line.
 pub fn daemon_add_vfs(
     ctx: &Ctx,
     registry: &Path,
@@ -384,50 +345,13 @@ pub fn daemon_add_vfs(
         .arg(backing)
         .arg("--registry")
         .arg(registry);
-    let output = run_with_timeout(ctx, "jj-daemon workspace add-vfs", command, COMMAND_TIMEOUT);
-    // A hang is a failure, never "not implemented", whatever it printed.
-    if output.timed_out() {
-        return Err(LaunchError::Failed(output.describe()));
-    }
-    let store_type = std::fs::read_to_string(backing.join(".jj/repo/store/type")).ok();
-    if !output.success()
-        && store_type.as_deref() == Some(SERVER_STORE_TYPE)
-        && let Some(line) = store_not_loaded_line(&output.stderr_str())
-    {
-        let revision = std::env::var(DAEMON_REV_VAR).unwrap_or_default();
-        let which = match revision.as_str() {
-            "" => {
-                return Err(LaunchError::Failed(format!(
-                    "jj-daemon cannot load the backing workspace {}, whose store type is \
-                     {SERVER_STORE_TYPE}: `workspace add-vfs` says: {line}\n${DAEMON_REV_VAR} is \
-                     unset, so the harness cannot tell whether this jj-daemon is the one known to \
-                     lack jj-server's store factories ({DAEMON_REV_WITHOUT_SERVER_STORES}): run \
-                     the tests through acceptance/docker/dev.sh, or set ${DAEMON_REV_VAR} to the \
-                     jj-daemon commit under test.\n{}",
-                    backing.display(),
-                    output.describe()
-                )));
-            }
-            DAEMON_REV_WITHOUT_SERVER_STORES => format!("jj-daemon at {revision}"),
-            _ => {
-                return Err(LaunchError::Failed(format!(
-                    "jj-daemon at {revision} cannot load the backing workspace {}, whose store \
-                     type is {SERVER_STORE_TYPE}: `workspace add-vfs` says: {line}\nOnly \
-                     {DAEMON_REV_WITHOUT_SERVER_STORES} is known to lack jj-server's store \
-                     factories.\n{}",
-                    backing.display(),
-                    output.describe()
-                )));
-            }
-        };
-        return Err(LaunchError::NotAvailable(NotAvailable::NotImplemented(
-            format!(
-                "{SERVER_STORE_NOT_LOADED} ({which}; store type {SERVER_STORE_TYPE}; `workspace \
-                 add-vfs` says: {line})"
-            ),
-        )));
-    }
-    checked(output).map(drop)
+    checked(run_with_timeout(
+        ctx,
+        "jj-daemon workspace add-vfs",
+        command,
+        COMMAND_TIMEOUT,
+    ))
+    .map(drop)
 }
 
 /// `jj-daemon workspace add`: a jj-daemon workspace whose `.jj` is a real
@@ -486,7 +410,7 @@ pub enum HeadPoll {
 ///
 /// With `--registry`, jj-daemon keeps its transaction ledger next to the
 /// registry, not in `XDG_STATE_HOME` (fork PR #57), so jj-daemons with
-/// registries of their own never share one: see [`ledger_dirs`].
+/// registries of their own never share one: see [`ledger_dir`].
 pub fn daemon_serve_as(
     ctx: &Ctx,
     name: &str,
@@ -523,13 +447,12 @@ pub fn daemon_serve_as(
 }
 
 /// Where a jj-daemon serving `registry` keeps its transaction ledger:
-/// `registry.transactions` for `registry.toml` at the pin (2986ee59), and
-/// `registry.toml.transactions` in later revisions of fork PR #57. Both,
-/// as the harness does not know which jj-daemon it runs.
-pub fn ledger_dirs(registry: &Path) -> [PathBuf; 2] {
+/// `registry.toml.transactions` for `registry.toml` (`dir_for_registry_in`
+/// in the fork's `daemon/src/ledger.rs`).
+pub fn ledger_dir(registry: &Path) -> PathBuf {
     let mut appended = registry.as_os_str().to_owned();
     appended.push(".transactions");
-    [registry.with_extension("transactions"), appended.into()]
+    appended.into()
 }
 
 /// `jj-daemon debug stats --socket <socket>` (fork PR #58): the counters
@@ -650,24 +573,10 @@ mod tests {
     }
 
     #[test]
-    fn test_ledger_dirs() {
+    fn test_ledger_dir() {
         assert_eq!(
-            ledger_dirs(Path::new("/r/registry-b.toml")),
-            [
-                PathBuf::from("/r/registry-b.transactions"),
-                PathBuf::from("/r/registry-b.toml.transactions"),
-            ]
+            ledger_dir(Path::new("/r/registry-b.toml")),
+            PathBuf::from("/r/registry-b.toml.transactions")
         );
-    }
-
-    #[test]
-    fn test_store_not_loaded_line() {
-        let line = "jj-daemon: Cannot read the repo";
-        assert_eq!(store_not_loaded_line(&format!("x\n  {line}\n")), Some(line));
-        assert_eq!(
-            store_not_loaded_line("jj-daemon: Cannot read the repo: other"),
-            None
-        );
-        assert_eq!(store_not_loaded_line("Cannot read the repo"), None);
     }
 }

@@ -66,13 +66,11 @@ permissions:
 env:
   # The pins: full commit ids, in one place.
   # jj-vcs/jj-server, branch develop.
-  JJ_SERVER_REV: 89f47eda0b9701f97fcaecc21a36ee79062c91bd
-  # jj-vcs/jj-vfs, the tip of the jjfsd stack.
-  JJ_VFS_REV: 5df42150026082ef40186a6e45732d9c4ddddfd0
-  # pashadia/jj, the tip of the jj-daemon VFS stack. Until jj-daemon loads
-  # workspaces from jj-server, DAEMON_REV_WITHOUT_SERVER_STORES in
-  # acceptance/src/launch.rs must equal it, or every server test fails.
-  FORK_DAEMON_REV: 2986ee596ccc2730b3550f59e272d3dbec26847d
+  JJ_SERVER_REV: 44dc85e08caf2b146c06f65d497c48eb27e8139d
+  # jj-vcs/jj-vfs, branch develop.
+  JJ_VFS_REV: 391c6a52d83d40a52a0f0f93f29897dc36ddc30f
+  # pashadia/jj, branch main.
+  FORK_DAEMON_REV: cbf31eef4428f9e59a2567890b0cd4f7352dc715
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # jj-server's rust-toolchain.toml says "stable"; build everything with the
@@ -241,8 +239,6 @@ jobs:
       - name: Run the acceptance tests
         env:
           JJ_VFS_REQUIRE_E2E: 1
-          # The jj-daemon commit under test (see acceptance/src/launch.rs).
-          JJ_DAEMON_REV: ${{ steps.built.outputs.fork }}
           JJ_ACCEPTANCE_REPORT: ${{ runner.temp }}/acceptance-report.jsonl
           JJ_SERVER_BIN: ${{ runner.temp }}/bins/jj-server
           JJ_SERVER_CLI_BIN: ${{ runner.temp }}/bins/jj-server-cli

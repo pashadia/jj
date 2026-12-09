@@ -22,8 +22,7 @@
 //!   SQLite for [`Stack::start_restartable`]); jj-server's `server clone`
 //!   makes the backing workspace (`server-ws`, the server's workspace
 //!   record `default`), whose repository stays in jj-server, and
-//!   `workspace add-vfs --backing` serves it, as in fork PR #51. Red at the
-//!   pin: jj-daemon cannot load its stores (see `launch.rs`).
+//!   `workspace add-vfs --backing` serves it, as in fork PR #51.
 //!
 //! The observer reads the backend's state from outside the stack: the head
 //! operation, the workspace's working-copy commit at an operation, diffs and
@@ -85,13 +84,6 @@ pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
 /// any other operation-heads store (`daemon/src/vfs/heads.rs` at the pin).
 pub const HEAD_POLL_LOCAL: Duration = Duration::from_secs(1);
 pub const HEAD_POLL_OTHER: Duration = Duration::from_secs(5);
-
-/// Why every server variant is red today, for `expect_red`.
-pub const SERVER_RED_REASON: &str =
-    "the pinned jj-daemon cannot load a backing workspace whose repository is in jj-server";
-/// The text its `RED:` message must contain.
-pub const SERVER_RED_EXPECTED: &str =
-    "not implemented: jj-daemon cannot load a backing workspace whose repository is in jj-server";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -579,7 +571,7 @@ impl Stack {
     }
 
     /// Directories that may hold fixture content on local disk: the
-    /// mounts, jj-daemon's transaction ledgers ([`launch::ledger_dirs`]),
+    /// mounts, jj-daemon's transaction ledgers ([`launch::ledger_dir`]),
     /// jjfsd's state, and the local backend's backing repository. On the
     /// server backend also jj-server's SQLite store, if it has one (it
     /// stands in for the remote server).
@@ -593,14 +585,14 @@ impl Stack {
     /// repository (local) or a copy of `server-ws`'s `.jj` (server).
     pub fn content_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.mount.clone(), self.jjfsd_state.clone()];
-        dirs.extend(launch::ledger_dirs(&self.registry));
+        dirs.push(launch::ledger_dir(&self.registry));
         if self.backend == Backend::Local {
             dirs.extend(self.backing.clone());
         }
         dirs.extend(self.server_state.clone());
         if let Some(second) = &self.second {
             dirs.extend([second.mount.clone(), second.jjfsd_state.clone()]);
-            dirs.extend(launch::ledger_dirs(&second.registry));
+            dirs.push(launch::ledger_dir(&second.registry));
         }
         dirs
     }

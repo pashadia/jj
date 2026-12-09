@@ -41,8 +41,7 @@
 //! `diverged_mount::fetch_unsnapshotted`.
 //!
 //! Any failure, a fetch that succeeds but loses or misplaces B's write
-//! included, fails the test. The server variant is known red for its
-//! backend only.
+//! included, fails the test.
 
 use std::time::Duration;
 
@@ -50,14 +49,11 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::launch;
 use jj_acceptance::launch::HeadPoll;
 use jj_acceptance::process::poll_until;
 use jj_acceptance::run_test;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 
 use crate::diverged_mount::b_operation;
 use crate::diverged_mount::check_b_is_older;
@@ -86,9 +82,7 @@ fn local() {
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(Backend::Server);
-        });
+        body(Backend::Server);
     });
 }
 

@@ -46,11 +46,7 @@
 //! Only the server backend has a jj-server, so this test has no local
 //! variant. Its stack keeps jj-server's store in SQLite
 //! ([`Stack::start_restartable`]): a memory store would not survive the
-//! restart. The server backend is known red today, as every flow test,
-//! because jj-daemon cannot load a workspace from jj-server: the test
-//! fails at the stack's start, after jj-server has started with its SQLite
-//! store and the fixture is imported. Every step after that runs once
-//! jj-daemon can; none is skipped.
+//! restart.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -59,14 +55,11 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::red;
 use jj_acceptance::red::loud;
 use jj_acceptance::run_test;
 use jj_acceptance::stack::Process;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 use jj_acceptance::stack::SNAPSHOT_INTERVAL;
 
 const TEST: &str = "jj_server_unavailable";
@@ -101,7 +94,7 @@ const ERRORS_KEPT: usize = 4;
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, body);
+        body();
     });
 }
 

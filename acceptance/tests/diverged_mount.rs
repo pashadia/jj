@@ -60,8 +60,7 @@
 //! (`default@` names two commits, or the commit has no conflict), check
 //! A's and B's X in the two commits instead of one conflict.
 //!
-//! Any failure fails the test. The server variants are known red for
-//! their backend only.
+//! Any failure fails the test.
 
 use std::path::Path;
 use std::time::Duration;
@@ -71,7 +70,6 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::launch;
 use jj_acceptance::launch::HeadPoll;
@@ -79,8 +77,6 @@ use jj_acceptance::process::CmdOutput;
 use jj_acceptance::process::poll_until;
 use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 use jj_acceptance::stack::SNAPSHOT_INTERVAL;
 use jj_acceptance::stack::WORKSPACE_NAME;
 
@@ -128,9 +124,7 @@ fn variant(name: &str, backend: Backend, then: Then) {
     let needs = backend.needs();
     run_test(&test, backend.name(), needs, || match backend {
         Backend::Local => body(backend, then),
-        Backend::Server => expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(backend, then);
-        }),
+        Backend::Server => body(backend, then),
     });
 }
 
