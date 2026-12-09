@@ -18,18 +18,39 @@
 //! When jjfsd reports that a workspace is dirty, jj-daemon snapshots it at
 //! once if the workspace's last snapshot (a command's or one of these)
 //! started at least `SNAPSHOT_INTERVAL` ago, and otherwise when that much
-//! time has passed. Reports that arrive meanwhile make one snapshot. A
-//! failed snapshot is retried after 1 s, 2 s, 4 s and so on, up to 30 s
-//! apart, until one succeeds. These
-//! snapshots take the workspace's command lock, so they never run during a
-//! command.
+//! time has passed. Reports that arrive meanwhile make one snapshot. Under
+//! continuous writes, that is about one "snapshot working copy" operation
+//! every `SNAPSHOT_INTERVAL`. These snapshots take the workspace's command
+//! lock, so they never run during a command.
+//!
+//! A failed snapshot is retried with a delay that starts at 1 s and
+//! doubles up to 30 s, timed from the failed attempt's start. Every attempt
+//! counts toward the interval, so the first retry comes 2 s after the
+//! failed attempt's start, then 2 s, 4 s and so on. While a retry is
+//! pending, a report doesn't cut the backoff short: jjfsd reports the
+//! workspace dirty again after each snapshot walk or upload it fails, so
+//! the retry covers the report. A follow does wake the task, and it
+//! snapshots 2 s after the failed attempt's start without waiting for the
+//! backoff. A failure a retry can't fix isn't retried: when no jjfsd is
+//! attached any more (it reports the workspace dirty again once it
+//! attaches, if it holds changes), or when jjfsd's writes can't be
+//! recorded as they are (`VFS_UNKNOWN_BASE`, `VFS_INVALID_SNAPSHOT`). In
+//! both cases jjfsd has started a snapshot walk or will attach again, so it
+//! reports the next write, and the task waits for that report. Every other
+//! failure, including any before a `SnapshotRequest` reaches jjfsd (such as
+//! `VFS_NOT_SERVED`), is retried, as jjfsd doesn't report writes again
+//! until a snapshot walk starts. Each failure is logged once, with its
+//! reason, until it changes or a snapshot succeeds. A task that panics is
+//! logged and replaced by one that snapshots 2 s later.
 //!
 //! When the head watcher sees another machine's operation, the same task
 //! snapshots (and so follows `@`) at once, without waiting for the
 //! interval: the interval batches a burst of local writes, and a follow
 //! has no reason to wait. A report waiting for the interval meanwhile is
-//! covered by that snapshot. A follow still waits while a failed snapshot's
-//! retry backs off, and while a command runs.
+//! covered by that snapshot. While a retry is pending, a follow waits for
+//! the 2 s mark after the failed attempt's start (a report waits for the
+//! retry itself), so a failing workspace isn't snapshotted more often than
+//! the interval allows. A follow also waits while a command runs.
 //!
 //! The watcher wakes the task at most once per new set of operation heads,
 //! so follows make at most one snapshot per head-poll interval (1 s by
@@ -41,12 +62,14 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
 use tokio::sync::Notify;
 
 use super::WorkspaceKey;
+use crate::error::DaemonError;
 use crate::service::Daemon;
 
 /// The shortest time between the start of a workspace's last snapshot and
@@ -93,6 +116,13 @@ pub(crate) struct Throttle {
     last_start: Mutex<HashMap<WorkspaceKey, Instant>>,
     /// The wake-ups of each workspace's snapshot task.
     wakes: Mutex<HashMap<WorkspaceKey, Arc<Wake>>>,
+    /// Makes the next snapshot task that wakes panic, for tests.
+    #[cfg(test)]
+    panic_next: std::sync::atomic::AtomicBool,
+    /// How many failed snapshots and panicked tasks the throttle has
+    /// handled, for tests.
+    #[cfg(test)]
+    failures: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for Throttle {
@@ -101,6 +131,10 @@ impl Default for Throttle {
             clock: Mutex::new(Arc::new(TokioClock)),
             last_start: Mutex::default(),
             wakes: Mutex::default(),
+            #[cfg(test)]
+            panic_next: Default::default(),
+            #[cfg(test)]
+            failures: tokio::sync::watch::Sender::new(0),
         }
     }
 }
@@ -110,6 +144,24 @@ impl Throttle {
     #[cfg(test)]
     pub(crate) fn set_clock(&self, clock: Arc<dyn Clock>) {
         *self.clock.lock().expect("clock lock") = clock;
+    }
+
+    /// Makes the next snapshot task that wakes panic.
+    #[cfg(test)]
+    pub(crate) fn panic_on_next_wake(&self) {
+        self.panic_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Waits until the throttle has handled `count` failed snapshots and
+    /// panicked tasks in all.
+    #[cfg(test)]
+    pub(crate) async fn failures_handled(&self, count: u64) {
+        let mut failures = self.failures.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), failures.wait_for(|n| *n >= count))
+            .await
+            .expect("the failure didn't reach the throttle")
+            .ok();
     }
 
     /// The time source of the throttle and of the head watchers.
@@ -178,32 +230,48 @@ struct Wake {
 /// Snapshots the workspace whenever it is dirty, throttled, and whenever
 /// the head watcher asks, at once.
 async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wake>) {
+    let _guard = TaskGuard {
+        daemon: daemon.clone(),
+        key: key.clone(),
+        wake_ups: wake_ups.clone(),
+    };
     let mut stopping = daemon.vfs.stopping.subscribe();
     // The delay before retrying a failed snapshot, and when that attempt
-    // started, if the last one failed.
+    // started, if the last one failed and a retry may help.
     let mut retry: Option<(Duration, Instant)> = None;
+    let mut log = FailureLog::default();
     loop {
-        let wake = match retry {
-            None => futures::future::Either::Left(wake_ups.dirty.notified()),
-            Some((delay, start)) => {
-                // From the start of the failed attempt, which may have
-                // failed before `flow::snapshot` marked a start.
-                futures::future::Either::Right(
-                    daemon.vfs.throttle.clock().sleep_until(start + delay),
-                )
-            }
+        let retry_due = match retry {
+            None => futures::future::Either::Left(std::future::pending()),
+            Some((delay, start)) => futures::future::Either::Right(
+                daemon.vfs.throttle.clock().sleep_until(start + delay),
+            ),
         };
-        // A follow doesn't cut a retry's backoff short.
+        // Whether to snapshot without waiting for the interval: only for a
+        // follow, and not while a retry is pending, so that a failing
+        // workspace isn't snapshotted more often than the interval allows.
         let mut follow = false;
         tokio::select! {
-            () = wake => {}
-            () = wake_ups.follow.notified(), if retry.is_none() => follow = true,
+            biased;
             // jj-daemon stops.
             _ = stopping.wait_for(|stopping| *stopping) => return,
+            () = wake_ups.follow.notified() => follow = retry.is_none(),
+            // Not while a retry is pending: jjfsd reports the workspace
+            // dirty again after each walk or upload it fails, which would
+            // cut the backoff short. The retry covers the report.
+            () = wake_ups.dirty.notified(), if retry.is_none() => {}
+            () = retry_due => {}
         }
         let throttle = &daemon.vfs.throttle;
+        #[cfg(test)]
+        if throttle
+            .panic_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            panic!("the test asked the snapshot task to panic");
+        }
         // A command's snapshot may start meanwhile and move the mark; a
-        // follow ends the wait.
+        // follow ends the wait, unless a retry is pending.
         while !follow && let Some(last) = throttle.last_start(&key) {
             let due = last + SNAPSHOT_INTERVAL;
             let clock = throttle.clock();
@@ -212,32 +280,162 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
             }
             tokio::select! {
                 () = clock.sleep_until(due) => {}
-                () = wake_ups.follow.notified() => follow = true,
+                () = wake_ups.follow.notified(), if retry.is_none() => follow = true,
             }
         }
         // This snapshot covers every report and follow until now.
         futures::FutureExt::now_or_never(wake_ups.dirty.notified());
         futures::FutureExt::now_or_never(wake_ups.follow.notified());
+        // The attempt counts toward the interval even if it fails before
+        // `flow::snapshot` marks a start.
         let attempt_start = throttle.clock().now();
+        throttle.snapshot_started(&key);
         let snapshot = {
             let daemon = daemon.clone();
             let key = key.clone();
             tokio::task::spawn_blocking(move || super::flow::background_snapshot(&daemon, &key))
         };
-        let failure = match snapshot.await {
-            Ok(Ok(())) => None,
-            Ok(Err(err)) => Some(err.message),
-            Err(err) => Some(format!("the snapshot panicked: {err}")),
+        let result = match snapshot.await {
+            Ok(result) => result,
+            Err(err) => Err(DaemonError::internal(format!(
+                "the snapshot panicked: {err}"
+            ))),
         };
-        retry = failure.map(|message| {
-            let delay = retry.map_or(FIRST_RETRY, |(delay, _)| next_retry(delay));
+        let err = match result {
+            Ok(()) => {
+                if log.succeeded() {
+                    eprintln!(
+                        "jj-daemon: snapshotted workspace {} of repository {} again",
+                        key.1, key.0
+                    );
+                }
+                retry = None;
+                continue;
+            }
+            Err(err) => err,
+        };
+        let helps = retry_helps(&daemon, &key, &err);
+        if log.failed(&err) {
+            let then = if helps {
+                "retrying with backoff"
+            } else {
+                "waiting for jjfsd's next report"
+            };
             eprintln!(
-                "jj-daemon: cannot snapshot workspace {} of repository {}: {message}; retrying in \
-                 {delay:?}",
-                key.1, key.0
+                "jj-daemon: cannot snapshot workspace {} of repository {}: {} ({}); {then}",
+                key.1, key.0, err.message, err.reason
             );
+        }
+        retry = helps.then(|| {
+            let delay = retry.map_or(FIRST_RETRY, |(delay, _)| next_retry(delay));
             (delay, attempt_start)
         });
+        #[cfg(test)]
+        throttle.failures.send_modify(|failures| *failures += 1);
+    }
+}
+
+/// Whether to retry a snapshot that failed with `err` rather than wait for
+/// jjfsd's next report. Waiting is safe only when jjfsd will report the
+/// next write: when no jjfsd is attached any more (jjfsd reports the
+/// workspace dirty again once it attaches, if it holds changes), and when
+/// jjfsd's writes can't be recorded as they are, which is known only from
+/// a snapshot result, so after jjfsd started a snapshot walk and re-armed
+/// its report. jjfsd re-arms it at no other point, so a failure before the
+/// walk (say, `VFS_NOT_SERVED` while the registry is being edited) is
+/// retried.
+fn retry_helps(daemon: &Daemon, key: &WorkspaceKey, err: &DaemonError) -> bool {
+    if daemon.vfs.sessions.served_root(key).is_none() {
+        return false;
+    }
+    !matches!(
+        err.reason,
+        "VFS_INVALID_SNAPSHOT" | super::flow::UNKNOWN_BASE
+    )
+}
+
+/// What the snapshot task last logged, so that a failure that repeats is
+/// logged once.
+#[derive(Default)]
+struct FailureLog {
+    /// The reason and message of the last failure, while snapshots fail.
+    last: Option<(&'static str, String)>,
+}
+
+impl FailureLog {
+    /// Records a failure; whether to log it: not if it repeats the last.
+    fn failed(&mut self, err: &DaemonError) -> bool {
+        let failure = (err.reason, err.message.clone());
+        if self.last.as_ref() == Some(&failure) {
+            return false;
+        }
+        self.last = Some(failure);
+        true
+    }
+
+    /// Records a success; whether to log it: only after failures.
+    fn succeeded(&mut self) -> bool {
+        self.last.take().is_some()
+    }
+}
+
+/// Removes the snapshot task's wake-ups when the task ends, so that the
+/// next report or follow starts a new task. After a panic, starts a new
+/// task at once, which snapshots at the 2 s mark: the panic may have lost
+/// a report, and jjfsd sends none for new writes until a snapshot walk
+/// starts.
+struct TaskGuard {
+    daemon: Arc<Daemon>,
+    key: WorkspaceKey,
+    wake_ups: Arc<Wake>,
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        let panicked = std::thread::panicking();
+        let throttle = &self.daemon.vfs.throttle;
+        if panicked {
+            eprintln!(
+                "jj-daemon: the snapshot task of workspace {} of repository {} panicked; a new \
+                 one snapshots in {SNAPSHOT_INTERVAL:?}",
+                self.key.1, self.key.0
+            );
+            // The new task waits for the interval, so that a task that
+            // keeps panicking doesn't spin.
+            let now = throttle
+                .clock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .now();
+            throttle
+                .last_start
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.key.clone(), now);
+        }
+        let mut wakes = throttle
+            .wakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !wakes
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.wake_ups))
+        {
+            return;
+        }
+        wakes.remove(&self.key);
+        if panicked && tokio::runtime::Handle::try_current().is_ok() {
+            let wake_ups = Arc::new(Wake::default());
+            wake_ups.dirty.notify_one();
+            tokio::spawn(snapshot_task(
+                self.daemon.clone(),
+                self.key.clone(),
+                wake_ups.clone(),
+            ));
+            wakes.insert(self.key.clone(), wake_ups);
+            #[cfg(test)]
+            throttle.failures.send_modify(|failures| *failures += 1);
+        }
     }
 }
 
