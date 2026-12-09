@@ -131,6 +131,24 @@ pub enum RegistryError {
         .0.path.display()
     )]
     SharedBacking(Box<SharedBacking>),
+    /// One entry of the registry is invalid. Only that entry is refused.
+    #[error(
+        "Entry {} (counting from 1) of the workspace registry {} is invalid: {}",
+        .0.index + 1,
+        .0.path.display(),
+        .0.message
+    )]
+    InvalidEntry(Box<InvalidEntry>),
+    /// A repository id or workspace name that the registry can't hold.
+    #[error("Invalid {field} {value:?}: {reason}")]
+    InvalidId {
+        /// "repository id" or "workspace name".
+        field: &'static str,
+        /// The refused value.
+        value: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
     /// Another workspace is registered on the same client directory.
     #[error(
         "Directory {} already holds workspace {workspace_name} of repository {repository_id}, \
@@ -148,6 +166,123 @@ pub enum RegistryError {
         /// Workspace name of the workspace registered on it.
         workspace_name: String,
     },
+}
+
+/// Details of [`RegistryError::InvalidEntry`].
+#[derive(Clone, Debug)]
+pub struct InvalidEntry {
+    /// The registry file.
+    pub path: PathBuf,
+    /// The entry's position in the file, from 0.
+    pub index: usize,
+    /// The entry's repository id, if it has one, valid or not.
+    pub repository_id: Option<String>,
+    /// The entry's workspace name, if it has one, valid or not.
+    pub workspace_name: Option<String>,
+    /// The entry's backing workspace, if it names one.
+    pub backing_root: Option<PathBuf>,
+    /// The entry's client root, if it names one.
+    pub client_root: Option<PathBuf>,
+    /// What is wrong.
+    pub message: String,
+}
+
+impl InvalidEntry {
+    /// Whether the entry names `workspace`.
+    pub fn names(&self, repository_id: &str, workspace_name: &str) -> bool {
+        self.repository_id.as_deref() == Some(repository_id)
+            && self.workspace_name.as_deref() == Some(workspace_name)
+    }
+}
+
+/// Refuses a repository id or workspace name that the registry can't hold:
+/// an empty one, one with a `/` (jjfsd's `--workspace
+/// <repository_id>/<workspace_name>` would be ambiguous), and one with a
+/// control character (Unicode line and paragraph separators and
+/// bidirectional controls included), and `.` and `..` (jjfsd keeps state in
+/// `<state>/jjfsd/<repository_id>/<workspace_name>`). `add` and `load` both
+/// check with it, so `add` never writes an entry that `load` refuses.
+pub fn check_ids(repository_id: &str, workspace_name: &str) -> Result<(), RegistryError> {
+    check_id("repository id", repository_id)?;
+    check_id("workspace name", workspace_name)
+}
+
+fn check_id(field: &'static str, value: &str) -> Result<(), RegistryError> {
+    let reason = if value.is_empty() {
+        "it is empty"
+    } else if value.contains('/') {
+        "it contains '/'"
+    } else if value == "." || value == ".." {
+        "it is \".\" or \"..\""
+    } else if value.chars().any(is_control) {
+        "it contains a control character"
+    } else {
+        return Ok(());
+    };
+    Err(RegistryError::InvalidId {
+        field,
+        value: value.to_owned(),
+        reason,
+    })
+}
+
+/// Whether `c` is a control character, a line or paragraph separator, or
+/// a bidirectional control, any of which can disguise what a name says.
+fn is_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// A registered workspace, as far as its entry says, valid or not. For
+/// checks that a new workspace doesn't take another's place: an invalid
+/// entry, once fixed by hand, would be served again.
+#[derive(Clone, Debug)]
+pub struct Registered {
+    /// Repository id, or "(none)".
+    pub repository_id: String,
+    /// Workspace name, or "(none)".
+    pub workspace_name: String,
+    /// The backing workspace, if the entry names one.
+    pub backing_root: Option<PathBuf>,
+    /// The client's workspace root, if the entry names one.
+    pub client_root: Option<PathBuf>,
+    /// The kind, if the entry is valid.
+    pub kind: Option<Kind>,
+}
+
+/// What each of `loaded` registers. Errors other than an invalid entry
+/// register nothing.
+pub fn registered(loaded: &[Result<Entry, RegistryError>]) -> Vec<Registered> {
+    let none = || "(none)".to_owned();
+    loaded
+        .iter()
+        .filter_map(|loaded| match loaded {
+            Ok(entry) => Some(Registered {
+                repository_id: entry.repository_id.clone(),
+                workspace_name: entry.workspace_name.clone(),
+                backing_root: Some(entry.backing_root.clone()),
+                client_root: Some(entry.client_root.clone()),
+                kind: Some(entry.kind),
+            }),
+            Err(RegistryError::InvalidEntry(invalid)) => Some(Registered {
+                repository_id: invalid.repository_id.clone().unwrap_or_else(none),
+                workspace_name: invalid.workspace_name.clone().unwrap_or_else(none),
+                backing_root: invalid.backing_root.clone(),
+                client_root: invalid.client_root.clone(),
+                kind: None,
+            }),
+            Err(_) => None,
+        })
+        .collect()
 }
 
 /// Details of [`RegistryError::SharedBacking`].
@@ -190,8 +325,19 @@ pub(crate) fn state_dir_for(xdg_state_home: Option<OsString>, home: Option<PathB
     state_home.join("jj-daemon")
 }
 
-/// Reads all entries. A missing file is an empty registry.
+/// The valid entries. A missing file is an empty registry. An invalid
+/// entry is left out (see [`load_all`]); a file that isn't a registry is
+/// refused.
 pub fn load(path: &Path) -> Result<Vec<Entry>, RegistryError> {
+    Ok(load_all(path)?.into_iter().filter_map(Result::ok).collect())
+}
+
+/// Each entry, or the error refusing it. As for a shared backing workspace
+/// (see `served`), an invalid entry is refused alone, so that one bad
+/// entry, written by hand or by an older `add`, doesn't take down every
+/// workspace. A file that can't be read or isn't a registry is refused
+/// whole.
+pub fn load_all(path: &Path) -> Result<Vec<Result<Entry, RegistryError>>, RegistryError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
@@ -213,32 +359,67 @@ pub fn load(path: &Path) -> Result<Vec<Entry>, RegistryError> {
     let tables = item
         .as_array_of_tables()
         .ok_or_else(|| invalid("`workspace` is not an array of tables".to_owned()))?;
-    tables
+    Ok(tables
         .iter()
         .enumerate()
         .map(|(index, table)| {
-            let get = |key: &str| {
-                table
-                    .get(key)
-                    .and_then(|item| item.as_str())
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| invalid(format!("workspace {index} has no {key}")))
-            };
-            let kind = match table.get("kind").map(|item| item.as_str()) {
-                None => Kind::Local,
-                Some(Some("vfs")) => Kind::Vfs,
-                Some(_) => return Err(invalid(format!("workspace {index} has an unknown kind"))),
-            };
-            Ok(Entry {
-                repository_id: get("repository_id")?,
-                workspace_name: get("workspace_name")?,
-                backing_root: get("backing_root")?.into(),
-                client_root: get("client_root")?.into(),
-                kind,
+            let str_value = |key: &str| table.get(key).and_then(|item| item.as_str());
+            let root = |key: &str| str_value(key).filter(|s| !s.is_empty()).map(PathBuf::from);
+            parse_entry(table).map_err(|message| {
+                RegistryError::InvalidEntry(Box::new(InvalidEntry {
+                    path: path.to_owned(),
+                    index,
+                    repository_id: str_value("repository_id").map(str::to_owned),
+                    workspace_name: str_value("workspace_name").map(str::to_owned),
+                    backing_root: root("backing_root"),
+                    client_root: root("client_root"),
+                    message,
+                }))
             })
         })
-        .collect()
+        .collect())
+}
+
+/// The entry `table` holds, or what is wrong with it.
+fn parse_entry(table: &toml_edit::Table) -> Result<Entry, String> {
+    let get = |key: &str| {
+        table
+            .get(key)
+            .and_then(|item| item.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("it has no {key}"))
+    };
+    let (repository_id, workspace_name) = (get("repository_id")?, get("workspace_name")?);
+    check_ids(&repository_id, &workspace_name).map_err(|err| err.to_string())?;
+    let root = |key: &str| {
+        get(key).and_then(|root| {
+            if root.is_empty() {
+                Err(format!("its {key} is empty"))
+            } else {
+                Ok(PathBuf::from(root))
+            }
+        })
+    };
+    let kind = match table.get("kind") {
+        None => Kind::Local,
+        Some(item) => match item.as_str() {
+            Some("local") => Kind::Local,
+            Some("vfs") => Kind::Vfs,
+            _ => {
+                return Err(format!(
+                    "kind {} is unknown; the kinds are \"local\" (the default) and \"vfs\"",
+                    item.to_string().trim()
+                ));
+            }
+        },
+    };
+    Ok(Entry {
+        repository_id,
+        workspace_name,
+        backing_root: root("backing_root")?,
+        client_root: root("client_root")?,
+        kind,
+    })
 }
 
 /// Each of `entries`, or the error refusing it: two workspaces on one
@@ -246,7 +427,7 @@ pub fn load(path: &Path) -> Result<Vec<Entry>, RegistryError> {
 /// registry written by hand or before it did may hold them; only the
 /// entries involved are refused, not the whole registry. `path` is the
 /// registry file.
-pub fn served<'a>(path: &Path, entries: &'a [Entry]) -> Vec<Result<&'a Entry, RegistryError>> {
+fn served<'a>(path: &Path, entries: &[&'a Entry]) -> Vec<Result<&'a Entry, RegistryError>> {
     let backing_roots: Vec<PathBuf> = entries
         .iter()
         .map(|entry| canonical(&entry.backing_root))
@@ -254,7 +435,7 @@ pub fn served<'a>(path: &Path, entries: &'a [Entry]) -> Vec<Result<&'a Entry, Re
     entries
         .iter()
         .enumerate()
-        .map(|(index, entry)| {
+        .map(|(index, &entry)| {
             let other = (0..entries.len())
                 .find(|&other| other != index && backing_roots[other] == backing_roots[index]);
             match other {
@@ -278,30 +459,77 @@ fn canonical(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// The entry for `workspace`, if registered. Refuses it if it shares its
-/// backing workspace with another entry (see [`served`]).
+/// Each valid entry of `loaded` (from [`load_all`] of `path`), in order,
+/// with whether it may be served: not if an invalid entry also names it,
+/// nor if it shares its backing workspace with another valid entry (see
+/// `served`). [`find`] and `ListWorkspaces` both decide with this alone,
+/// so that a listed workspace is one `find` serves.
+pub fn eligible<'a>(
+    path: &Path,
+    loaded: &'a [Result<Entry, RegistryError>],
+) -> Vec<(&'a Entry, Result<(), RegistryError>)> {
+    let entries: Vec<&Entry> = loaded.iter().filter_map(|l| l.as_ref().ok()).collect();
+    let named_by_invalid = |entry: &Entry| {
+        loaded.iter().find_map(|loaded| match loaded {
+            Err(RegistryError::InvalidEntry(invalid))
+                if invalid.names(&entry.repository_id, &entry.workspace_name) =>
+            {
+                Some(invalid.clone())
+            }
+            _ => None,
+        })
+    };
+    entries
+        .iter()
+        .zip(served(path, &entries))
+        .map(|(&entry, served)| {
+            let eligible = match named_by_invalid(entry) {
+                Some(invalid) => Err(RegistryError::InvalidEntry(invalid)),
+                None => served.map(|_| ()),
+            };
+            (entry, eligible)
+        })
+        .collect()
+}
+
+/// The entry for `workspace`, if registered. Refuses it if [`eligible`]
+/// does, or if only an invalid entry names it (see [`load_all`]).
 pub fn find(
     path: &Path,
     workspace: &v1alpha::WorkspaceRef,
 ) -> Result<Option<Entry>, RegistryError> {
-    let entries = load(path)?;
-    let Some(index) = entries.iter().position(|entry| entry.matches(workspace)) else {
-        return Ok(None);
-    };
-    served(path, &entries)
-        .swap_remove(index)
-        .map(|entry| Some(entry.clone()))
+    let loaded = load_all(path)?;
+    if let Some((entry, eligible)) = eligible(path, &loaded)
+        .into_iter()
+        .find(|(entry, _)| entry.matches(workspace))
+    {
+        return eligible.map(|()| Some(entry.clone()));
+    }
+    loaded
+        .into_iter()
+        .find_map(|loaded| match loaded {
+            Err(RegistryError::InvalidEntry(invalid))
+                if invalid.names(&workspace.repository_id, &workspace.workspace_name) =>
+            {
+                Some(Err(RegistryError::InvalidEntry(invalid)))
+            }
+            _ => None,
+        })
+        .unwrap_or(Ok(None))
 }
 
 /// Appends `entry`, creating the file if needed. Refuses a workspace that
 /// is already registered, and a backing workspace or client directory that
-/// already has one.
+/// already has one, and ids that [`check_ids`] refuses.
 pub fn add(path: &Path, entry: &Entry) -> Result<(), RegistryError> {
     let io_error = |source| RegistryError::Io {
         path: path.to_owned(),
         source,
     };
-    let existing = load(path)?;
+    check_ids(&entry.repository_id, &entry.workspace_name)?;
+    let loaded = load_all(path)?;
+    // Invalid entries count too: fixed by hand, they would be served again.
+    let existing = registered(&loaded);
     if existing
         .iter()
         .any(|e| e.repository_id == entry.repository_id && e.workspace_name == entry.workspace_name)
@@ -320,24 +548,28 @@ pub fn add(path: &Path, entry: &Entry) -> Result<(), RegistryError> {
     // on. `workspace_add` stored them canonical.
     let backing_root = canonical(&entry.backing_root);
     let client_root = canonical(&entry.client_root);
-    if let Some(e) = existing
-        .iter()
-        .find(|e| canonical(&e.backing_root) == backing_root)
-    {
+    if let Some((e, stored)) = existing.iter().find_map(|e| {
+        e.backing_root
+            .as_ref()
+            .filter(|stored| canonical(stored) == backing_root)
+            .map(|stored| (e, stored))
+    }) {
         return Err(RegistryError::BackingInUse {
             path: path.to_owned(),
-            backing_root: e.backing_root.clone(),
+            backing_root: stored.clone(),
             repository_id: e.repository_id.clone(),
             workspace_name: e.workspace_name.clone(),
         });
     }
-    if let Some(e) = existing
-        .iter()
-        .find(|e| e.client_root == client_root || e.client_root == entry.client_root)
-    {
+    if let Some((e, stored)) = existing.iter().find_map(|e| {
+        e.client_root
+            .as_ref()
+            .filter(|stored| **stored == client_root || **stored == entry.client_root)
+            .map(|stored| (e, stored))
+    }) {
         return Err(RegistryError::ClientRootInUse {
             path: path.to_owned(),
-            client_root: e.client_root.clone(),
+            client_root: stored.clone(),
             repository_id: e.repository_id.clone(),
             workspace_name: e.workspace_name.clone(),
         });
@@ -584,11 +816,231 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("workspaces.toml");
         fs::write(&path, "[[workspace]]\nrepository_id = \"repo-1\"\n").unwrap();
+        // The entry is refused, not the file.
+        assert_eq!(load(&path).unwrap(), vec![]);
+        let loaded = load_all(&path).unwrap();
+        let [Err(err)] = loaded.as_slice() else {
+            panic!("{loaded:?}");
+        };
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Entry 1 (counting from 1) of the workspace registry {} is invalid: it has no \
+                 workspace_name",
+                path.display()
+            )
+        );
+        // A file that isn't a registry is refused whole.
+        fs::write(&path, "workspace = 1\n").unwrap();
         let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains("not an array of tables"), "{err}");
+    }
+
+    #[test]
+    fn test_add_refuses_invalid_ids() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("workspaces.toml");
+        for (repository_id, workspace_name, expected) in [
+            ("", "a", "Invalid repository id \"\": it is empty"),
+            ("repo-1", "", "Invalid workspace name \"\": it is empty"),
+            (
+                "org/repo",
+                "a",
+                // jjfsd's `--workspace <repository_id>/<workspace_name>`
+                // would be ambiguous.
+                "Invalid repository id \"org/repo\": it contains '/'",
+            ),
+            (
+                "repo-1",
+                "a/b",
+                "Invalid workspace name \"a/b\": it contains '/'",
+            ),
+            (
+                "repo-1",
+                "a\nb",
+                "Invalid workspace name \"a\\nb\": it contains a control character",
+            ),
+            (
+                "repo\u{7f}",
+                "a",
+                "Invalid repository id \"repo\\u{7f}\": it contains a control character",
+            ),
+            // jjfsd keeps state in `<state>/jjfsd/<repository_id>/<workspace_name>`.
+            (
+                "..",
+                "a",
+                "Invalid repository id \"..\": it is \".\" or \"..\"",
+            ),
+            (
+                "repo-1",
+                ".",
+                "Invalid workspace name \".\": it is \".\" or \"..\"",
+            ),
+            (
+                "repo-1",
+                "a\u{2028}b",
+                "Invalid workspace name \"a\\u{2028}b\": it contains a control character",
+            ),
+            (
+                "repo\u{202e}",
+                "a",
+                "Invalid repository id \"repo\\u{202e}\": it contains a control character",
+            ),
+        ] {
+            let bad = Entry {
+                repository_id: repository_id.to_owned(),
+                workspace_name: workspace_name.to_owned(),
+                ..entry("a")
+            };
+            let err = add(&path, &bad).unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn test_load_refuses_only_an_invalid_entry() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("workspaces.toml");
+        // Written by hand, or before `add` checked the ids.
+        fs::write(
+            &path,
+            r#"
+            [[workspace]]
+            repository_id = "repo-1"
+            workspace_name = "a"
+            backing_root = "/srv/backing/a"
+            client_root = "/home/user/a"
+
+            [[workspace]]
+            repository_id = "repo-1"
+            workspace_name = ""
+            backing_root = "/srv/backing/empty"
+            client_root = "/home/user/empty"
+
+            [[workspace]]
+            repository_id = "repo-1"
+            workspace_name = "x/y"
+            backing_root = "/srv/backing/slash"
+            client_root = "/home/user/slash"
+
+            [[workspace]]
+            repository_id = "repo-1"
+            workspace_name = "k"
+            backing_root = "/srv/backing/k"
+            client_root = "/home/user/k"
+            kind = "fuse"
+
+            [[workspace]]
+            repository_id = "repo-1"
+            workspace_name = "c"
+            backing_root = "/srv/backing/c"
+            client_root = "/home/user/c"
+            kind = "local"
+            "#,
+        )
+        .unwrap();
+        let workspace = |name: &str| v1alpha::WorkspaceRef {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: name.to_owned(),
+        };
+        // The bad entries don't take the others down.
+        assert_eq!(load(&path).unwrap(), vec![entry("a"), entry("c")]);
+        assert_eq!(find(&path, &workspace("a")).unwrap(), Some(entry("a")));
+        add(&path, &entry("d")).unwrap();
+        assert_eq!(find(&path, &workspace("d")).unwrap(), Some(entry("d")));
+        let messages: Vec<String> = load_all(&path)
+            .unwrap()
+            .iter()
+            .filter_map(|loaded| loaded.as_ref().err().map(ToString::to_string))
+            .collect();
+        let prefix = |number| {
+            format!(
+                "Entry {number} (counting from 1) of the workspace registry {} is invalid: ",
+                path.display()
+            )
+        };
+        assert_eq!(
+            messages,
+            vec![
+                format!("{}Invalid workspace name \"\": it is empty", prefix(2)),
+                format!(
+                    "{}Invalid workspace name \"x/y\": it contains '/'",
+                    prefix(3)
+                ),
+                format!(
+                    "{}kind \"fuse\" is unknown; the kinds are \"local\" (the default) and \"vfs\"",
+                    prefix(4)
+                ),
+            ]
+        );
+        // The workspace a bad entry names is refused with its error.
+        let err = find(&path, &workspace("k")).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("workspace 0 has no workspace_name"),
+            err.to_string().contains("kind \"fuse\" is unknown"),
             "{err}"
         );
+        assert!(matches!(err, RegistryError::InvalidEntry(_)), "{err:?}");
+        // And isn't registered again.
+        let err = add(&path, &entry("k")).unwrap_err();
+        assert!(matches!(err, RegistryError::Duplicate { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn test_add_refuses_the_roots_of_an_invalid_entry() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("workspaces.toml");
+        fs::write(
+            &path,
+            r#"
+            [[workspace]]
+            repository_id = "repo-1"
+            workspace_name = "k"
+            backing_root = "/srv/backing/k"
+            client_root = "/home/user/k"
+            kind = "fuse"
+
+            [[workspace]]
+            workspace_name = "m"
+            backing_root = "/srv/backing/m"
+            client_root = "/home/user/m"
+            "#,
+        )
+        .unwrap();
+        // Fixed by hand, the entries would share these.
+        let err = add(
+            &path,
+            &Entry {
+                backing_root: "/srv/backing/k".into(),
+                ..entry("b")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Backing workspace /srv/backing/k already serves workspace k of repository \
+                 repo-1, registered in {}",
+                path.display()
+            )
+        );
+        let err = add(
+            &path,
+            &Entry {
+                client_root: "/home/user/m".into(),
+                ..entry("b")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Directory /home/user/m already holds workspace m of repository (none), \
+                 registered in {}",
+                path.display()
+            )
+        );
+        assert_eq!(load(&path).unwrap(), vec![]);
+        add(&path, &entry("b")).unwrap();
     }
 }

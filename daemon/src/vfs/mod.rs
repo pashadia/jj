@@ -287,7 +287,8 @@ pub(crate) fn registry_entry(
     };
     registry::find(&daemon.registry_path, &api_workspace)
         .map_err(|err| match err {
-            registry::RegistryError::SharedBacking(_) => {
+            registry::RegistryError::SharedBacking(_)
+            | registry::RegistryError::InvalidEntry(_) => {
                 Status::failed_precondition(err.to_string())
             }
             _ => Status::internal(err.to_string()),

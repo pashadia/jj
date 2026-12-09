@@ -638,32 +638,43 @@ impl VfsObjects for Services {
         self.0.stats.vfs_request(VfsRequest::ListWorkspaces);
         let daemon = self.0.clone();
         let workspaces = blocking(move || {
-            let entries = registry::load(&daemon.registry_path)
+            let loaded = registry::load_all(&daemon.registry_path)
                 .map_err(|err| Status::internal(err.to_string()))?;
+            // An invalid entry mustn't hide the others.
+            for err in loaded.iter().filter_map(|loaded| loaded.as_ref().err()) {
+                log_once(err.to_string());
+            }
+            // Listed as `find` serves them.
+            let eligible = registry::eligible(&daemon.registry_path, &loaded);
             let mut workspaces = vec![];
-            let served = registry::served(&daemon.registry_path, &entries);
-            for (index, (entry, served)) in entries.iter().zip(served).enumerate() {
+            for (index, (entry, served)) in eligible.iter().enumerate() {
                 if entry.kind != registry::Kind::Vfs {
                     continue;
                 }
-                // A workspace sharing its backing workspace mustn't be
-                // served, nor hide the others. A VFS partner names the same
-                // pair: report it once, from the first of the two.
-                if let Err(err) = served {
-                    let reported_by_partner = match &err {
-                        registry::RegistryError::SharedBacking(shared) => {
-                            entries[..index].iter().any(|e| {
-                                e.kind == registry::Kind::Vfs
-                                    && e.repository_id == shared.other_repository_id
-                                    && e.workspace_name == shared.other_workspace_name
-                            })
+                match served {
+                    Ok(()) => {}
+                    // Logged with the invalid entry, above.
+                    Err(registry::RegistryError::InvalidEntry(_)) => continue,
+                    // A workspace sharing its backing workspace mustn't be
+                    // served, nor hide the others. A VFS partner names the
+                    // same pair: report it once, from the first of the two.
+                    Err(err) => {
+                        let reported_by_partner = match err {
+                            registry::RegistryError::SharedBacking(shared) => {
+                                eligible[..index].iter().any(|(e, served)| {
+                                    matches!(served, Err(registry::RegistryError::SharedBacking(_)))
+                                        && e.kind == registry::Kind::Vfs
+                                        && e.repository_id == shared.other_repository_id
+                                        && e.workspace_name == shared.other_workspace_name
+                                })
+                            }
+                            _ => false,
+                        };
+                        if !reported_by_partner {
+                            eprintln!("jj-daemon: {err}");
                         }
-                        _ => false,
-                    };
-                    if !reported_by_partner {
-                        eprintln!("jj-daemon: {err}");
+                        continue;
                     }
-                    continue;
                 }
                 match workspace_info(&daemon, entry) {
                     Ok(info) => workspaces.push(info),
@@ -915,6 +926,18 @@ impl VfsObjects for Services {
         Ok(Response::new(v1alpha::WriteSymlinkResponse {
             symlink_id: id.to_bytes(),
         }))
+    }
+}
+
+/// Logs `message` the first time this jj-daemon sees it: the registry is
+/// read on every `ListWorkspaces`, and a bad entry would be logged each time.
+fn log_once(message: String) {
+    static LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut logged = LOGGED.lock().unwrap_or_else(|err| err.into_inner());
+    if !logged.contains(&message) {
+        eprintln!("jj-daemon: {message}");
+        logged.insert(message);
     }
 }
 
