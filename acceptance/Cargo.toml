@@ -1,0 +1,42 @@
+[package]
+name = "jj-acceptance"
+description = "Acceptance tests: the fork's jj, jj-daemon, jjfsd and jj-server as separate processes"
+publish = false
+
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+categories.workspace = true
+keywords.workspace = true
+
+# One test binary: tests/runner.rs names every test module.
+autotests = false
+
+[[bin]]
+name = "acceptance-report"
+path = "src/bin/acceptance-report.rs"
+
+[[test]]
+name = "runner"
+path = "tests/runner.rs"
+
+[dependencies]
+libc = { workspace = true }
+prost = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11.0"
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.18.0", default-features = false }
+
+[lints]
+workspace = true

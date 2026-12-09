@@ -1,0 +1,582 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A full stack on one backend: the fixture in the backend, jj-daemon
+//! serving it, jjfsd mounting it. Teardown on drop, also after a panic.
+//!
+//! Two backends, one test body:
+//! * `local`: jj-daemon on a local backing jj repository (`workspace add-vfs
+//!   --backing`), as jj-vfs's end-to-end smoke script does.
+//! * `server`: the fixture is imported into jj-server (memory store) and
+//!   jj-daemon is to load the workspace from there. Red today: jj-daemon
+//!   cannot (see `launch.rs`).
+//!
+//! The observer reads the backend's state from outside the stack: the head
+//! operation, the workspace's working-copy commit at an operation, diffs and
+//! file content.
+//! * Local: the fork's `jj` with `--ignore-working-copy` in a second, plain
+//!   workspace of the backing repository (`observer`, checked out at the
+//!   root commit, so it holds no fixture files). Not the backing workspace
+//!   itself: `workspace add-vfs` makes its working copy jj-daemon's own type
+//!   (`jj_vfs`), which only jj-daemon can load. Not the mount: reading
+//!   through jj-daemon would observe the system under test with itself.
+//!   `--ignore-working-copy` never snapshots, so observing changes nothing,
+//!   unless the repository has several operation heads, which jj merges.
+//! * Server: `GetWorkspace` over gRPC for the head, and jj-server's CLI with
+//!   `--ignore-working-copy` in the local workspace that created the server
+//!   workspace record.
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::fixture;
+use crate::launch;
+use crate::launch::Backing;
+use crate::launch::JjServer;
+use crate::launch::OrRed as _;
+use crate::mount;
+use crate::process::CmdOutput;
+use crate::process::Ctx;
+use crate::process::ManagedChild;
+use crate::process::poll_until;
+use crate::red::Need;
+use crate::red::red;
+
+/// The repository id jj-daemon and jj-server know the fixture by (agreed
+/// with the owner of the jj-daemon to jj-server work).
+pub const REPOSITORY_ID: &str = "fixture";
+/// The name of the mounted workspace: jj-daemon's workspace name, the
+/// server's workspace record, and the mount's
+/// `.jj/working_copy/workspace`.
+pub const WORKSPACE_NAME: &str = "default";
+/// The jj workspace name of the local backing workspace (`jj git init`'s).
+const BACKING_WORKSPACE: &str = "default";
+/// How long the mount gets to come up, and `jj` to work in it.
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why every server variant is red today, for `expect_red`.
+pub const SERVER_RED_REASON: &str = "jj-daemon cannot load a workspace from jj-server yet";
+/// The text its `RED:` message must contain.
+pub const SERVER_RED_EXPECTED: &str =
+    "not implemented: jj-daemon: server connection not implemented";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Local,
+    Server,
+}
+
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Server => "server",
+        }
+    }
+
+    /// The prerequisites of a full stack on this backend.
+    pub fn needs(self) -> &'static [Need] {
+        match self {
+            Self::Local => crate::red::STACK_LOCAL,
+            Self::Server => crate::red::STACK_SERVER,
+        }
+    }
+}
+
+/// A process of the stack, for [`Stack::kill`] and [`Stack::restart`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Process {
+    JjServer,
+    JjDaemon,
+    Jjfsd,
+}
+
+/// Creates a jj repository (Git backend) at `dir` with the fixture
+/// committed as `@-`, described [`fixture::DESCRIPTION`], with the bookmark
+/// [`fixture::BOOKMARK`]. Returns the fixture commit's id.
+///
+/// Not colocated, as jj-daemon requires of a backing repository, unless
+/// `colocate`: `server import-git` reads branches from `refs/heads`, which
+/// only a colocated repository has (a non-colocated one keeps its commits
+/// under `refs/jj/keep` and exports no bookmark).
+pub fn create_fixture_repo(ctx: &Ctx, dir: &Path, colocate: bool) -> String {
+    let jj = |cwd: &Path, args: &[&str]| {
+        let output = launch::jj(ctx, cwd, args, launch::FIXTURE_TIMEOUT);
+        assert!(output.success(), "fixture: {}", output.describe());
+        output.stdout_str()
+    };
+    let colocate = if colocate {
+        "--colocate"
+    } else {
+        "--no-colocate"
+    };
+    jj(&ctx.root, &["git", "init", colocate, dir.to_str().unwrap()]);
+    fixture::write(dir);
+    jj(dir, &["commit", "-m", fixture::DESCRIPTION]);
+    jj(dir, &["bookmark", "create", fixture::BOOKMARK, "-r", "@-"]);
+    jj(dir, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"])
+}
+
+/// Where the observer reads.
+enum Observer {
+    Local { dir: PathBuf },
+    Server { url: String, dir: PathBuf },
+}
+
+pub struct Stack {
+    pub backend: Backend,
+    /// The mount point.
+    pub mount: PathBuf,
+    /// jj-daemon's socket.
+    pub socket: PathBuf,
+    registry: PathBuf,
+    jjfsd_state: PathBuf,
+    /// The local backing repository (local backend only).
+    backing: Option<PathBuf>,
+    /// The commit holding the fixture.
+    pub fixture_commit: String,
+    server: Option<JjServer>,
+    daemon: Option<ManagedChild>,
+    jjfsd: Option<ManagedChild>,
+    observer: Option<Observer>,
+    torn_down: bool,
+    /// Dropped last: the temporary root outlives every process.
+    pub ctx: Ctx,
+}
+
+impl Stack {
+    /// Starts the whole stack on `backend` and waits until `jj status` works
+    /// in the mount. A missing feature fails with `RED:` at the first step
+    /// that needs it.
+    pub fn start(backend: Backend) -> Self {
+        let ctx = Ctx::new();
+        let root = ctx.root.clone();
+        let mut stack = Self {
+            backend,
+            mount: root.join("mnt"),
+            socket: root.join("run/d.sock"),
+            registry: root.join("registry.toml"),
+            jjfsd_state: root.join("jjfsd-state"),
+            backing: None,
+            fixture_commit: String::new(),
+            server: None,
+            daemon: None,
+            jjfsd: None,
+            observer: None,
+            torn_down: false,
+            ctx,
+        };
+        match backend {
+            Backend::Local => stack.set_up_local(),
+            Backend::Server => stack.set_up_server(),
+        }
+        stack.start_jjfsd();
+        stack
+    }
+
+    fn set_up_local(&mut self) {
+        let backing = self.ctx.root.join("backing");
+        let observer = self.ctx.root.join("observer");
+        self.fixture_commit = create_fixture_repo(&self.ctx, &backing, false);
+        let output = launch::jj(
+            &self.ctx,
+            &backing,
+            [
+                "workspace",
+                "add",
+                "--name",
+                "observer",
+                "-r",
+                "root()",
+                observer.to_str().unwrap(),
+            ],
+            launch::COMMAND_TIMEOUT,
+        );
+        assert!(output.success(), "{}", output.describe());
+        self.observer = Some(Observer::Local { dir: observer });
+        launch::daemon_add_vfs(
+            &self.ctx,
+            &self.registry,
+            REPOSITORY_ID,
+            WORKSPACE_NAME,
+            &self.mount,
+            Backing::Local(&backing),
+        )
+        .or_red();
+        self.backing = Some(backing);
+        self.daemon =
+            Some(launch::daemon_serve(&self.ctx, &self.socket, &self.registry, None).or_red());
+    }
+
+    fn set_up_server(&mut self) {
+        let server = launch::start_jj_server(&self.ctx).or_red();
+        let url = server.url.clone();
+        self.server = Some(server);
+        let source = self.ctx.root.join("fixture-source");
+        self.fixture_commit = create_fixture_repo(&self.ctx, &source, true);
+        launch::import_git(&self.ctx, &url, &source, REPOSITORY_ID).or_red();
+        // No copy of the fixture stays on local disk.
+        std::fs::remove_dir_all(&source).unwrap();
+        let record = self.ctx.root.join("server-ws");
+        launch::create_server_workspace(
+            &self.ctx,
+            &url,
+            REPOSITORY_ID,
+            WORKSPACE_NAME,
+            fixture::BOOKMARK,
+            &record,
+        )
+        .or_red();
+        self.observer = Some(Observer::Server {
+            url: url.clone(),
+            dir: record,
+        });
+        launch::daemon_add_vfs(
+            &self.ctx,
+            &self.registry,
+            REPOSITORY_ID,
+            WORKSPACE_NAME,
+            &self.mount,
+            Backing::Server { url: &url },
+        )
+        .or_red();
+        self.daemon = Some(
+            launch::daemon_serve(&self.ctx, &self.socket, &self.registry, Some(&url)).or_red(),
+        );
+    }
+
+    /// Starts jjfsd, waits for the `.jj` marker in the mount, then for `jj
+    /// status` to work there (jjfsd attaches its control stream after
+    /// mounting).
+    fn start_jjfsd(&mut self) {
+        let mut jjfsd = launch::jjfsd(
+            &self.ctx,
+            &self.socket,
+            REPOSITORY_ID,
+            WORKSPACE_NAME,
+            &self.mount,
+            &self.jjfsd_state,
+        )
+        .or_red();
+        let ctx = &self.ctx;
+        let marker = format!(
+            "cat {}/.jj/working_copy/type",
+            self.mount.file_name().unwrap().to_str().unwrap()
+        );
+        let mut last = String::new();
+        let mounted = poll_until(MOUNT_TIMEOUT, || {
+            if jjfsd.exited().is_some() {
+                return true;
+            }
+            let output = launch::bash(ctx, &ctx.root, &marker, Duration::from_secs(5));
+            last = output.describe();
+            output.success() && output.stdout == b"jj_daemon"
+        });
+        if let Some(status) = jjfsd.exited() {
+            red(format!(
+                "mount not available: jjfsd exited ({status}):\n{}",
+                jjfsd.tail(30)
+            ));
+        }
+        self.jjfsd = Some(jjfsd);
+        if !mounted {
+            red(format!(
+                "mount not available: .jj/working_copy/type not readable in the mount within \
+                 {MOUNT_TIMEOUT:?}; last attempt: {last}"
+            ));
+        }
+        let mount = &self.mount;
+        let ready = poll_until(MOUNT_TIMEOUT, || {
+            let output = launch::jj(ctx, mount, ["status"], Duration::from_secs(10));
+            last = output.describe();
+            output.success()
+        });
+        if !ready {
+            red(format!(
+                "jj status does not work in the mount within {MOUNT_TIMEOUT:?}; last attempt: \
+                 {last}"
+            ));
+        }
+    }
+
+    /// Runs `script` with bash in the mount, killed after `timeout`.
+    pub fn sh(&self, script: &str, timeout: Duration) -> CmdOutput {
+        launch::bash(&self.ctx, &self.mount, script, timeout)
+    }
+
+    /// Runs `script` in the mount; a failure is red, a timeout a failure.
+    #[track_caller]
+    pub fn sh_ok(&self, script: &str) -> String {
+        let output = self.sh(script, Duration::from_secs(30)).no_timeout();
+        if !output.success() {
+            red(format!("in the mount: {}", output.describe()));
+        }
+        output.stdout_str()
+    }
+
+    /// Runs the fork's `jj` in the mount.
+    pub fn jj(&self, args: &[&str]) -> CmdOutput {
+        launch::jj(&self.ctx, &self.mount, args, launch::COMMAND_TIMEOUT)
+    }
+
+    /// Directories that may hold fixture content on local disk: the mount,
+    /// the local backing repository, jj-daemon's state and jjfsd's state.
+    /// On the server backend also the local workspace that created the
+    /// server workspace record (a harness artefact, see
+    /// `launch::create_server_workspace`).
+    pub fn content_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![
+            self.mount.clone(),
+            self.ctx.home.join("state"),
+            self.jjfsd_state.clone(),
+        ];
+        dirs.extend(self.backing.clone());
+        if let Some(Observer::Server { dir, .. }) = &self.observer {
+            dirs.push(dir.clone());
+        }
+        dirs
+    }
+
+    // --- the observer ----------------------------------------------------------
+
+    fn observe(&self, args: &[&str]) -> Vec<u8> {
+        let mut all = vec!["--ignore-working-copy"];
+        all.extend_from_slice(args);
+        let output = match self.observer.as_ref().expect("the stack has no observer") {
+            Observer::Local { dir } => launch::jj(&self.ctx, dir, &all, launch::COMMAND_TIMEOUT),
+            Observer::Server { dir, .. } => {
+                launch::server_cli(&self.ctx, dir, &all, launch::COMMAND_TIMEOUT)
+            }
+        };
+        assert!(output.success(), "observer: {}", output.describe());
+        output.stdout
+    }
+
+    fn observe_str(&self, args: &[&str]) -> String {
+        String::from_utf8(self.observe(args)).unwrap()
+    }
+
+    fn workspace_revset(&self) -> String {
+        match self.observer {
+            Some(Observer::Server { .. }) => format!("{WORKSPACE_NAME}@"),
+            _ => format!("{BACKING_WORKSPACE}@"),
+        }
+    }
+
+    /// The backend's head operation.
+    pub fn head_operation(&self) -> String {
+        if let Some(Observer::Server { url, .. }) = &self.observer {
+            return match crate::grpc::get_workspace(url, REPOSITORY_ID, WORKSPACE_NAME) {
+                Ok(Some(workspace)) => crate::grpc::hex(&workspace.operation_id),
+                Ok(None) => panic!("jj-server has no workspace {WORKSPACE_NAME}"),
+                Err(err) => panic!("{err}"),
+            };
+        }
+        self.observe_str(&["op", "log", "--no-graph", "-n", "1", "-T", "id"])
+            .trim()
+            .to_owned()
+    }
+
+    /// The parents of operation `op`.
+    pub fn operation_parents(&self, op: &str) -> Vec<String> {
+        self.observe_str(&[
+            "op",
+            "log",
+            "--no-graph",
+            "-n",
+            "1",
+            "--at-op",
+            op,
+            "-T",
+            r#"parents.map(|p| p.id()).join(" ")"#,
+        ])
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    /// The mounted workspace's working-copy commit at operation `op`.
+    pub fn working_copy_commit(&self, op: &str) -> String {
+        self.observe_str(&[
+            "log",
+            "--at-op",
+            op,
+            "--no-graph",
+            "-r",
+            &self.workspace_revset(),
+            "-T",
+            "commit_id",
+        ])
+        .trim()
+        .to_owned()
+    }
+
+    /// `jj diff --summary --from from --to to`.
+    pub fn diff_summary(&self, from: &str, to: &str) -> String {
+        self.observe_str(&["diff", "--summary", "--from", from, "--to", to])
+    }
+
+    /// `jj diff --summary -r commit`: the commit's changes from its parent.
+    pub fn changes_in(&self, commit: &str) -> String {
+        self.observe_str(&["diff", "--summary", "-r", commit])
+    }
+
+    /// The content of `path` at `commit`.
+    pub fn file_at(&self, commit: &str, path: &str) -> Vec<u8> {
+        let fileset = format!("root-file:{path:?}");
+        self.observe(&["file", "show", "-r", commit, &fileset])
+    }
+
+    // --- processes --------------------------------------------------------------
+
+    /// Kills `process` with SIGKILL, as a crash would.
+    pub fn kill(&mut self, process: Process) {
+        let child = match process {
+            Process::JjServer => self.server.as_mut().map(|server| &mut server.child),
+            Process::JjDaemon => self.daemon.as_mut(),
+            Process::Jjfsd => self.jjfsd.as_mut(),
+        };
+        child.expect("the process is not running").kill();
+    }
+
+    /// Starts `process` again after [`Stack::kill`]. jj-server cannot
+    /// restart: its memory store is gone with it.
+    pub fn restart(&mut self, process: Process) {
+        match process {
+            Process::JjServer => {
+                panic!("jj-server cannot restart with its memory store; pause it instead")
+            }
+            Process::JjDaemon => {
+                let server = self.server.as_ref().map(|server| server.url.clone());
+                if let Some(mut old) = self.daemon.take() {
+                    old.kill();
+                }
+                self.daemon = Some(
+                    launch::daemon_serve(
+                        &self.ctx,
+                        &self.socket,
+                        &self.registry,
+                        server.as_deref(),
+                    )
+                    .or_red(),
+                );
+            }
+            Process::Jjfsd => {
+                if let Some(mut old) = self.jjfsd.take() {
+                    old.kill();
+                }
+                mount::unmount(&self.mount);
+                self.start_jjfsd();
+            }
+        }
+    }
+
+    /// Stops (SIGSTOP) or resumes (SIGCONT) jj-server: "unavailable" for a
+    /// server whose memory store must survive.
+    pub fn pause_server(&self, paused: bool) {
+        let server = self.server.as_ref().expect("no jj-server in this stack");
+        server
+            .child
+            .signal(if paused { libc::SIGSTOP } else { libc::SIGCONT });
+    }
+
+    /// Stops jjfsd, unmounts, stops jj-daemon and jj-server, and kills
+    /// anything of the test left (`process::kill_root_processes`). Returns
+    /// as problems the processes still alive after SIGKILL, the mounts still
+    /// under the temporary root, and a mount table that cannot be read.
+    pub fn teardown(&mut self) -> Vec<String> {
+        if self.torn_down {
+            return vec![];
+        }
+        self.torn_down = true;
+        let root = self.ctx.root.clone();
+        let mut problems = Vec::new();
+        // First whatever the test started besides the stack, so that nothing
+        // keeps the mount busy and the stack stops normally. (A process in
+        // the mount loses its path there once the mount is detached.)
+        let managed: Vec<u32> = [&self.jjfsd, &self.daemon]
+            .into_iter()
+            .flatten()
+            .chain(self.server.as_ref().map(|server| &server.child))
+            .map(ManagedChild::pid)
+            .collect();
+        let survivors = crate::process::kill_root_processes_except(&root, &managed).survivors;
+        if !survivors.is_empty() {
+            // One blocked on the mount may go once jjfsd stops; the last
+            // pass below decides.
+            eprintln!("teardown: alive after SIGKILL, before the stack stops: {survivors:?}");
+        }
+        if let Some(mut jjfsd) = self.jjfsd.take() {
+            jjfsd.stop(Duration::from_secs(10));
+        }
+        match mount::mounts_under(&root) {
+            Ok(mounts) => {
+                for mount_point in mounts.iter().rev() {
+                    let what = mount::unmount(mount_point);
+                    eprintln!("teardown: unmounted {}: {what}", mount_point.display());
+                }
+            }
+            Err(err) => problems.push(err),
+        }
+        if let Some(mut daemon) = self.daemon.take() {
+            daemon.stop(Duration::from_secs(5));
+        }
+        if let Some(mut server) = self.server.take() {
+            // A stopped process does not act on SIGTERM until it continues.
+            server.child.signal(libc::SIGCONT);
+            server.child.stop(Duration::from_secs(5));
+        }
+        let survivors = crate::process::kill_root_processes(&root).survivors;
+        if !survivors.is_empty() {
+            problems.push(format!("processes alive after SIGKILL: {survivors:?}"));
+        }
+        match mount::mounts_under(&root) {
+            Ok(left) => problems.extend(
+                left.into_iter()
+                    .map(|left| format!("mount left behind: {}", left.display())),
+            ),
+            Err(err) => problems.push(err),
+        }
+        problems
+    }
+
+    fn print_logs(&self) {
+        for name in ["jj-server.log", "jj-daemon.log", "jjfsd.log"] {
+            if self.ctx.logs.join(name).exists() {
+                eprintln!(
+                    "--- {name}, last lines ---\n{}",
+                    launch::log_tail(&self.ctx, name, 40)
+                );
+            }
+        }
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        let panicking = std::thread::panicking();
+        if panicking {
+            self.print_logs();
+        }
+        let problems = self.teardown();
+        for problem in &problems {
+            crate::red::record_teardown_problem(problem.clone());
+            eprintln!("TEARDOWN FAILED: {problem}");
+        }
+        if !problems.is_empty() && !panicking {
+            panic!("teardown: {}", problems.join("; "));
+        }
+    }
+}
