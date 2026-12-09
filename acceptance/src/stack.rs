@@ -202,6 +202,9 @@ pub struct Stack {
     server_state: Option<PathBuf>,
     daemon: Option<ManagedChild>,
     jjfsd: Option<ManagedChild>,
+    /// jjfsd's `RUST_LOG` ([`launch::JJFSD_LOG`] or
+    /// [`launch::JJFSD_LOG_REQUESTS`]).
+    jjfsd_log: &'static str,
     observer: Option<Observer>,
     second: Option<Second>,
     torn_down: bool,
@@ -214,7 +217,13 @@ impl Stack {
     /// in the mount. A missing feature fails with `RED:` at the first step
     /// that needs it.
     pub fn start(backend: Backend) -> Self {
-        Self::start_with(backend, false)
+        Self::start_with(backend, false, launch::JJFSD_LOG)
+    }
+
+    /// [`Stack::start`], with jjfsd logging every FUSE request it receives
+    /// ([`launch::JJFSD_LOG_REQUESTS`]; see [`Stack::jjfsd_log`]).
+    pub fn start_logging_requests(backend: Backend) -> Self {
+        Self::start_with(backend, false, launch::JJFSD_LOG_REQUESTS)
     }
 
     /// [`Stack::start`], with jj-server's store in SQLite under the
@@ -223,10 +232,10 @@ impl Stack {
     /// the same repositories and workspaces. On the local backend, the same
     /// as [`Stack::start`].
     pub fn start_restartable(backend: Backend) -> Self {
-        Self::start_with(backend, true)
+        Self::start_with(backend, true, launch::JJFSD_LOG)
     }
 
-    fn start_with(backend: Backend, restartable: bool) -> Self {
+    fn start_with(backend: Backend, restartable: bool, jjfsd_log: &'static str) -> Self {
         let ctx = Ctx::new();
         let root = ctx.root.clone();
         let mut stack = Self {
@@ -242,6 +251,7 @@ impl Stack {
                 .then(|| root.join("jj-server-state")),
             daemon: None,
             jjfsd: None,
+            jjfsd_log,
             observer: None,
             second: None,
             torn_down: false,
@@ -361,13 +371,15 @@ impl Stack {
 
     /// Starts jjfsd and waits as far as `settle`.
     fn start_jjfsd_until(&mut self, settle: Settle) {
-        let jjfsd = launch::jjfsd(
+        let jjfsd = launch::jjfsd_as(
             &self.ctx,
+            "jjfsd",
             &self.socket,
             REPOSITORY_ID,
             WORKSPACE_NAME,
             &self.mount,
             &self.jjfsd_state,
+            self.jjfsd_log,
         )
         .or_red();
         let jjfsd = self.jjfsd.insert(jjfsd);
@@ -500,6 +512,12 @@ impl Stack {
     /// The second mount (after [`Stack::start_second`]).
     pub fn second_mount(&self) -> &Path {
         &self.second.as_ref().expect("no second mount").mount
+    }
+
+    /// jjfsd's log. It has a line for every FUSE request jjfsd receives
+    /// after [`Stack::start_logging_requests`].
+    pub fn jjfsd_log(&self) -> &Path {
+        self.jjfsd.as_ref().expect("jjfsd is not running").log()
     }
 
     /// The port jj-server listens on (server backend only).
