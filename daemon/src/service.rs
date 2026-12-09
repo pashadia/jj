@@ -325,6 +325,7 @@ fn phase_a(
     daemon: &Daemon,
     invocation: &Invocation,
     policy: v1alpha::SnapshotPolicy,
+    held: &mut crate::vfs::HeldNotices,
 ) -> Result<PhaseA, DaemonError> {
     let entry = daemon.workspaces.get(invocation)?;
     let mut workspace = daemon.workspaces.lock(&entry)?;
@@ -334,7 +335,7 @@ fn phase_a(
         let repo = engine::load_repo_reporting(&workspace, invocation, &mut notices)?;
         (repo, notices)
     } else {
-        let (repo, info) = engine::snapshot(daemon, &mut workspace, invocation, &revsets)?;
+        let (repo, info) = engine::snapshot(daemon, &mut workspace, invocation, &revsets, held)?;
         (repo, info.notices)
     };
     let name = workspace.workspace_name().to_owned();
@@ -364,7 +365,11 @@ impl QueryService for Services {
             .map_err(Status::from)?;
         let root = invocation.workspace_root.clone();
         let (notices, bytes) = blocking(&daemon.clone(), Some(root), move || {
-            run_query(&daemon, &invocation, &query)
+            // The notices its snapshot handed it, which this request owns.
+            let mut held = crate::vfs::HeldNotices::default();
+            let result = run_query(&daemon, &invocation, &query, &mut held);
+            daemon.vfs.command_ended(held, result.is_ok());
+            result
         })
         .await?;
         let chunks = rendered_chunks(bytes);
@@ -485,6 +490,7 @@ fn run_query(
     daemon: &Daemon,
     invocation: &Invocation,
     query: &v1alpha::Query,
+    held: &mut crate::vfs::HeldNotices,
 ) -> Result<(Vec<String>, Vec<u8>), DaemonError> {
     if query.snapshot_policy() == v1alpha::SnapshotPolicy::RecoverStale {
         // jj-daemon keeps the working copy current itself, so a jj-daemon
@@ -497,7 +503,7 @@ fn run_query(
     let command_lock = crate::vfs::command_lock(daemon, invocation);
     let _command = command_lock.as_deref().map(crate::vfs::lock_command);
     let (_entry, repo, name, revsets, mut notices) =
-        phase_a(daemon, invocation, query.snapshot_policy())?;
+        phase_a(daemon, invocation, query.snapshot_policy(), held)?;
     // The snapshot and merge notices are status lines, which stock jj drops
     // with `--quiet` (`ui.quiet`). Warnings stay.
     if invocation.settings.get_bool("ui.quiet").unwrap_or(false) {
@@ -860,7 +866,19 @@ fn run_transaction(
                         DaemonError::precondition("INTERACTION_DEADLINE", "no answer from client")
                     })
                 };
-                execute(&daemon, &invocation, &spec, &progress, &mut interact)
+                // The notices its snapshot handed it, which this request
+                // owns.
+                let mut held = crate::vfs::HeldNotices::default();
+                let result = execute(
+                    &daemon,
+                    &invocation,
+                    &spec,
+                    &progress,
+                    &mut interact,
+                    &mut held,
+                );
+                daemon.vfs.command_ended(held, result.is_ok());
+                result
             }
         };
         let outcome = tokio::task::spawn_blocking(work).await;
@@ -1194,6 +1212,7 @@ fn execute(
     spec: &v1alpha::TransactionSpec,
     progress: &Mutex<Progress>,
     interact: &mut dyn FnMut(v1alpha::InteractionRequest) -> InteractionReply,
+    held: &mut crate::vfs::HeldNotices,
 ) -> Result<v1alpha::TransactionResult, DaemonError> {
     let kind = spec.command();
     if kind == v1alpha::CommandKind::Custom
@@ -1212,7 +1231,7 @@ fn execute(
     let _command = command_lock.as_deref().map(crate::vfs::lock_command);
     // Phase A.
     let (entry, base, ws_name, revsets, notices) =
-        phase_a(daemon, invocation, spec.snapshot_policy())?;
+        phase_a(daemon, invocation, spec.snapshot_policy(), held)?;
     if !spec.expected_operation_id.is_empty()
         && spec.expected_operation_id != base.op_id().as_bytes()
     {

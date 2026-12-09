@@ -1196,3 +1196,94 @@ async fn test_fetch_with_a_write_during_its_checkout() {
     assert_eq!(tree.tree_ids(), before.1.tree_ids());
     jjfsd.expect_no_request().await;
 }
+
+/// A background snapshot merges the mount's write into a moved `@`, which
+/// conflicts, and keeps the warning for the next command. A fetch that
+/// finds nothing to do is that command: it shows the warning, right after
+/// the conflict appeared.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_shows_the_warning_of_a_background_snapshot() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    publish_elsewhere(&harness, &[("a", Content::File(b"other\n"))]);
+    let file = jjfsd.write_file(b"mine\n").await;
+    jjfsd
+        .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
+            workspace: Some(jjfsd.workspace.clone()),
+        }))
+        .await;
+    answer_snapshot(
+        &mut jjfsd,
+        vec![changed(
+            "a",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    for _ in 0..200 {
+        if recorded(&harness).0 == *harness.repo().op_id() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(harness.wc_commit().has_conflict(), "the merge conflicts");
+
+    let report = fetch_report(&harness, Arc::new(LocalHeads), super::LOCK_WAIT)
+        .await
+        .unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("now has conflicts")),
+        "{:?} {:?}",
+        report.notices,
+        report.warnings
+    );
+}
+
+/// A fetch with nothing to change shows the warnings queued for the next
+/// command. If it can't load the repository to do that, it fails, and the
+/// warnings stay queued for the next command.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_that_cannot_load_keeps_the_queued_warnings() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let harness = Harness::new().await;
+    let _jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let head = recorded(&harness).0;
+    harness.queue_notice("Warning: earlier");
+    // The operation heads can't be read.
+    let op_heads = harness
+        .load_backing_workspace()
+        .repo_path()
+        .join("op_heads")
+        .join("heads");
+    let mode = |mode| std::fs::set_permissions(&op_heads, std::fs::Permissions::from_mode(mode));
+    mode(0o000).unwrap();
+    let failed = fetch_report(
+        &harness,
+        Arc::new(FixedHead(head.clone())),
+        super::LOCK_WAIT,
+    )
+    .await;
+    mode(0o755).unwrap();
+    failed.unwrap_err();
+    assert_eq!(harness.queued_notices(), ["Warning: earlier"]);
+
+    let report = fetch_report(&harness, Arc::new(FixedHead(head)), super::LOCK_WAIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.fetched,
+        Fetched::UpToDate {
+            operation_id: recorded(&harness).0
+        }
+    );
+    assert_eq!(report.warnings, ["earlier"]);
+}

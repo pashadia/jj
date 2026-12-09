@@ -1404,6 +1404,31 @@ fn test_daemon_vfs_writes_after_at_moved_away_say_where_they_went() {
     assert_eq!(other.jjfsd.root(), other.jjfsd.daemon_root());
 }
 
+/// The warning that writes went elsewhere comes from the command's
+/// snapshot. If the command then fails (here a revision that doesn't
+/// exist), the warning isn't lost: the next command prints it.
+#[test]
+fn test_daemon_vfs_writes_that_went_elsewhere_warn_after_a_failed_command() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let other = OtherMachine::new(&test, "b");
+    test.jjfsd.write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    other.jj(&test, &["status"]).success();
+    test.jj(&["new", "@-"]).success();
+    other.jjfsd.write("mine.txt", b"mine\n");
+
+    let output = other.jj(&test, &["log", "-r", "no_such_revision"]);
+    assert!(!output.status.success(), "{output}");
+    let output = other.jj(&test, &["status"]).success();
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Warning: The mount's writes (mine.txt) went into commit"),
+        "{output}"
+    );
+}
+
 /// Writes that leave `@` (and the mount) are worth a warning, which
 /// `--quiet` keeps, unlike status lines.
 #[test]

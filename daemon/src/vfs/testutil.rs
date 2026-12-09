@@ -379,8 +379,13 @@ impl Harness {
             let cached = daemon.workspaces.get(&invocation)?;
             let mut locked = daemon.workspaces.lock(&cached)?;
             let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
-            crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets)
-                .map(|(repo, _)| repo)
+            let mut held = super::HeldNotices::default();
+            let result =
+                crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets, &mut held)
+                    .map(|(repo, _)| repo);
+            // As the service does when a command ends.
+            daemon.vfs.command_ended(held, result.is_ok());
+            result
         });
         async move { handle.await.unwrap() }
     }
@@ -395,10 +400,86 @@ impl Harness {
             let cached = daemon.workspaces.get(&invocation)?;
             let mut locked = daemon.workspaces.lock(&cached)?;
             let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
-            crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets)
-                .map(|(repo, info)| (repo, info.notices))
+            let mut held = super::HeldNotices::default();
+            let result =
+                crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets, &mut held)
+                    .map(|(repo, info)| (repo, info.notices));
+            daemon.vfs.command_ended(held, result.is_ok());
+            result
         });
         async move { handle.await.unwrap() }
+    }
+
+    /// [`Self::snapshot_reporting`], but the command stays running until
+    /// the test ends it with [`Command::end`].
+    pub fn command_snapshot(
+        &self,
+    ) -> impl Future<Output = Result<(Vec<String>, Command), crate::error::DaemonError>> + use<>
+    {
+        let daemon = self.daemon().clone();
+        let workspace = self.workspace.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let entry = super::registry_entry(&daemon, &workspace).unwrap();
+            let invocation = super::background_invocation(&daemon, &entry)?;
+            let cached = daemon.workspaces.get(&invocation)?;
+            let mut locked = daemon.workspaces.lock(&cached)?;
+            let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
+            let mut held = super::HeldNotices::default();
+            let result =
+                crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets, &mut held);
+            let command = Command {
+                daemon: daemon.clone(),
+                held,
+            };
+            match result {
+                Ok((_, info)) => Ok((info.notices, command)),
+                Err(err) => {
+                    command.end(false);
+                    Err(err)
+                }
+            }
+        });
+        async move { handle.await.unwrap() }
+    }
+
+    /// A command in the workspace that fails before its snapshot (say, on
+    /// a precondition), as the service ends it.
+    pub fn command_failing_before_its_snapshot(&self) {
+        Command {
+            daemon: self.daemon().clone(),
+            held: super::HeldNotices::default(),
+        }
+        .end(false);
+    }
+
+    /// A snapshot that jj-daemon makes on its own (on jjfsd's
+    /// `WorkspaceDirty`), now, on a blocking thread.
+    pub fn background_snapshot(
+        &self,
+    ) -> impl Future<Output = Result<(), crate::error::DaemonError>> + use<> {
+        let daemon = self.daemon().clone();
+        let key = super::key_of(&self.workspace);
+        let handle =
+            tokio::task::spawn_blocking(move || super::flow::background_snapshot(&daemon, &key));
+        async move { handle.await.unwrap() }
+    }
+
+    /// Queues `notice` for the workspace's next command, as a background
+    /// snapshot or a failed command does.
+    pub fn queue_notice(&self, notice: &str) {
+        self.daemon().vfs.queue_notices(
+            &super::key_of(&self.workspace),
+            vec![super::KeptNotice::plain(notice.to_owned())],
+        );
+    }
+
+    /// The notices queued for the workspace's next command.
+    pub fn queued_notices(&self) -> Vec<String> {
+        let key = super::key_of(&self.workspace);
+        let queued = self.daemon().vfs.take_notices(&key);
+        let texts = queued.iter().map(|notice| notice.text.clone()).collect();
+        self.daemon().vfs.queue_notices(&key, queued);
+        texts
     }
 
     /// Writes `files` as the tree of `default`'s working-copy commit.
@@ -552,6 +633,21 @@ pub(crate) fn changed(path: &str, kind: v1alpha::changed_entry::Kind) -> v1alpha
 /// The repository after a snapshot, and the notices for the command.
 pub(crate) type SnapshotReport =
     Result<(Arc<ReadonlyRepo>, Vec<String>), crate::error::DaemonError>;
+
+/// A command whose snapshot ran (see [`Harness::command_snapshot`]), until
+/// the test ends it.
+pub(crate) struct Command {
+    daemon: Arc<Daemon>,
+    held: super::HeldNotices,
+}
+
+impl Command {
+    /// The command ends, as the service ends it: if it failed, the client
+    /// didn't get the warnings its snapshot handed it.
+    pub fn end(self, succeeded: bool) {
+        self.daemon.vfs.command_ended(self.held, succeeded);
+    }
+}
 
 /// A jjfsd played by the test: it attaches a `Control` stream and answers
 /// what the test tells it to.

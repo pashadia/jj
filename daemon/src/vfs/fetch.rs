@@ -57,6 +57,7 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 
+use super::HeldNotices;
 use super::WorkspaceKey;
 use super::control::ControlFailure;
 use super::flatten::flatten;
@@ -211,6 +212,9 @@ pub(crate) fn fetch_within(
     let mut notices = vec![];
     let mut warnings = vec![];
     let mut report = String::new();
+    // The notices a snapshot or the queue hands this fetch: if it fails,
+    // they wait for the next command.
+    let mut held = HeldNotices::default();
     let fetched = fetch_inner(
         daemon,
         key,
@@ -219,7 +223,19 @@ pub(crate) fn fetch_within(
         &mut notices,
         &mut warnings,
         &mut report,
-    )?;
+        &mut held,
+    );
+    daemon.vfs.command_ended(held, fetched.is_ok());
+    let fetched = fetched?;
+    // `jj workspace fetch` prints warnings with their heading.
+    let (warned, notices): (Vec<String>, Vec<String>) = notices
+        .into_iter()
+        .partition(|notice| notice.starts_with(flow::WARNING));
+    warnings.extend(
+        warned
+            .into_iter()
+            .map(|warning| warning[flow::WARNING.len()..].to_owned()),
+    );
     Ok(FetchReport {
         fetched,
         notices,
@@ -228,6 +244,7 @@ pub(crate) fn fetch_within(
     })
 }
 
+#[expect(clippy::too_many_arguments)]
 fn fetch_inner(
     daemon: &Daemon,
     key: &WorkspaceKey,
@@ -236,6 +253,7 @@ fn fetch_inner(
     notices: &mut Vec<String>,
     warnings: &mut Vec<String>,
     report: &mut String,
+    held: &mut HeldNotices,
 ) -> Result<Fetched, DaemonError> {
     let workspace_ref = jjfsd_proto::v1alpha::WorkspaceRef {
         repository_id: key.0.clone(),
@@ -279,6 +297,15 @@ fn fetch_inner(
         (wc.old_operation_id().clone(), wc.pending().is_some())
     };
     if old_operation_id == head && !pending {
+        // Nothing to snapshot: the notices that earlier background
+        // snapshots kept for the next command are this fetch's. They are
+        // taken once the repository is loaded: if that fails, they stay.
+        if daemon.vfs.has_notices(key) {
+            let repo = engine::load_repo_reporting(&workspace, &invocation, &mut vec![])?;
+            let queued = flow::fresh(daemon.vfs.take_notices(key), &repo);
+            notices.extend(queued.iter().map(|notice| notice.text.clone()));
+            held.hold(key, queued);
+        }
         return Ok(Fetched::UpToDate { operation_id: head });
     }
 
@@ -286,7 +313,14 @@ fn fetch_inner(
         let load_head = |workspace: &Workspace, notices: &mut Vec<String>| {
             head_repo(workspace, &invocation, &head, notices)
         };
-        let done = flow::snapshot_to(daemon, &mut workspace, &invocation, notices, &load_head)?;
+        let done = flow::snapshot_to(
+            daemon,
+            &mut workspace,
+            &invocation,
+            notices,
+            &load_head,
+            held,
+        )?;
         if done.follow_skipped {
             return Err(DaemonError {
                 hints: vec!["Fetch again once jj-daemon has recorded the write".to_owned()],
