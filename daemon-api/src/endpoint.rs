@@ -25,6 +25,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -86,14 +87,44 @@ pub fn verify_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// jj-daemon side: creates the socket's directory with mode 0700 (or checks
-/// an existing one with [`verify_private_dir`]) and removes a stale socket,
-/// so that binding to `socket` succeeds.
+/// jj-daemon side: takes an exclusive lock on `<socket>.lock`, next to the
+/// socket (creating the socket's directory as [`prepare`] does), for as
+/// long as the returned file lives. Only the jj-daemon holding it may
+/// replace or remove the socket: without it, a second jj-daemon with
+/// another transaction ledger would take over a running one's socket.
 ///
 /// # Errors
 ///
-/// I/O errors, or a directory that fails [`verify_private_dir`].
-pub fn prepare(socket: &Path) -> io::Result<()> {
+/// Another jj-daemon holds the lock (`ResourceBusy`), I/O errors, or a
+/// directory that fails [`verify_private_dir`].
+pub fn lock(socket: &Path) -> io::Result<fs::File> {
+    create_private_dir(socket)?;
+    let mut name = socket.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(socket.with_file_name(name))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "Another jj-daemon is serving on {}; stop it before starting this one, or give \
+                 this one another --socket",
+                socket.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Creates the socket's directory with mode 0700, or checks an existing one
+/// with [`verify_private_dir`].
+fn create_private_dir(socket: &Path) -> io::Result<()> {
     if let Some(dir) = socket.parent() {
         if let Some(parent) = dir.parent() {
             fs::create_dir_all(parent)?;
@@ -104,6 +135,18 @@ pub fn prepare(socket: &Path) -> io::Result<()> {
         }
         verify_private_dir(dir)?;
     }
+    Ok(())
+}
+
+/// jj-daemon side: creates the socket's directory with mode 0700 (or checks
+/// an existing one with [`verify_private_dir`]) and removes a stale socket,
+/// so that binding to `socket` succeeds. Call with the [`lock`] held.
+///
+/// # Errors
+///
+/// I/O errors, or a directory that fails [`verify_private_dir`].
+pub fn prepare(socket: &Path) -> io::Result<()> {
+    create_private_dir(socket)?;
     match fs::remove_file(socket) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
         _ => Ok(()),

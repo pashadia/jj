@@ -84,9 +84,9 @@ Known gap:
 | `jj-daemon socket-path` | Print the default socket |
 
 Defaults:
-- **Socket:** `$XDG_RUNTIME_DIR/jj-daemon/daemon.sock`, or `/tmp/jj-daemon-<uid>/daemon.sock`, in a directory with mode 0700. Both sides check the peer's UID.
+- **Socket:** `$XDG_RUNTIME_DIR/jj-daemon/daemon.sock`, or `/tmp/jj-daemon-<uid>/daemon.sock`, in a directory with mode 0700. jj-daemon creates a missing socket directory (also with `--socket`) with mode 0700, and refuses an existing one that group or others can access. Both sides check the peer's UID.
 - **Registry:** `$XDG_STATE_HOME/jj-daemon/workspaces.toml`, or `~/.local/state/jj-daemon/workspaces.toml`.
-- **Transaction ledger:** `$XDG_STATE_HOME/jj-daemon/transactions`, or `~/.local/state/jj-daemon/transactions`, also with `--registry`. Records are kept for seven days. A re-sent transaction relies on its record, so the ledger must survive restarts: with a wiped ledger, a command re-sent after a broken connection could run twice.
+- **Transaction ledger:** `$XDG_STATE_HOME/jj-daemon/transactions`, or `~/.local/state/jj-daemon/transactions`. With `--registry`, next to the registry and named after it: `serve --registry dir/registry.toml` keeps its records in `dir/registry.toml.transactions` (renaming a registry starts an empty ledger, so move both). jj-daemon refuses a ledger path that is a symlink or another user's directory. So two jj-daemons of one user, each with its own `--socket` and `--registry`, run side by side; only one jj-daemon may use a ledger, and only one may serve on a socket (it holds a lock on `<socket>.lock`, so a second one on the same socket refuses to start whatever its registry). Earlier versions kept the records in the default ledger also with `--registry`; at its first start after the upgrade, such a jj-daemon copies the default ledger's records of the workspaces in its registry into its own ledger, so that a command re-sent across that restart still finds its record. It leaves the others, and the originals, where they are. Records are kept for seven days. A re-sent transaction relies on its record, so the ledger must survive restarts: with a wiped ledger, a command re-sent after a broken connection could run twice.
 
 ## What runs through jj-daemon
 

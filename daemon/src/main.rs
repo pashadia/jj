@@ -101,16 +101,28 @@ async fn serve(
     registry_path: PathBuf,
     head_poll: jj_daemon::HeadPoll,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    eprintln!(
-        "jj-daemon: listening on {} (pid {}), workspaces in {}",
-        socket_path.display(),
-        std::process::id(),
-        registry_path.display()
-    );
+    // Next to the registry: two jj-daemons with registries of their own
+    // keep their own records, which only one jj-daemon may use.
+    let ledger_dir = jj_daemon::ledger_dir_for_registry(&registry_path);
+    if let Some((old, copied)) = jj_daemon::ledger_carry_over(&ledger_dir, &registry_path)? {
+        eprintln!(
+            "jj-daemon: copied {copied} transaction record(s) of this registry's workspaces from \
+             {} to {}",
+            old.display(),
+            ledger_dir.display()
+        );
+    }
     let stop = async {
         tokio::signal::ctrl_c().await.ok();
     };
-    jj_daemon::serve_with_head_poll(socket_path, registry_path, None, head_poll, stop).await?;
+    jj_daemon::serve_with_head_poll(
+        socket_path,
+        registry_path,
+        Some(ledger_dir),
+        head_poll,
+        stop,
+    )
+    .await?;
     eprintln!("jj-daemon: stopped");
     Ok(())
 }
