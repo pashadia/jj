@@ -502,6 +502,14 @@ impl Stack {
         &self.second.as_ref().expect("no second mount").mount
     }
 
+    /// The port jj-server listens on (server backend only).
+    pub fn server_port(&self) -> u16 {
+        self.server
+            .as_ref()
+            .expect("no jj-server in this stack")
+            .port
+    }
+
     /// The second jjfsd's log (after [`Stack::start_second`]), which has a
     /// line for every FUSE request it receives ([`launch::JJFSD_LOG_REQUESTS`]).
     pub fn second_jjfsd_log(&self) -> &Path {
