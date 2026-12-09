@@ -4097,6 +4097,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "jj-cli",
+ "jj-cli-lib",
  "jj-daemon-api",
  "jj-frontend",
  "jj-lib",

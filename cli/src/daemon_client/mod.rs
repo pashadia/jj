@@ -135,7 +135,9 @@ fn client_error(err: ClientError) -> CommandError {
 
 /// Maps jj-daemon's error to jj's categories: what jj reports as a user error
 /// (exit code 1) comes as INVALID_ARGUMENT, FAILED_PRECONDITION, NOT_FOUND
-/// or UNIMPLEMENTED; anything else is internal (exit code 255).
+/// or UNIMPLEMENTED, or with a jjfsd reason (`VFS_CONTROL_FAILED`,
+/// `VFS_CHECKOUT_UNCERTAIN`, `VFS_FILES_CHANGED`); anything else is internal
+/// (exit code 255).
 /// The error's cause chain (`ErrorSources`) and hints (`google.rpc.Help`)
 /// come back as stock jj prints them ("Caused by:", "Hint:").
 pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
@@ -144,6 +146,16 @@ pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
     let mut err = match status.code() {
         // A config error in stock jj, which prints it as one.
         _ if reason.as_deref() == Some("INVALID_IMMUTABLE_HEADS") => config_error(error),
+        // jjfsd failed a request, its answer was lost, or files changed
+        // during the command: jj-daemon sends UNAVAILABLE or ABORTED, but
+        // the user can act on it, with jj-daemon's hint.
+        _ if matches!(
+            reason.as_deref(),
+            Some("VFS_CONTROL_FAILED" | "VFS_CHECKOUT_UNCERTAIN" | "VFS_FILES_CHANGED")
+        ) =>
+        {
+            user_error(error)
+        }
         tonic::Code::InvalidArgument
         | tonic::Code::FailedPrecondition
         | tonic::Code::NotFound
@@ -191,5 +203,69 @@ impl std::error::Error for RemoteError {
         self.source
             .as_deref()
             .map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jj_daemon_api::protos::google::rpc;
+    use prost::Message as _;
+
+    use super::*;
+    use crate::command_error::CommandErrorKind;
+    use crate::command_error::ErrorHint;
+
+    /// jj-daemon's error with `code`, `reason` and the hint `hint`.
+    fn status(code: tonic::Code, reason: &str, hint: &str) -> tonic::Status {
+        let info = rpc::ErrorInfo {
+            reason: reason.to_owned(),
+            domain: jj_daemon_api::ERROR_DOMAIN.to_owned(),
+            metadata: Default::default(),
+        };
+        let help = rpc::Help {
+            links: vec![rpc::help::Link {
+                description: hint.to_owned(),
+                url: String::new(),
+            }],
+        };
+        let any = |type_name: &str, value: Vec<u8>| prost_types::Any {
+            type_url: format!("type.googleapis.com/{type_name}"),
+            value,
+        };
+        jj_cli_lib::transaction_error_status(rpc::Status {
+            code: code as i32,
+            message: "message".to_owned(),
+            details: vec![
+                any("google.rpc.ErrorInfo", info.encode_to_vec()),
+                any("google.rpc.Help", help.encode_to_vec()),
+            ],
+        })
+    }
+
+    fn hints(err: &CommandError) -> Vec<String> {
+        err.hints
+            .iter()
+            .map(|hint| match hint {
+                ErrorHint::PlainText(text) => text.clone(),
+                ErrorHint::Formatted(_) => panic!("unexpected formatted hint"),
+            })
+            .collect()
+    }
+
+    /// A checkout that jjfsd failed or whose answer was lost is the user's
+    /// to act on (exit code 1, with jj-daemon's hint), not an internal
+    /// error, although jj-daemon sends it as UNAVAILABLE.
+    #[test]
+    fn test_jjfsd_failures_are_user_errors() {
+        for reason in ["VFS_CONTROL_FAILED", "VFS_CHECKOUT_UNCERTAIN"] {
+            let err = status_error(&status(tonic::Code::Unavailable, reason, "do this"));
+            assert!(matches!(err.kind, CommandErrorKind::User), "{reason}");
+            assert_eq!(hints(&err), ["do this"], "{reason}");
+        }
+        let err = status_error(&status(tonic::Code::Aborted, "VFS_FILES_CHANGED", "retry"));
+        assert!(matches!(err.kind, CommandErrorKind::User));
+        assert_eq!(hints(&err), ["retry"]);
+        let err = status_error(&status(tonic::Code::Unavailable, "OTHER", "hint"));
+        assert!(matches!(err.kind, CommandErrorKind::Internal));
     }
 }

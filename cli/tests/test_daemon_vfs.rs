@@ -639,7 +639,7 @@ fn test_daemon_vfs_files_changed_during_the_command() {
         kind: Some(Kind::Deleted(v1alpha::changed_entry::Deleted {})),
     });
     let output = test.jj(&["new", "root()"]);
-    assert!(!output.status.success(), "{output}");
+    assert_eq!(output.status.code(), Some(1), "{output}");
     assert!(
         output
             .stderr
@@ -647,6 +647,7 @@ fn test_daemon_vfs_files_changed_during_the_command() {
             .contains("files changed during the command; retry"),
         "{output}"
     );
+    assert!(output.stderr.raw().contains("Hint: "), "{output}");
     // Nothing was published: the snapshot had no changes, and `jj new` was
     // refused.
     assert_eq!(test.op_descriptions(), ops);
@@ -656,6 +657,38 @@ fn test_daemon_vfs_files_changed_during_the_command() {
 
     let output = test.jj(&["status"]).success();
     assert!(output.stdout.raw().contains("D a.txt"), "{output}");
+}
+
+/// Files changed during a command whose snapshot recorded other writes:
+/// the snapshot is published before the strict checkout is refused, so the
+/// hint must not say that none of the mount's changes were recorded.
+#[test]
+fn test_daemon_vfs_files_changed_during_the_command_after_a_recorded_write() {
+    let test = VfsTest::new(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    // Written before the command: its snapshot records it.
+    test.jjfsd.write("a.txt", b"edited\n");
+    // Written during the command: jjfsd refuses the strict checkout.
+    test.jjfsd.state.lock().unwrap().during_command = Some(v1alpha::ChangedEntry {
+        repo_path: "b.txt".to_owned(),
+        kind: Some(Kind::Deleted(v1alpha::changed_entry::Deleted {})),
+    });
+    let output = test.jj(&["new", "root()"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    let recorded = test
+        .jj(&["file", "show", "--ignore-working-copy", "-r", "@", "a.txt"])
+        .success();
+    assert_eq!(
+        recorded.stdout.into_raw(),
+        "edited\n",
+        "the snapshot recorded a.txt"
+    );
+    assert!(
+        !output
+            .stderr
+            .raw()
+            .contains("recorded none of the mount's changes"),
+        "{output}"
+    );
 }
 
 /// Another machine for `test`: a jj-daemon, a backing workspace and a
@@ -830,38 +863,16 @@ fn test_daemon_vfs_fetch_picks_up_another_machines_change() {
 /// parent as `jj workspace update-stale` prints them, then the operation
 /// and whether the files changed (`files`).
 fn assert_fetch_report(test: &VfsTest, mount: &Path, stderr: &str, files: &str) {
-    let summary = |revision: &str| {
-        test.env
-            .work_dir(mount)
-            .run_jj([
-                "log",
-                "--ignore-working-copy",
-                "--no-graph",
-                "-r",
-                revision,
-                "-T",
-                r#"change_id.shortest(8) ++ " " ++ commit_id.shortest(8)"#,
-            ])
-            .success()
-            .stdout
-            .into_raw()
-    };
     let lines: Vec<&str> = stderr.lines().collect();
     assert_eq!(lines.len(), 3, "{stderr}");
-    let words = |line: &str| {
-        line.split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     let at = lines[0]
         .strip_prefix("Working copy  (@) now at: ")
         .unwrap_or_else(|| panic!("{stderr}"));
-    assert_eq!(words(at), words(&summary("@")), "{stderr}");
+    assert_eq!(first_words(at), summary(test, mount, "@"), "{stderr}");
     let parent = lines[1]
         .strip_prefix("Parent commit (@-)      : ")
         .unwrap_or_else(|| panic!("{stderr}"));
-    assert_eq!(words(parent), words(&summary("@-")), "{stderr}");
+    assert_eq!(first_words(parent), summary(test, mount, "@-"), "{stderr}");
     let operation = lines[2]
         .strip_prefix("Fetched operation ")
         .and_then(|rest| rest.strip_suffix(files))
@@ -870,6 +881,33 @@ fn assert_fetch_report(test: &VfsTest, mount: &Path, stderr: &str, files: &str) 
         operation.trim_end_matches([' ', ';']).len() == 12,
         "{stderr}"
     );
+}
+
+/// The change id and commit id of `revision` in `mount`, as the default
+/// `templates.commit_summary` starts.
+fn summary(test: &VfsTest, mount: &Path, revision: &str) -> String {
+    test.env
+        .work_dir(mount)
+        .run_jj([
+            "log",
+            "--ignore-working-copy",
+            "--no-graph",
+            "-r",
+            revision,
+            "-T",
+            r#"change_id.shortest(8) ++ " " ++ commit_id.shortest(8)"#,
+        ])
+        .success()
+        .stdout
+        .into_raw()
+}
+
+/// The first two words of `line`.
+fn first_words(line: &str) -> String {
+    line.split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// When only the working-copy commit moved, not its files, fetch says so.
@@ -891,7 +929,8 @@ fn test_daemon_vfs_fetch_without_file_changes() {
 }
 
 /// A template that doesn't parse doesn't fail a fetch that moved the
-/// working copy: jj prints the commit id instead, with a warning.
+/// working copy: jj prints it with the default template instead, with a
+/// warning.
 #[test]
 fn test_daemon_vfs_fetch_with_a_broken_template() {
     let test = VfsTest::new(&[("a.txt", "a\n")]);
@@ -902,11 +941,16 @@ fn test_daemon_vfs_fetch_with_a_broken_template() {
 
     let output = other.jj(&test, &["workspace", "fetch"]).success();
     let stderr = output.stderr.raw();
-    let at = wc_commit_id(&test, &other.mount);
-    assert!(
-        stderr.contains(&format!("Working copy  (@) now at: {}\n", &at[..12])),
+    let at = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Working copy  (@) now at: "))
+        .unwrap_or_else(|| panic!("{output}"));
+    assert_eq!(
+        first_words(at),
+        summary(&test, &other.mount, "@"),
         "{output}"
     );
+    assert!(at.ends_with(" from A"), "{output}");
     assert!(
         stderr.contains("Warning: Couldn't render the working copy:"),
         "{output}"

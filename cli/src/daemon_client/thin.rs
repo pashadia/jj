@@ -644,7 +644,12 @@ async fn fetch_workspace(
         ));
     }
     let quiet = globals.words.iter().any(|word| word == "--quiet");
-    let response = fetch_with_retries(workspace).await?;
+    let mut waiting = || {
+        if !quiet {
+            writeln!(ui.status(), "Waiting for jj-daemon to fetch...").ok();
+        }
+    };
+    let response = fetch_with_retries(workspace, &mut waiting).await?;
     for notice in &response.notices {
         if !quiet {
             writeln!(ui.status(), "{notice}").map_err(internal_error)?;
@@ -666,10 +671,15 @@ async fn fetch_workspace(
 /// and a fetch that finds the working copy at the head writes nothing, so a
 /// repeat after one that already ran just reports "Nothing changed.". Once
 /// jj-daemon may still be running it (no answer in time), jj stops and says
-/// so instead of queueing another fetch behind it.
+/// so instead of queueing another fetch behind it; so does a connection that
+/// broke after the fetch went out.
+///
+/// Calls `waiting` once if the fetch takes longer than [`FETCH_PROGRESS_AFTER`].
 async fn fetch_with_retries(
     workspace: &DaemonWorkspace,
+    waiting: &mut dyn FnMut(),
 ) -> Result<v1alpha::FetchWorkspaceResponse, CommandError> {
+    let mut waited = false;
     let start = Instant::now();
     // Until jj reaches jj-daemon, it may be starting up, but only briefly.
     let mut deadline = start + STARTUP_BUDGET;
@@ -684,9 +694,19 @@ async fn fetch_with_retries(
             reached = true;
             client.check_compatibility().await?;
             sent = true;
-            client
-                .fetch_workspace(&workspace.workspace, allowed_environment())
-                .await
+            let fetch = client.fetch_workspace(&workspace.workspace, allowed_environment());
+            let mut fetch = std::pin::pin!(fetch);
+            if waited {
+                return fetch.await;
+            }
+            match tokio::time::timeout(FETCH_PROGRESS_AFTER, &mut fetch).await {
+                Ok(result) => result,
+                Err(_) => {
+                    waited = true;
+                    waiting();
+                    fetch.await
+                }
+            }
         }
         .await;
         let err = match result {
@@ -709,17 +729,48 @@ async fn fetch_with_retries(
     }
 }
 
-/// The error for a `FetchWorkspace` call that got no answer in time: jj-daemon
-/// may still be running it, so jj doesn't send it again. `None` for any
-/// other failure, including a timeout before the call went out.
+/// How long a fetch runs before jj says it is waiting for jj-daemon.
+const FETCH_PROGRESS_AFTER: Duration = Duration::from_secs(2);
+
+/// The error for a `FetchWorkspace` call that went out (`sent`) but got no
+/// answer: it timed out, or the transport broke. jj-daemon may still be
+/// running it, so jj doesn't send it again. `None` for any other failure,
+/// including one before the call went out and any answer from jj-daemon.
 fn fetch_not_answered(err: &ClientError, sent: bool) -> Option<CommandError> {
-    match err {
-        ClientError::NoAnswer(timeout) if sent => Some(
-            user_error(format!(
-                "jj-daemon didn't finish the fetch within {timeout:?}; it may still be applied"
-            ))
-            .hinted("Run `jj workspace fetch` again to see where the workspace is."),
+    if !sent {
+        return None;
+    }
+    let message = match err {
+        ClientError::NoAnswer(timeout) => {
+            format!("jj-daemon didn't finish the fetch within {timeout:?}; it may still be applied")
+        }
+        _ => format!(
+            "Lost the connection to jj-daemon during the fetch ({}); it may still be applied",
+            transport_failure(err)?
         ),
+    };
+    Some(
+        user_error(message).hinted("Run `jj workspace fetch` again to see where the workspace is."),
+    )
+}
+
+/// What broke, if `err` is the transport failing rather than an answer from
+/// jj-daemon: a status without jj-daemon's error details, with a code that
+/// only the transport gives (an `UNKNOWN` one only with the transport's
+/// cause attached).
+fn transport_failure(err: &ClientError) -> Option<String> {
+    match err {
+        ClientError::ConnectionLost(message) => Some(message.clone()),
+        ClientError::Status(status) if err.reason().is_none() => {
+            let transport = match status.code() {
+                tonic::Code::Unavailable
+                | tonic::Code::Cancelled
+                | tonic::Code::DeadlineExceeded => true,
+                tonic::Code::Unknown => std::error::Error::source(&**status).is_some(),
+                _ => false,
+            };
+            transport.then(|| status.message().to_owned())
+        }
         _ => None,
     }
 }
@@ -1592,13 +1643,52 @@ mod tests {
 
     #[test]
     fn test_fetch_not_answered() {
+        let message = |err: &ClientError, sent| {
+            fetch_not_answered(err, sent).map(|err| {
+                assert!(!err.hints.is_empty());
+                err.error.to_string()
+            })
+        };
         let timeout = ClientError::NoAnswer(Duration::from_secs(240));
-        let err = fetch_not_answered(&timeout, true).unwrap();
-        assert!(err.error.to_string().contains("may still be applied"));
+        assert_eq!(
+            message(&timeout, true).as_deref(),
+            Some("jj-daemon didn't finish the fetch within 240s; it may still be applied")
+        );
         // A timeout while connecting: no fetch went out.
-        assert!(fetch_not_answered(&timeout, false).is_none());
-        let lost = ClientError::ConnectionLost("gone".to_owned());
-        assert!(fetch_not_answered(&lost, true).is_none());
+        assert_eq!(message(&timeout, false), None);
+        // The connection broke after the fetch went out: jj-daemon may still
+        // be running it, so jj doesn't send another. The transport's own
+        // text is quoted, not tonic's debug form.
+        let lost = |status: tonic::Status| ClientError::from(status);
+        let reset = lost(tonic::Status::unavailable("connection reset"));
+        assert_eq!(
+            message(&reset, true).as_deref(),
+            Some(
+                "Lost the connection to jj-daemon during the fetch (connection reset); it may \
+                 still be applied"
+            )
+        );
+        for status in [
+            tonic::Status::cancelled("cancelled"),
+            tonic::Status::deadline_exceeded("deadline"),
+            tonic::Status::from_error(Box::new(std::io::Error::other("broken pipe"))),
+        ] {
+            assert!(message(&lost(status.clone()), true).is_some(), "{status:?}");
+        }
+        assert!(message(&ClientError::ConnectionLost("gone".to_owned()), true).is_some());
+        // Lost before it went out: jj tries again.
+        assert_eq!(message(&reset, false), None);
+        // An answer from jj-daemon keeps its own mapping, even without
+        // jj-daemon's error details: an internal error, an unknown one
+        // without a transport cause, or jj-daemon's own error.
+        for err in [
+            lost(tonic::Status::internal("panicked")),
+            lost(tonic::Status::unimplemented("no such call")),
+            lost(tonic::Status::unknown("unknown")),
+            client_error("VFS_BUSY"),
+        ] {
+            assert_eq!(message(&err, true), None, "{err:?}");
+        }
     }
 
     #[test]

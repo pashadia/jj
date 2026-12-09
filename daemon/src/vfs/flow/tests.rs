@@ -3861,6 +3861,33 @@ async fn test_follow_checkout_refused() {
     until_recorded_at_head(&harness).await;
 }
 
+/// What a command that jjfsd failed tells the user to do, by failure.
+#[test]
+fn test_control_error_hints() {
+    use std::time::Duration;
+
+    use super::super::control::ControlFailure;
+    let hints = |failure| super::control_error(failure).hints;
+    // The answer was lost or late: jj-daemon dropped jjfsd's connection,
+    // and jjfsd attaches again by itself.
+    for failure in [
+        ControlFailure::Timeout(Duration::from_secs(1)),
+        ControlFailure::Broken,
+        ControlFailure::Unexpected("snapshot"),
+    ] {
+        let hints = hints(failure);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("reconnects"), "{hints:?}");
+    }
+    let failed = hints(ControlFailure::Failed("disk full".to_owned()));
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].contains("log"), "{failed:?}");
+    let dirty = hints(ControlFailure::Dirty("a.txt".to_owned()));
+    assert_eq!(dirty.len(), 1);
+    assert!(dirty[0].contains("again"), "{dirty:?}");
+    assert!(hints(ControlFailure::NotAttached).is_empty());
+}
+
 /// A write lands in the mount between a follow's snapshot and its checkout.
 /// The follow's checkout is strict, as fetch's is: jjfsd refuses it while
 /// it holds a write that no snapshot saw, instead of keeping the write on

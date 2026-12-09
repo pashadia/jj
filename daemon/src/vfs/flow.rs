@@ -84,15 +84,46 @@ pub(crate) fn control_error(err: ControlFailure) -> DaemonError {
         ControlFailure::Dirty(_) => "VFS_FILES_CHANGED",
         _ => "VFS_CONTROL_FAILED",
     };
-    DaemonError::new(code, reason, err)
+    // About the failed snapshot or checkout only: the operation log may
+    // have changed before it (say, operation heads were merged).
+    let hint = match err {
+        ControlFailure::NotAttached => None,
+        // Only the command's strict checkout is refused as dirty, after its
+        // snapshot was recorded and published.
+        ControlFailure::Dirty(_) => Some(
+            "Files changed in the mount while the command ran, so the command wasn't applied. \
+             Changes made before it are recorded. Run the command again.",
+        ),
+        ControlFailure::Failed(_) => Some(
+            "The mount still shows the files it showed before. Run the command again; if jjfsd \
+             keeps failing, check its log.",
+        ),
+        // The answer was lost or late: jj-daemon dropped the connection
+        // (`close_if_uncertain`).
+        _ if err.is_uncertain() => Some(
+            "jj-daemon dropped its connection to jjfsd, which reconnects by itself. Wait a moment \
+             and run the command again.",
+        ),
+        // Any other failure: the request didn't reach jjfsd.
+        _ => Some(
+            "jjfsd didn't take the request, so the mount is unchanged. Wait a moment and run the \
+             command again; if it keeps failing, check jjfsd's log.",
+        ),
+    };
+    let hints = hint.into_iter().map(str::to_owned).collect();
+    DaemonError {
+        hints,
+        ..DaemonError::new(code, reason, err)
+    }
 }
 
-fn backend(err: impl std::fmt::Display) -> DaemonError {
+/// An internal error: a store or the working copy failed.
+pub(super) fn backend(err: impl std::fmt::Display) -> DaemonError {
     DaemonError::internal(err)
 }
 
 /// The VFS working copy of a locked VFS workspace.
-fn vfs_locked<'a>(locked: &'a mut LockedWorkspace<'_>) -> &'a mut LockedVfsWorkingCopy {
+pub(super) fn vfs_locked<'a>(locked: &'a mut LockedWorkspace<'_>) -> &'a mut LockedVfsWorkingCopy {
     locked
         .locked_wc()
         .downcast_mut::<LockedVfsWorkingCopy>()
@@ -101,14 +132,71 @@ fn vfs_locked<'a>(locked: &'a mut LockedWorkspace<'_>) -> &'a mut LockedVfsWorki
 
 /// The error for a checkout jjfsd may or may not have applied.
 pub(crate) fn uncertain_checkout(err: ControlFailure) -> DaemonError {
-    DaemonError::new(
-        tonic::Code::Unavailable,
-        CHECKOUT_UNCERTAIN,
-        format!(
-            "{err}. jjfsd may have applied the checkout; jj-daemon settles it (and publishes its \
-             operation, if any) when jjfsd attaches again"
-        ),
-    )
+    DaemonError {
+        hints: vec![
+            "Once jjfsd's mount is running again, run `jj status` to see where the workspace is."
+                .to_owned(),
+        ],
+        ..DaemonError::new(
+            tonic::Code::Unavailable,
+            CHECKOUT_UNCERTAIN,
+            format!(
+                "{err}. jjfsd may have applied the checkout; jj-daemon settles it (and publishes \
+                 its operation, if any) when jjfsd attaches again"
+            ),
+        )
+    }
+}
+
+/// Where a working copy keeps the record of a checkout sent to jjfsd: the
+/// working copy itself, or its locked form.
+trait PendingRecord {
+    fn record(&mut self, pending: Pending) -> Result<(), DaemonError>;
+    fn clear(&mut self) -> Result<(), DaemonError>;
+}
+
+impl PendingRecord for LockedVfsWorkingCopy {
+    fn record(&mut self, pending: Pending) -> Result<(), DaemonError> {
+        self.record_pending(pending).map_err(backend)
+    }
+
+    fn clear(&mut self) -> Result<(), DaemonError> {
+        self.clear_pending().map_err(backend)
+    }
+}
+
+impl PendingRecord for &VfsWorkingCopy {
+    fn record(&mut self, pending: Pending) -> Result<(), DaemonError> {
+        self.record_pending(pending).map_err(backend)
+    }
+
+    fn clear(&mut self) -> Result<(), DaemonError> {
+        self.clear_pending().map_err(backend)
+    }
+}
+
+/// Checks `pending`'s tree out on jjfsd, keeping the writes after
+/// `keep_entries_after_gen` if any. The checkout is recorded first: if
+/// jjfsd applies it but its answer is lost, its next attach settles it.
+/// A checkout that jjfsd certainly didn't apply is forgotten; one it may
+/// have applied stays recorded ([`uncertain_checkout`]).
+fn check_out_recorded(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    wc: &mut impl PendingRecord,
+    pending: Pending,
+    keep_entries_after_gen: Option<u64>,
+) -> Result<(), DaemonError> {
+    let root = pending.root.clone();
+    wc.record(pending)?;
+    match control::checkout(daemon, key, root, keep_entries_after_gen) {
+        Ok(()) => Ok(()),
+        Err(err) if err.is_uncertain() => Err(uncertain_checkout(err)),
+        Err(err) => {
+            wc.clear()?;
+            Err(control_error(err))
+        }
+    }
 }
 
 /// The reason of [`uncertain_checkout`].
@@ -2765,26 +2853,20 @@ fn follow(
         if let Some(claim) = claim {
             claim.flush(wc_commit.id(), None, std::slice::from_ref(&root))?;
         }
-        wc.record_pending(Pending {
+        let pending = Pending {
             operation_id: None,
             at_operation_id: Some(repo.op_id().clone()),
-            root: root.clone(),
+            root,
             tree: tree.clone(),
             commit_id: Some(wc_commit.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
-        })
-        .map_err(backend)?;
-        if let Err(err) = control::checkout(daemon, key, root, None) {
-            if err.is_uncertain() {
-                return Err(uncertain_checkout(err));
-            }
-            vfs_locked(&mut locked).clear_pending().map_err(backend)?;
-            if matches!(err, ControlFailure::Dirty(_)) {
-                // A write since the snapshot: the next snapshot records it.
-                return Ok(None);
-            }
-            return Err(control_error(err));
+        };
+        match check_out_recorded(daemon, key, wc, pending, None) {
+            Ok(()) => {}
+            // A write since the snapshot: the next snapshot records it.
+            Err(err) if err.reason == "VFS_FILES_CHANGED" => return Ok(None),
+            Err(err) => return Err(err),
         }
     } else if wc.old_tree().tree_ids_and_labels() == tree.tree_ids_and_labels()
         && wc.old_commit_id() == Some(wc_commit.id())
@@ -2864,25 +2946,17 @@ pub(crate) fn check_out_before_publish(
         .working_copy()
         .downcast_ref::<VfsWorkingCopy>()
         .expect("a VFS workspace has a VFS working copy");
-    // Recorded first, as for a snapshot: a re-attach settles a lost answer.
-    wc.record_pending(Pending {
+    // As for a snapshot: a re-attach settles a lost answer.
+    let pending = Pending {
         operation_id: Some(operation.id().clone()),
         at_operation_id: None,
-        root: root.clone(),
+        root,
         tree,
         commit_id: Some(wc_id.clone()),
         kind: crate::vfs::working_copy::PendingKind::Command,
         base_tree: None,
-    })
-    .map_err(backend)?;
-    match control::checkout(daemon, &key, root, None) {
-        Ok(()) => Ok(()),
-        Err(err) if err.is_uncertain() => Err(uncertain_checkout(err)),
-        Err(err) => {
-            wc.clear_pending().map_err(backend)?;
-            Err(control_error(err))
-        }
-    }
+    };
+    check_out_recorded(daemon, &key, &mut { wc }, pending, None)
 }
 
 /// A snapshot that jjfsd's `WorkspaceDirty` causes: under the workspace's
