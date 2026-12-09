@@ -40,6 +40,7 @@ pub(crate) mod control;
 pub(crate) mod fetch;
 pub(crate) mod flatten;
 pub(crate) mod flow;
+pub(crate) mod heads;
 pub(crate) mod objects;
 pub(crate) mod sizes;
 #[cfg(test)]
@@ -103,6 +104,8 @@ pub(crate) struct VfsState {
     pub(crate) sessions: control::Sessions,
     /// Snapshots on `WorkspaceDirty`, throttled.
     pub(crate) throttle: throttle::Throttle,
+    /// The head watchers of attached workspaces.
+    pub(crate) heads: heads::Watchers,
     /// Becomes true when jj-daemon stops: the `Control` streams end, so
     /// that the server's graceful shutdown doesn't wait for jjfsd.
     pub(crate) stopping: tokio::sync::watch::Sender<bool>,
@@ -116,6 +119,9 @@ pub(crate) struct VfsState {
     /// checked and published: a test moves `@` elsewhere there.
     #[cfg(test)]
     pub(crate) before_claim: Mutex<Option<BeforeClaim>>,
+    /// The workspaces whose follow of `@` was skipped (jjfsd had a write
+    /// since the snapshot): their head watchers try again at the next poll.
+    follow_skipped: Mutex<std::collections::HashSet<WorkspaceKey>>,
 }
 
 /// See [`VfsState::before_claim`].
@@ -214,6 +220,13 @@ impl VfsState {
             .unwrap_or_default()
     }
 
+    /// The head watcher saw an operation the workspace's working copy
+    /// doesn't record: snapshot and follow `@` without waiting for the
+    /// throttle's interval.
+    pub(crate) fn workspace_follow(&self, daemon: &std::sync::Arc<Daemon>, key: &WorkspaceKey) {
+        self.throttle.workspace_follow(daemon, key);
+    }
+
     /// Whether notices wait for the workspace's next command.
     pub(crate) fn has_notices(&self, key: &WorkspaceKey) -> bool {
         self.queued_notices
@@ -230,6 +243,20 @@ impl VfsState {
         if let (Some(key), false) = (held.key, succeeded) {
             self.queue_notices(&key, held.notices);
         }
+    }
+
+    /// Notes that the workspace's follow of `@` was skipped.
+    pub(crate) fn follow_was_skipped(&self, key: &WorkspaceKey) {
+        self.follow_skipped
+            .lock()
+            .expect("follow lock")
+            .insert(key.clone());
+    }
+
+    /// Whether the workspace's follow of `@` was skipped since the last
+    /// call.
+    pub(crate) fn take_follow_skipped(&self, key: &WorkspaceKey) -> bool {
+        self.follow_skipped.lock().expect("follow lock").remove(key)
     }
 
     /// A snapshot of the workspace starts now.
