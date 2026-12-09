@@ -59,6 +59,33 @@ use tokio_stream::wrappers::UnixListenerStream;
 use crate::service::Daemon;
 use crate::service::Services;
 pub use crate::vfs::heads::HeadPoll;
+pub use crate::vfs::objects::UploadLimits;
+
+/// How jj-daemon serves, beyond where. Start from the default and set what
+/// differs with the `with_` methods: options may be added.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServeOptions {
+    /// How often each attached VFS workspace polls the repository's
+    /// operation heads.
+    pub head_poll: HeadPoll,
+    /// The limits on jjfsd's `WriteFile` uploads.
+    pub uploads: UploadLimits,
+}
+
+impl ServeOptions {
+    /// With how often to poll the operation heads.
+    #[must_use]
+    pub fn with_head_poll(self, head_poll: HeadPoll) -> Self {
+        Self { head_poll, ..self }
+    }
+
+    /// With limits on uploads.
+    #[must_use]
+    pub fn with_uploads(self, uploads: UploadLimits) -> Self {
+        Self { uploads, ..self }
+    }
+}
 
 /// Serves requests on `socket_path` for the workspaces registered in
 /// `registry_path`, until `stop` completes or a client drains jj-daemon.
@@ -92,6 +119,22 @@ pub async fn serve_with_head_poll(
     head_poll: HeadPoll,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let options = ServeOptions::default().with_head_poll(head_poll);
+    serve_with_options(socket_path, registry_path, ledger_dir, options, stop).await
+}
+
+/// [`serve`], with [`ServeOptions`].
+///
+/// # Errors
+///
+/// As for [`serve`].
+pub async fn serve_with_options(
+    socket_path: PathBuf,
+    registry_path: PathBuf,
+    ledger_dir: Option<PathBuf>,
+    options: ServeOptions,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let shutdown = Arc::new(Notify::new());
     // Held until the socket is removed: a jj-daemon that serves on this
     // socket already, whatever its ledger, keeps it.
@@ -107,7 +150,8 @@ pub async fn serve_with_head_poll(
         ledger_dir.display()
     );
     let daemon = Daemon::new(shutdown.clone(), ledger_dir, registry_path)?;
-    daemon.vfs.heads.set(head_poll);
+    daemon.vfs.heads.set(options.head_poll);
+    daemon.vfs.set_upload_limits(options.uploads);
     endpoint::prepare(&socket_path)?;
     let listener = UnixListener::bind(&socket_path)?;
     // Only now: a jj-daemon that refused to start never says it listens.

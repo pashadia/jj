@@ -511,20 +511,164 @@ fn coalesce(
 }
 
 /// How long an upload may send nothing before `WriteFile` gives up on it.
-/// Each upload holds a blocking thread while the backend reads it.
+/// Each upload holds a thread while the backend reads it.
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long an upload waits for a turn, or for the large upload's slot,
+/// before it fails with `UNAVAILABLE`. jjfsd gives each chunk 10 s, and
+/// treats `UNAVAILABLE` as transient: the snapshot that uploads fails, and a
+/// later one uploads again.
+const UPLOAD_WAIT: Duration = Duration::from_secs(5);
+
+/// Limits on `WriteFile` uploads.
+///
+/// The Git backend holds a whole upload in memory, as Git hashes a blob
+/// before writing it, so uploads can hold up to `max_bytes_in_flight` of
+/// jj-daemon's memory. Half of that budget is split evenly among the
+/// `max_concurrent` turns: an upload of at most its [`share`](Self::share)
+/// needs nothing but its turn. The other half goes to one large upload at a
+/// time, on top of its share. So no upload ever waits for budget that
+/// another upload holds while waiting itself, and the memory uploads take is
+/// at most the budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadLimits {
+    /// The largest file an upload may write, in bytes. Above
+    /// [`largest_upload`](Self::largest_upload), that is the limit.
+    pub max_bytes: u64,
+    /// How many uploads may write at once, at most [`Self::MAX_CONCURRENT`].
+    /// Each writes on a thread of its own; the others wait for their turn.
+    pub max_concurrent: usize,
+    /// How many bytes all uploads together may hold.
+    pub max_bytes_in_flight: u64,
+}
+
+impl UploadLimits {
+    /// The default `max_bytes`: 512 MiB, which the default budget allows.
+    pub const DEFAULT_MAX_BYTES: u64 = 512 << 20;
+    /// The default `max_concurrent`.
+    pub const DEFAULT_MAX_CONCURRENT: usize = 8;
+    /// The default `max_bytes_in_flight`: 1 GiB.
+    pub const DEFAULT_MAX_BYTES_IN_FLIGHT: u64 = 1 << 30;
+    /// The most uploads that may write at once: each holds a thread.
+    pub const MAX_CONCURRENT: usize = 64;
+
+    /// The turns: `max_concurrent`, within 1 and [`Self::MAX_CONCURRENT`].
+    fn turns(&self) -> usize {
+        self.max_concurrent.clamp(1, Self::MAX_CONCURRENT)
+    }
+
+    /// The bytes an upload may hold with just its turn: an even share of
+    /// half the budget.
+    #[must_use]
+    pub fn share(&self) -> u64 {
+        self.max_bytes_in_flight / (2 * self.turns() as u64)
+    }
+
+    /// The largest upload the budget allows: the budget less every other
+    /// turn's share.
+    #[must_use]
+    pub fn largest_upload(&self) -> u64 {
+        self.max_bytes_in_flight - (self.turns() as u64 - 1) * self.share()
+    }
+}
+
+impl Default for UploadLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: Self::DEFAULT_MAX_BYTES,
+            max_concurrent: Self::DEFAULT_MAX_CONCURRENT,
+            max_bytes_in_flight: Self::DEFAULT_MAX_BYTES_IN_FLIGHT,
+        }
+    }
+}
+
+/// The upload limits in force, the turns of the uploads that write, and the
+/// slot of the one upload that may grow past its share.
+pub(crate) struct Uploads {
+    limits: UploadLimits,
+    turns: Arc<tokio::sync::Semaphore>,
+    large: Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+}
+
+impl Uploads {
+    pub(crate) fn new(limits: UploadLimits) -> Self {
+        Self {
+            limits,
+            turns: Arc::new(tokio::sync::Semaphore::new(limits.turns())),
+            large: Arc::new(tokio::sync::Semaphore::new(1)),
+            wait: UPLOAD_WAIT,
+        }
+    }
+
+    /// Waits at most `wait` for a turn or the large upload's slot, instead
+    /// of `UPLOAD_WAIT`.
+    #[cfg(test)]
+    pub(crate) fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    /// How many uploads hold a turn.
+    #[cfg(test)]
+    pub(crate) fn turns_taken(&self) -> usize {
+        self.limits.turns() - self.turns.available_permits()
+    }
+
+    /// Whether an upload holds the large upload's slot.
+    #[cfg(test)]
+    pub(crate) fn large_taken(&self) -> bool {
+        self.large.available_permits() == 0
+    }
+
+    /// The largest file an upload may write: a larger one than the budget
+    /// allows could never be held.
+    pub(crate) fn max_bytes(&self) -> u64 {
+        self.limits.max_bytes.min(self.limits.largest_upload())
+    }
+}
+
+impl Default for Uploads {
+    fn default() -> Self {
+        Self::new(UploadLimits::default())
+    }
+}
+
+/// The large upload's slot, once an upload holds it. Shared with the thread
+/// that writes the upload, so that it is given back only once both the call
+/// and the backend are done.
+pub(super) type Held = std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>;
+
+/// The error for an upload larger than `max_bytes`.
+fn over_limit(max_bytes: u64) -> Status {
+    Status::resource_exhausted(format!(
+        "the file is larger than jj-daemon's upload limit of {max_bytes} bytes (jj-daemon serve \
+         --max-upload-size, --max-upload-bytes-in-flight)"
+    ))
+}
+
 /// Forwards the data of an upload, after its header, to the backend's
-/// reader, and returns its size. Fails if a message is not data, or if none
-/// comes for `idle_timeout`.
+/// reader, and returns its size. Fails if a message is not data or holds
+/// more than the protocol's chunk size, if the upload grows past
+/// `max_bytes`, if its size differs from the `expected` length, if nothing
+/// but empty messages comes for `idle_timeout`, or if it grows past its
+/// share of the budget and the large upload's slot doesn't come within the
+/// uploads' wait. The slot goes to `held`. A chunk that crosses a limit is
+/// not forwarded.
 pub(super) async fn forward_upload(
     inbound: &mut (impl futures::Stream<Item = Result<v1alpha::WriteFileRequest, Status>> + Unpin),
     tx: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
     idle_timeout: Duration,
+    uploads: &Uploads,
+    expected: Option<u64>,
+    held: &Held,
 ) -> Result<u64, Status> {
+    let max_bytes = uploads.max_bytes();
     let mut size = 0u64;
+    let mut large = false;
+    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
     loop {
-        let Ok(next) = tokio::time::timeout(idle_timeout, inbound.next()).await else {
+        let Ok(next) = tokio::time::timeout_at(idle_deadline, inbound.next()).await else {
             return Err(Status::deadline_exceeded(format!(
                 "the upload sent nothing for {} s",
                 idle_timeout.as_secs_f64()
@@ -533,32 +677,108 @@ pub(super) async fn forward_upload(
         let Some(message) = next.transpose()? else {
             break;
         };
-        match message.msg {
-            Some(v1alpha::write_file_request::Msg::Data(data)) => {
-                size += data.len() as u64;
-                if tx.send(Ok(data)).await.is_err() {
-                    // The backend stopped reading: its error is the answer.
-                    break;
-                }
-            }
-            _ => {
-                return Err(Status::invalid_argument(
-                    "only the first WriteFile message may be a header",
-                ));
-            }
+        let Some(v1alpha::write_file_request::Msg::Data(data)) = message.msg else {
+            return Err(Status::invalid_argument(
+                "only the first WriteFile message may be a header",
+            ));
+        };
+        if data.len() > jjfsd_proto::MAX_CHUNK_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "a WriteFile data message holds {} bytes, more than the protocol's {} bytes per \
+                 message",
+                data.len(),
+                jjfsd_proto::MAX_CHUNK_BYTES
+            )));
         }
+        size += data.len() as u64;
+        if let Some(expected) = expected
+            && size > expected
+        {
+            return Err(Status::invalid_argument(format!(
+                "the upload sent more than the {expected} bytes its header announced"
+            )));
+        }
+        if size > max_bytes {
+            return Err(over_limit(max_bytes));
+        }
+        if data.is_empty() {
+            continue;
+        }
+        // Past its share, an upload needs the large upload's slot. Its
+        // holder never waits for budget, so the wait is bounded by one
+        // upload, never by a cycle of uploads waiting for each other.
+        if size > uploads.limits.share() && !large {
+            let Ok(slot) =
+                tokio::time::timeout(uploads.wait, uploads.large.clone().acquire_owned()).await
+            else {
+                return Err(Status::unavailable(format!(
+                    "another upload larger than {} bytes is in flight, and jj-daemon writes one \
+                     at a time within its budget of {} bytes (jj-daemon serve \
+                     --max-upload-bytes-in-flight, --max-concurrent-uploads); retry later",
+                    uploads.limits.share(),
+                    uploads.limits.max_bytes_in_flight
+                )));
+            };
+            *held.lock().expect("held slot lock") =
+                Some(slot.expect("the large upload's slot is never closed"));
+            large = true;
+        }
+        idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        if tx.send(Ok(data)).await.is_err() {
+            // The backend stopped reading: its error is the answer.
+            return Ok(size);
+        }
+    }
+    if let Some(expected) = expected
+        && size != expected
+    {
+        return Err(Status::invalid_argument(format!(
+            "the upload ended after {size} of the {expected} bytes its header announced"
+        )));
     }
     Ok(size)
 }
 
-/// Writes the data of an upload, after its header, to the store, as it
-/// arrives. Returns the file's id and size.
-pub(super) async fn write_upload(
-    store: Arc<Store>,
-    path: RepoPathBuf,
+/// Streams the data of an upload, after its header, to `write` as it
+/// arrives, on a thread of its own, once it is the upload's turn: at most
+/// `max_concurrent` uploads write at once, and the others wait. The thread
+/// is not one of tokio's blocking pool, so stalled uploads never keep other
+/// requests from the pool. `expected`
+/// is the length the header announced, if any. Returns what `write`
+/// returns, and the upload's size. An upload that waits longer than the
+/// uploads' wait for its turn fails with `UNAVAILABLE`.
+///
+/// An upload has no total deadline: a large file on a slow link takes long,
+/// and its client sets its own deadline. The idle timeout frees the turn of
+/// an upload that stalls, and only the user's own processes reach
+/// jj-daemon's socket.
+pub(super) async fn upload_with<T: Send + 'static>(
+    uploads: &Uploads,
+    expected: Option<u64>,
     inbound: &mut (impl futures::Stream<Item = Result<v1alpha::WriteFileRequest, Status>> + Unpin),
     idle_timeout: Duration,
-) -> Result<(FileId, u64), Status> {
+    write: impl FnOnce(&mut (dyn futures::AsyncRead + Send + Unpin)) -> Result<T, Status>
+    + Send
+    + 'static,
+) -> Result<(T, u64), Status> {
+    let max_bytes = uploads.max_bytes();
+    if let Some(expected) = expected
+        && expected > max_bytes
+    {
+        return Err(over_limit(max_bytes));
+    }
+    // Before the thread: a waiting upload holds none.
+    let Ok(turn) = tokio::time::timeout(uploads.wait, uploads.turns.clone().acquire_owned()).await
+    else {
+        return Err(Status::unavailable(format!(
+            "no turn to upload came within {} s: jj-daemon's limit of concurrent uploads is {} \
+             (jj-daemon serve --max-concurrent-uploads); retry later",
+            uploads.wait.as_secs_f64(),
+            uploads.limits.max_concurrent
+        )));
+    };
+    let turn = turn.expect("the upload turns are never closed");
+    let held = Arc::new(Held::default());
     // The backend reads the upload as it arrives, through a channel: no
     // copy of the whole file is kept here. (The Git backend still
     // buffers the file itself, as Git hashes a blob before writing it.)
@@ -570,7 +790,8 @@ pub(super) async fn write_upload(
     // this future is dropped, `tx` just goes away, and the backend must not
     // store the part it got. (A client that goes away mid-upload can also
     // reach jj-daemon as a clean end of the request body: tonic then can't
-    // tell it from a complete upload, which needs the length in the header.)
+    // tell it from a complete upload unless the header announced the
+    // length: see `expected`.)
     let complete = Arc::new(AtomicBool::new(false));
     let end = {
         let complete = complete.clone();
@@ -584,14 +805,23 @@ pub(super) async fn write_upload(
             }))
         })
     };
-    let write = tokio::task::spawn_blocking(move || {
-        let mut reader = ReceiverStream::new(rx).chain(end).into_async_read();
-        store
-            .write_file(&path, &mut reader)
-            .block_on()
-            .map_err(backend_status)
-    });
-    let forwarded = forward_upload(inbound, &tx, idle_timeout).await;
+    let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("jj-daemon-upload".to_owned())
+        .spawn({
+            let held = held.clone();
+            move || {
+                // Held until the backend is done, even if this future is
+                // dropped.
+                let _turn = turn;
+                let _held = held;
+                let mut reader = ReceiverStream::new(rx).chain(end).into_async_read();
+                // A panic drops `written_tx`, which the call reports.
+                written_tx.send(write(&mut reader)).ok();
+            }
+        })
+        .map_err(|err| Status::unavailable(format!("cannot start an upload thread: {err}")))?;
+    let forwarded = forward_upload(inbound, &tx, idle_timeout, uploads, expected, &held).await;
     if forwarded.is_ok() {
         complete.store(true, Ordering::Release);
     } else {
@@ -601,14 +831,35 @@ pub(super) async fn write_upload(
             .ok();
     }
     drop(tx);
-    let written = write
-        .await
-        .map_err(|err| Status::internal(format!("request panicked: {err}")))?;
-    // A broken or invalid upload is the answer, not the backend's error
-    // that follows from it.
+    let written = written_rx.await;
+    // A broken or invalid upload is the answer, not the backend's error or
+    // panic that follows from it.
     let size = forwarded?;
-    let file_id = written?;
-    Ok((file_id, size))
+    let written = written
+        .map_err(|_| Status::internal("request panicked: the upload's writer panicked"))??;
+    Ok((written, size))
+}
+
+/// Writes the data of an upload, after its header, to the store, as it
+/// arrives. Returns the file's id and size.
+///
+/// The pinned jjfsd-proto's `WriteFileHeader` has no length yet, so the
+/// upload's length is unknown: an upload cut short by a client that goes
+/// away is caught only when the stream ends in an error.
+pub(super) async fn write_upload(
+    store: Arc<Store>,
+    path: RepoPathBuf,
+    uploads: &Uploads,
+    inbound: &mut (impl futures::Stream<Item = Result<v1alpha::WriteFileRequest, Status>> + Unpin),
+    idle_timeout: Duration,
+) -> Result<(FileId, u64), Status> {
+    upload_with(uploads, None, inbound, idle_timeout, move |reader| {
+        store
+            .write_file(&path, reader)
+            .block_on()
+            .map_err(backend_status)
+    })
+    .await
 }
 
 #[tonic::async_trait]
@@ -880,7 +1131,9 @@ impl VfsObjects for Services {
         let path = parse_repo_path(&header.repo_path)?;
         let workspace = header.workspace;
         let store = blocking(move || store_of(&daemon, workspace.as_ref())).await?;
-        let (file_id, size) = write_upload(store, path, &mut inbound, UPLOAD_IDLE_TIMEOUT).await?;
+        let uploads = self.0.vfs.uploads();
+        let (file_id, size) =
+            write_upload(store, path, &uploads, &mut inbound, UPLOAD_IDLE_TIMEOUT).await?;
         self.0.vfs.cache_size(file_id.clone(), size);
         Ok(Response::new(v1alpha::WriteFileResponse {
             file_id: file_id.to_bytes(),

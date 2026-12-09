@@ -122,6 +122,8 @@ pub(crate) struct VfsState {
     /// The workspaces whose follow of `@` was skipped (jjfsd had a write
     /// since the snapshot): their head watchers try again at the next poll.
     follow_skipped: Mutex<std::collections::HashSet<WorkspaceKey>>,
+    /// The limits on `WriteFile` uploads, and their turns.
+    uploads: Mutex<Arc<objects::Uploads>>,
 }
 
 /// See [`VfsState::before_claim`].
@@ -262,6 +264,16 @@ impl VfsState {
     /// A snapshot of the workspace starts now.
     pub(crate) fn snapshot_started(&self, key: &WorkspaceKey) {
         self.throttle.snapshot_started(key);
+    }
+
+    /// Sets the limits on uploads that start from now on.
+    pub(crate) fn set_upload_limits(&self, limits: objects::UploadLimits) {
+        *self.uploads.lock().expect("uploads lock") = Arc::new(objects::Uploads::new(limits));
+    }
+
+    /// The limits on uploads, and their turns.
+    pub(crate) fn uploads(&self) -> Arc<objects::Uploads> {
+        self.uploads.lock().expect("uploads lock").clone()
     }
 
     /// The cached size of `id`.

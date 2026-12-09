@@ -26,6 +26,7 @@ use jj_lib::repo::Repo as _;
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::tree_entry::Kind;
 use jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient;
+use pollster::FutureExt as _;
 use tonic::Code;
 use tonic::transport::Channel;
 
@@ -612,7 +613,9 @@ async fn test_read_file_ranges_and_chunks() {
         .map(|i| (i % 251) as u8)
         .collect();
     let mut client = harness.objects().await;
-    let id = write_file(&harness, &mut client, &[&big[..1000], &big[1000..]]).await;
+    let mut chunks = vec![&big[..1000]];
+    chunks.extend(big[1000..].chunks(jjfsd_proto::MAX_CHUNK_BYTES));
+    let id = write_file(&harness, &mut client, &chunks).await;
 
     let chunks = read_file(&harness, &mut client, &id, 0, None).await;
     assert_eq!(chunks.len(), 3);
@@ -763,7 +766,13 @@ async fn test_write_file_dropped_upload_stores_nothing_on_git() {
     // The upload goes on, without its end, until the call is dropped.
     tokio::time::timeout(
         Duration::from_millis(300),
-        super::write_upload(store, path, &mut inbound, Duration::from_secs(60)),
+        super::write_upload(
+            store,
+            path,
+            &super::Uploads::default(),
+            &mut inbound,
+            Duration::from_secs(60),
+        ),
     )
     .await
     .unwrap_err();
@@ -786,7 +795,14 @@ async fn test_write_file_idle_upload_times_out() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let forwarded = tokio::time::timeout(
         Duration::from_secs(20),
-        super::forward_upload(&mut inbound, &tx, Duration::from_millis(50)),
+        super::forward_upload(
+            &mut inbound,
+            &tx,
+            Duration::from_millis(50),
+            &super::Uploads::default(),
+            None,
+            &super::Held::default(),
+        ),
     )
     .await
     .expect("the idle timeout didn't fire");
@@ -826,6 +842,530 @@ async fn test_write_file_refuses_a_second_header_on_git() {
     let id = write_file(&harness, &mut client, &[b"after"]).await;
     let content = read_file(&harness, &mut client, &id, 0, None).await;
     assert_eq!(content.concat(), b"after");
+}
+
+/// The header of an upload to `dir/new`.
+fn upload_header(harness: &Harness) -> v1alpha::WriteFileRequest {
+    v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Header(
+            v1alpha::WriteFileHeader {
+                workspace: Some(harness.workspace.clone()),
+                repo_path: "dir/new".to_owned(),
+            },
+        )),
+    }
+}
+
+fn upload_data(data: &[u8]) -> v1alpha::WriteFileRequest {
+    v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Data(data.to_vec())),
+    }
+}
+
+/// A data message larger than the protocol's 1 MiB is refused, although it
+/// fits in a gRPC message.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_file_refuses_a_message_over_the_chunk_size() {
+    let harness = Harness::new().await;
+    let mut client = harness.objects().await;
+    let big = vec![b'a'; jjfsd_proto::MAX_CHUNK_BYTES + 1];
+    let status = client
+        .write_file(tokio_stream::iter([
+            upload_header(&harness),
+            upload_data(&big),
+        ]))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert!(
+        status.message().contains("1048576"),
+        "the message names the limit: {status:?}"
+    );
+}
+
+/// An upload larger than jj-daemon's limit is refused with an error that
+/// names the limit, and nothing is stored; one at the limit is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_write_file_refuses_an_upload_over_the_limit_on_git() {
+    let harness = Harness::new_git().await;
+    harness.daemon().vfs.set_upload_limits(super::UploadLimits {
+        max_bytes: 10,
+        ..Default::default()
+    });
+    let mut client = harness.objects().await;
+    let status = client
+        .write_file(tokio_stream::iter([
+            upload_header(&harness),
+            upload_data(b"012345"),
+            upload_data(b"6789a"),
+        ]))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+    assert!(
+        status.message().contains("10 bytes"),
+        "the message names the limit: {status:?}"
+    );
+    let status = stat_file(&harness, &mut client, "dir/new", &git_blob_id(b"012345"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound, "{status:?}");
+    let id = write_file(&harness, &mut client, &[b"01234", b"56789"]).await;
+    let content = read_file(&harness, &mut client, &id, 0, None).await;
+    assert_eq!(content.concat(), b"0123456789");
+}
+
+/// Feeds `messages` to `forward_upload`, and returns what it returns and
+/// the bytes it forwarded.
+async fn forward(
+    messages: Vec<v1alpha::WriteFileRequest>,
+    max_bytes: u64,
+    expected: Option<u64>,
+) -> (Result<u64, tonic::Status>, Vec<u8>) {
+    let mut inbound = tokio_stream::iter(messages.into_iter().map(Ok));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let uploads = super::Uploads::new(super::UploadLimits {
+        max_bytes,
+        ..Default::default()
+    });
+    let forwarded = super::forward_upload(
+        &mut inbound,
+        &tx,
+        Duration::from_secs(20),
+        &uploads,
+        expected,
+        &super::Held::default(),
+    )
+    .await;
+    drop(tx);
+    let mut bytes = vec![];
+    while let Some(chunk) = rx.recv().await {
+        bytes.extend(chunk.unwrap());
+    }
+    (forwarded, bytes)
+}
+
+/// With the length announced, an upload that ends short or runs long is
+/// refused; one of that length is not.
+#[tokio::test]
+async fn test_forward_upload_checks_the_announced_length() {
+    let (forwarded, _) = forward(vec![upload_data(b"abc")], u64::MAX, Some(3)).await;
+    assert_eq!(forwarded.unwrap(), 3);
+
+    let (forwarded, _) = forward(vec![upload_data(b"ab")], u64::MAX, Some(3)).await;
+    let status = forwarded.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert!(status.message().contains("2 of the 3"), "{status:?}");
+
+    let (forwarded, bytes) = forward(
+        vec![upload_data(b"ab"), upload_data(b"cd")],
+        u64::MAX,
+        Some(3),
+    )
+    .await;
+    let status = forwarded.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(bytes, b"ab", "the chunk past the length isn't forwarded");
+
+    // Without it, any length up to the limit goes.
+    let (forwarded, _) = forward(vec![upload_data(b"ab")], u64::MAX, None).await;
+    assert_eq!(forwarded.unwrap(), 2);
+}
+
+/// The chunk that crosses the limit isn't forwarded.
+#[tokio::test]
+async fn test_forward_upload_stops_at_the_limit() {
+    let (forwarded, bytes) = forward(vec![upload_data(b"abc"), upload_data(b"def")], 5, None).await;
+    let status = forwarded.unwrap_err();
+    assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+    assert_eq!(bytes, b"abc");
+    let (forwarded, _) = forward(vec![upload_data(b"abc"), upload_data(b"de")], 5, None).await;
+    assert_eq!(forwarded.unwrap(), 5);
+}
+
+/// An upload that announces more than the limit is refused at once, before
+/// any of it arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_upload_refuses_an_announced_length_over_the_limit() {
+    let uploads = super::Uploads::new(super::UploadLimits {
+        max_bytes: 10,
+        ..Default::default()
+    });
+    // A stream that never sends anything.
+    let mut inbound = futures::stream::pending();
+    let uploaded = tokio::time::timeout(
+        Duration::from_secs(20),
+        super::upload_with(
+            &uploads,
+            Some(11),
+            &mut inbound,
+            Duration::from_secs(60),
+            |_| Ok(()),
+        ),
+    )
+    .await
+    .expect("the length wasn't refused at once");
+    let status = uploaded.unwrap_err();
+    assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+    assert!(status.message().contains("10 bytes"), "{status:?}");
+    // The limit the budget sets counts too.
+    let uploads = super::Uploads::new(super::UploadLimits {
+        max_bytes: 100,
+        max_bytes_in_flight: 10,
+        ..Default::default()
+    });
+    let mut inbound = futures::stream::pending();
+    let uploaded = tokio::time::timeout(
+        Duration::from_secs(20),
+        super::upload_with(
+            &uploads,
+            Some(11),
+            &mut inbound,
+            Duration::from_secs(60),
+            |_| Ok(()),
+        ),
+    )
+    .await
+    .expect("the length over the budget's limit wasn't refused at once");
+    let status = uploaded.unwrap_err();
+    assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+    assert!(status.message().contains("10 bytes"), "{status:?}");
+}
+
+/// Uploads beyond the limit of concurrent uploads wait for a turn, and
+/// write once one ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_uploads_beyond_the_concurrency_limit_wait() {
+    let uploads = std::sync::Arc::new(super::Uploads::new(super::UploadLimits {
+        max_concurrent: 1,
+        ..Default::default()
+    }));
+    let written = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let start = |name: &'static str,
+                 inbound: tokio_stream::wrappers::ReceiverStream<
+        Result<v1alpha::WriteFileRequest, tonic::Status>,
+    >| {
+        let uploads = uploads.clone();
+        let written = written.clone();
+        tokio::spawn(async move {
+            let mut inbound = inbound;
+            super::upload_with(
+                &uploads,
+                None,
+                &mut inbound,
+                Duration::from_secs(60),
+                move |reader| {
+                    written.lock().unwrap().push(name);
+                    let mut content = vec![];
+                    futures::AsyncReadExt::read_to_end(reader, &mut content)
+                        .block_on()
+                        .map_err(|err| tonic::Status::internal(err.to_string()))?;
+                    Ok(content)
+                },
+            )
+            .await
+        })
+    };
+    let (first_tx, first_rx) = tokio::sync::mpsc::channel(4);
+    let first = start(
+        "first",
+        tokio_stream::wrappers::ReceiverStream::new(first_rx),
+    );
+    first_tx.send(Ok(upload_data(b"one"))).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while written.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first upload didn't start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (second_tx, second_rx) = tokio::sync::mpsc::channel(4);
+    let second = start(
+        "second",
+        tokio_stream::wrappers::ReceiverStream::new(second_rx),
+    );
+    second_tx.send(Ok(upload_data(b"two"))).await.unwrap();
+    drop(second_tx);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        *written.lock().unwrap(),
+        ["first"],
+        "the second upload wrote while the first held the only turn"
+    );
+    assert!(!second.is_finished());
+    drop(first_tx);
+    let (content, size) = first.await.unwrap().unwrap();
+    assert_eq!((content.as_slice(), size), (&b"one"[..], 3));
+    let (content, size) = tokio::time::timeout(Duration::from_secs(20), second)
+        .await
+        .expect("the second upload never got a turn")
+        .unwrap()
+        .unwrap();
+    assert_eq!((content.as_slice(), size), (&b"two"[..], 3));
+    assert_eq!(*written.lock().unwrap(), ["first", "second"]);
+}
+
+/// A broken upload's own error is the answer, even when the backend
+/// panics on the aborted stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_upload_error_is_not_hidden_by_a_backend_panic() {
+    let harness = Harness::new().await;
+    let mut inbound = tokio_stream::iter(
+        [upload_data(b"data"), upload_header(&harness)]
+            .into_iter()
+            .map(Ok),
+    );
+    let uploaded = super::upload_with(
+        &super::Uploads::default(),
+        None,
+        &mut inbound,
+        Duration::from_secs(20),
+        |reader| -> Result<(), tonic::Status> {
+            let mut content = vec![];
+            futures::AsyncReadExt::read_to_end(reader, &mut content)
+                .block_on()
+                .ok();
+            panic!("the backend failed");
+        },
+    )
+    .await;
+    let status = uploaded.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+}
+
+/// Empty data messages don't keep an upload alive past its idle timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_empty_data_messages_do_not_reset_the_idle_timeout() {
+    let mut inbound = Box::pin(futures::stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Some((Ok(upload_data(b"")), ()))
+    }));
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let forwarded = tokio::time::timeout(
+        Duration::from_secs(20),
+        super::forward_upload(
+            &mut inbound,
+            &tx,
+            Duration::from_millis(200),
+            &super::Uploads::default(),
+            None,
+            &super::Held::default(),
+        ),
+    )
+    .await
+    .expect("empty messages kept the upload alive");
+    let status = forwarded.unwrap_err();
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+}
+
+/// Starts an upload through `upload_with` on its own task, with a writer
+/// that reads to the end and returns the content, and returns the sender of
+/// its messages and the task.
+type UploadTask = tokio::task::JoinHandle<Result<(Vec<u8>, u64), tonic::Status>>;
+
+fn start_upload(
+    uploads: &std::sync::Arc<super::Uploads>,
+) -> (
+    tokio::sync::mpsc::Sender<Result<v1alpha::WriteFileRequest, tonic::Status>>,
+    UploadTask,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let uploads = uploads.clone();
+    let task = tokio::spawn(async move {
+        let mut inbound = tokio_stream::wrappers::ReceiverStream::new(rx);
+        super::upload_with(
+            &uploads,
+            None,
+            &mut inbound,
+            Duration::from_secs(60),
+            |reader| {
+                let mut content = vec![];
+                futures::AsyncReadExt::read_to_end(reader, &mut content)
+                    .block_on()
+                    .map_err(|err| tonic::Status::internal(err.to_string()))?;
+                Ok(content)
+            },
+        )
+        .await
+    });
+    (tx, task)
+}
+
+/// Uploads `content` to completion through `upload_with`.
+async fn upload_all(
+    uploads: &std::sync::Arc<super::Uploads>,
+    content: &[u8],
+) -> Result<(Vec<u8>, u64), tonic::Status> {
+    let (tx, task) = start_upload(uploads);
+    tx.send(Ok(upload_data(content))).await.unwrap();
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .expect("the upload hung")
+        .unwrap()
+}
+
+/// Waits until `held` says the uploads' state is what the test waits for,
+/// instead of sleeping a fixed time that a loaded machine may outlast.
+async fn until(what: &str, mut held: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !held() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// An upload that waits too long for a turn fails with UNAVAILABLE, which
+/// jjfsd treats as transient, rather than hit jjfsd's own deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_upload_wait_for_a_turn_is_bounded() {
+    let uploads = std::sync::Arc::new(
+        super::Uploads::new(super::UploadLimits {
+            max_concurrent: 1,
+            ..Default::default()
+        })
+        .with_wait(Duration::from_millis(200)),
+    );
+    let (first_tx, first) = start_upload(&uploads);
+    first_tx.send(Ok(upload_data(b"one"))).await.unwrap();
+    until("the first upload has its turn", || {
+        uploads.turns_taken() == 1
+    })
+    .await;
+    let status = upload_all(&uploads, b"two").await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert!(
+        status.message().contains("concurrent uploads is 1"),
+        "{status:?}"
+    );
+    drop(first_tx);
+    assert_eq!(first.await.unwrap().unwrap().0, b"one");
+    assert_eq!(upload_all(&uploads, b"three").await.unwrap().0, b"three");
+}
+
+/// An upload's turn is given back when it fails, when the backend panics,
+/// and when its call is dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_upload_turn_is_released_after_a_failure() {
+    let uploads = std::sync::Arc::new(
+        super::Uploads::new(super::UploadLimits {
+            max_concurrent: 1,
+            ..Default::default()
+        })
+        .with_wait(Duration::from_secs(5)),
+    );
+    // An invalid upload: a second header.
+    let (tx, task) = start_upload(&uploads);
+    tx.send(Ok(upload_data(b"x"))).await.unwrap();
+    tx.send(Ok(v1alpha::WriteFileRequest {
+        msg: Some(v1alpha::write_file_request::Msg::Header(
+            v1alpha::WriteFileHeader::default(),
+        )),
+    }))
+    .await
+    .unwrap();
+    let status = task.await.unwrap().unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(
+        upload_all(&uploads, b"after error").await.unwrap().0,
+        b"after error"
+    );
+
+    // A backend that panics.
+    let mut inbound = tokio_stream::iter([Ok(upload_data(b"x"))]);
+    let status = super::upload_with(
+        &uploads,
+        None,
+        &mut inbound,
+        Duration::from_secs(20),
+        |_| -> Result<(), tonic::Status> { panic!("the backend failed") },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status.code(), Code::Internal, "{status:?}");
+    assert_eq!(
+        upload_all(&uploads, b"after panic").await.unwrap().0,
+        b"after panic"
+    );
+
+    // A call dropped mid-upload.
+    let (tx, task) = start_upload(&uploads);
+    tx.send(Ok(upload_data(b"x"))).await.unwrap();
+    until("the upload has its turn", || uploads.turns_taken() == 1).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        upload_all(&uploads, b"after drop").await.unwrap().0,
+        b"after drop"
+    );
+}
+
+/// Uploads together hold at most the in-flight budget: an upload within
+/// its share needs only its turn, while one larger upload at a time takes
+/// the rest; another larger one that can't get the slot in time fails with
+/// UNAVAILABLE, and gets it once the first ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_uploads_share_the_in_flight_budget() {
+    let uploads = std::sync::Arc::new(
+        super::Uploads::new(super::UploadLimits {
+            max_bytes: 10,
+            max_concurrent: 2,
+            max_bytes_in_flight: 10,
+        })
+        .with_wait(Duration::from_millis(200)),
+    );
+    // Shares of 10 / 4 bytes; the large upload may hold 10 - 2.
+    assert_eq!(uploads.max_bytes(), 8);
+    let (first_tx, first) = start_upload(&uploads);
+    first_tx.send(Ok(upload_data(b"123456"))).await.unwrap();
+    until("the first upload holds the large slot", || {
+        uploads.large_taken()
+    })
+    .await;
+    let status = upload_all(&uploads, b"abcdef").await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert!(
+        status.message().contains("larger than 2 bytes"),
+        "{status:?}"
+    );
+    assert!(status.message().contains("10 bytes"), "{status:?}");
+    // An upload within its share still goes.
+    assert_eq!(upload_all(&uploads, b"ab").await.unwrap().0, b"ab");
+    drop(first_tx);
+    assert_eq!(first.await.unwrap().unwrap().0, b"123456");
+    assert_eq!(upload_all(&uploads, b"abcdef").await.unwrap().0, b"abcdef");
+}
+
+/// A per-file limit above what the in-flight budget allows one upload is
+/// lowered to that: such a file could never be held.
+#[test]
+fn test_upload_size_limit_is_at_most_the_budget() {
+    let uploads = super::Uploads::new(super::UploadLimits {
+        max_bytes: 100,
+        max_bytes_in_flight: 10,
+        ..Default::default()
+    });
+    assert_eq!(uploads.max_bytes(), 10);
+}
+
+/// The defaults bound jj-daemon's memory for uploads to 1 GiB: 8 shares
+/// of 64 MiB, and 512 MiB more for one large upload, whose file limit of
+/// 512 MiB fits.
+#[test]
+fn test_upload_limit_defaults() {
+    let limits = super::UploadLimits::default();
+    assert_eq!(
+        limits,
+        super::UploadLimits {
+            max_bytes: 512 << 20,
+            max_concurrent: 8,
+            max_bytes_in_flight: 1 << 30,
+        }
+    );
+    assert_eq!(limits.share(), 64 << 20);
+    assert_eq!(limits.largest_upload(), 576 << 20);
+    assert_eq!(super::Uploads::new(limits).max_bytes(), 512 << 20);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1370,4 +1910,109 @@ async fn test_stats_count_fetches_on_server() {
     assert_eq!(fetches_of(&ranged, "other"), (0, 0));
     assert_eq!(ranged.vfs_requests["read_file"], 2);
     assert_monotonic(&read, &ranged);
+}
+
+/// Two uploads that each fit on their own both get written, even when
+/// together they outgrow the budget part way through: neither waits for
+/// budget that the other holds while it waits too.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_two_large_uploads_do_not_stall_each_other() {
+    let uploads = std::sync::Arc::new(
+        super::Uploads::new(super::UploadLimits {
+            max_bytes: 8,
+            max_concurrent: 2,
+            max_bytes_in_flight: 10,
+        })
+        .with_wait(Duration::from_secs(2)),
+    );
+    let (first_tx, first) = start_upload(&uploads);
+    let (second_tx, second) = start_upload(&uploads);
+    // Each takes more than half of the budget's first half...
+    first_tx.send(Ok(upload_data(b"aaaaa"))).await.unwrap();
+    until("the first upload holds the large slot", || {
+        uploads.large_taken()
+    })
+    .await;
+    second_tx.send(Ok(upload_data(b"bbbbb"))).await.unwrap();
+    // Lets the second upload reach its wait for the slot; if it hasn't by
+    // then, the test still passes, it just checks less.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // ...and then needs more to finish.
+    first_tx.send(Ok(upload_data(b"AAA"))).await.unwrap();
+    drop(first_tx);
+    second_tx.send(Ok(upload_data(b"BBB"))).await.unwrap();
+    drop(second_tx);
+    let first = tokio::time::timeout(Duration::from_secs(20), first)
+        .await
+        .expect("the first upload hung")
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(20), second)
+        .await
+        .expect("the second upload hung")
+        .unwrap();
+    assert_eq!(first.unwrap().0, b"aaaaaAAA");
+    assert_eq!(second.unwrap().0, b"bbbbbBBB");
+}
+
+/// Uploads that write as many at once as they may, and stall, leave
+/// threads for every other request: `ReadTree` and `ReadFile` still answer
+/// on a runtime whose blocking pool is no larger than the upload limit.
+#[test]
+fn test_stalled_uploads_leave_threads_for_other_requests() {
+    const THREADS: usize = 2;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(THREADS)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let harness = Harness::new().await;
+        harness.set_wc_files(&[("file", Content::File(b"content\n"))]);
+        harness.daemon().vfs.set_upload_limits(super::UploadLimits {
+            max_concurrent: THREADS,
+            ..Default::default()
+        });
+        let mut client = harness.objects().await;
+        let root = root_tree(&mut client).await;
+        // Uploads that send a chunk, and then nothing.
+        let mut stalled = vec![];
+        for _ in 0..THREADS {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(upload_header(&harness)).await.unwrap();
+            tx.send(upload_data(b"partial")).await.unwrap();
+            let mut client = client.clone();
+            let call = tokio::spawn(async move {
+                client
+                    .write_file(tokio_stream::wrappers::ReceiverStream::new(rx))
+                    .await
+            });
+            stalled.push((tx, call));
+        }
+        // Let every upload take its turn.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let entries = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_tree(&harness, &mut client, "", &root),
+        )
+        .await
+        .expect("ReadTree waited for the stalled uploads");
+        let content = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_file(
+                &harness,
+                &mut client,
+                &file_of(&entries[0]).file_id,
+                0,
+                None,
+            ),
+        )
+        .await
+        .expect("ReadFile waited for the stalled uploads");
+        assert_eq!(content.concat(), b"content\n");
+        for (tx, call) in stalled {
+            drop(tx);
+            call.await.unwrap().unwrap();
+        }
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
 }
