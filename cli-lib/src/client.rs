@@ -40,7 +40,7 @@ use crate::ClientError;
 use crate::check_compatibility_response;
 
 /// Capabilities the CLI offers jj-daemon in `CheckCompatibility`.
-const CLIENT_CAPABILITIES: &[&str] = &["interaction.edit_text"];
+const CLIENT_CAPABILITIES: &[&str] = &[jj_daemon_api::capability::EDIT_TEXT];
 
 /// How long jj waits for jj-daemon to answer a request that it answers at
 /// once (connecting, `CheckCompatibility`, `ResolveInvocation`,

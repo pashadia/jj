@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use jj_daemon_api::capability;
 use jj_daemon_api::reason;
 use jj_daemon_api::v1alpha;
 use jj_daemon_api::v1alpha::invocation_service_server::InvocationService;
@@ -232,6 +233,17 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
+/// The capabilities jj-daemon advertises in `CheckCompatibility`: one for
+/// each request variant added to `v1alpha` since its first release, so that
+/// a newer client doesn't send this jj-daemon what it can't run.
+const DAEMON_CAPABILITIES: &[&str] = &[
+    capability::EDIT_TEXT,
+    capability::REVISION_SET_REVSETS,
+    capability::WORKSPACE_FETCH,
+    capability::TRANSACTION_COMMIT,
+    capability::DESCRIPTION_TRAILERS,
+];
+
 #[tonic::async_trait]
 impl LifecycleService for Services {
     async fn check_compatibility(
@@ -252,7 +264,7 @@ impl LifecycleService for Services {
             protocol_version: jj_daemon_api::PROTOCOL_VERSION.to_owned(),
             jj_version: env!("CARGO_PKG_VERSION").to_owned(),
             action_catalog_version: jj_daemon_api::ACTION_CATALOG_VERSION,
-            daemon_capabilities: vec!["interaction.edit_text".to_owned()],
+            daemon_capabilities: DAEMON_CAPABILITIES.iter().map(|&c| c.to_owned()).collect(),
             daemon_instance: self.0.instance.clone(),
         }))
     }

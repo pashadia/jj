@@ -1727,11 +1727,71 @@ fn test_version() {
     }
 }
 
-/// A jj-daemon that answers only `CheckCompatibility`, with another build
-/// and protocol version.
+/// A jj-daemon that answers only `CheckCompatibility`, with another build,
+/// protocol version and capabilities, and `ResolveInvocation`, with the
+/// arguments as they are. It records the transactions it is asked to run
+/// and fails them.
 #[derive(Clone)]
 struct OtherVersion {
     protocol_version: &'static str,
+    capabilities: &'static [&'static str],
+    /// The transactions jj asked this stub to run.
+    transactions: std::sync::Arc<std::sync::Mutex<Vec<jj_daemon_api::v1alpha::TransactionSpec>>>,
+}
+
+#[tonic::async_trait]
+impl jj_daemon_api::v1alpha::transaction_service_server::TransactionService for OtherVersion {
+    type ExecuteTransactionStream = tonic::codegen::tokio_stream::Empty<
+        Result<jj_daemon_api::v1alpha::ExecuteTransactionResponse, tonic::Status>,
+    >;
+
+    /// Records the transaction, then fails as a jj-daemon without the
+    /// service would.
+    async fn execute_transaction(
+        &self,
+        request: tonic::Request<
+            tonic::Streaming<jj_daemon_api::v1alpha::ExecuteTransactionRequest>,
+        >,
+    ) -> Result<tonic::Response<Self::ExecuteTransactionStream>, tonic::Status> {
+        use jj_daemon_api::v1alpha::execute_transaction_request::Message;
+        if let Ok(Some(jj_daemon_api::v1alpha::ExecuteTransactionRequest {
+            message: Some(Message::Begin(spec)),
+        })) = request.into_inner().message().await
+        {
+            self.transactions.lock().unwrap().push(spec);
+        }
+        Err(tonic::Status::unimplemented("not implemented"))
+    }
+
+    async fn get_transaction(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::GetTransactionRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::Transaction>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not implemented"))
+    }
+
+    async fn cancel_transaction(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::CancelTransactionRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::Transaction>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not implemented"))
+    }
+}
+
+#[tonic::async_trait]
+impl jj_daemon_api::v1alpha::invocation_service_server::InvocationService for OtherVersion {
+    async fn resolve_invocation(
+        &self,
+        request: tonic::Request<jj_daemon_api::v1alpha::ResolveInvocationRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::Invocation>, tonic::Status> {
+        let request = request.into_inner();
+        Ok(tonic::Response::new(jj_daemon_api::v1alpha::Invocation {
+            name: "invocations/1".to_owned(),
+            workspace: request.workspace.unwrap_or_default().workspace_name,
+            expanded_args: request.args,
+            ..Default::default()
+        }))
+    }
 }
 
 #[tonic::async_trait]
@@ -1745,6 +1805,7 @@ impl jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleService for Othe
             jj_daemon_api::v1alpha::CheckCompatibilityResponse {
                 protocol_version: self.protocol_version.to_owned(),
                 jj_version: "9.9.9".to_owned(),
+                daemon_capabilities: self.capabilities.iter().map(|&c| c.to_owned()).collect(),
                 ..Default::default()
             },
         ))
@@ -1767,7 +1828,9 @@ impl jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleService for Othe
 
 /// Serves `stub` on `socket` while `f` runs.
 fn with_stub<T>(socket: &Path, stub: OtherVersion, f: impl FnOnce() -> T) -> T {
+    use jj_daemon_api::v1alpha::invocation_service_server::InvocationServiceServer;
     use jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleServiceServer;
+    use jj_daemon_api::v1alpha::transaction_service_server::TransactionServiceServer;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let socket_path = socket.to_owned();
     let thread = std::thread::spawn(move || {
@@ -1783,7 +1846,9 @@ fn with_stub<T>(socket: &Path, stub: OtherVersion, f: impl FnOnce() -> T) -> T {
                     Some((accepted, listener))
                 });
                 tonic::transport::Server::builder()
-                    .add_service(LifecycleServiceServer::new(stub))
+                    .add_service(LifecycleServiceServer::new(stub.clone()))
+                    .add_service(InvocationServiceServer::new(stub.clone()))
+                    .add_service(TransactionServiceServer::new(stub))
                     .serve_with_incoming_shutdown(incoming, async {
                         stopped.await.ok();
                     })
@@ -1822,6 +1887,8 @@ fn test_version_of_another_jj_daemon() {
         &socket,
         OtherVersion {
             protocol_version: "v1beta",
+            capabilities: &[],
+            transactions: Default::default(),
         },
         || client.run_jj(["version"]),
     );
@@ -1837,6 +1904,8 @@ fn test_version_of_another_jj_daemon() {
         &socket,
         OtherVersion {
             protocol_version: "v2",
+            capabilities: &[],
+            transactions: Default::default(),
         },
         || client.run_jj(["version"]),
     );
@@ -1851,6 +1920,224 @@ fn test_version_of_another_jj_daemon() {
             "Warning: jj speaks protocol {}, but jj-daemon speaks protocol v2\n",
             jj_daemon_api::PROTOCOL_VERSION
         )
+    );
+}
+
+/// jj-daemon advertises a capability for each request variant added to
+/// `v1alpha` since its first release.
+#[test]
+fn test_capabilities() {
+    use jj_daemon_api::capability;
+    let contract = Contract::new();
+    let client_root = contract.daemon_env.env_root().join("client");
+    let advertised = block_on(async {
+        let client = jj_cli_lib::Client::connect(&client_root.join(".jj").join("daemon.sock"))
+            .await
+            .unwrap();
+        client
+            .check_compatibility()
+            .await
+            .unwrap()
+            .daemon_capabilities
+    });
+    for expected in [
+        capability::EDIT_TEXT,
+        capability::REVISION_SET_REVSETS,
+        capability::WORKSPACE_FETCH,
+        capability::TRANSACTION_COMMIT,
+        capability::DESCRIPTION_TRAILERS,
+    ] {
+        assert!(
+            advertised.iter().any(|c| c == expected),
+            "{expected} not in {advertised:?}"
+        );
+    }
+}
+
+/// A jj-daemon older than jj, which advertises none of the capabilities
+/// added since: jj sends an equivalent older request where there is one, and
+/// otherwise refuses before sending anything, instead of failing with
+/// jj-daemon's confusing errors.
+#[test]
+fn test_older_jj_daemon() {
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    let socket = contract.daemon.socket.clone();
+    let client = contract.daemon_env.work_dir("client");
+    let transactions = std::sync::Arc::default();
+    let old = || OtherVersion {
+        protocol_version: jj_daemon_api::PROTOCOL_VERSION,
+        capabilities: &[jj_daemon_api::capability::EDIT_TEXT],
+        transactions: std::sync::Arc::clone(&transactions),
+    };
+    // The transaction the stub was last asked to run.
+    let last_sent = || {
+        transactions
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("jj sent no transaction")
+    };
+
+    // Several parents need the ordered `Revsets`: a union would lose their
+    // order.
+    let output = with_stub(&socket, old(), || client.run_jj(["new", "root()", "@"]));
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: jj-daemon is older than jj: it lacks `revision_set.revsets`
+    Hint: Restart jj-daemon (stop `jj-daemon serve` and start it again), then run the command again.
+    [EOF]
+    [exit status: 1]
+    ");
+
+    // One parent goes as a single revset, which any jj-daemon takes: the
+    // request reaches this stub.
+    let output = with_stub(&socket, old(), || client.run_jj(["new", "root()"]));
+    assert!(
+        !output.stderr.normalized().contains("older than jj"),
+        "{output}"
+    );
+    assert!(
+        output.stderr.normalized().contains("not implemented"),
+        "{output}"
+    );
+    let spec = last_sent();
+    let [step, ..] = spec.steps.as_slice() else {
+        panic!("no steps in {spec:?}");
+    };
+    let Some(jj_daemon_api::v1alpha::action::Action::NewCommit(new)) = step
+        .action
+        .as_ref()
+        .and_then(|action| action.action.as_ref())
+    else {
+        panic!("not a new commit: {spec:?}");
+    };
+    assert_eq!(
+        new.location
+            .as_ref()
+            .and_then(|location| location.onto.as_ref()),
+        Some(&jj_daemon_api::v1alpha::RevisionSet {
+            selector: Some(jj_daemon_api::v1alpha::revision_set::Selector::Revset(
+                "root()".to_owned()
+            )),
+        }),
+        "{spec:?}"
+    );
+
+    // An older jj-daemon leaves out the trailers that `jj describe` and
+    // `jj new -m` ask for: refused when trailers are configured, from the
+    // user config or from --config.
+    let trailers = r#"templates.commit_trailers='"Reviewed-by: x\n"'"#;
+    let output = with_stub(&socket, old(), || {
+        client.run_jj(["--config", trailers, "describe", "-m", "x"])
+    });
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: jj-daemon is older than jj: it lacks `description.trailers`
+    Hint: Restart jj-daemon (stop `jj-daemon serve` and start it again), then run the command again.
+    [EOF]
+    [exit status: 1]
+    ");
+    // Without trailers configured, or when the command adds none (`jj new`
+    // without -m while `templates.new_description` is empty, an empty
+    // description), the request goes as before.
+    for args in [&["describe", "-m", "x"][..], &["describe", "-m", ""]] {
+        let output = with_stub(&socket, old(), || client.run_jj(args));
+        assert!(
+            output.stderr.normalized().contains("not implemented"),
+            "{output}"
+        );
+        last_sent();
+    }
+    // jj can't tell whether a scoped table applies (jj-daemon resolves the
+    // repository and workspace paths), so one that sets the template counts.
+    contract.daemon_env.add_config(
+        r#"
+        [[--scope]]
+        --when.commands = ["describe"]
+        templates.commit_trailers = '"Reviewed-by: x\n"'
+        "#,
+    );
+    let output = with_stub(&socket, old(), || client.run_jj(["describe", "-m", "x"]));
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: jj-daemon is older than jj: it lacks `description.trailers`
+    Hint: Restart jj-daemon (stop `jj-daemon serve` and start it again), then run the command again.
+    [EOF]
+    [exit status: 1]
+    ");
+    contract
+        .daemon_env
+        .add_config(r#"templates.commit_trailers = '"Reviewed-by: x\n"'"#);
+    let output = with_stub(&socket, old(), || client.run_jj(["new", "-m", "x"]));
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: jj-daemon is older than jj: it lacks `description.trailers`
+    Hint: Restart jj-daemon (stop `jj-daemon serve` and start it again), then run the command again.
+    [EOF]
+    [exit status: 1]
+    ");
+    for args in [&["new"][..], &["describe", "-m", ""]] {
+        let output = with_stub(&socket, old(), || client.run_jj(args));
+        assert!(
+            output.stderr.normalized().contains("not implemented"),
+            "{output}"
+        );
+        last_sent();
+    }
+
+    // An older jj-daemon would ignore the bookmarks to advance and the
+    // trailers.
+    let output = with_stub(&socket, old(), || client.run_jj(["commit", "-m", "x"]));
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: jj-daemon is older than jj: it lacks `transaction.commit`
+    Hint: Restart jj-daemon (stop `jj-daemon serve` and start it again), then run the command again.
+    [EOF]
+    [exit status: 1]
+    ");
+
+    let output = with_stub(&socket, old(), || client.run_jj(["workspace", "fetch"]));
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: jj-daemon is older than jj: it lacks `workspace.fetch`
+    Hint: Restart jj-daemon (stop `jj-daemon serve` and start it again), then run the command again.
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+/// Stock `jj new` without `-m` fills the description from
+/// `templates.new_description` and then adds the trailers of
+/// `templates.commit_trailers`. A jj-daemon without `description.trailers`
+/// leaves the trailers out, so with both templates set, jj refuses as it
+/// does for `jj new -m`.
+#[test]
+fn test_older_jj_daemon_new_with_a_description_template() {
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    let socket = contract.daemon.socket.clone();
+    let client = contract.daemon_env.work_dir("client");
+    let old = || OtherVersion {
+        protocol_version: jj_daemon_api::PROTOCOL_VERSION,
+        capabilities: &[jj_daemon_api::capability::EDIT_TEXT],
+        transactions: std::sync::Arc::default(),
+    };
+    let output = with_stub(&socket, old(), || {
+        client.run_jj([
+            "--config",
+            r#"templates.new_description='"WIP\n"'"#,
+            "--config",
+            r#"templates.commit_trailers='"Reviewed-by: x\n"'"#,
+            "new",
+        ])
+    });
+    assert!(
+        output
+            .stderr
+            .normalized()
+            .contains("it lacks `description.trailers`"),
+        "{output}"
     );
 }
 

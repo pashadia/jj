@@ -34,6 +34,7 @@ use jj_cli_lib::Client;
 use jj_cli_lib::ClientError;
 use jj_cli_lib::discovery::DaemonWorkspace;
 use jj_cli_lib::recipes;
+use jj_daemon_api::capability;
 use jj_daemon_api::reason;
 use jj_daemon_api::v1alpha;
 use jj_daemon_api::v1alpha::run_query_response::Payload;
@@ -48,6 +49,7 @@ use crate::command_error::CommandError;
 use crate::command_error::internal_error;
 use crate::command_error::user_error;
 use crate::config::ConfigArgKind;
+use crate::config::ConfigEnv;
 use crate::config::config_from_environment;
 use crate::config::default_config_layers;
 use crate::config::parse_config_args;
@@ -275,10 +277,113 @@ enum Request {
     Transaction(v1alpha::TransactionSpec),
 }
 
-/// Translates a parsed command into a request. `stdin` keeps what
+/// Refuses a request that needs `capability` if jj-daemon, as it answered
+/// `CheckCompatibility`, lacks it: it is older than jj.
+fn require(
+    compatibility: &v1alpha::CheckCompatibilityResponse,
+    capability: &str,
+) -> Result<(), CommandError> {
+    jj_cli_lib::require_capability(compatibility, capability).map_err(super::client_error)
+}
+
+/// Whether `spec` asks jj-daemon to add trailers to a description it sets
+/// and that isn't empty (or comes from the editor), as jj-daemon does.
+fn asks_for_trailers(spec: &v1alpha::TransactionSpec) -> bool {
+    use v1alpha::action::Action as A;
+    use v1alpha::description_spec::Source;
+    spec.steps
+        .iter()
+        .filter_map(|step| step.action.as_ref()?.action.as_ref())
+        .filter_map(|action| match action {
+            A::Rewrite(rewrite) => rewrite.description.as_ref(),
+            A::NewCommit(new) => new.description.as_ref(),
+            _ => None,
+        })
+        .any(|description| {
+            description.add_trailers
+                && match &description.source {
+                    Some(Source::Editor(_)) => true,
+                    Some(Source::MessageParagraphs(message)) => {
+                        message.paragraphs.iter().any(|p| !p.is_empty())
+                    }
+                    Some(Source::Exact(text)) => !text.is_empty(),
+                    _ => false,
+                }
+        })
+}
+
+/// Whether `spec` is `jj new` without `-m`: stock jj describes the new commit
+/// from `templates.new_description`, then adds the trailers to it.
+fn new_without_description(command: Option<&str>, spec: &v1alpha::TransactionSpec) -> bool {
+    use v1alpha::action::Action as A;
+    command == Some("new")
+        && spec
+            .steps
+            .iter()
+            .filter_map(|step| step.action.as_ref()?.action.as_ref())
+            .any(|action| matches!(action, A::NewCommit(new) if new.description.is_none()))
+}
+
+/// Whether `templates.{name}` is set, as far as jj can tell without
+/// jj-daemon: from the user config, the environment and `--config`. The
+/// repository's config lives in the backing workspace, which only jj-daemon
+/// reads. A value of the wrong type counts as set: jj-daemon would fail on
+/// it. So does a value in a conditional (`--when`) layer or table: jj-daemon
+/// matches the conditions against the backing workspace's paths, which jj
+/// doesn't know.
+fn template_configured(globals: &Globals, name: &str) -> Result<bool, CommandError> {
+    let config_env = ConfigEnv::from_environment();
+    let mut raw = config_from_environment(default_config_layers());
+    config_env.reload_user_config(&mut raw)?;
+    let args: Vec<(ConfigArgKind, &str)> = globals
+        .config_args
+        .iter()
+        .map(|(kind, text)| (*kind, text.as_str()))
+        .collect();
+    for layer in parse_config_args(&args)? {
+        raw.as_mut().add_layer(layer);
+    }
+    if raw
+        .as_ref()
+        .layers()
+        .iter()
+        .any(|layer| sets_template_conditionally(layer.data.as_table(), name, false))
+    {
+        return Ok(true);
+    }
+    let config = config_env.resolve_config(&raw)?;
+    Ok(config
+        .get::<String>(["templates", name])
+        .map_or(true, |text| !text.is_empty()))
+}
+
+/// Whether `table` (conditional if `conditional`, or if it has a `--when`)
+/// or one of its `--scope` tables sets `templates.{name}` to
+/// anything but an empty string under a condition.
+fn sets_template_conditionally(table: &toml_edit::Table, name: &str, conditional: bool) -> bool {
+    let conditional = conditional || table.contains_key("--when");
+    let sets = table
+        .get("templates")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|templates| templates.get(name))
+        .is_some_and(|item| item.as_str() != Some(""));
+    (conditional && sets)
+        || table
+            .get("--scope")
+            .and_then(toml_edit::Item::as_array_of_tables)
+            .is_some_and(|scopes| {
+                scopes
+                    .iter()
+                    .any(|scope| sets_template_conditionally(scope, name, true))
+            })
+}
+
+/// Translates a parsed command into a request for a jj-daemon that answered
+/// `CheckCompatibility` with `compatibility`. `stdin` keeps what
 /// `describe --stdin` read, so that a later attempt sends the same text.
 fn translate(
     matches: &ArgMatches,
+    compatibility: &v1alpha::CheckCompatibilityResponse,
     context: &mut recipes::Context,
     stdin: &mut Option<String>,
 ) -> Result<Request, CommandError> {
@@ -294,6 +399,14 @@ fn translate(
                 || sub.try_get_raw("insert_before").ok().flatten().is_some()
             {
                 return Err(unsupported("new -A/-B"));
+            }
+            // Several parents go as an ordered `Revsets`. A union of them in
+            // one revset would be no fallback: it orders the parents by the
+            // index, not as given, and `jj new A B` makes A the first
+            // parent. One parent goes as a plain revset (see
+            // `recipes::new_commit`).
+            if revisions.len() > 1 {
+                require(compatibility, capability::REVISION_SET_REVSETS)?;
             }
             Ok(Request::Transaction(recipes::new_commit(
                 context,
@@ -312,6 +425,9 @@ fn translate(
             Ok(Request::Transaction(recipes::edit(context, revision)))
         }
         "commit" => {
+            // An older jj-daemon would ignore the bookmarks to advance and
+            // the trailers, and succeed: no fallback.
+            require(compatibility, capability::TRANSACTION_COMMIT)?;
             // A partial commit needs a tree computed from filesets, which
             // jj-daemon can't do yet.
             if !raw_strings(sub, "paths").is_empty() {
@@ -692,7 +808,8 @@ async fn fetch_with_retries(
         let result = async {
             let client = Client::connect(&workspace.socket).await?;
             reached = true;
-            client.check_compatibility().await?;
+            let compatibility = client.check_compatibility().await?;
+            jj_cli_lib::require_capability(&compatibility, capability::WORKSPACE_FETCH)?;
             sent = true;
             let fetch = client.fetch_workspace(&workspace.workspace, allowed_environment());
             let mut fetch = std::pin::pin!(fetch);
@@ -998,7 +1115,7 @@ async fn attempt(
 ) -> Result<(), AttemptError> {
     let client = Client::connect(&workspace.socket).await?;
     state.reached();
-    client.check_compatibility().await?;
+    let compatibility = client.check_compatibility().await?;
     let (globals, rest) = split_globals(args);
     let cwd = env::current_dir().map_err(internal_error)?;
     let invocation = client
@@ -1062,7 +1179,21 @@ async fn attempt(
             graph: true,
         },
     };
-    let request = translate(&matches, &mut context, &mut state.stdin)?;
+    let request = translate(&matches, &compatibility, &mut context, &mut state.stdin)?;
+    // An older jj-daemon accepts `add_trailers` and leaves the trailers
+    // out: refuse rather than lose them, but only when there are any to add.
+    // `jj new` without `-m` adds them to the description of
+    // `templates.new_description`, if that is set.
+    if let Request::Transaction(spec) = &request
+        && let Err(err) =
+            jj_cli_lib::require_capability(&compatibility, capability::DESCRIPTION_TRAILERS)
+        && (asks_for_trailers(spec)
+            || (new_without_description(matches.subcommand_name(), spec)
+                && template_configured(&globals, "new_description")?))
+        && template_configured(&globals, "commit_trailers")?
+    {
+        return Err(super::client_error(err).into());
+    }
     if !state.warned {
         for warning in &invocation.warnings {
             writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;

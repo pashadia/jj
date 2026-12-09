@@ -42,6 +42,37 @@ pub const PROTOCOL_VERSION: &str = "v1alpha";
 /// crate implements.
 pub const ACTION_CATALOG_VERSION: i32 = 1;
 
+/// Capabilities in `CheckCompatibilityResponse.daemon_capabilities` (and
+/// `client_capabilities`).
+///
+/// `v1alpha` grows without a version bump, and a jj-daemon older than the
+/// client rejects what it doesn't know with confusing errors, or ignores a
+/// field and does something else. So every new request variant (an RPC, a
+/// oneof case, an action, or a field that changes what a request does) gets
+/// a capability here. jj-daemon advertises it once it implements the
+/// variant, and a client checks it before sending the variant: it sends an
+/// equivalent older request if there is one, and otherwise refuses with
+/// "jj-daemon is older than jj".
+pub mod capability {
+    /// jj-daemon asks the client to edit text (`InteractionRequest.edit_text`),
+    /// and the client can answer.
+    pub const EDIT_TEXT: &str = "interaction.edit_text";
+    /// `RevisionSet.revsets`: revset expressions evaluated in the order
+    /// given (`jj new A B`).
+    pub const REVISION_SET_REVSETS: &str = "revision_set.revsets";
+    /// `WorkspaceService.FetchWorkspace` (`jj workspace fetch`).
+    pub const WORKSPACE_FETCH: &str = "workspace.fetch";
+    /// `jj commit` as jj-cli-lib's `recipes::commit` sends it: the
+    /// `AdvanceBookmarks` action and `DescriptionSpec.add_trailers`, which an
+    /// older jj-daemon accepts and ignores, and the checks and hints of
+    /// `CommandKind::COMMIT`.
+    pub const TRANSACTION_COMMIT: &str = "transaction.commit";
+    /// `DescriptionSpec.add_trailers` honoured in every action that takes a
+    /// description (`jj describe`, `jj new -m`). An older jj-daemon accepts
+    /// the field and leaves the trailers out.
+    pub const DESCRIPTION_TRAILERS: &str = "description.trailers";
+}
+
 /// `google.rpc.ErrorInfo.domain` of every error jj-daemon returns.
 pub const ERROR_DOMAIN: &str = "daemon.jj-vcs.dev";
 

@@ -127,6 +127,12 @@ fn client_error(err: ClientError) -> CommandError {
             "jj doesn't start jj-daemon. Start it, or ask whoever runs it on this machine.",
         ),
         ClientError::Untrusted { .. } | ClientError::IncompatibleProtocol { .. } => user_error(err),
+        // The README's advice after an upgrade: jj-daemon runs in the
+        // foreground, so it is restarted by whoever started it.
+        ClientError::MissingCapability { .. } => user_error(err).hinted(
+            "Restart jj-daemon (stop `jj-daemon serve` and start it again), then run the command \
+             again.",
+        ),
         ClientError::Status(status) => status_error(&status),
         ClientError::ConnectionLost(_) | ClientError::NoAnswer(_) => user_error(err),
         ClientError::Protocol(_) => internal_error(err),

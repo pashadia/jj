@@ -20,6 +20,9 @@
 use jj_daemon_api::v1alpha;
 use jj_daemon_api::v1alpha::action::Action as A;
 
+#[cfg(test)]
+mod revset_tests;
+
 /// Per-invocation fields every request carries.
 #[derive(Clone, Debug)]
 pub struct Context {
@@ -74,12 +77,17 @@ fn union(revisions: &[String]) -> String {
 
 /// Revisions given as arguments, evaluated one by one in their order, as
 /// jj-cli's `resolve_revsets_ordered` does: for new parents, whose order
-/// matters.
+/// matters. A single revision goes as a plain revset, which jj-daemon
+/// evaluates the same way, so that a jj-daemon without the capability
+/// `revision_set.revsets` takes it too; only several need `Revsets`.
 fn ordered(revisions: &[String]) -> v1alpha::RevisionSet {
-    v1alpha::RevisionSet {
-        selector: Some(v1alpha::revision_set::Selector::Revsets(v1alpha::Revsets {
-            revsets: revisions.to_vec(),
-        })),
+    match revisions {
+        [revision] => revset(revision),
+        _ => v1alpha::RevisionSet {
+            selector: Some(v1alpha::revision_set::Selector::Revsets(v1alpha::Revsets {
+                revsets: revisions.to_vec(),
+            })),
+        },
     }
 }
 
