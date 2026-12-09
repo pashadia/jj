@@ -110,9 +110,9 @@ impl Contract {
     fn new() -> Self {
         let mut daemon_env = TestEnvironment::default();
         let mut stock_env = TestEnvironment::default();
-        // jj-cli renders `.local()` times in the time zone of the process
-        // that renders them, here jj-daemon's (this process), not the
-        // client's. Show UTC, so that both sides agree on every machine.
+        // Show UTC times, as these snapshots predate jj-daemon rendering
+        // `.local()` in the client's time zone;
+        // `test_local_times_use_client_time_zone` covers that.
         for env in [&mut daemon_env, &mut stock_env] {
             env.add_config(
                 r#"template-aliases.'format_timestamp(timestamp)' = 'timestamp.utc().format("%Y-%m-%d %H:%M:%S")'"#,
@@ -2515,5 +2515,111 @@ aliases.qlog = ["log", "--quiet"]"#,
         client.run_jj(["op", "log", "-n", "1", "--no-graph", "-T", "description"]),
         @r"
     add workspace 'default'[EOF]
+    ");
+}
+
+/// `.local()` times use the client's time zone, not jj-daemon's: jj-daemon
+/// runs in this process, in the machine's zone, and the client asks for
+/// UTC+02:17, which no real zone uses.
+#[test]
+fn test_local_times_use_client_time_zone() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.both(|env, _dir| {
+        env.add_config(
+            r#"template-aliases.'format_timestamp(timestamp)' = 'timestamp.local().format("%Y-%m-%d %H:%M:%S %:z")'"#,
+        );
+    });
+    fn with_offset(cmd: &mut assert_cmd::Command) -> &mut assert_cmd::Command {
+        cmd.env("JJ_TZ_OFFSET_MINS", "137")
+    }
+    insta::assert_snapshot!(contract.run_with(&["log"], with_offset), @"
+    @  rlvkpnrz test.user@example.com 2001-02-02 23:22:08 +02:17 1793df28
+    │  (empty) (no description set)
+    ○  qpvuntsm test.user@example.com 2001-02-02 23:22:08 +02:17 8466042f
+    │  first
+    ◆  zzzzzzzz root() 00000000
+    [EOF]
+    ");
+    insta::assert_snapshot!(
+        contract.run_with(&["log", "--no-graph", "-r", "@-", "-T", "committer.timestamp().local() ++ \"\\n\""], with_offset),
+        @"
+    2001-02-02 23:22:08.000 +02:17
+    [EOF]
+    "
+    );
+}
+
+/// Client offsets render as in stock jj: as given up to jiff's ±25:59,
+/// in UTC beyond that, never in jj-daemon's zone.
+#[test]
+fn test_local_times_with_large_client_offsets() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    let offset_with = |mins: &'static str| {
+        let output = contract.run_with(
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                "@-",
+                "-T",
+                r#"committer.timestamp().local().format("%:z") ++ "\n""#,
+            ],
+            move |cmd| cmd.env("JJ_TZ_OFFSET_MINS", mins),
+        );
+        output.stdout.into_raw()
+    };
+    assert_eq!(offset_with("1200"), "+20:00\n");
+    assert_eq!(offset_with("-1559"), "-25:59\n");
+    assert_eq!(offset_with("1560"), "+00:00\n");
+    assert_eq!(offset_with("99999"), "+00:00\n");
+}
+
+/// Descriptions wrap at the client's terminal width, not jj-daemon's.
+#[test]
+fn test_log_wraps_at_client_width() {
+    let mut contract = Contract::new();
+    contract.write_and_run(
+        &[("a.txt", "hello\n")],
+        &[
+            "commit",
+            "-m",
+            "a rather long description that wraps at a narrow terminal width of thirty columns",
+        ],
+    );
+    contract.both(|env, _dir| env.add_config("ui.log-word-wrap = true"));
+    fn narrow(cmd: &mut assert_cmd::Command) -> &mut assert_cmd::Command {
+        cmd.env("COLUMNS", "30")
+    }
+    insta::assert_snapshot!(contract.run_with(&["log"], narrow), @"
+    @  rlvkpnrz
+    │  test.user@example.com
+    │  2001-02-02 21:05:08
+    │  664942a1
+    │  (empty) (no description
+    │  set)
+    ○  qpvuntsm
+    │  test.user@example.com
+    │  2001-02-02 21:05:08
+    │  1a4151bf
+    │  a rather long description
+    │  that wraps at a narrow
+    │  terminal width of thirty
+    │  columns
+    ◆  zzzzzzzz root() 00000000
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run_with(&["log", "--no-graph"], narrow), @"
+    rlvkpnrz test.user@example.com
+    2001-02-02 21:05:08 664942a1
+    (empty) (no description set)
+    qpvuntsm test.user@example.com
+    2001-02-02 21:05:08 1a4151bf
+    a rather long description that
+    wraps at a narrow terminal
+    width of thirty columns
+    zzzzzzzz root() 00000000
+    [EOF]
     ");
 }

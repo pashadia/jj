@@ -1175,6 +1175,7 @@ async fn attempt(
             }
             .into(),
             terminal_width: i32::try_from(ui.term_width()).unwrap_or(0),
+            local_tz_offset_minutes: Some(crate::template_builder::local_tz_offset_mins()),
             template: String::new(),
             graph: true,
         },

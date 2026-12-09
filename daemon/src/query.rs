@@ -92,7 +92,11 @@ pub fn ui_for(config: &StackedConfig, render: &Render) -> Result<Ui, DaemonError
             .map_err(DaemonError::internal)?;
     }
     config.add_layer(layer);
-    Ui::with_config(&config).map_err(DaemonError::internal_debug)
+    let mut ui = Ui::with_config(&config).map_err(DaemonError::internal_debug)?;
+    if let Ok(width @ 1..) = usize::try_from(render.width) {
+        ui.set_term_width(width);
+    }
+    Ok(ui)
 }
 
 /// Template machinery for one request.
@@ -208,6 +212,8 @@ pub fn render_log(
     };
     let template = templates.commit_template(&template_text, &["log", "commit"])?;
     let store = repo.store();
+    let with_content_format =
+        LogContentFormat::new(&ui, settings).map_err(DaemonError::internal)?;
     let mut out: Vec<u8> = Vec::new();
     if args.no_graph {
         let mut ids = ids;
@@ -220,8 +226,11 @@ pub fn render_log(
         let mut formatter = ui.new_formatter(&mut out);
         for id in ids {
             let commit = store.get_commit(&id).map_err(DaemonError::internal)?;
-            template
-                .format(&commit, formatter.as_mut())
+            with_content_format
+                .write(formatter.as_mut(), async |formatter| {
+                    template.format(&commit, formatter)
+                })
+                .block_on()
                 .map_err(DaemonError::internal)?;
         }
         drop(formatter);
@@ -233,8 +242,6 @@ pub fn render_log(
             .map_err(DaemonError::internal)?,
     )?;
     let graph_style = GraphStyle::from_settings(settings).map_err(DaemonError::internal)?;
-    let with_content_format =
-        LogContentFormat::new(&ui, settings).map_err(DaemonError::internal)?;
     let use_elided_nodes = settings
         .get_bool("ui.log-synthetic-elided-nodes")
         .unwrap_or(true);
@@ -926,10 +933,7 @@ pub fn render_show(
     if reversed {
         ids.reverse();
     }
-    let width = usize::try_from(render.width)
-        .ok()
-        .filter(|w| *w > 0)
-        .unwrap_or_else(|| ui.term_width());
+    let width = ui.term_width();
     let mut out = Vec::new();
     let mut formatter = ui.new_formatter(&mut out);
     for id in ids {
@@ -974,10 +978,7 @@ pub fn render_diff(
         copy_records.add_records(records);
     }
     let ui = ui_for(&invocation.config, render)?;
-    let width = usize::try_from(render.width)
-        .ok()
-        .filter(|w| *w > 0)
-        .unwrap_or_else(|| ui.term_width());
+    let width = ui.term_width();
     let mut out = Vec::new();
     let mut formatter = ui.new_formatter(&mut out);
     renderer

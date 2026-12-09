@@ -572,7 +572,7 @@ pub struct RenderOptions {
     /// Colour mode chosen by the client after terminal detection.
     #[prost(enumeration = "ColorMode", tag = "2")]
     pub color: i32,
-    /// Terminal width in columns, 0 if not a terminal.
+    /// Terminal width in columns; 0 for jj-daemon's own.
     #[prost(int32, tag = "3")]
     pub terminal_width: i32,
     /// Template text or config key (e.g. "templates.log").
@@ -581,6 +581,10 @@ pub struct RenderOptions {
     /// Draw the graph.
     #[prost(bool, tag = "5")]
     pub graph: bool,
+    /// Time zone of `.local()` timestamps, in minutes east of UTC; unset for
+    /// jj-daemon's own.
+    #[prost(int32, optional, tag = "6")]
+    pub local_tz_offset_minutes: ::core::option::Option<i32>,
 }
 /// Client -> daemon messages of RunQuery.
 #[allow(clippy::all)]
