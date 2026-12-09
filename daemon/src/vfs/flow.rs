@@ -1743,6 +1743,7 @@ fn snapshot_once(
                 &repo,
                 &wc_commit,
                 &result.base_root_tree_id,
+                claim.as_ref(),
             )?,
             None => Some(false),
         };
@@ -1783,7 +1784,17 @@ fn snapshot_once(
             .start_working_copy_mutation()
             .block_on()
             .map_err(backend)
-            .and_then(|locked| follow(daemon, &key, locked, &snapshotted.repo, &wc_commit, &served))
+            .and_then(|locked| {
+                follow(
+                    daemon,
+                    &key,
+                    locked,
+                    &snapshotted.repo,
+                    &wc_commit,
+                    &served,
+                    claim.as_ref(),
+                )
+            })
             .map(|followed| snapshotted.follow_skipped = followed.is_none());
     }
     if let Some(mut notice) = recorded.notice {
@@ -1911,7 +1922,9 @@ fn reload_head(
 /// into `@` as above. Checking `@`'s tree out at once, keeping later
 /// writes, would put them on top of `@`'s version of their files, and the
 /// next snapshot would record them as edits of that version, silently
-/// undoing the other side's change.
+/// undoing the other side's change. In jj-server, everything written is
+/// sent to the server before jjfsd checks out (see
+/// [`crate::server::flush_staged_writes`]).
 ///
 /// In jj-server (`claim`), the workspace's record must be at an operation
 /// the new one builds on: checked before jjfsd checks out, and moved with
@@ -2382,6 +2395,22 @@ fn record_writes(
             _ => None,
         };
 
+        // In jj-server, everything written above goes to the server before
+        // jjfsd retires the writes: until the publish, the client library
+        // may hold it only in this process. If that fails, jjfsd keeps the
+        // writes (or, after a refused publish, the pending record does), and
+        // the snapshot is tried again.
+        if let Some(claim) = claim
+            && let Err(err) = claim.flush(
+                &wc_id,
+                recorded.operation().map(Operation::id),
+                std::slice::from_ref(&with_writes_root),
+            )
+        {
+            recorded.leave_unpublished();
+            return Err(err);
+        }
+
         let operation_id = match &recorded {
             Recorded::Nothing => None,
             Recorded::Linear(unpublished) => Some(unpublished.operation().id().clone()),
@@ -2723,12 +2752,19 @@ fn follow(
     repo: &ReadonlyRepo,
     wc_commit: &Commit,
     base: &[u8],
+    claim: Option<&crate::server::Claim>,
 ) -> Result<Option<bool>, DaemonError> {
     let tree = wc_commit.tree();
     let root = flatten(&tree).block_on().map_err(backend)?.to_bytes();
     let wc = vfs_locked(&mut locked);
     let checked_out = root != base;
     if checked_out {
+        // In jj-server, the tree jjfsd serves goes to the server first: its
+        // flattened form, written just now if `@` has conflicts, is named by
+        // no commit or operation.
+        if let Some(claim) = claim {
+            claim.flush(wc_commit.id(), None, std::slice::from_ref(&root))?;
+        }
         wc.record_pending(Pending {
             operation_id: None,
             at_operation_id: Some(repo.op_id().clone()),
@@ -2811,6 +2847,18 @@ pub(crate) fn check_out_before_publish(
     };
     if served == root {
         return Ok(());
+    }
+    // In jj-server, the command's objects and operation go to the server
+    // before jjfsd serves its tree, which a re-attach would otherwise
+    // publish without them.
+    if let Some(config) = crate::server::config_of(workspace)? {
+        crate::server::flush_staged_writes(
+            &config,
+            wc_id,
+            Some(operation.id()),
+            std::slice::from_ref(&root),
+            crate::server::CLAIM_TIMEOUT,
+        )?;
     }
     let wc = workspace
         .working_copy()

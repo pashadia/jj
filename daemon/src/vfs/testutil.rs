@@ -767,6 +767,24 @@ impl ScriptedJjfsd {
             .unwrap()
     }
 
+    /// Waits for `done`, or for a request from jj-daemon, whichever comes
+    /// first: `Err` with the request if it does. `done` taking over 20
+    /// seconds fails the test.
+    pub async fn race<T>(
+        &mut self,
+        done: impl Future<Output = T>,
+    ) -> Result<T, v1alpha::control_from_daemon::Msg> {
+        tokio::select! {
+            output = done => Ok(output),
+            message = self.inbound.message() => {
+                Err(message.unwrap().expect("the stream ended").msg.unwrap())
+            }
+            () = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
+                panic!("not done within 20 seconds")
+            }
+        }
+    }
+
     /// Checks that jj-daemon sends no request for a while.
     pub async fn expect_no_request(&mut self) {
         let next = tokio::time::timeout(
@@ -837,13 +855,19 @@ impl super::throttle::Clock for ManualClock {
 }
 
 impl Harness {
+    /// Where the backing repository is in jj-server (a backing workspace in
+    /// jj-server only).
+    pub fn server_config(&self) -> jj_server_lib::util::JjServerConfig {
+        jj_server_lib::util::JjServerConfig::load_from_store(
+            &self.backing.join(".jj").join("repo").join("store"),
+        )
+        .unwrap()
+    }
+
     /// The operation id `default`'s record on jj-server names (a backing
     /// workspace in jj-server only).
     pub fn record_operation(&self) -> Vec<u8> {
-        let config = jj_server_lib::util::JjServerConfig::load_from_store(
-            &self.backing.join(".jj").join("repo").join("store"),
-        )
-        .unwrap();
+        let config = self.server_config();
         jj_server_lib::util::run_async(move || async move {
             let mut client =
                 jj_server_lib::util::connect_workspace_client(config.server_url).await?;

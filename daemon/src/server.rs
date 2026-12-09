@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use jj_lib::backend::CommitId;
 use jj_lib::default_backend_factories::default_backend_factories;
 use jj_lib::default_backend_factories::default_working_copy_factories;
 use jj_lib::local_working_copy::LocalWorkingCopyFactory;
@@ -70,13 +71,17 @@ use crate::error::DaemonError;
 /// operation the command didn't build on.
 pub const WORKSPACE_MOVED_ON_SERVER: &str = "WORKSPACE_MOVED_ON_SERVER";
 
+/// The reason of the error when objects written in jj-server's client
+/// library couldn't be sent to jj-server.
+pub const WRITES_NOT_ON_SERVER: &str = "WRITES_NOT_ON_SERVER";
+
 /// The name of jj-server's stores (backend, operation store, operation heads
 /// store, index) and working copy.
 const JJ_SERVER: &str = "jj_server";
 
-/// How long a claim waits for jj-server, as jj-server's own working copy
-/// waits for its sync.
-const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a claim, or a flush of written objects, waits for jj-server, as
+/// jj-server's own working copy waits for its sync.
+pub(crate) const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many operations back from the new one a claim looks for the record's
 /// operation. Further back, the record counts as moved.
@@ -241,6 +246,23 @@ impl Claim {
         }
     }
 
+    /// Sends jj-server the objects written for this workspace's repository
+    /// that jj-server's client library still holds in memory, and checks
+    /// that `commit`, `operation` and the trees `roots` are there (see
+    /// [`flush_staged_writes`]).
+    ///
+    /// # Errors
+    ///
+    /// `WRITES_NOT_ON_SERVER` if they couldn't all be sent, or aren't there.
+    pub fn flush(
+        &self,
+        commit: &CommitId,
+        operation: Option<&OperationId>,
+        roots: &[Vec<u8>],
+    ) -> Result<(), DaemonError> {
+        flush_staged_writes(&self.config, commit, operation, roots, self.timeout)
+    }
+
     fn moved(&self) -> DaemonError {
         let mut err = DaemonError::new(
             tonic::Code::FailedPrecondition,
@@ -350,6 +372,159 @@ impl Claim {
         .map_err(DaemonError::internal)
     }
 }
+
+/// Sends jj-server every object written to `config`'s repository that
+/// jj-server's client library still holds in memory, then checks that
+/// jj-server has the commit `commit`, the operation `operation` (if any) and
+/// the root trees `roots`, all within `timeout`.
+///
+/// The client library stages small files, symlinks, trees, commits, views
+/// and operations in this process and sends them only when something needs
+/// them on the server, such as a publish. Call this before anything outside
+/// this process depends on them: once jjfsd checks out a tree, it retires the
+/// writes the snapshot saw, and if jj-daemon then stopped before publishing,
+/// objects still held here would exist nowhere.
+///
+/// A flush that succeeds doesn't prove that the objects are on the server:
+/// every store of the repository in this process shares one batch, and if
+/// another flush of it (a load of the operation heads, a large file) was
+/// refused for good, the client library dropped the whole batch, ours too,
+/// and reported the error to that caller. Hence the check, with RPCs of its
+/// own that read jj-server rather than that batch. Checking the commit and
+/// the operation is enough because jj-server refuses an object whose
+/// dependencies it doesn't hold: a commit whose parents or root tree are
+/// missing, a tree whose entries are missing, and an operation whose view or
+/// parent operations are missing. So a commit on jj-server implies its trees
+/// and files, and an operation implies its view. A tree that jjfsd is asked
+/// to check out but that no commit names (the flattened form of a tree with
+/// conflicts, or a snapshot's writes on the tree they were made on) is
+/// checked by itself: its root, in `roots`.
+///
+/// # Errors
+///
+/// `WRITES_NOT_ON_SERVER` if the objects couldn't all be sent, or the
+/// commit, the operation or a root isn't on jj-server after the flush. The client
+/// library keeps what it couldn't send, to send again, unless jj-server
+/// refused it for good.
+pub fn flush_staged_writes(
+    config: &JjServerConfig,
+    commit: &CommitId,
+    operation: Option<&OperationId>,
+    roots: &[Vec<u8>],
+    timeout: Duration,
+) -> Result<(), DaemonError> {
+    let not_sent = |err: &dyn std::fmt::Display| {
+        DaemonError::new(
+            tonic::Code::Unavailable,
+            WRITES_NOT_ON_SERVER,
+            format!("Cannot send the written objects to jj-server: {err}"),
+        )
+    };
+    #[cfg(test)]
+    let fault = FLUSH_FAULTS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(url, _)| *url == config.server_url)
+        .map(|(_, fault)| *fault);
+    #[cfg(test)]
+    if fault == Some(FlushFault::Fail) {
+        return Err(not_sent(&"refused by the test"));
+    }
+    let batcher = jj_server_lib::write_batcher::get_shared_write_batcher(
+        &config.server_url,
+        config.effective_project_id(),
+        &config.repo_id,
+    );
+    #[cfg(test)]
+    let batcher = batcher.filter(|_| fault != Some(FlushFault::SendNothing));
+    let config = config.clone();
+    let commit = commit.clone();
+    let operation = operation.cloned();
+    let roots = roots.to_vec();
+    jj_server_lib::util::run_async(move || async move {
+        let checked = async {
+            // Always flushed, even when nothing seems staged: the flush waits
+            // for one already in flight, whose objects may not be on the
+            // server yet.
+            if let Some(batcher) = batcher {
+                batcher.flush_all().await?;
+            }
+            confirm_on_server(&config, &commit, operation.as_ref(), &roots).await
+        };
+        tokio::time::timeout(timeout, checked)
+            .await
+            .map_err(|_| format!("jj-server didn't take them within {timeout:?}"))?
+    })
+    .map_err(|err| not_sent(&err))
+}
+
+/// Checks that jj-server has `commit`, `operation` and the root trees
+/// `roots`, reading jj-server itself rather than what the client library
+/// holds back.
+async fn confirm_on_server(
+    config: &JjServerConfig,
+    commit: &CommitId,
+    operation: Option<&OperationId>,
+    roots: &[Vec<u8>],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut backend =
+        jj_server_lib::util::connect_backend_client(config.server_url.clone()).await?;
+    backend
+        .read_commit(jj_server_common::backend::ReadCommitRequest {
+            project_id: config.effective_project_id().to_owned(),
+            commit_id: commit.as_bytes().to_vec(),
+        })
+        .await
+        .map_err(|status| format!("commit {} isn't on jj-server: {status}", commit.hex()))?;
+    for root in roots {
+        backend
+            .read_tree(jj_server_common::backend::ReadTreeRequest {
+                project_id: config.effective_project_id().to_owned(),
+                tree_id: root.clone(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|status| {
+                format!(
+                    "tree {} isn't on jj-server: {status}",
+                    jj_lib::hex_util::encode_hex(root)
+                )
+            })?;
+    }
+    if let Some(operation) = operation {
+        let mut op_store =
+            jj_server_lib::util::connect_op_store_client(config.server_url.clone()).await?;
+        op_store
+            .read_operation(jj_server_common::op_store::ReadOperationRequest {
+                repo_id: config.repo_id.clone(),
+                operation_id: operation.as_bytes().to_vec(),
+            })
+            .await
+            .map_err(|status| {
+                format!("operation {} isn't on jj-server: {status}", operation.hex())
+            })?;
+    }
+    Ok(())
+}
+
+/// What [`flush_staged_writes`] does wrong for a jj-server address
+/// (`server_url`), for tests of what a bad flush leaves.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushFault {
+    /// The flush fails, as if jj-server refused the writes.
+    Fail,
+    /// The flush succeeds without sending anything, as when another flush
+    /// of the repository's writes in this process was refused for good and
+    /// the client library dropped them.
+    SendNothing,
+}
+
+/// The [`FlushFault`] of each jj-server address that has one.
+#[cfg(test)]
+pub(crate) static FLUSH_FAULTS: std::sync::Mutex<Vec<(String, FlushFault)>> =
+    std::sync::Mutex::new(vec![]);
 
 /// Makes the written `operation` an operation head, without a workspace
 /// record.
