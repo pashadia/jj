@@ -62,6 +62,15 @@ The pins are in one `env:` block at the top of
   necessarily this workspace's revision: the harness itself builds from here,
   the system under test from the pin.
 
+To test candidate revisions without a pin bump, run the workflow by hand
+(`workflow_dispatch`, for example `gh workflow run acceptance.yml --ref
+<branch> -f fork_daemon_rev=<commit>`). Its inputs `fork_daemon_rev`,
+`jj_vfs_rev` and `jj_server_rev` (a commit or a branch) override the pins,
+and `fork_daemon_repo`, `jj_vfs_repo` and `jj_server_repo` the repositories,
+for a candidate in another fork. An empty input keeps the pin. The job
+summary starts with the repository and commit of each component built,
+marked when it is not the pin.
+
 Every command line the tests use is in `src/launch.rs`, marked provisional.
 When jjfsd's or jj-daemon's flags change, only that file changes.
 
@@ -84,6 +93,10 @@ When jjfsd's or jj-daemon's flags change, only that file changes.
   * the body passes: the test fails with `FIXED: <test> passes now; remove
     expect_red(...)` and is reported as `fixed`;
   * any other failure, including a `RED:` for another reason, fails the test.
+  * nested, the inner `expect_red` passes a `RED:` it does not expect on to
+    the outer one: a server variant is red first because its backend
+    cannot load, and behind that for its own reason, which then stays
+    known red when the backend works.
 
   A red test fails at the first step that needs the missing piece: the
   launch adapter reports a missing feature as `RED: not implemented: ...`,
@@ -108,28 +121,50 @@ Every flow test has one body and two test functions, `<flow>::local` and
 * `local`: jj-daemon on a local backing jj repository (`jj-daemon workspace
   add-vfs --backing`), as jj-vfs's `scripts/e2e-smoke.sh` does.
 * `server`: the fixture is imported into jj-server (memory store) with
-  `server import-git --create`, which creates no workspace; `server clone -r
-  main --workspace-name default` creates the workspace record; jj-daemon is
-  to load the workspace from jj-server (`serve --server <url>`, provisional).
-  Today every server test is known red at `workspace add-vfs` without
-  `--backing`. At the pin jj-daemon refuses with "--backing is required until
-  jj-daemon loads workspaces from jj-server"; the agreed text, which
-  jj-daemon is to print from `add-vfs` or `serve --server`, starts with
-  "jj-daemon: server connection not implemented". The harness accepts either
-  line, quotes it, and reports `RED: not implemented: jj-daemon: server
-  connection not implemented (...)`. Only jj-daemon's own refusal is a known
-  red: once `add-vfs` accepts a workspace without `--backing`, a `serve`
-  without `--server` fails the test, and `src/launch.rs` needs jj-daemon's
-  flag name.
+  `server import-git --create`, which creates no workspace; jj-server's
+  `server clone -r main --workspace-name default` creates the workspace
+  record and a local workspace whose repository stays in jj-server
+  (`server-ws`), and `jj-daemon workspace add-vfs --backing server-ws`
+  serves it, as in fork PR #51 (`--backing` is required there; `serve` has
+  no server flag). After `add-vfs` the harness deletes everything in
+  `server-ws` but `.jj`: the VFS working copy does not use the checked-out
+  files, and nothing may serve them. The second mount's backing is a copy of `server-ws`'s
+  `.jj`, as `server clone` refuses a workspace name that exists. #51 needs
+  jj-server's `PublishOperation` with `workspace` (jj-server PR #170), so
+  `JJ_SERVER_REV` moves with `FORK_DAEMON_REV`.
+  Today every server test is known red at `workspace add-vfs`: the pinned
+  jj-daemon has no jj-server store factories and prints "jj-daemon: Cannot
+  read the repo". That line, on a backing whose store type is `jj_server`,
+  is the known red only for the jj-daemon commit known to lack those
+  factories (`DAEMON_REV_WITHOUT_SERVER_STORES` in `src/launch.rs`, the pin
+  2986ee59). The tests read the commit under test from `JJ_DAEMON_REV`: CI
+  sets it to the commit it checked out, and `dev.sh bins` records the
+  commit of `FORK_DAEMON_DIR` (after a snapshot, so local changes give
+  another commit), which `dev.sh test` passes on. Any other revision, or
+  none, fails the test with the line. The known red
+  is reported as `RED: not implemented: jj-daemon cannot load a backing
+  workspace whose repository is in jj-server (...)`; any other failure
+  fails the test.
 
 Both backends use repository id `fixture` and workspace name `default`.
 
 An observer reads the backend from outside the stack: on `local`, the fork's
 `jj --ignore-working-copy` in a second plain workspace of the backing
-repository; on `server`, `GetWorkspace` over gRPC and jj-server's CLI.
+repository; on `server`, jj-server's CLI in another workspace of the
+repository (`observer`, its own `server clone` at the root commit). Neither
+reads the backing workspace: `add-vfs` makes its working copy jj-daemon's
+own type, which neither CLI can load. The head operation is the operation
+head `jj op log` shows, on both backends, so a check that no operation was
+made sees every published operation. On `server`, jj-server's workspace
+record of `default` (`GetWorkspace`) moves only with an operation that
+moves `@`; `saved_file_snapshot` checks that it follows a snapshot.
 
-"jj-server unavailable" tests pause jj-server with SIGSTOP and resume it with
-SIGCONT: a memory store does not survive a restart.
+A test makes jj-server unavailable in one of two ways: it pauses jj-server
+with SIGSTOP and resumes it with SIGCONT (`Stack::pause_server`), which keeps
+the memory store; or it stops jj-server and starts it again on the same port
+(`Stack::kill`, `Stack::restart`). A memory store does not survive a restart,
+so a stack started with `Stack::start_restartable` gives jj-server a SQLite
+store in the temporary root (`jj-server-state/`).
 
 ## Tests
 
@@ -140,9 +175,21 @@ SIGCONT: a memory store does not survive a restart.
 | `self_test::teardown` | the local stack with jjfsd killed by SIGKILL: teardown leaves no mount |
 | `self_test::sweep` | the startup sweep kills the processes of a dead test's root and keeps the root, marked `kept` |
 | `self_test::process_cleanup` | the process scan kills a grandchild known only by its working directory, and spares an own process that names another root |
+| `rapid_saves` | after 5 s without an operation, five saves of one file within 1 s make one or two operations (jj-daemon snapshots at most every 2 s), counted by walking the op log back to the head before them, started at least 1 s (half the interval) apart, and the newest holds the fifth save's bytes; saving the same bytes again makes no operation within 5 s |
 | `read_through_mount` | `ls -l`, `stat`, `cat`, `readlink` of every fixture path; owner; ENOENT, ENOTDIR, never EIO; no copy of the 10 MiB file and no Git object store on local disk outside the mount, the backing repository and the daemons' state |
+| `jj_server_unavailable::server` | server backend only (no local variant: the local backend has no jj-server); with the mount up, after a read of `README.md` and a `stat` of the two files below, jj-server (SQLite store) is killed: a save of `src/lib.rs` returns success and the mount serves its bytes, `README.md` still reads, `docs/guide.md` (never read) returns within jjfsd's 10 s deadline and 5 s, with an error other than ENOENT or ENOTDIR or with exactly its fixture bytes (which one is printed); at least two throttle intervals after the save, jj-server starts again on the same port and store, and within 30 s (observer failures retried) the newest working-copy commit has the saved bytes and differs from the one before the stop in that file only; the mount then serves the saved bytes and `docs/guide.md` |
+| `crash_after_write_reply::{jjfsd,daemon}` | after a quiet window, a clean `jj status`, a save of `src/lib.rs` and a SIGKILL of jjfsd (`jjfsd`) or jj-daemon (`daemon`) within 1.5 s of the start of `jj status`, so that no snapshot can see the save (else a harness error; the time to the kill is printed). `daemon`: the mount serves the bytes while jj-daemon is down; after a restart exactly one new operation holds them with only that file changed; no spurious operation after another restart. `jjfsd`: jjfsd starts, is killed again as soon as its mount shows the `.jj` marker (before any jj command there), and starts again; the mount serves the saved bytes, there is exactly one operation since the head before the save, holding them with only that file changed, and none follows; newer bytes, once snapshotted, survive another kill and restart with no new operation. jj-daemon may log no failed snapshot ("cannot snapshot workspace"); the check covers windows in which jjfsd is attached: after the save's snapshot and after the final restart in `jjfsd`, and after each restart in `daemon`. `jjfsd` is known red for the restarted mount serving the fixture's bytes: jjfsd has no write-ahead log (the red first checks that it moved the old staging files to `lost-<secs>/` in its state directory and logged "an earlier jjfsd left writes no snapshot saw", and quotes that line) |
+| `large_file_and_directory` | `stat` of the 10 MiB file gives its size; `ls -l` of the 1,000-entry directory lists exactly its entries, cold then warm; `cat` of the 10 MiB file gives its bytes, cold then warm; after jjfsd restarts, `dd` of seeded byte ranges (start, middle, end, last partial block) gives their bytes, cold then warm. Nothing fetches the file before `stat`; from before `stat` until just before the cold `cat` (both listings and 2 s) jj-daemon does not fetch it, and for the cold `cat` it fetches the file once, its size in bytes (not once per read call), as `jj-daemon debug stats` counts its reads of file content by path. The timings of the read and the listing are printed next to the proposed targets, not asserted |
 | `saved_file_snapshot` | one save becomes one new operation in the backend within 3 s, changing only that file |
+| `editor_saves` | an atomic save (write, fsync, rename over) of the 10 MiB file while a reader holds it open: the reader gets exactly the old bytes, no EIO, and a new open the new bytes at once; Vim's save (swap file, rename to a backup, write, delete both); an in-place save (truncate, rewrite): the backend's working-copy commit changes exactly these files, with their final bytes, and still does after a quiet window (swap and backup files may be in earlier snapshots, not in the newest), and the mount serves them |
+| `file_operations_snapshot` | create a file and a nested directory with a file, delete a file and remove its emptied directory, rename a file into another directory, `chmod +x`, create a symlink, in one script within the 2 s throttle interval: at most two operations, counted after a quiet window that follows the first snapshot with every change; the newest snapshot then has the same tree, with every change (diff, types, executable bits, bytes, symlink target), and the mount shows the same; a hard link and a FIFO (standing in for a device node, which needs CAP_MKNOD), at a new and at a tracked path, fail with ENOTSUP or EPERM, never EIO, leave nothing behind, and the next snapshot still lands |
 | `status_in_mount` | `jj status` right after edits lists exactly them and matches a plain checkout's output; the backend has them afterwards |
+| `jj_commands_in_mount` | `jj log`, `jj describe -m`, `jj new`, `jj log` in the mount print what a plain checkout prints (ids and timestamps normalized); the backend's head is `jj new`'s operation, on top of `jj describe`'s; the mount still serves the fixture (its tree is unchanged); a later edit goes into the new commit |
+| `second_mount_fetch` | a second jj-daemon and mount of the same workspace serve the fixture; after the first mount's edit and new file land in the backend, the second mount still serves the old bytes, and its first stat of the new file fails with ENOENT; `jj workspace fetch` there, run at once, makes it serve them (the stat right after the fetch meets that negative entry only within jjfsd's 1 s timeout; the test prints the time) and writes no operation; a second fetch prints "Nothing changed." |
+| `fetch_over_unsnapshotted_write` | after the first mount's edit lands, the second mount writes another file and fetches at once; the fetch must succeed, the second mount must serve its write and the edit, and the backend's working-copy commit must hold both within 10 s |
+| `head_watcher` | a second jj-daemon at its default head poll serves the fixture's `src/lib.rs`; after the first mount's edit of it and a new file land in the backend (every operation since the head before the edit changes the working-copy tree), the second mount, with no jj command run in it, serves both within the poll interval and 2 s (3 s on the local backend), and its working copy records the first mount's operation and `@` by then; after a further snapshot interval, poll interval and 2 s, the operations since the head before the edit are still only the first mount's snapshot |
+| `diverged_mount::{fetch,fetch_unsnapshotted,status,describe}` | after the first mount's edit of `src/lib.rs` lands, the second mount, not fetched, writes other bytes to it and edits `README.md`, then waits for its snapshot and fetches (`fetch`), fetches at once (`fetch_unsnapshotted`), or runs `jj status` or `jj describe -m` at once. The snapshot and the command must not be refused; afterwards the second mount and the backend's `@` hold `README.md` with its bytes and `src/lib.rs` as a conflict between both sides' bytes (markers in the mount, a conflicted commit in jj). `src/lib.rs` must be the only conflicted path. `fetch_unsnapshotted` fetches within 1.5 s of its first write, before the second write's snapshot is due, and the fetch must return within 2 s of that write; slower, the test fails as a harness error |
+| `checkout_in_mount` | the mount's changes to the fixture (a file added and one removed, a file's bytes changed, another's changed at the same size, an executable bit set, a directory removed and one added, a symlink retargeted) land as a snapshot (W1); after the kernel's cache is warmed on every path (stat, listings, bytes, targets, and ENOENT for each path the checkout will add), `jj new <fixture commit>` and then `jj edit <W1>` in the mount: right after each, every path of the old and the new tree shows exactly the new tree (removed paths ENOENT, never EIO; types, sizes, executable bits, bytes, symlink targets, listings); `jj status` makes no operation and its changes block is exactly the working-copy commit's changes; a file written afterwards lands in the new working-copy commit. A handle opened with `O_APPEND` before `jj edit` and written right after it, while the kernel holds the old size, appends at the end of the new content, in the mount and in the snapshot |
 | `daemon_unavailable::not_running` | with jj-daemon stopped, `jj status` in a jj-daemon workspace prints the "jj-daemon is not running" error, creates nothing, and does not fall back to stock jj |
 
 The fixture (`src/fixture.rs`) has regular files, an executable, symlinks, an

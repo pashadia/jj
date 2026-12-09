@@ -33,6 +33,7 @@ use jj_acceptance::check_eq;
 use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::fixture::Kind;
+use jj_acceptance::launch;
 use jj_acceptance::process::CmdOutput;
 use jj_acceptance::red;
 use jj_acceptance::run_test;
@@ -61,22 +62,29 @@ fn server() {
 
 fn body(backend: Backend) {
     let stack = Stack::start(backend);
+    check_mount_matches_manifest(&stack, &stack.mount);
+    check_errors(&stack);
+    check_no_content_on_disk(&stack);
+}
+
+/// `mount`, one of the stack's mounts, serves exactly the fixture: `stat`,
+/// content, symlink targets and listings of every path match the manifest,
+/// and everything is owned by the user who mounted it.
+pub(crate) fn check_mount_matches_manifest(stack: &Stack, mount: &Path) {
     let manifest = fixture::manifest();
     // The owner of the temporary root is the user running the test, who
     // mounted the workspace.
     let uid = std::fs::metadata(&stack.ctx.root).unwrap().uid();
 
-    check_stat(&stack, &manifest, uid);
-    check_content(&stack, &manifest);
-    check_symlinks(&stack, &manifest);
-    check_listings(&stack, &manifest, uid);
-    check_errors(&stack);
-    check_no_content_on_disk(&stack);
+    check_stat(stack, mount, &manifest, uid);
+    check_content(stack, mount, &manifest);
+    check_symlinks(stack, mount, &manifest);
+    check_listings(stack, mount, &manifest, uid);
 }
 
-/// Runs `script` in the mount; it must succeed and print nothing on stderr.
-fn run(stack: &Stack, what: &str, script: &str) -> String {
-    let output = stack.sh(script, SCRIPT_TIMEOUT).no_timeout();
+/// Runs `script` in `mount`; it must succeed and print nothing on stderr.
+fn run(stack: &Stack, mount: &Path, what: &str, script: &str) -> String {
+    let output = launch::bash(&stack.ctx, mount, script, SCRIPT_TIMEOUT).no_timeout();
     no_eio(&output);
     check!(
         output.success() && output.stderr.is_empty(),
@@ -105,10 +113,11 @@ fn list_file(stack: &Stack, name: &str, lines: impl IntoIterator<Item = String>)
 
 /// `stat` (without -L: symlinks themselves) of every path: type, size,
 /// executable bit, owner.
-fn check_stat(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>, uid: u32) {
+fn check_stat(stack: &Stack, mount: &Path, manifest: &BTreeMap<String, fixture::Entry>, uid: u32) {
     let list = list_file(stack, "all-paths", manifest.keys().cloned());
     let out = run(
         stack,
+        mount,
         "stat",
         &format!(
             "xargs -d '\\n' stat -c '%n|%F|%a|%s|%u' -- < {}",
@@ -163,7 +172,7 @@ fn check_stat(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>, uid: u
 
 /// The content of every file, read through read(2): `sha256sum` for all,
 /// `cat` for a few, compared with the manifest's SHA-256.
-fn check_content(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>) {
+fn check_content(stack: &Stack, mount: &Path, manifest: &BTreeMap<String, fixture::Entry>) {
     let files: Vec<String> = manifest
         .iter()
         .filter(|(_, entry)| entry.kind == Kind::File)
@@ -172,6 +181,7 @@ fn check_content(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>) {
     let list = list_file(stack, "file-paths", files.iter().cloned());
     let out = run(
         stack,
+        mount,
         "sha256sum",
         &format!("xargs -d '\\n' sha256sum -- < {}", list.display()),
     );
@@ -199,7 +209,7 @@ fn check_content(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>) {
         fixture::paths::RUN,
         fixture::paths::EMPTY,
     ] {
-        let out = run(stack, "cat", &format!("cat -- {path} | sha256sum"));
+        let out = run(stack, mount, "cat", &format!("cat -- {path} | sha256sum"));
         check_eq!(
             out.split_whitespace().next().unwrap_or_default(),
             manifest[path].sha256.as_str(),
@@ -208,6 +218,7 @@ fn check_content(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>) {
     }
     let out = run(
         stack,
+        mount,
         "cat",
         &format!("cat -- {} | sha256sum", fixture::paths::BIG),
     );
@@ -219,7 +230,7 @@ fn check_content(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>) {
     );
 }
 
-fn check_symlinks(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>) {
+fn check_symlinks(stack: &Stack, mount: &Path, manifest: &BTreeMap<String, fixture::Entry>) {
     let links: Vec<(&String, &String)> = manifest
         .iter()
         .filter_map(|(path, entry)| match &entry.kind {
@@ -234,6 +245,7 @@ fn check_symlinks(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>) {
     );
     let out = run(
         stack,
+        mount,
         "readlink",
         &format!("xargs -d '\\n' -n 1 readlink -- < {}", list.display()),
     );
@@ -248,7 +260,12 @@ fn check_symlinks(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>) {
 }
 
 /// `ls -lnA` of every directory: names, type and executable bit, owner.
-fn check_listings(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>, uid: u32) {
+fn check_listings(
+    stack: &Stack,
+    mount: &Path,
+    manifest: &BTreeMap<String, fixture::Entry>,
+    uid: u32,
+) {
     let mut expected: BTreeMap<String, BTreeMap<String, &fixture::Entry>> = BTreeMap::new();
     expected.insert(".".to_owned(), BTreeMap::new());
     for (path, entry) in manifest {
@@ -270,7 +287,7 @@ fn check_listings(stack: &Stack, manifest: &BTreeMap<String, fixture::Entry>, ui
         .map(|dir| format!("printf '== %s\\n' '{dir}' && ls -lnA --time-style=+%s -- '{dir}'"))
         .collect::<Vec<_>>()
         .join(" && ");
-    let out = run(stack, "ls -l", &script);
+    let out = run(stack, mount, "ls -l", &script);
     let mut seen: BTreeMap<String, BTreeMap<String, (String, String)>> = BTreeMap::new();
     let mut current = String::new();
     for line in out.lines() {

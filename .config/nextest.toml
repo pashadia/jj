@@ -8,7 +8,8 @@ fail-fast = false
 # The acceptance tests (`acceptance/`), run with `--profile acceptance`. Every
 # test starts its own processes and FUSE mount: at most two at a time. A hung
 # test is terminated after 2 minutes (4 periods of 30 s); the read test reads
-# the whole fixture, so it gets 4 minutes. Inside a test, every command run
+# the whole fixture, and the second-mount test reads it through a second
+# mount, so they get 4 minutes. Inside a test, every command run
 # in the mount has its own, shorter timeout.
 [profile.acceptance]
 slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }
@@ -20,7 +21,7 @@ success-output = "final"
 acceptance = { max-threads = 2 }
 
 [[profile.acceptance.overrides]]
-filter = "package(jj-acceptance) & test(/^read_through_mount::/)"
+filter = "package(jj-acceptance) & test(/^(read_through_mount|second_mount_fetch)::/)"
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 test-group = "acceptance"
 

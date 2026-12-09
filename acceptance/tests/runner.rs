@@ -16,8 +16,20 @@
 //! on the `local` and the `server` backend (`<flow>::local`,
 //! `<flow>::server`). See `acceptance/README.md`.
 
+mod checkout_in_mount;
+mod crash_after_write_reply;
 mod daemon_unavailable;
+mod diverged_mount;
+mod editor_saves;
+mod fetch_over_unsnapshotted_write;
+mod file_operations_snapshot;
+mod head_watcher;
+mod jj_commands_in_mount;
+mod jj_server_unavailable;
+mod large_file_and_directory;
+mod rapid_saves;
 mod read_through_mount;
 mod saved_file_snapshot;
+mod second_mount_fetch;
 mod self_test;
 mod status_in_mount;

@@ -86,6 +86,14 @@ fn body(backend: Backend) {
         vec![before_op.clone()],
         "the save must be one operation on top of the previous head"
     );
+    if backend == Backend::Server {
+        // The snapshot moves `@`, so jj-server's workspace record follows.
+        check_eq!(
+            stack.workspace_record_operation(),
+            head,
+            "jj-server's workspace record of the mounted workspace after the save"
+        );
+    }
     let commit = stack.working_copy_commit(&head);
     check!(
         commit != before_commit,

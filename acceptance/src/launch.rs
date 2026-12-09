@@ -18,21 +18,24 @@
 //!
 //! PROVISIONAL: every command line here follows the pinned revisions (see
 //! `acceptance/README.md`) and may change:
-//! * `jj-server --host 127.0.0.1 --port 0 --store-type memory`; it logs
-//!   `jj-server listening on <addr>` (jj-server's `server/src/main.rs`).
+//! * `jj-server --host 127.0.0.1 --port 0 --store-type memory`, or, to
+//!   survive a restart, `--port <port> --store-type sqlite --sqlite-path
+//!   <path>`; it logs `jj-server listening on <addr>` (jj-server's
+//!   `server/src/main.rs`).
 //! * jj-server's CLI (its binary is also named `jj`): `server import-git
 //!   --git-dir --server --repo-id --create` and `server clone --server REPO
 //!   DEST --workspace-name -r` (its `cli/src/commands/`).
 //! * `jj-daemon workspace add-vfs --repository-id --workspace-name --mount
-//!   [--backing] --registry`, `jj-daemon workspace add DEST --backing
+//!   --backing --registry`, `jj-daemon workspace add DEST --backing
 //!   --repository-id --workspace-name --socket --registry` and `jj-daemon
 //!   serve --socket --registry` (the fork's `daemon/src/main.rs` and
-//!   `daemon/src/workspace_add.rs`). Loading a workspace from jj-server has
-//!   no flags yet: `workspace add-vfs` without `--backing` refuses, and this
-//!   module reports that as [`SERVER_NOT_IMPLEMENTED`]. The server flag of
-//!   `serve` is `--server <url>`, agreed but not implemented yet; once
-//!   `add-vfs` accepts a workspace without `--backing`, a `serve` without
-//!   that flag is a harness failure, not a known red.
+//!   `daemon/src/workspace_add.rs`). `--backing` is always a local jj
+//!   workspace; on the server backend it is one made by jj-server's `server
+//!   clone`, whose repository is in jj-server (fork PR #51's model). The
+//!   pinned jj-daemon cannot load its stores: this module reports that as
+//!   [`SERVER_STORE_NOT_LOADED`].
+//! * `jj-daemon debug stats --socket`, which prints one JSON object
+//!   (the fork's `daemon/src/stats.rs`).
 //! * `jjfsd --daemon-socket --workspace REPO/NAME --mount --state-dir`
 //!   (jj-vfs's `crates/jjfsd/src/cli.rs`).
 
@@ -171,40 +174,73 @@ fn command(ctx: &Ctx, bin: Bin) -> Command {
 
 // --- jj-server ---------------------------------------------------------------
 
-/// A running jj-server with a memory store.
+/// A running jj-server.
 pub struct JjServer {
     pub child: ManagedChild,
     /// `http://127.0.0.1:<port>`.
     pub url: String,
+    /// The port it listens on.
+    pub port: u16,
 }
 
-/// Starts jj-server on a free port and waits for its `listening on` line.
+/// Starts jj-server with a memory store on a free port and waits for its
+/// `listening on` line.
 pub fn start_jj_server(ctx: &Ctx) -> Result<JjServer, LaunchError> {
+    start_jj_server_with(ctx, None, 0)
+}
+
+/// Starts jj-server on `port` (0: a free one) and waits for its `listening
+/// on` line. With `state_dir`, its store is SQLite in `state_dir`
+/// (`--store-type sqlite --sqlite-path <state_dir>/jj_server.db`, blobs
+/// beside it in `jj_server.db.blobs`), so a jj-server started again on the
+/// same `state_dir` has the same repositories and workspaces; without it,
+/// a memory store, lost when jj-server stops.
+pub fn start_jj_server_with(
+    ctx: &Ctx,
+    state_dir: Option<&Path>,
+    port: u16,
+) -> Result<JjServer, LaunchError> {
     let mut command = command(ctx, Bin::JjServer);
-    command.args([
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "0",
-        "--store-type",
-        "memory",
-    ]);
+    command.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
+    match state_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir).unwrap();
+            command
+                .args(["--store-type", "sqlite", "--sqlite-path"])
+                .arg(dir.join("jj_server.db"));
+        }
+        None => {
+            command.args(["--store-type", "memory"]);
+        }
+    }
     command.env("NO_COLOR", "1");
     let log = ctx.logs.join("jj-server.log");
+    // A jj-server started again appends to the same log: read only what
+    // this one writes.
+    let skip = std::fs::metadata(&log).map_or(0, |meta| meta.len() as usize);
     let mut child = ManagedChild::spawn("jj-server", command, log.clone())
         .map_err(|err| LaunchError::Failed(format!("cannot start jj-server: {err}")))?;
     let mut address = None;
     poll_until(STARTUP_TIMEOUT, || {
-        address = listening_address(&std::fs::read_to_string(&log).unwrap_or_default());
+        let bytes = std::fs::read(&log).unwrap_or_default();
+        address = listening_address(&String::from_utf8_lossy(
+            bytes.get(skip..).unwrap_or_default(),
+        ));
         address.is_some() || child.exited().is_some()
     });
-    match address {
-        Some(address) => Ok(JjServer {
+    let port = address
+        .as_deref()
+        .and_then(|address| address.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse().ok());
+    match (address, port) {
+        (Some(address), Some(port)) => Ok(JjServer {
             child,
             url: format!("http://{address}"),
+            port,
         }),
-        None => Err(LaunchError::Failed(format!(
-            "jj-server did not log `listening on` within {STARTUP_TIMEOUT:?} (exit: {:?}):\n{}",
+        _ => Err(LaunchError::Failed(format!(
+            "jj-server did not log `listening on <host>:<port>` within {STARTUP_TIMEOUT:?} (exit: \
+             {:?}):\n{}",
             child.exited(),
             child.tail(30)
         ))),
@@ -288,51 +324,52 @@ pub fn create_server_workspace(
 
 // --- jj-daemon ---------------------------------------------------------------
 
-/// Where a jj-daemon workspace's repository lives.
-pub enum Backing<'a> {
-    /// A local jj workspace (`--backing`).
-    Local(&'a Path),
-    /// A repository in jj-server.
-    Server { url: &'a str },
-}
+/// The start of the not-implemented message when jj-daemon cannot load a
+/// backing workspace whose repository is in jj-server.
+pub const SERVER_STORE_NOT_LOADED: &str =
+    "jj-daemon cannot load a backing workspace whose repository is in jj-server";
 
-/// The start of the not-implemented message of every server-backend step
-/// in jj-daemon, agreed with the owner of the jj-daemon to jj-server work.
-pub const SERVER_NOT_IMPLEMENTED: &str = "jj-daemon: server connection not implemented";
+/// The jj-daemon revision known to lack jj-server's store factories: the
+/// pin `FORK_DAEMON_REV` of the harness's CI. Only there is "Cannot read
+/// the repo" on a jj-server backing a known red. Delete it, and the known
+/// red with it, when the pin moves to a jj-daemon that loads jj-server
+/// repositories (fork PR #51).
+pub const DAEMON_REV_WITHOUT_SERVER_STORES: &str = "2986ee596ccc2730b3550f59e272d3dbec26847d";
 
-/// jj-daemon's own line saying that the server backend is not implemented,
-/// if `output` has one: a line where the text of [`SERVER_NOT_IMPLEMENTED`]
-/// follows one or more `jj-daemon:` prefixes (jj-daemon's `main` prefixes
-/// every error, so an error that carries the prefix itself shows it twice),
-/// or the refusal of `workspace add-vfs` without `--backing` at the pin.
-fn server_not_implemented_line(output: &str) -> Option<&str> {
-    const PREFIX: &str = "jj-daemon:";
-    let text = SERVER_NOT_IMPLEMENTED
-        .strip_prefix(PREFIX)
-        .unwrap()
-        .trim_start();
-    output.lines().map(str::trim).find(|line| {
-        let mut rest = *line;
-        let mut prefixed = false;
-        while let Some(after) = rest.strip_prefix(PREFIX) {
-            rest = after.trim_start();
-            prefixed = true;
-        }
-        (prefixed && rest.starts_with(text))
-            || line
-                .contains("--backing is required until jj-daemon loads workspaces from jj-server")
-    })
+/// The variable that names the jj-daemon commit under test: the CI's
+/// checked-out commit, or `dev.sh bins`'s.
+pub const DAEMON_REV_VAR: &str = "JJ_DAEMON_REV";
+
+/// The store type of jj-server's backend in a workspace's
+/// `.jj/repo/store/type` (jj-server's `lib/src/backend/mod.rs`).
+const SERVER_STORE_TYPE: &str = "jj_server";
+
+/// jj-daemon's line for a backing workspace whose stores it cannot load:
+/// jj-lib's `WorkspaceLoadError::StoreLoadError`, which jj-daemon's `main`
+/// prints without its cause. A jj-daemon without jj-server's store
+/// factories (the pin) fails so on a jj-server backing.
+fn store_not_loaded_line(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| *line == "jj-daemon: Cannot read the repo")
 }
 
 /// `jj-daemon workspace add-vfs`: registers a workspace that jjfsd serves
-/// on `mount`.
+/// on `mount`, run in the local jj workspace `backing`, whose repository
+/// is local or in jj-server.
+///
+/// On a backing whose store is jj-server's, a failure to load the stores
+/// is reported as not implemented ([`SERVER_STORE_NOT_LOADED`]) when
+/// `$JJ_DAEMON_REV` is [`DAEMON_REV_WITHOUT_SERVER_STORES`]. Any other
+/// revision, or none, fails the test with the line.
 pub fn daemon_add_vfs(
     ctx: &Ctx,
     registry: &Path,
     repository_id: &str,
     workspace_name: &str,
     mount: &Path,
-    backing: Backing<'_>,
+    backing: &Path,
 ) -> Result<(), LaunchError> {
     let mut command = command(ctx, Bin::JjDaemon);
     command
@@ -340,23 +377,50 @@ pub fn daemon_add_vfs(
         .args(["--workspace-name", workspace_name])
         .arg("--mount")
         .arg(mount)
+        .arg("--backing")
+        .arg(backing)
         .arg("--registry")
         .arg(registry);
-    if let Backing::Local(backing) = backing {
-        command.arg("--backing").arg(backing);
-    }
     let output = run_with_timeout(ctx, "jj-daemon workspace add-vfs", command, COMMAND_TIMEOUT);
     // A hang is a failure, never "not implemented", whatever it printed.
     if output.timed_out() {
         return Err(LaunchError::Failed(output.describe()));
     }
-    if let Backing::Server { .. } = backing
-        && !output.success()
-        && let Some(line) = server_not_implemented_line(&output.stderr_str())
+    let store_type = std::fs::read_to_string(backing.join(".jj/repo/store/type")).ok();
+    if !output.success()
+        && store_type.as_deref() == Some(SERVER_STORE_TYPE)
+        && let Some(line) = store_not_loaded_line(&output.stderr_str())
     {
+        let revision = std::env::var(DAEMON_REV_VAR).unwrap_or_default();
+        let which = match revision.as_str() {
+            "" => {
+                return Err(LaunchError::Failed(format!(
+                    "jj-daemon cannot load the backing workspace {}, whose store type is \
+                     {SERVER_STORE_TYPE}: `workspace add-vfs` says: {line}\n${DAEMON_REV_VAR} is \
+                     unset, so the harness cannot tell whether this jj-daemon is the one known to \
+                     lack jj-server's store factories ({DAEMON_REV_WITHOUT_SERVER_STORES}): run \
+                     the tests through acceptance/docker/dev.sh, or set ${DAEMON_REV_VAR} to the \
+                     jj-daemon commit under test.\n{}",
+                    backing.display(),
+                    output.describe()
+                )));
+            }
+            DAEMON_REV_WITHOUT_SERVER_STORES => format!("jj-daemon at {revision}"),
+            _ => {
+                return Err(LaunchError::Failed(format!(
+                    "jj-daemon at {revision} cannot load the backing workspace {}, whose store \
+                     type is {SERVER_STORE_TYPE}: `workspace add-vfs` says: {line}\nOnly \
+                     {DAEMON_REV_WITHOUT_SERVER_STORES} is known to lack jj-server's store \
+                     factories.\n{}",
+                    backing.display(),
+                    output.describe()
+                )));
+            }
+        };
         return Err(LaunchError::NotAvailable(NotAvailable::NotImplemented(
             format!(
-                "{SERVER_NOT_IMPLEMENTED} (`workspace add-vfs` without --backing says: {line})"
+                "{SERVER_STORE_NOT_LOADED} ({which}; store type {SERVER_STORE_TYPE}; `workspace \
+                 add-vfs` says: {line})"
             ),
         )));
     }
@@ -395,39 +459,39 @@ pub fn daemon_add(
     .map(drop)
 }
 
-/// `jj-daemon serve`, waiting until the socket accepts a connection. With
-/// `server`, jj-daemon is to load its workspaces from that jj-server.
+/// `jj-daemon serve`, waiting until the socket accepts a connection.
 pub fn daemon_serve(
     ctx: &Ctx,
     socket: &Path,
     registry: &Path,
-    server: Option<&str>,
 ) -> Result<ManagedChild, LaunchError> {
-    if let Some(url) = server {
-        let mut help = command(ctx, Bin::JjDaemon);
-        help.args(["serve", "--help"]);
-        let help = run_with_timeout(ctx, "jj-daemon serve --help", help, COMMAND_TIMEOUT);
-        if !help.success() {
-            return Err(LaunchError::Failed(help.describe()));
-        }
-        // clap lists each option on its own line: `  --server <URL>  ...`.
-        let has_flag = help.stdout_str().lines().any(|line| {
-            let line = line.trim_start();
-            line.strip_prefix("--server")
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '=', '<']))
-        });
-        // `workspace add-vfs` without --backing ran before this and
-        // jj-daemon accepted it, so jj-daemon has a server path: a missing
-        // flag means it has another name than the provisional one.
-        if !has_flag {
-            return Err(LaunchError::Failed(format!(
-                "`jj-daemon serve --help` lists no --server flag (wanted for {url}); `--server \
-                 <url>` is the provisional name agreed with jj-server's owner: update \
-                 acceptance/src/launch.rs to jj-daemon's flag\n{}",
-                help.stdout_str()
-            )));
-        }
-    }
+    daemon_serve_as(ctx, "jj-daemon", socket, registry, None, HeadPoll::Default)
+}
+
+/// Whether a jj-daemon follows changes made elsewhere without a command:
+/// `serve --head-poll-interval` (fork PR #55).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadPoll {
+    /// jj-daemon's default interval (1 s on a local repository).
+    Default,
+    /// `--head-poll-interval 0`: the mount's `@` moves only with a command.
+    Off,
+}
+
+/// [`daemon_serve`] for one of several jj-daemons of a test: `name` names
+/// the process and its log (`logs/<name>.log`), and `state_home`, if given,
+/// is its `XDG_STATE_HOME`, kept apart from the other jj-daemons' as on
+/// another machine. With `--registry` jj-daemon keeps its transaction
+/// ledger next to the registry, not there: `registry-b.toml`'s in
+/// `registry-b.transactions` (fork PR #57).
+pub fn daemon_serve_as(
+    ctx: &Ctx,
+    name: &str,
+    socket: &Path,
+    registry: &Path,
+    state_home: Option<&Path>,
+    head_poll: HeadPoll,
+) -> Result<ManagedChild, LaunchError> {
     // A killed jj-daemon leaves its socket behind.
     std::fs::remove_file(socket).ok();
     let mut command = command(ctx, Bin::JjDaemon);
@@ -437,32 +501,46 @@ pub fn daemon_serve(
         .arg(socket)
         .arg("--registry")
         .arg(registry);
-    if let Some(url) = server {
-        command.args(["--server", url]);
+    if head_poll == HeadPoll::Off {
+        command.args(["--head-poll-interval", "0"]);
     }
-    let mut child = ManagedChild::spawn("jj-daemon", command, ctx.logs.join("jj-daemon.log"))
-        .map_err(|err| LaunchError::Failed(format!("cannot start jj-daemon: {err}")))?;
+    if let Some(state_home) = state_home {
+        command.env("XDG_STATE_HOME", state_home);
+    }
+    let mut child = ManagedChild::spawn(name, command, ctx.logs.join(format!("{name}.log")))
+        .map_err(|err| LaunchError::Failed(format!("cannot start {name}: {err}")))?;
     let up = poll_until(STARTUP_TIMEOUT, || {
         UnixStream::connect(socket).is_ok() || child.exited().is_some()
     });
     if up && child.exited().is_none() {
         return Ok(child);
     }
-    if server.is_some()
-        && child.exited().is_some()
-        && let Some(line) =
-            server_not_implemented_line(&std::fs::read_to_string(child.log()).unwrap_or_default())
-    {
-        return Err(LaunchError::NotAvailable(NotAvailable::NotImplemented(
-            format!("{SERVER_NOT_IMPLEMENTED} (`serve --server` says: {line})"),
-        )));
-    }
     Err(LaunchError::Failed(format!(
-        "jj-daemon did not accept connections on {} within {STARTUP_TIMEOUT:?} (exit: {:?}):\n{}",
+        "{name} did not accept connections on {} within {STARTUP_TIMEOUT:?} (exit: {:?}):\n{}",
         socket.display(),
         child.exited(),
         child.tail(30)
     )))
+}
+
+/// `jj-daemon debug stats --socket <socket>` (fork PR #58): the counters
+/// of the jj-daemon listening on `socket`, as one JSON object. They only
+/// grow; a test takes the difference of two readings.
+pub fn daemon_stats(ctx: &Ctx, socket: &Path) -> Result<serde_json::Value, LaunchError> {
+    let mut command = command(ctx, Bin::JjDaemon);
+    command.args(["debug", "stats", "--socket"]).arg(socket);
+    let output = checked(run_with_timeout(
+        ctx,
+        "jj-daemon debug stats",
+        command,
+        COMMAND_TIMEOUT,
+    ))?;
+    serde_json::from_slice(&output.stdout).map_err(|err| {
+        LaunchError::Failed(format!(
+            "`jj-daemon debug stats` printed no JSON object ({err}): {}",
+            output.describe()
+        ))
+    })
 }
 
 // --- jjfsd -------------------------------------------------------------------
@@ -471,6 +549,28 @@ pub fn daemon_serve(
 /// readiness through the mount itself, with timeouts.
 pub fn jjfsd(
     ctx: &Ctx,
+    socket: &Path,
+    repository_id: &str,
+    workspace_name: &str,
+    mount: &Path,
+    state_dir: &Path,
+) -> Result<ManagedChild, LaunchError> {
+    jjfsd_as(
+        ctx,
+        "jjfsd",
+        socket,
+        repository_id,
+        workspace_name,
+        mount,
+        state_dir,
+    )
+}
+
+/// [`jjfsd`] for one of several jjfsds of a test: `name` names the process
+/// and its log (`logs/<name>.log`).
+pub fn jjfsd_as(
+    ctx: &Ctx,
+    name: &str,
     socket: &Path,
     repository_id: &str,
     workspace_name: &str,
@@ -487,8 +587,8 @@ pub fn jjfsd(
         .arg("--state-dir")
         .arg(state_dir)
         .env("RUST_LOG", "jjfsd=info");
-    ManagedChild::spawn("jjfsd", command, ctx.logs.join("jjfsd.log"))
-        .map_err(|err| LaunchError::Failed(format!("cannot start jjfsd: {err}")))
+    ManagedChild::spawn(name, command, ctx.logs.join(format!("{name}.log")))
+        .map_err(|err| LaunchError::Failed(format!("cannot start {name}: {err}")))
 }
 
 // --- the fork's jj, and shell commands -----------------------------------------
@@ -535,26 +635,13 @@ mod tests {
     }
 
     #[test]
-    fn test_server_not_implemented_line() {
-        let agreed = "jj-daemon: server connection not implemented: clone";
-        assert_eq!(server_not_implemented_line(agreed), Some(agreed));
-        let doubled = "jj-daemon: jj-daemon: server connection not implemented";
+    fn test_store_not_loaded_line() {
+        let line = "jj-daemon: Cannot read the repo";
+        assert_eq!(store_not_loaded_line(&format!("x\n  {line}\n")), Some(line));
         assert_eq!(
-            server_not_implemented_line(&format!("x\n  {doubled}\n")),
-            Some(doubled)
-        );
-        let refusal =
-            "Error: --backing is required until jj-daemon loads workspaces from jj-server";
-        assert_eq!(server_not_implemented_line(refusal), Some(refusal));
-        assert_eq!(
-            server_not_implemented_line("server connection not implemented"),
+            store_not_loaded_line("jj-daemon: Cannot read the repo: other"),
             None
         );
-        assert_eq!(
-            server_not_implemented_line(
-                "jj-daemon: cannot bind: server connection not implemented"
-            ),
-            None
-        );
+        assert_eq!(store_not_loaded_line("Cannot read the repo"), None);
     }
 }

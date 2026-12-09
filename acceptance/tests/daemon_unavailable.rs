@@ -73,7 +73,7 @@ fn body() {
         jj_acceptance::stack::WORKSPACE_NAME,
     )
     .or_red();
-    let mut daemon = launch::daemon_serve(&ctx, &socket, &registry, None).or_red();
+    let mut daemon = launch::daemon_serve(&ctx, &socket, &registry).or_red();
 
     // While jj-daemon runs, the workspace works.
     let running = launch::jj(&ctx, &workspace, ["status"], launch::COMMAND_TIMEOUT).no_timeout();
