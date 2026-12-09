@@ -17,7 +17,8 @@
 //! report at most every 2 s), the backend's head is one new operation on top
 //! of the previous head, whose working-copy commit differs from the previous
 //! one only in that file, with the saved bytes; and no second operation
-//! follows for the same save.
+//! follows for the same save. The new head counts only if a head read that
+//! returned within the 3 s found it; each read gets only the time left.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -26,12 +27,9 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
-use jj_acceptance::process::poll_until;
+use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 
 const TEST: &str = "saved_file_snapshot";
 const SAVED: &str = "pub fn answer() -> u32 {\n    43\n}\n";
@@ -51,9 +49,7 @@ fn local() {
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(Backend::Server);
-        });
+        body(Backend::Server);
     });
 }
 
@@ -66,21 +62,65 @@ fn body(backend: Backend) {
     stack.sh_ok(&format!("printf '%s' '{SAVED}' > {path}"));
     let saved_at = Instant::now();
 
+    // Each head read gets only the time left in the window, and a read
+    // that returns after the window counts for nothing, even if it finds
+    // the new head: the snapshot must be observed by the deadline.
+    let deadline = saved_at + SNAPSHOT_WINDOW;
     let mut head = before_op.clone();
-    let landed = poll_until(SNAPSHOT_WINDOW, || {
-        head = stack.head_operation();
-        head != before_op
-    });
+    let mut landed_after = None;
+    // Why no read in the window found the new head, for the RED.
+    let mut missed = format!("every read found the head {before_op}");
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let read = stack.try_head_operation(left);
+        let returned = saved_at.elapsed();
+        if returned >= SNAPSHOT_WINDOW {
+            missed = match read {
+                Ok(read) if read != before_op => format!(
+                    "the last read found the new head {read}, but returned {returned:?} after the \
+                     save"
+                ),
+                Ok(_) => format!(
+                    "the last read, which returned {returned:?} after the save, found the head \
+                     {before_op}"
+                ),
+                Err(err) if err.contains("killed after its timeout") => format!(
+                    "the last read was killed at the deadline, {returned:?} after the save; the \
+                     ones before found the head {before_op}"
+                ),
+                Err(err) => format!(
+                    "the last read failed, {returned:?} after the save: {err}; the ones before \
+                     found the head {before_op}"
+                ),
+            };
+            break;
+        }
+        // A read is killed only at `left`, at the deadline or later, so an
+        // error returned inside the window is the observer's own failure: a
+        // harness error.
+        let read = read.unwrap_or_else(|err| panic!("{err}"));
+        if read != before_op {
+            head = read;
+            landed_after = Some(returned);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50).min(left));
+    }
+    if let Some(landed_after) = landed_after {
+        measure(
+            "the snapshot landed after the save",
+            landed_after,
+            SNAPSHOT_WINDOW,
+        );
+    }
     check!(
-        landed,
-        "no new operation in the backend within {SNAPSHOT_WINDOW:?} of saving {path} (head stays \
-         {before_op})"
+        landed_after.is_some(),
+        "no head read that returned within {SNAPSHOT_WINDOW:?} of saving {path} found a new \
+         operation: {missed}"
     );
-    eprintln!(
-        "the snapshot landed {:?} after the save",
-        saved_at.elapsed()
-    );
-
     check_eq!(
         stack.operation_parents(&head),
         vec![before_op.clone()],

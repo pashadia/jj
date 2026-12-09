@@ -57,9 +57,7 @@
 //! the test cannot tell it from a prefetch, and it passes.
 //!
 //! The counters are jj-daemon's, whatever the backend: on the server
-//! backend they count what jj-daemon reads from jj-server. That variant is
-//! known red at the stack's start, like every flow test, because jj-daemon
-//! cannot load a workspace from jj-server.
+//! backend they count what jj-daemon reads from jj-server.
 //!
 //! The timings of the full read and of the listing, cold and warm, are
 //! printed next to the targets proposed upstream (under 3 s for the cold
@@ -73,7 +71,6 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::launch;
 use jj_acceptance::launch::OrRed as _;
@@ -81,8 +78,6 @@ use jj_acceptance::process::CmdOutput;
 use jj_acceptance::red::loud;
 use jj_acceptance::run_test;
 use jj_acceptance::stack::Process;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 
 const TEST: &str = "large_file_and_directory";
 const BIG: &str = fixture::paths::BIG;
@@ -112,9 +107,7 @@ fn local() {
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(Backend::Server);
-        });
+        body(Backend::Server);
     });
 }
 

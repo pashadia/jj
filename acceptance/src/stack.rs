@@ -22,8 +22,7 @@
 //!   SQLite for [`Stack::start_restartable`]); jj-server's `server clone`
 //!   makes the backing workspace (`server-ws`, the server's workspace
 //!   record `default`), whose repository stays in jj-server, and
-//!   `workspace add-vfs --backing` serves it, as in fork PR #51. Red at the
-//!   pin: jj-daemon cannot load its stores (see `launch.rs`).
+//!   `workspace add-vfs --backing` serves it, as in fork PR #51.
 //!
 //! The observer reads the backend's state from outside the stack: the head
 //! operation, the workspace's working-copy commit at an operation, diffs and
@@ -34,15 +33,15 @@
 //!   itself: `workspace add-vfs` makes its working copy jj-daemon's own type
 //!   (`jj_vfs`), which only jj-daemon can load. Not the mount: reading
 //!   through jj-daemon would observe the system under test with itself.
-//!   `--ignore-working-copy` never snapshots, so observing changes nothing,
-//!   unless the repository has several operation heads, which jj merges.
 //! * Server: jj-server's CLI with `--ignore-working-copy` in another
 //!   workspace of the repository (`observer`, its own `server clone` at the
-//!   root commit), for the same reason as on the local backend. These reads
-//!   write no operation, unless jj-server has several operation heads: the
-//!   CLI then merges them and publishes the merge operation, which a test
-//!   counts as one more operation. A red about an extra merge operation has
-//!   that cause.
+//!   root commit), for the same reason as on the local backend.
+//!
+//! Observing writes no operation: `--ignore-working-copy` never snapshots,
+//! and every read is at one operation, `--at-op @` unless it names one. jj
+//! would merge several operation heads into a new operation; with `--at-op
+//! @` it fails instead ("resolved to more than one operation"), which the
+//! observer reports as a harness error.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -81,12 +80,10 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 /// is snapshotted at once.
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Why every server variant is red today, for `expect_red`.
-pub const SERVER_RED_REASON: &str =
-    "the pinned jj-daemon cannot load a backing workspace whose repository is in jj-server";
-/// The text its `RED:` message must contain.
-pub const SERVER_RED_EXPECTED: &str =
-    "not implemented: jj-daemon cannot load a backing workspace whose repository is in jj-server";
+/// jj-daemon's default head poll interval on a local repository, and with
+/// any other operation-heads store (`daemon/src/vfs/heads.rs` at the pin).
+pub const HEAD_POLL_LOCAL: Duration = Duration::from_secs(1);
+pub const HEAD_POLL_OTHER: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -99,6 +96,16 @@ impl Backend {
         match self {
             Self::Local => "local",
             Self::Server => "server",
+        }
+    }
+
+    /// jj-daemon's default head poll interval on this backend. The local
+    /// backend's operation heads are a local store; the server backend's
+    /// are jj-server's.
+    pub fn head_poll_interval(self) -> Duration {
+        match self {
+            Self::Local => HEAD_POLL_LOCAL,
+            Self::Server => HEAD_POLL_OTHER,
         }
     }
 
@@ -146,14 +153,13 @@ pub fn create_fixture_repo(ctx: &Ctx, dir: &Path, colocate: bool) -> String {
 }
 
 /// A second jj-daemon and jjfsd mounting the same workspace, as another
-/// machine does: its own mount, socket, registry, jjfsd state and
-/// `XDG_STATE_HOME`. See [`Stack::start_second`].
+/// machine does: its own mount, socket, registry (and so transaction
+/// ledger) and jjfsd state. See [`Stack::start_second`].
 struct Second {
     mount: PathBuf,
     socket: PathBuf,
     registry: PathBuf,
     jjfsd_state: PathBuf,
-    state_home: PathBuf,
     /// Its own backing directory, `backing-b`: on the local backend a second
     /// directory of workspace `default`, on the server backend a copy of
     /// `server-ws`'s `.jj`. None until `add-vfs`.
@@ -166,6 +172,16 @@ struct Second {
 enum Observer {
     Local { dir: PathBuf },
     Server { url: String, dir: PathBuf },
+}
+
+/// A mount's working-copy state as jj-daemon recorded it, from one read of
+/// its `vfs_state.toml` (see [`Stack::second_vfs_state`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VfsState {
+    /// The operation the mount was last brought to.
+    pub operation_id: Option<String>,
+    /// The mount's working-copy commit at that operation.
+    pub commit_id: Option<String>,
 }
 
 pub struct Stack {
@@ -186,6 +202,9 @@ pub struct Stack {
     server_state: Option<PathBuf>,
     daemon: Option<ManagedChild>,
     jjfsd: Option<ManagedChild>,
+    /// jjfsd's `RUST_LOG` ([`launch::JJFSD_LOG`] or
+    /// [`launch::JJFSD_LOG_REQUESTS`]).
+    jjfsd_log: &'static str,
     observer: Option<Observer>,
     second: Option<Second>,
     torn_down: bool,
@@ -198,7 +217,13 @@ impl Stack {
     /// in the mount. A missing feature fails with `RED:` at the first step
     /// that needs it.
     pub fn start(backend: Backend) -> Self {
-        Self::start_with(backend, false)
+        Self::start_with(backend, false, launch::JJFSD_LOG)
+    }
+
+    /// [`Stack::start`], with jjfsd logging every FUSE request it receives
+    /// ([`launch::JJFSD_LOG_REQUESTS`]; see [`Stack::jjfsd_log`]).
+    pub fn start_logging_requests(backend: Backend) -> Self {
+        Self::start_with(backend, false, launch::JJFSD_LOG_REQUESTS)
     }
 
     /// [`Stack::start`], with jj-server's store in SQLite under the
@@ -207,10 +232,10 @@ impl Stack {
     /// the same repositories and workspaces. On the local backend, the same
     /// as [`Stack::start`].
     pub fn start_restartable(backend: Backend) -> Self {
-        Self::start_with(backend, true)
+        Self::start_with(backend, true, launch::JJFSD_LOG)
     }
 
-    fn start_with(backend: Backend, restartable: bool) -> Self {
+    fn start_with(backend: Backend, restartable: bool, jjfsd_log: &'static str) -> Self {
         let ctx = Ctx::new();
         let root = ctx.root.clone();
         let mut stack = Self {
@@ -226,6 +251,7 @@ impl Stack {
                 .then(|| root.join("jj-server-state")),
             daemon: None,
             jjfsd: None,
+            jjfsd_log,
             observer: None,
             second: None,
             torn_down: false,
@@ -345,13 +371,15 @@ impl Stack {
 
     /// Starts jjfsd and waits as far as `settle`.
     fn start_jjfsd_until(&mut self, settle: Settle) {
-        let jjfsd = launch::jjfsd(
+        let jjfsd = launch::jjfsd_as(
             &self.ctx,
+            "jjfsd",
             &self.socket,
             REPOSITORY_ID,
             WORKSPACE_NAME,
             &self.mount,
             &self.jjfsd_state,
+            self.jjfsd_log,
         )
         .or_red();
         let jjfsd = self.jjfsd.insert(jjfsd);
@@ -383,14 +411,11 @@ impl Stack {
     pub fn start_second_with(&mut self, head_poll: HeadPoll) {
         assert!(self.second.is_none(), "the second mount is running already");
         let root = &self.ctx.root;
-        let state_home = root.join("state-b");
-        std::fs::create_dir_all(&state_home).unwrap();
         self.second = Some(Second {
             mount: root.join("mnt-b"),
             socket: root.join("run/b.sock"),
             registry: root.join("registry-b.toml"),
             jjfsd_state: root.join("jjfsd-state-b"),
-            state_home,
             backing: None,
             daemon: None,
             jjfsd: None,
@@ -417,7 +442,6 @@ impl Stack {
                 "jj-daemon-b",
                 &second.socket,
                 &second.registry,
-                Some(&second.state_home),
                 head_poll,
             )
             .or_red(),
@@ -430,6 +454,7 @@ impl Stack {
             WORKSPACE_NAME,
             &second.mount,
             &second.jjfsd_state,
+            launch::JJFSD_LOG_REQUESTS,
         )
         .or_red();
         let jjfsd = second.jjfsd.insert(jjfsd);
@@ -438,45 +463,28 @@ impl Stack {
 
     /// Makes `backing-b`, the second jj-daemon's backing: a second
     /// directory of the backing repository's jj workspace `default`, which
-    /// stands in for another machine's copy of that workspace.
+    /// stands in for another machine's copy of that workspace, as
+    /// `OtherMachine` in `cli/tests/test_daemon_vfs.rs` makes it.
     ///
     /// jj-daemon's fetch follows the working-copy commit of the backing
     /// workspace's own jj name, so a jj workspace with another name would
-    /// have another `@`. `jj workspace add` refuses a second `default`: it
-    /// makes the directory under a temporary name, which is then
-    /// forgotten, and the directory's `.jj/working_copy` is replaced by a
-    /// copy of the first backing directory's (lock files excepted). That
-    /// copy records the operation the first mount's working copy is at,
-    /// which is older than the head after the add and the forget.
+    /// have another `@`, and `jj workspace add` refuses a second `default`.
+    /// So the directory is written by hand: `.jj/repo` names the backing
+    /// repository, and `.jj/working_copy` is a copy of the first backing
+    /// directory's (lock files excepted), which records the operation the
+    /// first mount's working copy is at. No jj command runs, so the
+    /// repository's operation log is untouched.
     fn add_second_backing(&self) -> PathBuf {
-        const TEMPORARY_NAME: &str = "second-machine";
         let backing = self.backing.as_ref().expect("a local stack has a backing");
-        let Some(Observer::Local { dir: observer }) = &self.observer else {
-            panic!("a local stack has a local observer");
-        };
         let second = self.ctx.root.join("backing-b");
-        // The observer is a plain workspace at the root commit: jj runs
-        // there without touching the mounted workspace.
-        for args in [
-            vec![
-                "workspace",
-                "add",
-                "--name",
-                TEMPORARY_NAME,
-                "-r",
-                "root()",
-                second.to_str().unwrap(),
-            ],
-            vec!["workspace", "forget", TEMPORARY_NAME],
-        ] {
-            let output = launch::jj(&self.ctx, observer, &args, launch::COMMAND_TIMEOUT);
-            assert!(output.success(), "{}", output.describe());
-        }
-        let from = backing.join(".jj/working_copy");
         let to = second.join(".jj/working_copy");
-        std::fs::remove_dir_all(&to).unwrap();
-        std::fs::create_dir(&to).unwrap();
-        for entry in std::fs::read_dir(&from).unwrap() {
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(
+            second.join(".jj/repo"),
+            backing.join(".jj/repo").to_str().unwrap(),
+        )
+        .unwrap();
+        for entry in std::fs::read_dir(backing.join(".jj/working_copy")).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name();
             // Lock files belong to the first jj-daemon.
@@ -506,6 +514,30 @@ impl Stack {
         &self.second.as_ref().expect("no second mount").mount
     }
 
+    /// jjfsd's log. It has a line for every FUSE request jjfsd receives
+    /// after [`Stack::start_logging_requests`].
+    pub fn jjfsd_log(&self) -> &Path {
+        self.jjfsd.as_ref().expect("jjfsd is not running").log()
+    }
+
+    /// The port jj-server listens on (server backend only).
+    pub fn server_port(&self) -> u16 {
+        self.server
+            .as_ref()
+            .expect("no jj-server in this stack")
+            .port
+    }
+
+    /// The second jjfsd's log (after [`Stack::start_second`]), which has a
+    /// line for every FUSE request it receives ([`launch::JJFSD_LOG_REQUESTS`]).
+    pub fn second_jjfsd_log(&self) -> &Path {
+        self.second
+            .as_ref()
+            .and_then(|second| second.jjfsd.as_ref())
+            .expect("no second jjfsd")
+            .log()
+    }
+
     /// The second jj-daemon's backing workspace (after
     /// [`Stack::start_second`]), whose `.jj/working_copy` records what its
     /// mount serves.
@@ -514,6 +546,27 @@ impl Stack {
             .as_ref()
             .and_then(|second| second.backing.as_deref())
             .expect("no second backing")
+    }
+
+    /// The second mount's working-copy state, from one read of
+    /// `.jj/working_copy/vfs_state.toml` in its backing, which jj-daemon
+    /// replaces atomically (`daemon/src/vfs/working_copy.rs` at the pin).
+    pub fn second_vfs_state(&self) -> VfsState {
+        let path = self
+            .second_backing()
+            .join(".jj/working_copy/vfs_state.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        let value = |key: &str| {
+            text.lines().find_map(|line| {
+                let (name, value) = line.split_once('=')?;
+                (name.trim() == key).then(|| value.trim().trim_matches('"').to_owned())
+            })
+        };
+        VfsState {
+            operation_id: value("operation_id"),
+            commit_id: value("commit_id"),
+        }
     }
 
     /// jjfsd's state directory (`--state-dir`): its staging files, and the
@@ -554,29 +607,29 @@ impl Stack {
         launch::jj(&self.ctx, &self.mount, args, launch::COMMAND_TIMEOUT)
     }
 
-    /// Directories that may hold fixture content on local disk: the mount,
-    /// the local backing repository, jj-daemon's state and jjfsd's state.
-    /// On the server backend also the local workspace that created the
-    /// server workspace record (a harness artefact, see
-    /// `launch::create_server_workspace`).
+    /// Directories that may hold fixture content on local disk: the
+    /// mounts, jj-daemon's transaction ledgers ([`launch::ledger_dir`]),
+    /// jjfsd's state, and the local backend's backing repository. On the
+    /// server backend also jj-server's SQLite store, if it has one (it
+    /// stands in for the remote server).
+    ///
+    /// Not on the list: the observer, the server backend's backing
+    /// workspace `server-ws`, and the second backing directory `backing-b`.
+    /// They hold only `.jj`, with no store of their own: the observer is
+    /// checked out at the root commit (on the local backend it shares the
+    /// backing repository), `set_up_server` deletes everything but `.jj` in
+    /// `server-ws`, and `backing-b` is a `.jj` that names the backing
+    /// repository (local) or a copy of `server-ws`'s `.jj` (server).
     pub fn content_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = vec![
-            self.mount.clone(),
-            self.ctx.home.join("state"),
-            self.jjfsd_state.clone(),
-        ];
-        dirs.extend(self.backing.clone());
+        let mut dirs = vec![self.mount.clone(), self.jjfsd_state.clone()];
+        dirs.push(launch::ledger_dir(&self.registry));
+        if self.backend == Backend::Local {
+            dirs.extend(self.backing.clone());
+        }
         dirs.extend(self.server_state.clone());
         if let Some(second) = &self.second {
-            dirs.extend([
-                second.mount.clone(),
-                second.state_home.clone(),
-                second.jjfsd_state.clone(),
-            ]);
-            dirs.extend(second.backing.clone());
-        }
-        if let Some(Observer::Server { dir, .. }) = &self.observer {
-            dirs.push(dir.clone());
+            dirs.extend([second.mount.clone(), second.jjfsd_state.clone()]);
+            dirs.push(launch::ledger_dir(&second.registry));
         }
         dirs
     }
@@ -589,19 +642,32 @@ impl Stack {
     }
 
     /// The observer's command with `args`, killed after `timeout`; `Err`
-    /// says how it failed.
+    /// says how it failed. Read-only: at `--at-op @` unless `args` name an
+    /// operation. Panics, as a harness error, if the repository has
+    /// several operation heads.
     fn try_observe(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
         let mut all = vec!["--ignore-working-copy"];
+        if !args.contains(&"--at-op") {
+            all.extend(["--at-op", "@"]);
+        }
         all.extend_from_slice(args);
         let output = match self.observer.as_ref().expect("the stack has no observer") {
             Observer::Local { dir } => launch::jj(&self.ctx, dir, &all, timeout),
             Observer::Server { dir, .. } => launch::server_cli(&self.ctx, dir, &all, timeout),
         };
         if output.success() {
-            Ok(output.stdout)
-        } else {
-            Err(format!("observer: {}", output.describe()))
+            return Ok(output.stdout);
         }
+        // jj's error for `--at-op @` on several operation heads.
+        assert!(
+            !output
+                .stderr_str()
+                .contains("resolved to more than one operation"),
+            "the repository has several operation heads; the observer reads at one operation and \
+             would otherwise write their merge: {}",
+            output.describe()
+        );
+        Err(format!("observer: {}", output.describe()))
     }
 
     fn try_observe_str(&self, args: &[&str], timeout: Duration) -> Result<String, String> {

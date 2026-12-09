@@ -18,15 +18,20 @@
 //! B, which has not fetched it and still has the fixture's X, writes other
 //! bytes to X and edits `README.md` (Y). B's jj-daemon runs with
 //! `--head-poll-interval 0`, so that B is still on the older `@` when it
-//! writes. jj-daemon's contract: writes on an
+//! writes. To show that, the test waits [`follow_wait`] after A's snapshot
+//! lands, a default head poll interval and 1 s, so that a B that follows
+//! by itself (the flag dropped or broken) has followed by then;
+//! then, right before B's writes, [`check_b_is_older`] stops the test with
+//! a harness error if B has moved. jj-daemon's contract: writes on an
 //! older `@` are merged three ways into the current `@`, and a fetch never
 //! refuses. Four cases, each on a fresh stack:
 //!
 //! * `fetch`: B waits until its snapshot is in the backend (the snapshot
 //!   must not be refused), then runs `jj workspace fetch`.
-//! * `fetch_unsnapshotted`: after a quiet [`SNAPSHOT_INTERVAL`] and margin,
-//!   B writes X, then Y 0.8 s later, and runs `jj workspace fetch` at once.
-//!   The write to X after a quiet interval is snapshotted at once, and the
+//! * `fetch_unsnapshotted`: after a quiet [`SNAPSHOT_INTERVAL`] and margin
+//!   (or [`follow_wait`], if longer), B writes X, then Y 0.8 s later,
+//!   and runs `jj workspace fetch` at once. The write to X after a quiet
+//!   interval is snapshotted at once, and the
 //!   0.8 s gap lets that snapshot read the dirty set before Y is written;
 //!   Y's snapshot waits for the interval, so the fetch runs over writes no
 //!   snapshot has seen. The fetch must start within [`SNAPSHOT_INTERVAL`]
@@ -55,8 +60,7 @@
 //! (`default@` names two commits, or the commit has no conflict), check
 //! A's and B's X in the two commits instead of one conflict.
 //!
-//! Any failure fails the test. The server variants are known red for
-//! their backend only.
+//! Any failure fails the test.
 
 use std::path::Path;
 use std::time::Duration;
@@ -66,16 +70,13 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::launch;
 use jj_acceptance::launch::HeadPoll;
 use jj_acceptance::process::CmdOutput;
 use jj_acceptance::process::poll_until;
-use jj_acceptance::red::loud;
+use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 use jj_acceptance::stack::SNAPSHOT_INTERVAL;
 use jj_acceptance::stack::WORKSPACE_NAME;
 
@@ -96,6 +97,11 @@ const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
 /// pause between its write to X and to Y.
 const QUIET_WINDOW: Duration = SNAPSHOT_INTERVAL.saturating_add(Duration::from_secs(3));
 const X_TO_Y: Duration = Duration::from_millis(800);
+/// Beyond a default head poll interval, for a B that follows by itself to
+/// have followed; see [`follow_wait`]. jj-daemon's head watcher sleeps the
+/// interval after each poll returns, so its period is the interval plus
+/// the poll's own time, and following then takes about 0.2 s locally.
+const FOLLOW_MARGIN: Duration = Duration::from_secs(1);
 /// In `fetch_unsnapshotted`, the most time from the start of X's write to
 /// the fetch's start, and to its return, so that the fetch runs before
 /// Y's snapshot can start.
@@ -118,9 +124,7 @@ fn variant(name: &str, backend: Backend, then: Then) {
     let needs = backend.needs();
     run_test(&test, backend.name(), needs, || match backend {
         Backend::Local => body(backend, then),
-        Backend::Server => expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(backend, then);
-        }),
+        Backend::Server => body(backend, then),
     });
 }
 
@@ -174,13 +178,48 @@ fn jj_in(stack: &Stack, mount: &Path, args: &[&str]) -> CmdOutput {
     launch::jj(&stack.ctx, mount, args, launch::COMMAND_TIMEOUT).no_timeout()
 }
 
-/// Panics unless B still has the fixture's X: it has not followed A.
-fn check_b_is_older(stack: &Stack, b: &Path) {
-    let x_before = stack.sh_in(b, &format!("cat {X}"));
+/// How long after A's snapshot lands a test waits before
+/// [`check_b_is_older`]: jj-daemon's default head poll interval on
+/// `backend` and [`FOLLOW_MARGIN`]. B runs with `--head-poll-interval 0`;
+/// if it followed by itself anyway, it would have followed by then, and
+/// the check would catch it instead of racing B's first poll.
+pub(crate) fn follow_wait(backend: Backend) -> Duration {
+    backend.head_poll_interval() + FOLLOW_MARGIN
+}
+
+/// The operation B's working copy records, which [`check_b_is_older`]
+/// later compares against. Call it before A's edit. Panics, as a harness
+/// error, if B records none.
+pub(crate) fn b_operation(stack: &Stack) -> String {
+    stack.second_vfs_state().operation_id.expect(
+        "B's working copy records no operation_id in vfs_state.toml; the scenario needs B's \
+         operation before A's edit",
+    )
+}
+
+/// Panics, as a harness error, unless B, the second mount at `b`, is still
+/// on the older `@` it was on before A's edit (call it [`follow_wait`] or
+/// more after A's snapshot lands): B serves the fixture's
+/// `src/lib.rs` (the file A edits), and B's working copy still records
+/// `b_before`, the operation [`b_operation`] returned before A's edit.
+/// Tests whose scenario needs B on an older `@` call it right before B's
+/// writes.
+pub(crate) fn check_b_is_older(stack: &Stack, b: &Path, b_before: &str) {
+    let path = fixture::paths::LIB;
+    let bytes = stack.sh_in(b, &format!("cat {path}"));
+    let served = Instant::now();
     assert_eq!(
-        fixture::sha256_hex(x_before.as_bytes()),
-        fixture::manifest()[X].sha256,
-        "B already follows A; the scenario needs an older @ ({X} in B:\n{x_before})"
+        fixture::sha256_hex(bytes.as_bytes()),
+        fixture::manifest()[path].sha256,
+        "B already follows A; the scenario needs an older @ ({path} in B:\n{bytes})"
+    );
+    let recorded = stack.second_vfs_state().operation_id;
+    assert_eq!(
+        recorded.as_deref(),
+        Some(b_before),
+        "B's working copy no longer records the operation it recorded before A's edit; the \
+         scenario needs B on that older @ (B served the fixture's {path} {:?} before this read)",
+        served.elapsed()
     );
 }
 
@@ -277,6 +316,7 @@ fn body(backend: Backend, then: Then) {
     let b_bytes = x_bytes(B_LINE);
 
     // A edits X; its snapshot lands.
+    let b_before = b_operation(&stack);
     stack.sh_ok(&format!("printf '%s' '{a_bytes}' > {X}"));
     let mut after_a = String::new();
     let landed = poll_until(SNAPSHOT_WAIT, || {
@@ -295,14 +335,17 @@ fn body(backend: Backend, then: Then) {
     // still. No jj command runs in B between A's edit and these writes.
     let mut x_written = None;
     if then == Then::FetchAtOnce {
-        std::thread::sleep(QUIET_WINDOW);
-        check_b_is_older(&stack, &b);
+        // The quiet window (5 s) also covers follow_wait on the local
+        // backend (2 s); on the server backend follow_wait is longer.
+        std::thread::sleep(QUIET_WINDOW.max(follow_wait(backend)));
+        check_b_is_older(&stack, &b, &b_before);
         x_written = Some(Instant::now());
         stack.sh_in(&b, &format!("printf '%s' '{b_bytes}' > {X}"));
         std::thread::sleep(X_TO_Y);
         stack.sh_in(&b, &format!("printf '%s' '{Y_BYTES}' > {Y}"));
     } else {
-        check_b_is_older(&stack, &b);
+        std::thread::sleep(follow_wait(backend));
+        check_b_is_older(&stack, &b, &b_before);
         stack.sh_in(
             &b,
             &format!("printf '%s' '{b_bytes}' > {X} && printf '%s' '{Y_BYTES}' > {Y}"),
@@ -349,10 +392,12 @@ fn body(backend: Backend, then: Then) {
     // a harness error.
     if let (Some(x_written), Some(started)) = (x_written, started) {
         let returned = x_written.elapsed();
-        loud(&format!(
-            "{TEST}: from X's write, the fetch started after {started:?} and returned after \
-             {returned:?}"
-        ));
+        measure("the fetch started after X's write", started, X_TO_FETCH);
+        measure(
+            "the fetch returned after X's write",
+            returned,
+            X_TO_FETCH_DONE,
+        );
         assert!(
             returned < X_TO_FETCH_DONE,
             "too slow: from X's write, the fetch started after {started:?} and returned after \

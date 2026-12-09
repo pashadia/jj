@@ -24,10 +24,6 @@
 #   smoke             run jj-vfs's scripts/e2e-smoke.sh against the built bins
 #   shell             interactive shell with the same mounts and environment
 #
-# `bins` records the jj-daemon commit it built in the bins volume
-# (jj-daemon.rev, from `jj` in FORK_DAEMON_DIR: @, or @- when @ is empty),
-# and `test` passes it to the tests as JJ_DAEMON_REV.
-#
 # The pinned checkouts are mounted read-only. Cargo's registry cache, each
 # repository's target directory and the built binaries live in named Docker
 # volumes (prefix jj-acceptance-); remove them with `docker volume rm` when
@@ -218,11 +214,6 @@ cmd_bins() {
       install -m 0755 /target/vfs/debug/jjfsd /bins/jjfsd
       install -m 0755 /target/fork/debug/jj-daemon /bins/jj-daemon
       install -m 0755 /target/fork/debug/jj /bins/jj
-      if [[ $DAEMON_REV =~ ^[0-9a-f]{40}$ ]]; then
-        echo "$DAEMON_REV" > /bins/jj-daemon.rev
-      else
-        rm -f /bins/jj-daemon.rev
-      fi
       ls -l /bins
     '
 }
@@ -262,7 +253,6 @@ cmd_test() {
   # stop` signals this bash, not nextest.
   run "${HARNESS_ARGS[@]}" "$IMAGE" bash -c \
     'if [[ -f /bins/.lock ]]; then exec 9< /bins/.lock; flock -s 9; fi
-     if [[ -f /bins/jj-daemon.rev ]]; then export JJ_DAEMON_REV=$(cat /bins/jj-daemon.rev); fi
      "$@" 9<&-' bash cargo nextest run --profile acceptance -p "$crate" "$@"
   echo "report: $REPORT_DIR/report.jsonl"
 }

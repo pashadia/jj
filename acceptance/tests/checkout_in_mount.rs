@@ -35,9 +35,19 @@
 //! at the pin), so those lookups come right before the jj command, after a
 //! pause of 1.1 s that lets older negative entries expire. After it (and
 //! round 2's append) the same paths are looked up before any other check of
-//! the mount, and each must exist; the test fails as a harness error, not
-//! red, if 1 s or more passes from the first ENOENT lookup to the return of
-//! the last of these. jjfsd serves files with `FOPEN_KEEP_CACHE` and
+//! the mount, and each must exist.
+//!
+//! Those lookups test the checkout only if the kernel still held the
+//! negative entries then, so the test checks that it did, whatever jjfsd's
+//! timeout. jjfsd logs every FUSE request
+//! ([`launch::JJFSD_LOG_REQUESTS`]). Right before the ENOENT lookups the
+//! test stats [`PROBE`], a name no tree has, and the log must show a lookup
+//! of the probe and of each name those lookups found absent: every negative
+//! entry is new, and none is older than the probe's. Right after the
+//! lookups that follow the jj command the probe is stat'ed again, and the
+//! log must show no further lookup of it: the kernel still held its entry,
+//! so it held the others too. Either check failing is a harness error, not
+//! red. jjfsd serves files with `FOPEN_KEEP_CACHE` and
 //! without `FUSE_AUTO_INVAL_DATA`, so the cached pages of `bin/run.sh`,
 //! whose size does not change, go only if the checkout invalidates them.
 //!
@@ -80,15 +90,13 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::fixture::Kind;
+use jj_acceptance::launch;
 use jj_acceptance::process::poll_until;
 use jj_acceptance::red;
 use jj_acceptance::red::loud;
 use jj_acceptance::run_test;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 use jj_acceptance::stack::SNAPSHOT_INTERVAL;
 use jj_acceptance::stack::WORKSPACE_NAME;
 
@@ -116,10 +124,12 @@ const AFTER_BYTES: &str = "written after the checkout\n";
 const APPENDED: &str = "// appended after the checkout\n";
 /// Every system call in the mount must return within this.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long jjfsd lets the kernel keep a negative entry.
+/// How long jjfsd lets the kernel keep a negative entry, at the pin.
 const NEGATIVE_TTL: Duration = Duration::from_secs(1);
 /// Added to [`NEGATIVE_TTL`] before [`warm`]'s ENOENT lookups.
 const NEGATIVE_MARGIN: Duration = Duration::from_millis(100);
+/// A name at the root that no tree has: the probe of negative entries.
+const PROBE: &str = "never-created.txt";
 /// For a snapshot to land: two throttle intervals and margin.
 const SNAPSHOT_WAIT: Duration = SNAPSHOT_INTERVAL
     .saturating_mul(2)
@@ -228,14 +238,12 @@ fn local() {
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(Backend::Server);
-        });
+        body(Backend::Server);
     });
 }
 
 fn body(backend: Backend) {
-    let stack = Stack::start(backend);
+    let stack = Stack::start_logging_requests(backend);
     let t0 = fixture_tree();
     let t1 = changed_tree();
     let workspace = format!("{WORKSPACE_NAME}@");
@@ -493,9 +501,13 @@ fn read_bytes(path: &Path, name: &str) -> Vec<u8> {
 /// the target of every symlink. Every handle is closed afterwards. Last,
 /// every path of `next` that is not in `tree` must give ENOENT, so the
 /// kernel holds a negative entry for it (or for an absent parent); these
-/// expire after [`NEGATIVE_TTL`], so the checkout must follow at once.
+/// expire after [`NEGATIVE_TTL`] at the pin, so the checkout must follow at
+/// once. Right before those lookups [`PROBE`] is stat'ed; jjfsd's log must
+/// show a lookup of it and of each name they found absent (a harness error
+/// otherwise), so that no entry they left is older than the probe's.
 fn warm(stack: &Stack, tree: &Tree, next: &Tree) -> Negative {
     let mount = stack.mount.clone();
+    let log_path = stack.jjfsd_log().to_owned();
     let paths: Vec<String> = tree.keys().cloned().collect();
     let absent: Vec<String> = next
         .keys()
@@ -503,7 +515,7 @@ fn warm(stack: &Stack, tree: &Tree, next: &Tree) -> Negative {
         .cloned()
         .collect();
     let looked_up = absent.clone();
-    let result = bounded(move || -> Result<Instant, String> {
+    let result = bounded(move || -> Result<(Instant, usize), String> {
         let at = |path: &str| -> PathBuf {
             if path.is_empty() {
                 mount.clone()
@@ -529,7 +541,16 @@ fn warm(stack: &Stack, tree: &Tree, next: &Tree) -> Negative {
         // Older negative entries (from earlier checks) expire, so these
         // lookups reach jjfsd and `first` bounds every entry they leave.
         std::thread::sleep(NEGATIVE_TTL + NEGATIVE_MARGIN);
+        let log_from = log_len(&log_path);
         let first = Instant::now();
+        match std::fs::symlink_metadata(at(PROBE)) {
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+            other => {
+                return Err(format!(
+                    "{PROBE:?}, in no tree: {other:?} instead of ENOENT"
+                ));
+            }
+        }
         for path in &absent {
             match std::fs::symlink_metadata(at(path)) {
                 Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
@@ -547,18 +568,63 @@ fn warm(stack: &Stack, tree: &Tree, next: &Tree) -> Negative {
                 }
             }
         }
-        Ok(first)
+        Ok((first, log_from))
     });
-    match result {
+    let (first, log_from) = match result {
         None => red(format!(
             "warming the kernel's cache did not finish within {CALL_TIMEOUT:?}"
         )),
         Some(Err(err)) => red(format!("warming the kernel's cache: {err}")),
-        Some(Ok(first)) => Negative {
-            first,
-            paths: looked_up,
-        },
+        Some(Ok(found)) => found,
+    };
+    let log = read_log_from(stack.jjfsd_log(), log_from);
+    let mut names: BTreeSet<&str> = looked_up
+        .iter()
+        .map(|path| first_absent_name(tree, path))
+        .collect();
+    names.insert(PROBE);
+    let missed: Vec<&str> = names
+        .into_iter()
+        .filter(|name| launch::logged_lookups(&log, name) == 0)
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "cannot test negative entries: jjfsd logged no lookup of {missed:?} during the warm-up's \
+         ENOENT lookups, so the kernel answered them from entries older than the probe's \
+         ({PROBE}), which may expire first. jjfsd's negative entries may last longer than the \
+         {:?} pause, so entries the earlier checks left survived it",
+        NEGATIVE_TTL + NEGATIVE_MARGIN
+    );
+    Negative {
+        first,
+        paths: looked_up,
+        log_to: log_len(stack.jjfsd_log()),
     }
+}
+
+/// The name a lookup of `path` finds absent when the mount shows `tree`:
+/// that of its first component not in `tree`.
+fn first_absent_name<'a>(tree: &Tree, path: &'a str) -> &'a str {
+    let mut end = 0;
+    for part in path.split('/') {
+        end += part.len();
+        if !tree.contains_key(&path[..end]) {
+            return part;
+        }
+        end += 1;
+    }
+    panic!("{path} is in the tree")
+}
+
+/// The length of the log at `path`, in bytes.
+fn log_len(path: &Path) -> usize {
+    std::fs::metadata(path).map_or(0, |meta| meta.len() as usize)
+}
+
+/// The log at `path` from byte `from` on.
+fn read_log_from(path: &Path, from: usize) -> String {
+    let bytes = std::fs::read(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    String::from_utf8_lossy(bytes.get(from..).unwrap_or_default()).into_owned()
 }
 
 /// The negative entries [`warm`] left: the paths it found absent, and when
@@ -567,6 +633,8 @@ fn warm(stack: &Stack, tree: &Tree, next: &Tree) -> Negative {
 struct Negative {
     first: Instant,
     paths: Vec<String>,
+    /// The length of jjfsd's log after the warm-up.
+    log_to: usize,
 }
 
 /// The mount shows exactly `expected`: every path of `expected` or
@@ -576,10 +644,10 @@ struct Negative {
 /// `expected` (and `.jj` at the root).
 ///
 /// With `negative`, the paths [`warm`] found absent are looked up first,
-/// and each must exist. From the first of [`warm`]'s ENOENT lookups to the
-/// return of the last of these must take less than [`NEGATIVE_TTL`], or the
-/// negative entries may have expired before these lookups, and the test
-/// fails as a harness error.
+/// and each must exist. Right after them [`PROBE`] is stat'ed again, and
+/// jjfsd's log must show no lookup of it since the warm-up: else the
+/// kernel no longer held the probe's negative entry, so it may not have
+/// held the others at these lookups, and the test fails as a harness error.
 fn check_mount(
     stack: &Stack,
     expected: &Tree,
@@ -591,6 +659,7 @@ fn check_mount(
     let expected = expected.clone();
     let previous = previous.clone();
     let added: Vec<String> = negative.map(|n| n.paths.clone()).unwrap_or_default();
+    let probing = negative.is_some();
     let started = Instant::now();
     let result = bounded(move || {
         let mut problems = Vec::new();
@@ -603,14 +672,15 @@ fn check_mount(
             }
         }
         let added_done = Instant::now();
+        let probe = probing.then(|| std::fs::symlink_metadata(mount.join(PROBE)));
         problems.extend(mount_problems(&mount, &expected, &previous));
-        (added_done, problems)
+        (added_done, probe, problems)
     });
     let elapsed = started.elapsed();
     // The bound covers the whole check (the 10 MiB file, 1,000 entries),
     // not one call, so running out of it is a harness error, as for a
     // command that times out.
-    let Some((added_done, problems)) = result else {
+    let Some((added_done, probe, problems)) = result else {
         panic!(
             "checking the mount {when} did not finish within {CALL_TIMEOUT:?}: the whole check, \
              not one call, ran out of time"
@@ -624,11 +694,19 @@ fn check_mount(
     }
     if let Some(negative) = negative {
         let window = added_done.duration_since(negative.first);
+        let probe_lookups =
+            launch::logged_lookups(&read_log_from(stack.jjfsd_log(), negative.log_to), PROBE);
         assert!(
-            window < NEGATIVE_TTL,
-            "too slow to test negative entries: from the warm-up's first ENOENT lookup to the \
-             last lookup of an added path {when} took {window:?}, and jjfsd's negative entries \
-             last {NEGATIVE_TTL:?}"
+            probe_lookups == 0
+                && probe.as_ref().is_some_and(|probe| probe
+                    .as_ref()
+                    .is_err_and(|err| err.raw_os_error() == Some(libc::ENOENT))),
+            "cannot test negative entries: the probe {PROBE}, stat'ed again after the last lookup \
+             of an added path {when}, {window:?} after the warm-up's first ENOENT lookup, reached \
+             jjfsd ({probe_lookups} lookups; stat gave {probe:?}): the kernel no longer held its \
+             negative entry, so it may not have held the others. Either jjfsd's negative entries \
+             last less than that ({NEGATIVE_TTL:?} at the pin), or jjfsd dropped the probe's \
+             entry in the checkout."
         );
         loud(&format!(
             "{TEST}: {window:?} from the first negative lookup to the last lookup of an added \

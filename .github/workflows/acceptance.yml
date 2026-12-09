@@ -66,11 +66,11 @@ permissions:
 env:
   # The pins: full commit ids, in one place.
   # jj-vcs/jj-server, branch develop.
-  JJ_SERVER_REV: 89f47eda0b9701f97fcaecc21a36ee79062c91bd
-  # jj-vcs/jj-vfs, the tip of the jjfsd stack.
-  JJ_VFS_REV: 5df42150026082ef40186a6e45732d9c4ddddfd0
-  # pashadia/jj, the tip of the jj-daemon VFS stack.
-  FORK_DAEMON_REV: 2986ee596ccc2730b3550f59e272d3dbec26847d
+  JJ_SERVER_REV: 44dc85e08caf2b146c06f65d497c48eb27e8139d
+  # jj-vcs/jj-vfs, branch develop.
+  JJ_VFS_REV: 391c6a52d83d40a52a0f0f93f29897dc36ddc30f
+  # pashadia/jj, branch main.
+  FORK_DAEMON_REV: cbf31eef4428f9e59a2567890b0cd4f7352dc715
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # jj-server's rust-toolchain.toml says "stable"; build everything with the
@@ -86,7 +86,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The revisions to build: a manual run's inputs, else the pins. The
@@ -120,19 +120,19 @@ jobs:
           choose server "$IN_SERVER_REPO" "$IN_SERVER_REV" jj-vcs/jj-server "$JJ_SERVER_REV"
           choose vfs "$IN_VFS_REPO" "$IN_VFS_REV" jj-vcs/jj-vfs "$JJ_VFS_REV"
           choose fork "$IN_FORK_REPO" "$IN_FORK_REV" pashadia/jj "$FORK_DAEMON_REV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.revs.outputs.server_repo }}
           ref: ${{ steps.revs.outputs.server_rev }}
           path: ext/jj-server
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.revs.outputs.vfs_repo }}
           ref: ${{ steps.revs.outputs.vfs_rev }}
           path: ext/jj-vfs
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.revs.outputs.fork_repo }}
           ref: ${{ steps.revs.outputs.fork_rev }}
@@ -166,7 +166,7 @@ jobs:
             echo "| jj-daemon and jj | \`$FORK_REPO\` | \`$fork\` | $(pinned "$fork" "$FORK_DAEMON_REV") |"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.97.1
       # One cache per repository: their target directories never mix. A
@@ -239,8 +239,6 @@ jobs:
       - name: Run the acceptance tests
         env:
           JJ_VFS_REQUIRE_E2E: 1
-          # The jj-daemon commit under test (see acceptance/src/launch.rs).
-          JJ_DAEMON_REV: ${{ steps.built.outputs.fork }}
           JJ_ACCEPTANCE_REPORT: ${{ runner.temp }}/acceptance-report.jsonl
           JJ_SERVER_BIN: ${{ runner.temp }}/bins/jj-server
           JJ_SERVER_CLI_BIN: ${{ runner.temp }}/bins/jj-server-cli

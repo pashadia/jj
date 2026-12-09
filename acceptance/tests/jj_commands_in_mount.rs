@@ -29,10 +29,16 @@
 //! that writes go to the new change: it lands there, on top of the
 //! described commit.
 //!
-//! Not checked: that jj-server sees connections from jj-daemon only.
-//! jj-server logs a peer address only for `DeleteRepository` (its audit
-//! log), so the harness cannot tell which processes connected; sampling
-//! its TCP connections from `/proc` would miss short-lived ones.
+//! On the server backend, the flow also needs jj-server to see connections
+//! from jj-daemon only. `server_connections` reports that check apart from
+//! the CLI flow: it runs the commands in a mount of its own and reads
+//! jj-server's log for the peer addresses of requests. jj-server logs a
+//! peer address only for `DeleteRepository` (its audit log), so the
+//! harness cannot tell which processes connected, and sampling its TCP
+//! connections from `/proc` would miss short-lived ones. While the log
+//! names no request's peer, the check is a known red, "not implemented:
+//! jj-server connection log". Once it names one, the test fails with a
+//! harness error: the check must then be written against that log.
 
 use std::time::Duration;
 
@@ -43,11 +49,10 @@ use jj_acceptance::check_eq;
 use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::launch;
+use jj_acceptance::launch::NotAvailable;
 use jj_acceptance::process::CmdOutput;
 use jj_acceptance::process::poll_until;
 use jj_acceptance::run_test;
-use jj_acceptance::stack::SERVER_RED_EXPECTED;
-use jj_acceptance::stack::SERVER_RED_REASON;
 use jj_acceptance::stack::create_fixture_repo;
 use jj_acceptance::status::normalize_ids;
 
@@ -60,6 +65,10 @@ const COMMANDS: [&[&str]; 4] = [&["log"], &["describe", "-m", MESSAGE], &["new"]
 const EDITED: &str = "pub fn answer() -> u32 {\n    45\n}\n";
 /// jj-daemon snapshots a dirty mount within 2 s; the rest is margin.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
+/// What `server_connections` reports, and why.
+const CONNECTION_LOG: &str = "jj-server connection log";
+const CONNECTION_LOG_REASON: &str = "jj-server records no peer address per connection, so the \
+                                     harness cannot check that only jj-daemon connects";
 
 #[test]
 fn local() {
@@ -71,20 +80,82 @@ fn local() {
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(SERVER_RED_REASON, SERVER_RED_EXPECTED, || {
-            body(Backend::Server);
+        body(Backend::Server);
+    });
+}
+
+/// The server variant's connection check, reported apart from its CLI
+/// flow (see the module doc).
+#[test]
+fn server_connections() {
+    run_test(TEST, "server_connections", Backend::Server.needs(), || {
+        let stack = Stack::start(Backend::Server);
+        // The traffic to check. `server` checks what the commands do; here
+        // a failed command is a harness error.
+        for args in COMMANDS {
+            let output = stack.jj(args).no_timeout();
+            assert!(
+                output.success(),
+                "jj {} in the mount: {}",
+                args.join(" "),
+                output.describe()
+            );
+        }
+        let log_path = stack.ctx.logs.join("jj-server.log");
+        let log = std::fs::read_to_string(&log_path)
+            .unwrap_or_else(|err| panic!("{}: {err}", log_path.display()));
+        let expected = format!("not implemented: {CONNECTION_LOG}");
+        expect_red(CONNECTION_LOG_REASON, &expected, || {
+            let peers = peer_lines(&log, stack.server_port());
+            if peers.is_empty() {
+                panic!(
+                    "{}: jj-server's log names no peer address of a request, so the harness \
+                     cannot check that it saw connections from jj-daemon only",
+                    NotAvailable::NotImplemented(CONNECTION_LOG.to_owned()).red_message()
+                );
+            }
+            panic!(
+                "jj-server's log names peer addresses of requests now; write the check that they \
+                 are jj-daemon's against it and remove this known red. Lines that name one: {}; \
+                 the first:\n{}",
+                peers.len(),
+                peers[0]
+            );
         });
     });
+}
+
+/// The lines of jj-server's log that name a client's address: an address
+/// `127.0.0.1:<port>` (jj-server listens on 127.0.0.1, so its clients come
+/// from there) whose port is not `server_port`, jj-server's own. The
+/// `DeleteRepository` audit, which names its caller's address, is left
+/// out: it is not a log of connections.
+fn peer_lines(log: &str, server_port: u16) -> Vec<&str> {
+    const HOST: &str = "127.0.0.1:";
+    log.lines()
+        .filter(|line| !line.contains("delete_repository"))
+        .filter(|line| {
+            line.match_indices(HOST).any(|(at, _)| {
+                let digits: String = line[at + HOST.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse::<u16>().is_ok_and(|port| port != server_port)
+            })
+        })
+        .collect()
 }
 
 fn body(backend: Backend) {
     let stack = Stack::start(backend);
     let ctx = &stack.ctx;
 
-    // The plain checkout has the local backing repository's shape: the
+    // The plain checkout has the shape of both backends' repositories: the
     // fixture commit, `@` on it, and a second workspace `observer` at the
-    // root commit (`jj log` shows that workspace's `@`). This mirrors the
-    // local backend's observer workspace; the server backend has none.
+    // root commit (`jj log` shows that workspace's `@`), which is the
+    // stack's observer. The server backend makes the observer's `@` first;
+    // `jj log` prints the same either way (checked with the server variant
+    // running, at fork 9be15e03 and jj-server 48d11e81).
     let plain = ctx.root.join("plain");
     create_fixture_repo(ctx, &plain, false);
     let plain_observer = ctx.root.join("plain-observer");
