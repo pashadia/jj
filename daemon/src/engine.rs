@@ -778,9 +778,11 @@ pub fn update_working_copy(
 
 /// The bookmarks `experimental-advance-branches` lets `jj commit` move, as
 /// jj-cli's `load_advance_bookmarks_matcher`: None if no bookmark is
-/// enabled.
+/// enabled. The warnings stock jj prints while it parses the patterns go to
+/// `warnings`.
 pub fn advance_bookmarks_matcher(
     settings: &jj_lib::settings::UserSettings,
+    warnings: &mut Vec<crate::query::ReportLine>,
 ) -> Result<Option<jj_lib::str_util::StringMatcher>, DaemonError> {
     let get = |key: &str| -> Result<Vec<String>, DaemonError> {
         settings
@@ -788,18 +790,28 @@ pub fn advance_bookmarks_matcher(
                 "experimental-advance-branches",
                 key,
             ]))
-            .map_err(|err| {
-                DaemonError::from_command_error("CONFIG", &jj_cli::command_error::config_error(err))
-            })
+            .map_err(DaemonError::config)
     };
     let enabled = get("enabled-branches")?;
     let disabled = get("disabled-branches")?;
     // Both are parsed first, so that an invalid pattern fails even when no
     // bookmark is enabled.
-    let ui = jj_cli::ui::Ui::null();
-    let parse = |names: &[String]| {
-        jj_cli::revset_util::parse_union_name_patterns(&ui, names)
-            .map_err(|err| DaemonError::from_command_error("CONFIG", &err))
+    let mut parse = |names: &[String]| {
+        // jj-cli's parse_union_name_patterns gives the error stock jj
+        // reports, but prints its warnings to the Ui; parse again for them.
+        let expression =
+            jj_cli::revset_util::parse_union_name_patterns(&jj_cli::ui::Ui::null(), names)
+                .map_err(|err| DaemonError::from_command_error("NAME_PATTERN", &err))?;
+        let mut diagnostics = RevsetDiagnostics::new();
+        for name in names {
+            // It parsed above, so only the diagnostics are new.
+            revset::parse_string_expression(&mut diagnostics, name).ok();
+        }
+        warnings.extend(crate::query::parse_diagnostic_lines(
+            "In name pattern",
+            &diagnostics,
+        ));
+        Ok::<_, DaemonError>(expression)
     };
     let enabled_expression = parse(&enabled)?;
     let disabled_expression = parse(&disabled)?;

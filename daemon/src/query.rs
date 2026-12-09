@@ -16,6 +16,7 @@
 //! as a library (proposal ADR-06): byte parity with standalone jj is the
 //! acceptance test.
 
+use std::cell::OnceCell;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -423,6 +424,9 @@ pub enum ReportLine {
     Text(String),
     /// A "Warning: " line.
     Warning(String),
+    /// A plain line that belongs to the warning before it (e.g. the error
+    /// chain of a parse diagnostic), kept with `--quiet` as the warning is.
+    WarningDetail(String),
     /// A "Hint: " line, a status message (none with `--quiet`).
     Hint(String),
     /// `prefix` followed by `templates.commit_summary` of `commit`.
@@ -432,6 +436,24 @@ pub enum ReportLine {
         prefix: String,
         operation: jj_lib::operation::Operation,
     },
+}
+
+/// The report lines of parse diagnostics, as jj-cli's
+/// `print_parse_diagnostics` prints them: for each, a warning saying
+/// `context`, then the diagnostic and its sources, one per line.
+pub fn parse_diagnostic_lines<'a, T: std::error::Error + 'a>(
+    context: &str,
+    diagnostics: impl IntoIterator<Item = &'a T>,
+) -> Vec<ReportLine> {
+    let mut lines = Vec::new();
+    for diagnostic in diagnostics {
+        lines.push(ReportLine::Warning(context.to_owned()));
+        let chain = std::iter::successors(Some(diagnostic as &dyn std::error::Error), |&err| {
+            err.source()
+        });
+        lines.extend(chain.map(|err| ReportLine::WarningDetail(err.to_string())));
+    }
+    lines
 }
 
 /// Renders report lines with jj-cli's templater against `repo`, the repo
@@ -480,6 +502,7 @@ pub fn render_report_lines(
                     "{text}"
                 )
             }
+            ReportLine::WarningDetail(text) => writeln!(formatter, "{text}"),
             ReportLine::Hint(text) => {
                 writeln!(formatter.labeled("hint").with_heading("Hint: "), "{text}")
             }
@@ -1097,51 +1120,101 @@ fn write_file_value(
     Ok(())
 }
 
-/// `commit`'s description with the trailers of `templates.commit_trailers`
-/// added, as jj-cli's `add_trailers_with_template`; None if that template is
-/// empty.
-pub fn add_trailers(
-    repo: &ReadonlyRepo,
-    revsets: &Revsets,
-    config: &StackedConfig,
-    commit: &Commit,
-) -> Result<Option<String>, DaemonError> {
-    let text = config
-        .get::<String>("templates.commit_trailers")
-        .map_err(DaemonError::internal)?;
-    if text.is_empty() {
-        return Ok(None);
-    }
-    let templates = Templates::new(repo, revsets, config)?;
-    let template = templates.commit_template(&text, &[])?;
-    jj_cli::description_util::add_trailers_with_template(&template, commit)
-        .map(Some)
-        .map_err(|err| DaemonError::from_command_error("TRAILERS", &err))
+/// The templates a transaction renders for the commits it writes. The
+/// template environment is built on first use, and
+/// `templates.commit_trailers` is read and parsed at most once per command,
+/// as stock jj parses it once for all the commits it describes.
+pub struct CommitTemplates<'a> {
+    repo: &'a ReadonlyRepo,
+    revsets: &'a Revsets,
+    config: &'a StackedConfig,
+    templates: &'a OnceCell<Templates<'a>>,
+    trailers: OnceCell<Option<TemplateRenderer<'a, Commit>>>,
 }
 
-/// `templates.new_description` rendered for `commit`, as stock jj new
-/// without `-m` describes its commit; None if that template is empty.
-pub fn render_new_description(
-    repo: &ReadonlyRepo,
-    revsets: &Revsets,
-    config: &StackedConfig,
-    commit: &Commit,
-) -> Result<Option<String>, DaemonError> {
-    let text = config
-        .get::<String>("templates.new_description")
-        .map_err(DaemonError::internal)?;
-    if text.is_empty() {
-        return Ok(None);
+impl<'a> CommitTemplates<'a> {
+    /// Templates rendered against `repo`. `templates` holds the template
+    /// environment once it is built; it must outlive this value.
+    pub fn new(
+        repo: &'a ReadonlyRepo,
+        revsets: &'a Revsets,
+        config: &'a StackedConfig,
+        templates: &'a OnceCell<Templates<'a>>,
+    ) -> Self {
+        Self {
+            repo,
+            revsets,
+            config,
+            templates,
+            trailers: OnceCell::new(),
+        }
     }
-    let templates = Templates::new(repo, revsets, config)?;
-    let template = templates.commit_template(&text, &[])?;
-    let mut output = Vec::new();
-    template
-        .format(commit, &mut PlainTextFormatter::new(&mut output))
-        .map_err(DaemonError::internal)?;
-    Ok(Some(jj_cli::text_util::complete_newline(
-        String::from_utf8_lossy(&output).into_owned(),
-    )))
+
+    fn templates(&self) -> Result<&'a Templates<'a>, DaemonError> {
+        if let Some(templates) = self.templates.get() {
+            return Ok(templates);
+        }
+        let templates = Templates::new(self.repo, self.revsets, self.config)?;
+        Ok(self.templates.get_or_init(|| templates))
+    }
+
+    /// Parses `templates.commit_trailers` now, as stock jj describe does
+    /// before it looks at the descriptions: a broken template fails the
+    /// command even if no description gets trailers.
+    pub fn check_trailers(&self) -> Result<(), DaemonError> {
+        self.trailers().map(drop)
+    }
+
+    /// The template of `templates.commit_trailers`, parsed once; None if it
+    /// is empty.
+    fn trailers(&self) -> Result<Option<&TemplateRenderer<'a, Commit>>, DaemonError> {
+        if self.trailers.get().is_none() {
+            let text = config_string(self.config, "templates.commit_trailers")?;
+            let template = if text.is_empty() {
+                None
+            } else {
+                Some(self.templates()?.commit_template(&text, &[])?)
+            };
+            // The cell is empty, so this sets it.
+            self.trailers.get_or_init(|| template);
+        }
+        Ok(self.trailers.get().and_then(Option::as_ref))
+    }
+
+    /// `commit`'s description with the trailers of
+    /// `templates.commit_trailers` added, as jj-cli's
+    /// `add_trailers_with_template`; None if that template is empty.
+    pub fn add_trailers(&self, commit: &Commit) -> Result<Option<String>, DaemonError> {
+        let Some(template) = self.trailers()? else {
+            return Ok(None);
+        };
+        jj_cli::description_util::add_trailers_with_template(template, commit)
+            .map(Some)
+            .map_err(|err| DaemonError::from_command_error("TRAILERS", &err))
+    }
+
+    /// `templates.new_description` rendered for `commit`, as stock jj new
+    /// without `-m` describes its commit; None if that template is empty.
+    pub fn render_new_description(&self, commit: &Commit) -> Result<Option<String>, DaemonError> {
+        let text = config_string(self.config, "templates.new_description")?;
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let template = self.templates()?.commit_template(&text, &[])?;
+        let mut output = Vec::new();
+        template
+            .format(commit, &mut PlainTextFormatter::new(&mut output))
+            .map_err(DaemonError::internal)?;
+        Ok(Some(jj_cli::text_util::complete_newline(
+            String::from_utf8_lossy(&output).into_owned(),
+        )))
+    }
+}
+
+/// The string config value `name`; a config error, as in stock jj, if it is
+/// missing or not a string.
+fn config_string(config: &StackedConfig, name: &'static str) -> Result<String, DaemonError> {
+    config.get::<String>(name).map_err(DaemonError::config)
 }
 
 /// The text stock jj opens the editor with to describe `commit`:
@@ -1153,9 +1226,7 @@ pub fn render_draft_description(
     config: &StackedConfig,
     commit: &Commit,
 ) -> Result<String, DaemonError> {
-    let text = config
-        .get::<String>("templates.draft_commit_description")
-        .map_err(DaemonError::internal)?;
+    let text = config_string(config, "templates.draft_commit_description")?;
     let templates = Templates::new(repo, revsets, config)?;
     let template = templates.commit_template(&text, &[])?;
     let mut output = Vec::new();
@@ -1166,4 +1237,66 @@ pub fn render_draft_description(
     jj_cli::description_util::append_blank_line(&mut draft);
     draft.push_str("JJ: Lines starting with \"JJ:\" (like this one) will be removed.\n");
     Ok(draft)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Diagnostic {
+        message: &'static str,
+        source: Option<Box<Self>>,
+    }
+
+    impl std::fmt::Display for Diagnostic {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for Diagnostic {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_deref()
+                .map(|source| source as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    /// Each diagnostic becomes a warning with the context, then its error
+    /// chain, as stock jj prints it.
+    #[test]
+    fn test_parse_diagnostic_lines() {
+        let diagnostics = [
+            Diagnostic {
+                message: "outer",
+                source: Some(Box::new(Diagnostic {
+                    message: "inner",
+                    source: None,
+                })),
+            },
+            Diagnostic {
+                message: "second",
+                source: None,
+            },
+        ];
+        let lines: Vec<String> = parse_diagnostic_lines("In name pattern", &diagnostics)
+            .iter()
+            .map(|line| match line {
+                ReportLine::Warning(text) => format!("Warning: {text}"),
+                ReportLine::WarningDetail(text) => text.clone(),
+                other => panic!("unexpected line {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Warning: In name pattern",
+                "outer",
+                "inner",
+                "Warning: In name pattern",
+                "second",
+            ]
+        );
+    }
 }

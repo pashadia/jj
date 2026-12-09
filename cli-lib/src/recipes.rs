@@ -138,6 +138,8 @@ fn spec(
         end: v1alpha::TransactionEnd::Finish.into(),
         report_render: Some(context.render.clone()),
         interaction_timeout_seconds: 0,
+        // Every recipe sends an explicit description where it wants none.
+        uniform_default_description: true,
     }
 }
 
@@ -179,7 +181,13 @@ pub fn commit(context: &Context, paragraphs: Option<&[String]>) -> v1alpha::Tran
                 tree: Some(v1alpha::TreeRef {
                     source: Some(v1alpha::tree_ref::Source::CommitTree(commit_revset("@"))),
                 }),
-                description: None,
+                // As stock jj commit: the new `@` is undescribed, without
+                // `templates.new_description`, the default when no
+                // description is sent.
+                description: Some(v1alpha::DescriptionSpec {
+                    source: Some(v1alpha::description_spec::Source::Exact(String::new())),
+                    add_trailers: false,
+                }),
             }),
         ),
         step(
@@ -576,5 +584,64 @@ pub fn show(
             patch,
             show: true,
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> Context {
+        Context {
+            invocation: "invocations/1".to_owned(),
+            workspace: v1alpha::WorkspaceRef::default(),
+            snapshot_policy: v1alpha::SnapshotPolicy::default(),
+            ignore_immutable: false,
+            render: v1alpha::RenderOptions::default(),
+        }
+    }
+
+    fn new_commit_description(
+        spec: &v1alpha::TransactionSpec,
+    ) -> Option<&v1alpha::DescriptionSpec> {
+        spec.steps
+            .iter()
+            .find_map(|step| match step.action.as_ref()?.action.as_ref()? {
+                A::NewCommit(new) => Some(new),
+                _ => None,
+            })
+            .expect("a new-commit step")
+            .description
+            .as_ref()
+    }
+
+    /// As stock jj commit, the new `@` gets an empty description, not
+    /// `templates.new_description`, and no trailers.
+    #[test]
+    fn test_commit_leaves_the_new_commit_undescribed() {
+        let paragraphs = ["message".to_owned()];
+        let spec = commit(&context(), Some(&paragraphs));
+        assert_eq!(
+            new_commit_description(&spec),
+            Some(&v1alpha::DescriptionSpec {
+                source: Some(v1alpha::description_spec::Source::Exact(String::new())),
+                add_trailers: false,
+            })
+        );
+    }
+
+    /// `jj new` without `-m` leaves the description to jj-daemon, which
+    /// renders `templates.new_description`; with `-m`, it sends the message.
+    #[test]
+    fn test_new_description() {
+        let parents = ["@".to_owned()];
+        let spec = new_commit(&context(), &parents, &[], false);
+        assert_eq!(new_commit_description(&spec), None);
+        let paragraphs = ["message".to_owned()];
+        let spec = new_commit(&context(), &parents, &paragraphs, false);
+        assert_eq!(
+            new_commit_description(&spec),
+            Some(&description(Some(&paragraphs)))
+        );
     }
 }

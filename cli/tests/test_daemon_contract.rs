@@ -735,6 +735,80 @@ fn test_new_description_template() {
     ");
 }
 
+/// `jj commit` leaves the new `@` undescribed, as stock jj does, even with
+/// `templates.new_description` and `templates.commit_trailers` set.
+#[test]
+fn test_commit_ignores_new_description_template() {
+    let mut contract = Contract::new();
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        env.add_config(r#"templates.new_description = '"Started as " ++ change_id.short()'"#);
+        env.add_config(
+            r#"templates.commit_trailers = '"Reviewed-by: " ++ author.email() ++ "\n"'"#,
+        );
+    }
+    contract.write_and_run(&[("a.txt", "a\n")], &["status"]);
+    contract.run(&["commit", "-m", "first"]);
+    insta::assert_snapshot!(
+        contract.run(&["log", "--no-graph", "-T", r#"description ++ "--\n""#]),
+        @r"
+    --
+    first
+
+    Reviewed-by: test.user@example.com
+    --
+    --
+    [EOF]
+    "
+    );
+}
+
+/// A wrongly typed `templates.commit_trailers` or `templates.new_description`
+/// is a config error, as in stock jj.
+#[test]
+fn test_wrongly_typed_description_templates() {
+    let contract = contract_with_history();
+    insta::assert_snapshot!(
+        contract.run(&["--config", "templates.commit_trailers=1", "describe", "-m", "x"]),
+        @"
+    ------- stderr -------
+    Config error: Invalid type or value for templates.commit_trailers
+    Caused by: invalid type: integer `1`, expected a string
+
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    "
+    );
+    insta::assert_snapshot!(
+        contract.run(&["--config", "templates.new_description=1", "new"]),
+        @"
+    ------- stderr -------
+    Config error: Invalid type or value for templates.new_description
+    Caused by: invalid type: integer `1`, expected a string
+
+    For help, see https://docs.jj-vcs.dev/latest/config/ or use `jj help -k config`.
+    [EOF]
+    [exit status: 1]
+    "
+    );
+}
+
+/// `jj describe -m ""` with a wrongly typed `templates.commit_trailers`
+/// fails as in stock jj, which parses the trailers template before it
+/// looks at the description.
+#[test]
+fn test_wrongly_typed_trailers_with_an_empty_description() {
+    let contract = contract_with_history();
+    let output = contract.run(&[
+        "--config",
+        "templates.commit_trailers=1",
+        "describe",
+        "-m",
+        "",
+    ]);
+    assert!(!output.status.success(), "{output}");
+}
+
 /// Without a working-copy commit, `jj commit` fails as in stock jj.
 #[test]
 fn test_commit_without_working_copy() {

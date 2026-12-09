@@ -151,7 +151,13 @@ pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
     let reason = jj_cli_lib::ClientError::from(status.clone()).reason();
     let mut err = match status.code() {
         // A config error in stock jj, which prints it as one.
-        _ if reason.as_deref() == Some("INVALID_IMMUTABLE_HEADS") => config_error(error),
+        _ if matches!(
+            reason.as_deref(),
+            Some("INVALID_IMMUTABLE_HEADS" | jj_daemon_api::reason::CONFIG)
+        ) =>
+        {
+            config_error(error)
+        }
         // jjfsd failed a request, its answer was lost, or files changed
         // during the command: jj-daemon sends UNAVAILABLE or ABORTED, but
         // the user can act on it, with jj-daemon's hint.

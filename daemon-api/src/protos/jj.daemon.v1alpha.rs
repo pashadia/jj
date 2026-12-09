@@ -1081,6 +1081,15 @@ pub struct TransactionSpec {
     /// 0 = daemon default (900 s).
     #[prost(int32, tag = "13")]
     pub interaction_timeout_seconds: i32,
+    /// Set by a client that sends an explicit description wherever it wants
+    /// none: a NewCommitAction without a description then gets
+    /// `templates.new_description` whatever the command kind (see
+    /// NewCommitAction.description). Without it (an older client), only a
+    /// NEW transaction gets it, and an absent description elsewhere leaves
+    /// the commit undescribed: an older client's `jj commit` sends none for
+    /// its new `@`.
+    #[prost(bool, tag = "14")]
+    pub uniform_default_description: bool,
     /// The workspace; must match the invocation's.
     #[prost(message, optional, tag = "20")]
     pub workspace: ::core::option::Option<WorkspaceRef>,
@@ -1233,7 +1242,12 @@ pub struct NewCommitAction {
     /// Content; default is the merge of the parents' trees.
     #[prost(message, optional, tag = "2")]
     pub tree: ::core::option::Option<TreeRef>,
-    /// Description; default is `templates.new_description` with trailers.
+    /// Description. When absent, `templates.new_description`, then
+    /// `templates.commit_trailers` if the result isn't empty, as `jj new`
+    /// without `-m`, whatever the command kind if the transaction sets
+    /// `uniform_default_description`, and otherwise only in a NEW transaction.
+    /// To leave the commit undescribed, as `jj commit` does for its new `@`,
+    /// send `exact` with an empty string.
     #[prost(message, optional, tag = "3")]
     pub description: ::core::option::Option<DescriptionSpec>,
 }
