@@ -354,16 +354,54 @@ impl Claim {
 /// Makes the written `operation` an operation head, without a workspace
 /// record.
 pub fn publish_alone(repo_loader: &RepoLoader, operation: &Operation) -> Result<(), DaemonError> {
-    async {
+    publish_locally(repo_loader, operation, false)
+}
+
+/// The reason [`publish_on_heads`] refuses with.
+pub const HEAD_MOVED: &str = "VFS_HEAD_MOVED";
+
+/// [`publish_alone`], only if `operation` builds on every operation head:
+/// otherwise another process (another mount's jj-daemon) published first,
+/// and publishing this one too would make the two concurrent (and `@`
+/// divergent). Refuses with [`HEAD_MOVED`] then, publishing nothing.
+pub fn publish_on_heads(
+    repo_loader: &RepoLoader,
+    operation: &Operation,
+) -> Result<(), DaemonError> {
+    publish_locally(repo_loader, operation, true)
+}
+
+fn publish_locally(
+    repo_loader: &RepoLoader,
+    operation: &Operation,
+    on_heads: bool,
+) -> Result<(), DaemonError> {
+    let moved = async {
         let op_heads_store = repo_loader.op_heads_store();
         let _lock = op_heads_store.lock().await?;
+        if on_heads {
+            let heads = op_heads_store.get_op_heads().await?;
+            if heads
+                .iter()
+                .any(|head| !operation.parent_ids().contains(head))
+            {
+                return Ok(true);
+            }
+        }
         op_heads_store
             .update_op_heads(operation.parent_ids(), operation.id())
             .await?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(false)
     }
     .block_on()
-    .map_err(DaemonError::internal)
+    .map_err(DaemonError::internal)?;
+    if moved {
+        return Err(DaemonError::precondition(
+            HEAD_MOVED,
+            "Another jj process or mount published an operation while this one was being recorded",
+        ));
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

@@ -857,3 +857,79 @@ impl Harness {
         .unwrap()
     }
 }
+
+/// What [`FaultyOpHeads`] answers to `get_op_heads` instead of the real
+/// operation heads, once.
+#[derive(Debug)]
+pub enum OpHeadsFault {
+    /// An error, as from a jj-server that doesn't answer.
+    Fail,
+    /// These heads, as from a reader that lags behind the store.
+    Stale(Vec<jj_lib::op_store::OperationId>),
+}
+
+/// A fault-injection hook: an operation-heads store that answers the next
+/// `get_op_heads` calls with `faults`, one per call, and then from `inner`.
+#[derive(Debug)]
+pub struct FaultyOpHeads {
+    inner: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+    faults: std::sync::Mutex<std::collections::VecDeque<OpHeadsFault>>,
+}
+
+#[async_trait::async_trait]
+impl jj_lib::op_heads_store::OpHeadsStore for FaultyOpHeads {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn update_op_heads(
+        &self,
+        old_ids: &[jj_lib::op_store::OperationId],
+        new_id: &jj_lib::op_store::OperationId,
+    ) -> Result<(), jj_lib::op_heads_store::OpHeadsStoreError> {
+        self.inner.update_op_heads(old_ids, new_id).await
+    }
+
+    async fn get_op_heads(
+        &self,
+    ) -> Result<Vec<jj_lib::op_store::OperationId>, jj_lib::op_heads_store::OpHeadsStoreError> {
+        let fault = self.faults.lock().unwrap().pop_front();
+        match fault {
+            None => self.inner.get_op_heads().await,
+            Some(OpHeadsFault::Fail) => Err(jj_lib::op_heads_store::OpHeadsStoreError::Read(
+                "test: injected failure reading the operation heads".into(),
+            )),
+            Some(OpHeadsFault::Stale(heads)) => Ok(heads),
+        }
+    }
+
+    async fn lock(
+        &self,
+    ) -> Result<
+        Box<dyn jj_lib::op_heads_store::OpHeadsStoreLock + '_>,
+        jj_lib::op_heads_store::OpHeadsStoreError,
+    > {
+        self.inner.lock().await
+    }
+}
+
+impl Harness {
+    /// A loader of the backing repository whose operation-heads store
+    /// answers the next `get_op_heads` calls with `faults` (see
+    /// [`FaultyOpHeads`]).
+    pub fn repo_loader_with_op_heads_faults(&self, faults: Vec<OpHeadsFault>) -> RepoLoader {
+        let loader = &self.repo_loader;
+        RepoLoader::new(
+            loader.settings().clone(),
+            loader.store().clone(),
+            loader.workspace_store().clone(),
+            loader.op_store().clone(),
+            Arc::new(FaultyOpHeads {
+                inner: loader.op_heads_store().clone(),
+                faults: std::sync::Mutex::new(faults.into()),
+            }),
+            loader.index_store().clone(),
+            loader.submodule_store().clone(),
+        )
+    }
+}

@@ -109,6 +109,105 @@ pub(crate) struct Pending {
     pub tree: MergedTree,
     /// The working-copy commit then, if known.
     pub commit_id: Option<CommitId>,
+    /// What wrote the operation: a snapshot (the mount's writes) or a
+    /// command.
+    pub kind: PendingKind,
+    /// For a snapshot whose writes went into `@`: the tree the writes were
+    /// made on (`tree` is that tree with the writes), so that they can be
+    /// merged into another `@` again.
+    pub base_tree: Option<MergedTree>,
+}
+
+/// What wrote a pending checkout's operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingKind {
+    /// A snapshot: the operation holds the mount's writes.
+    Snapshot,
+    /// A command: if its publish is refused, the command didn't happen.
+    Command,
+    /// Not recorded: an older jj-daemon wrote no kind for a snapshot, nor
+    /// for a command. The operation's `is_snapshot` metadata tells which it
+    /// is.
+    Unrecorded,
+}
+
+/// Reads the pending checkout written with `prefix`, if any.
+fn read_pending(
+    store: &Arc<Store>,
+    doc: &toml_edit::DocumentMut,
+    prefix: &str,
+) -> Result<Option<Pending>, String> {
+    let hex = |key: &str| {
+        doc.get(&format!("{prefix}{key}"))
+            .and_then(|item| item.as_str())
+    };
+    let operation_id = |key: &str| match hex(key) {
+        None => Ok(None),
+        Some(id) => OperationId::try_from_hex(id)
+            .map(Some)
+            .ok_or_else(|| format!("{prefix}{key}")),
+    };
+    let Some(root) = hex("root") else {
+        return Ok(None);
+    };
+    Ok(Some(Pending {
+        operation_id: operation_id("operation_id")?,
+        at_operation_id: operation_id("at_operation_id")?,
+        root: jj_lib::hex_util::decode_hex(root).ok_or_else(|| format!("{prefix}root"))?,
+        tree: read_tree(store, doc, prefix).ok_or_else(|| format!("{prefix}tree_ids"))?,
+        commit_id: match hex("commit_id") {
+            None => None,
+            Some(id) => {
+                Some(CommitId::try_from_hex(id).ok_or_else(|| format!("{prefix}commit_id"))?)
+            }
+        },
+        kind: match hex("kind") {
+            None => PendingKind::Unrecorded,
+            Some("snapshot") => PendingKind::Snapshot,
+            Some("command") => PendingKind::Command,
+            Some(_) => return Err(format!("{prefix}kind")),
+        },
+        // Absent when the writes didn't go into `@`; malformed is an error,
+        // as for the other fields.
+        base_tree: {
+            let base = format!("{prefix}base_");
+            let present = ["tree_ids", "conflict_labels"]
+                .iter()
+                .any(|key| doc.contains_key(&format!("{base}{key}")));
+            match read_tree(store, doc, &base) {
+                None if present => return Err(format!("{base}tree_ids")),
+                tree => tree,
+            }
+        },
+    }))
+}
+
+/// Writes `pending` with `prefix`.
+fn write_pending(doc: &mut toml_edit::DocumentMut, prefix: &str, pending: &Pending) {
+    let mut set = |key: &str, value: String| {
+        doc[&format!("{prefix}{key}")] = toml_edit::value(value);
+    };
+    set("root", jj_lib::hex_util::encode_hex(&pending.root));
+    if let Some(id) = &pending.operation_id {
+        set("operation_id", id.hex());
+    }
+    if let Some(id) = &pending.at_operation_id {
+        set("at_operation_id", id.hex());
+    }
+    if let Some(id) = &pending.commit_id {
+        set("commit_id", id.hex());
+    }
+    // Every record names its kind: an older jj-daemon wrote none, and a
+    // missing kind is read from the operation's metadata.
+    match pending.kind {
+        PendingKind::Snapshot => set("kind", "snapshot".to_owned()),
+        PendingKind::Command => set("kind", "command".to_owned()),
+        PendingKind::Unrecorded => {}
+    }
+    write_tree(doc, prefix, &pending.tree);
+    if let Some(tree) = &pending.base_tree {
+        write_tree(doc, &format!("{prefix}base_"), tree);
+    }
 }
 
 /// What a VFS working copy records.
@@ -180,29 +279,7 @@ impl State {
                 .map(Some)
                 .ok_or_else(|| invalid(key)),
         };
-        let pending = match hex("pending_root") {
-            None => None,
-            Some(root) => Some(Pending {
-                operation_id: match hex("pending_operation_id") {
-                    None => None,
-                    Some(id) => Some(
-                        OperationId::try_from_hex(id)
-                            .ok_or_else(|| invalid("pending_operation_id"))?,
-                    ),
-                },
-                at_operation_id: match hex("pending_at_operation_id") {
-                    None => None,
-                    Some(id) => Some(
-                        OperationId::try_from_hex(id)
-                            .ok_or_else(|| invalid("pending_at_operation_id"))?,
-                    ),
-                },
-                root: jj_lib::hex_util::decode_hex(root).ok_or_else(|| invalid("pending_root"))?,
-                tree: read_tree(store, &doc, "pending_")
-                    .ok_or_else(|| invalid("pending_tree_ids"))?,
-                commit_id: commit_id("pending_commit_id")?,
-            }),
-        };
+        let pending = read_pending(store, &doc, "pending_").map_err(|key| invalid(&key))?;
         Ok(Self {
             workspace_name: workspace_name.into(),
             operation_id,
@@ -221,17 +298,7 @@ impl State {
             doc["commit_id"] = toml_edit::value(id.hex());
         }
         if let Some(pending) = &self.pending {
-            doc["pending_root"] = toml_edit::value(jj_lib::hex_util::encode_hex(&pending.root));
-            if let Some(id) = &pending.operation_id {
-                doc["pending_operation_id"] = toml_edit::value(id.hex());
-            }
-            if let Some(id) = &pending.at_operation_id {
-                doc["pending_at_operation_id"] = toml_edit::value(id.hex());
-            }
-            write_tree(&mut doc, "pending_", &pending.tree);
-            if let Some(id) = &pending.commit_id {
-                doc["pending_commit_id"] = toml_edit::value(id.hex());
-            }
+            write_pending(&mut doc, "pending_", pending);
         }
         let path = state_path.join(STATE_FILE);
         let temp = state_path.join(format!("{STATE_FILE}.tmp"));
