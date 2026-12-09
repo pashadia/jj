@@ -85,6 +85,8 @@ pub struct Daemon {
     pub(crate) registry_path: PathBuf,
     /// The VFS protocol's state.
     pub(crate) vfs: crate::vfs::VfsState,
+    /// Counters of fetches and VFS requests, for `jj-daemon debug stats`.
+    pub(crate) stats: crate::stats::Stats,
     /// Makes the next transaction panic right after it publishes.
     #[cfg(test)]
     panic_after_publish: std::sync::atomic::AtomicBool,
@@ -127,6 +129,7 @@ impl Daemon {
             shutdown,
             registry_path,
             vfs: crate::vfs::VfsState::default(),
+            stats: crate::stats::Stats::default(),
             #[cfg(test)]
             panic_after_publish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

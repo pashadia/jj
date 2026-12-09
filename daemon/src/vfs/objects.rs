@@ -55,6 +55,7 @@ use super::required_workspace;
 use crate::registry;
 use crate::service::Daemon;
 use crate::service::Services;
+use crate::stats::VfsRequest;
 
 /// The `VfsObjects` server, with the protocol's message size limit.
 pub(crate) fn server(services: Services) -> VfsObjectsServer<Services> {
@@ -205,6 +206,8 @@ impl<'a> Sizes<'a> {
         }
         let size = async {
             let mut reader = self.store.read_file(path, id).await?;
+            // The size comes from the content: a fetch.
+            let fetched = self.daemon.stats.fetch(path.as_internal_file_string());
             let mut buffer = vec![0; 64 << 10];
             let mut size = 0u64;
             loop {
@@ -220,6 +223,7 @@ impl<'a> Sizes<'a> {
                 if read == 0 {
                     break Ok::<_, BackendError>(size);
                 }
+                fetched.add_bytes(read as u64);
                 size += read as u64;
             }
         }
@@ -386,11 +390,8 @@ fn cache_server_sizes(
     }
 }
 
-/// Sends `length` bytes of file `id` from byte `offset`, or to the end of the
-/// file if `length` is `None`, as jj-server streams them: only that range is
-/// fetched, and the first chunk goes out before the last arrives. Chunks that
-/// are ready together go out in one message of up to `MAX_CHUNK_BYTES`. Stops
-/// as soon as the receiver goes away, even while jj-server sends nothing.
+/// [`send_server_range_counted`], without counting the read.
+#[cfg(test)]
 async fn send_server_range(
     server: &JjServerBackend,
     path: &RepoPath,
@@ -399,10 +400,31 @@ async fn send_server_range(
     length: Option<u64>,
     tx: tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
 ) -> Result<(), Status> {
+    send_server_range_counted(server, path, id, offset, length, tx, None).await
+}
+
+/// Sends `length` bytes of file `id` from byte `offset`, or to the end of the
+/// file if `length` is `None`, as jj-server streams them: only that range is
+/// fetched, and the first chunk goes out before the last arrives. Chunks that
+/// are ready together go out in one message of up to `MAX_CHUNK_BYTES`. Stops
+/// as soon as the receiver goes away, even while jj-server sends nothing.
+/// The read counts as one fetch of the file in `stats`, if given, with the
+/// bytes jj-server sent.
+async fn send_server_range_counted(
+    server: &JjServerBackend,
+    path: &RepoPath,
+    id: &FileId,
+    offset: u64,
+    length: Option<u64>,
+    tx: tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
+    stats: Option<&crate::stats::Stats>,
+) -> Result<(), Status> {
     let chunks = server
         .read_file_range(path, id, offset, length)
         .await
         .map_err(backend_status)?;
+    // Counted once per call, with the bytes jj-server sends.
+    let fetched = stats.map(|stats| stats.fetch(path.as_internal_file_string()));
     let mut chunks = std::pin::pin!(coalesce(chunks));
     loop {
         let chunk = tokio::select! {
@@ -414,6 +436,9 @@ async fn send_server_range(
             return Ok(());
         };
         let chunk = chunk.map_err(backend_status)?;
+        if let Some(fetched) = &fetched {
+            fetched.add_bytes(chunk.len() as u64);
+        }
         for data in chunk.chunks(jjfsd_proto::MAX_CHUNK_BYTES) {
             let response = v1alpha::ReadFileResponse {
                 data: data.to_vec(),
@@ -594,6 +619,7 @@ impl VfsObjects for Services {
         &self,
         request: Request<v1alpha::HelloRequest>,
     ) -> Result<Response<v1alpha::HelloResponse>, Status> {
+        self.0.stats.vfs_request(VfsRequest::Hello);
         let request = request.into_inner();
         let version = request
             .version
@@ -609,6 +635,7 @@ impl VfsObjects for Services {
         &self,
         _request: Request<v1alpha::ListWorkspacesRequest>,
     ) -> Result<Response<v1alpha::ListWorkspacesResponse>, Status> {
+        self.0.stats.vfs_request(VfsRequest::ListWorkspaces);
         let daemon = self.0.clone();
         let workspaces = blocking(move || {
             let entries = registry::load(&daemon.registry_path)
@@ -661,6 +688,7 @@ impl VfsObjects for Services {
         &self,
         request: Request<v1alpha::ReadTreeRequest>,
     ) -> Result<Response<v1alpha::ReadTreeResponse>, Status> {
+        self.0.stats.vfs_request(VfsRequest::ReadTree);
         let request = request.into_inner();
         let daemon = self.0.clone();
         let entries = blocking(move || {
@@ -695,6 +723,7 @@ impl VfsObjects for Services {
         &self,
         request: Request<v1alpha::StatFileRequest>,
     ) -> Result<Response<v1alpha::StatFileResponse>, Status> {
+        self.0.stats.vfs_request(VfsRequest::StatFile);
         let request = request.into_inner();
         let daemon = self.0.clone();
         let size = blocking(move || {
@@ -713,6 +742,7 @@ impl VfsObjects for Services {
         &self,
         request: Request<v1alpha::ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
+        self.0.stats.vfs_request(VfsRequest::ReadFile);
         let request = request.into_inner();
         let daemon = self.0.clone();
         let (path, id, store) = blocking(move || {
@@ -727,12 +757,21 @@ impl VfsObjects for Services {
         if store.backend_impl::<JjServerBackend>().is_some() {
             // jj-lib's `read_file` reads from the start of the file: ask
             // jj-server for the range instead.
+            let daemon = self.0.clone();
             tokio::spawn(async move {
                 let server = store
                     .backend_impl::<JjServerBackend>()
                     .expect("checked above");
-                let sent =
-                    send_server_range(server, &path, &id, offset, request.length, tx.clone()).await;
+                let sent = send_server_range_counted(
+                    server,
+                    &path,
+                    &id,
+                    offset,
+                    request.length,
+                    tx.clone(),
+                    Some(&daemon.stats),
+                )
+                .await;
                 if let Err(status) = sent {
                     tx.send(Err(status)).await.ok();
                 }
@@ -740,9 +779,13 @@ impl VfsObjects for Services {
             return Ok(Response::new(ReceiverStream::new(rx)));
         }
         let mut remaining = request.length.unwrap_or(u64::MAX);
+        let daemon = self.0.clone();
         tokio::task::spawn_blocking(move || {
             let result = async {
                 let mut reader = store.read_file(&path, &id).await.map_err(backend_status)?;
+                // Counted once per call, with every byte read from the
+                // store, the skipped ones included.
+                let fetched = daemon.stats.fetch(path.as_internal_file_string());
                 let read_error = |err: std::io::Error| {
                     backend_status(BackendError::ReadFile {
                         path: path.clone(),
@@ -761,6 +804,7 @@ impl VfsObjects for Services {
                     if read == 0 {
                         return Ok(());
                     }
+                    fetched.add_bytes(read as u64);
                     skip -= read as u64;
                 }
                 while remaining > 0 {
@@ -777,6 +821,7 @@ impl VfsObjects for Services {
                         if read == 0 {
                             break;
                         }
+                        fetched.add_bytes(read as u64);
                         filled += read;
                     }
                     if filled == 0 {
@@ -808,6 +853,7 @@ impl VfsObjects for Services {
         &self,
         request: Request<Streaming<v1alpha::WriteFileRequest>>,
     ) -> Result<Response<v1alpha::WriteFileResponse>, Status> {
+        self.0.stats.vfs_request(VfsRequest::WriteFile);
         let mut inbound = request.into_inner();
         let Some(v1alpha::write_file_request::Msg::Header(header)) = inbound
             .next()
@@ -834,6 +880,7 @@ impl VfsObjects for Services {
         &self,
         request: Request<v1alpha::ReadSymlinkRequest>,
     ) -> Result<Response<v1alpha::ReadSymlinkResponse>, Status> {
+        self.0.stats.vfs_request(VfsRequest::ReadSymlink);
         let request = request.into_inner();
         let daemon = self.0.clone();
         let target = blocking(move || {
@@ -853,6 +900,7 @@ impl VfsObjects for Services {
         &self,
         request: Request<v1alpha::WriteSymlinkRequest>,
     ) -> Result<Response<v1alpha::WriteSymlinkResponse>, Status> {
+        self.0.stats.vfs_request(VfsRequest::WriteSymlink);
         let request = request.into_inner();
         let daemon = self.0.clone();
         let id = blocking(move || {

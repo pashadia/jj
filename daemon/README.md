@@ -82,6 +82,7 @@ Known gap:
 | `jj-daemon workspace add DEST --backing DIR [--repository-id ID] [--workspace-name NAME] [--socket PATH] [--registry PATH]` | Create a jj-daemon workspace |
 | `jj-daemon workspace add-vfs --repository-id ID --workspace-name NAME --mount DIR [--backing DIR] [--registry PATH]` | Register a workspace that jjfsd serves on the mount `DIR` (see "The VFS protocol") |
 | `jj-daemon socket-path` | Print the default socket |
+| `jj-daemon debug stats [--socket PATH]` | Print a running jj-daemon's counters as JSON (see "Counters") |
 
 Defaults:
 - **Socket:** `$XDG_RUNTIME_DIR/jj-daemon/daemon.sock`, or `/tmp/jj-daemon-<uid>/daemon.sock`, in a directory with mode 0700. jj-daemon creates a missing socket directory (also with `--socket`) with mode 0700, and refuses an existing one that group or others can access. Both sides check the peer's UID.
@@ -134,6 +135,29 @@ Snapshot entries are validated: before it applies any entry, jj-daemon checks al
 - Publishing: every operation becomes an operation head of the backing repository in `publish::publish_operation`. In a backing workspace in jj-server, a snapshot checks the workspace's record before jjfsd checks the new tree out, and publishes together with the record's move (see "A repository in jj-server").
 - `VfsObjects`: `ListWorkspaces` gives each workspace's working-copy commit tree at head; `ReadTree`, `StatFile`, `ReadFile`, `WriteFile`, `ReadSymlink` and `WriteSymlink` read and write the workspace's store. A conflicted tree is flattened first: conflicted files become plain files with conflict markers, so jjfsd never sees a conflict. `ReadTree` gives symlink targets of at most 4096 bytes, and on the Git backend every file's size, read from the object's header without reading the file; `StatFile` gets a size the same way. `ReadTree` stops these lookups after 1.5 s per tree, and leaves them to `StatFile` and `ReadSymlink` for the remaining entries. Other backends store no sizes: there `ReadTree` gives a size only once `StatFile` or `WriteFile` has seen the file, and `StatFile` reads the file once. No call takes the workspace lock, so jjfsd can call them while jj-daemon waits for jjfsd.
 
+## Counters
+
+jj-daemon counts, from its start and never reset, the file content it reads from the backend for jjfsd and the `VfsObjects` requests that reach it. A test reads the counters, does something in the mount (`cat`, `dd` ranges, `stat`, `ls -l`), reads them again and asserts on the difference: for example that reading a 10 MiB file fetched it about once, and that `stat` fetched nothing.
+
+`jj-daemon debug stats [--socket PATH]` asks the jj-daemon on the socket (default as for `serve`; like jj, it refuses a jj-daemon of another user) and prints one line of JSON. After `cat dir/big` of a 10 MiB file, with jj-daemon started just before:
+
+```json
+{"capped":false,"fetches":{"dir/big":{"bytes":10485760,"count":1}},"fetches_other":{"bytes":0,"count":0},"vfs_requests":{"hello":1,"list_workspaces":1,"read_file":1,"read_symlink":0,"read_tree":2,"stat_file":0,"write_file":0,"write_symlink":0}}
+```
+
+jjfsd sends one whole-file `ReadFile` when a file is opened and serves the reads of the open file from that, so a sequential read of any length is one `read_file` request and one fetch.
+
+- `fetches`: reads of file content from the backend's store (the local backing repository today), by repo path, over all workspaces. `count` is one per read that opened the file in the store:
+  - a `ReadFile`, also a ranged one;
+  - a `StatFile` on a backend without sizes, which reads the file once to learn its size (never on the Git backend, which takes sizes from object headers);
+  - in a snapshot, on a backend without sizes, the check that a file jjfsd uploaded exists, which opens it (`bytes` 0); and a file saved at a conflicted path, which is read again to parse its conflict markers.
+
+  `bytes` is what jj-daemon read from the store's reader: for a ranged `ReadFile`, its offset plus its length (the bytes before the offset are read and skipped). The backend may load more than that: the Git backend loads a whole blob to open it. `ReadTree`, `StatFile` on the Git backend, `ReadSymlink` and `WriteFile` fetch nothing. Not counted: the reads jj-lib makes to materialise a conflict (to serve it flattened, or to parse a saved file against its sides).
+- `fetches_other` and `capped`: at most 10,000 paths are counted one by one. Once that many are listed, `capped` is true and reads of paths not listed go to `fetches_other`. **A path missing from `fetches` means it wasn't read only while `capped` is false**: a test must also check that `fetches_other` didn't change (or start a fresh jj-daemon).
+- `vfs_requests`: `VfsObjects` requests by method, failed ones included. Every method is listed. jj-vfs has no `Lookup` request: a lookup in the mount becomes `read_tree`, `stat_file` or `read_symlink`, or nothing if jjfsd has the answer cached.
+
+The counters are atomic and always on. The request is `GetStats` of `jj.daemon.debug.v1alpha.DebugService` (`daemon-api/src/protos/jj/daemon/debug/v1alpha/debug.proto`), served on jj-daemon's socket. It is a diagnostic outside the `jj.daemon.v1alpha` contract and may change without notice. In jj-daemon's unit tests, `daemon.stats.snapshot()` gives the same counters.
+
 ## Code map
 
 | File | Contents |
@@ -150,6 +174,7 @@ Snapshot entries are validated: before it applies any entry, jj-daemon checks al
 | `src/registry.rs` | `WorkspaceRef` → backing workspace and client root |
 | `src/workspace_add.rs` | `jj-daemon workspace add` |
 | `src/vfs/` | The `jjfsd.v1alpha` services for jjfsd: `objects.rs` (`VfsObjects`), `control.rs` (`VfsControl`), `working_copy.rs` (the VFS working copy), `flow.rs` (snapshots), `fetch.rs` (`WorkspaceService`: fetch), `throttle.rs` (snapshots on `WorkspaceDirty`), `heads.rs` (the head watcher), `flatten.rs` (conflict-free trees) |
+| `src/stats.rs` | The counters and `DebugService` (`jj-daemon debug stats`) |
 | `src/error.rs` | Errors as `google.rpc.Status` with `ErrorInfo` |
 
 On the client side, the client library is in `cli-lib/` and jj's path in a jj-daemon workspace is in `cli/src/daemon_client/`.

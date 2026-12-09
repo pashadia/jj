@@ -4106,6 +4106,7 @@ dependencies = [
  "pollster",
  "prost 0.14.6",
  "prost-types 0.14.6",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

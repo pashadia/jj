@@ -1,0 +1,52 @@
+// Copyright 2026 The Jujutsu Authors
+// Licensed under the Apache License, Version 2.0.
+//
+// jj-daemon debug interface, v1alpha.
+//
+// Diagnostics for tests and for people, served on jj-daemon's socket next to
+// jj.daemon.v1alpha. It is not part of the jj.daemon.v1alpha contract that
+// front ends depend on: it may change or go away without notice, and a jj
+// front end never calls it. `jj-daemon debug stats` prints its answer as
+// JSON.
+
+syntax = "proto3";
+
+package jj.daemon.debug.v1alpha;
+
+// jj-daemon's diagnostics.
+service DebugService {
+  // jj-daemon's counters since it started. They only grow: a caller reads
+  // them before and after some work and takes the difference.
+  rpc GetStats(GetStatsRequest) returns (GetStatsResponse);
+}
+
+message GetStatsRequest {}
+
+message GetStatsResponse {
+  // File content jj-daemon read from the backend's store for jjfsd, by
+  // repo path: VfsObjects ReadFile, StatFile where the backend stores no
+  // sizes, and a snapshot's checks of the files jjfsd uploaded. Up to a
+  // fixed number of paths; once that many are counted, reads of new paths
+  // go to fetches_other, and capped is true.
+  map<string, FetchCounts> fetches = 1;
+  // Reads of paths that came after `fetches` was full.
+  FetchCounts fetches_other = 2;
+  // VfsObjects requests that reached jj-daemon, by method in snake case
+  // ("hello", "read_file", "read_tree", "stat_file", "read_symlink", ...),
+  // failed ones included. Every method is present, with 0 if it was never
+  // called.
+  map<string, uint64> vfs_requests = 3;
+  // Whether `fetches` is full: reads of paths it doesn't list are then in
+  // fetches_other, so a path's absence no longer means it wasn't read.
+  bool capped = 4;
+}
+
+// Reads of file content from the backend.
+message FetchCounts {
+  // Reads: one per request that opened the file in the store.
+  uint64 count = 1;
+  // Bytes jj-daemon read from the store's reader, including the bytes
+  // before a ranged read's offset, which it reads and skips. The backend may
+  // load more: the Git backend loads a whole blob to open it.
+  uint64 bytes = 2;
+}
