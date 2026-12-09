@@ -18,15 +18,17 @@
 //! at its default interval (fork PR #55).
 //!
 //! B reads `src/lib.rs`, lists `src/` and stats a file that does not exist
-//! yet. A runs `jj status`, the test records the head and waits up to
-//! [`follow_bound`] for B's working copy to record it (a harness error
-//! otherwise, since a B on an older operation would seem to have
-//! followed at once), A edits
-//! `src/lib.rs` and creates that file, and the test reads the head until
-//! it moves. The `jj status` starts a snapshot in A, so jj-daemon's
-//! throttle, which snapshots at once only when the last snapshot started 2
-//! s or more ago, defers the snapshot of the writes until both are done:
-//! they land as one operation. Then, with no jj command run in B (only
+//! yet. The test records the head and waits up to [`follow_bound`] for B's
+//! working copy to record it (a harness error otherwise, since a B on an
+//! older operation would seem to have followed at once). Then A runs `jj
+//! status`, the head and B's record must still be that head (a harness
+//! error otherwise), A edits `src/lib.rs` and creates that file, and the
+//! test reads the head until it moves. The `jj status` starts a snapshot
+//! in A, so jj-daemon's throttle, which snapshots at once only when the
+//! last snapshot started 2 s or more ago, defers the snapshot of the
+//! writes until both are done: they land as one operation. The writes
+//! must end within [`WRITES_BY`] of the start of `jj status` (a harness
+//! error otherwise). Then, with no jj command run in B (only
 //! `cat` there), by [`follow_bound`] after that read B must serve A's
 //! bytes and the new file, and B's working copy (`vfs_state.toml` in B's
 //! backing workspace, read whole each time) must record an operation after
@@ -93,6 +95,12 @@ const CREATED_BYTES: &str = "pub fn from_a() {}\n";
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
 /// Time for B's snapshot and checkout after the poll, and for load.
 const MARGIN: Duration = Duration::from_secs(2);
+/// From the start of A's `jj status` to the end of A's writes, at most:
+/// half of jj-daemon's throttle interval ([`SNAPSHOT_INTERVAL`], 2 s). The
+/// interval runs from the snapshot that `jj status` starts, after this
+/// clock starts; the other half covers jj-daemon's timer and a loaded
+/// machine. The status, a head read and the writes take a fraction of it.
+const WRITES_BY: Duration = Duration::from_secs(1);
 
 #[test]
 fn local() {
@@ -311,19 +319,11 @@ fn body(backend: Backend) {
         "stat {CREATED} in B before A creates it must fail with ENOENT: {missing}"
     );
 
-    // A edits one file and creates another; its snapshot lands. The jj
-    // command in A right before the writes starts a snapshot there, so
-    // jj-daemon's throttle defers the snapshot of the writes to the end of
-    // its interval, by which time both writes are done: one operation.
-    let status = stack.jj(&["status"]).no_timeout();
-    assert!(
-        status.success(),
-        "jj status in A, before A's writes: {}",
-        status.describe()
-    );
+    // B records the head before A writes, so that "B records a new
+    // operation" below can only hold once B has followed A's snapshot. B
+    // gets there first: the jj command in A right after starts jj-daemon's
+    // throttle window, which must not run out while the test waits for B.
     let base = stack.head_operation();
-    // B records `base` before A writes, so that "B records a new
-    // operation" below can only hold once B has followed A's snapshot.
     let mut before = VfsState::default();
     assert!(
         poll_until(follow_bound(backend), || {
@@ -334,9 +334,51 @@ fn body(backend: Backend) {
          operation {:?}: the test cannot tell B's follow of A's snapshot from an earlier one",
         before.operation_id
     );
+
+    // A edits one file and creates another; its snapshot lands. The jj
+    // command in A right before the writes starts a snapshot there, so
+    // jj-daemon's throttle defers the snapshot of the writes to the end of
+    // its interval, by which time both writes are done: one operation. A
+    // clean mount gives that `jj status` no operation, so the head and B's
+    // record must still be `base`. The head read gets only the time left
+    // until `WRITES_BY`.
+    let status_started = Instant::now();
+    let status = stack.jj(&["status"]).no_timeout();
+    assert!(
+        status.success(),
+        "jj status in A, before A's writes: {}",
+        status.describe()
+    );
+    let writes_by = status_started + WRITES_BY;
+    let head = stack
+        .try_head_operation(writes_by.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|err| {
+            panic!(
+                "too slow to test following: the head read after jj status in A did not end \
+                 within {WRITES_BY:?} of the start of jj status: {err}"
+            )
+        });
+    let recorded = stack.second_vfs_state().operation_id;
+    assert!(
+        head == base && recorded.as_deref() == Some(base.as_str()),
+        "jj status in A, before A's writes, must leave the head at {base} and B's record on it: \
+         the head is {head} and B records operation {recorded:?}, so the test cannot tell B's \
+         follow of A's snapshot from an earlier one"
+    );
     stack.sh_ok(&format!(
         "printf '%s' '{A_BYTES}' > {EDITED} && printf '%s' '{CREATED_BYTES}' > {CREATED}"
     ));
+    let written = status_started.elapsed();
+    measure(
+        "A's writes ended after the start of A's jj status",
+        written,
+        WRITES_BY,
+    );
+    assert!(
+        written < WRITES_BY,
+        "too slow to test following: A's writes ended {written:?} after the start of jj status in \
+         A, not within {WRITES_BY:?}, so jj-daemon's throttle may snapshot the first write alone"
+    );
     let seen = wait_for_new_head(&stack, &base);
 
     // B follows without a command, by one deadline for both checks. No
