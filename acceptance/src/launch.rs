@@ -50,7 +50,6 @@ use crate::process::Ctx;
 use crate::process::ManagedChild;
 use crate::process::poll_until;
 use crate::process::run_with_timeout;
-use crate::process::tail_file;
 
 /// How long a process gets to come up (listen, accept connections).
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -501,11 +500,28 @@ pub fn jjfsd(
         workspace_name,
         mount,
         state_dir,
+        JJFSD_LOG,
     )
 }
 
+/// jjfsd's log filter (`RUST_LOG`): its own events at info.
+pub const JJFSD_LOG: &str = "jjfsd=info";
+/// [`JJFSD_LOG`] and a line for every FUSE request jjfsd receives: fuser's
+/// request log at debug, for example `LOOKUP name "lib.rs"` (fuser 0.18).
+pub const JJFSD_LOG_REQUESTS: &str = "jjfsd=info,fuser::request=debug";
+
+/// How many FUSE lookups of the file name `name` a jjfsd log written with
+/// [`JJFSD_LOG_REQUESTS`] has.
+pub fn logged_lookups(log: &str, name: &str) -> usize {
+    let quoted = format!("{name:?}");
+    log.lines()
+        .filter(|line| line.contains("LOOKUP") && line.contains(&quoted))
+        .count()
+}
+
 /// [`jjfsd`] for one of several jjfsds of a test: `name` names the process
-/// and its log (`logs/<name>.log`).
+/// and its log (`logs/<name>.log`), `log_filter` is its `RUST_LOG`.
+#[expect(clippy::too_many_arguments, reason = "jjfsd's flags, one each")]
 pub fn jjfsd_as(
     ctx: &Ctx,
     name: &str,
@@ -514,6 +530,7 @@ pub fn jjfsd_as(
     workspace_name: &str,
     mount: &Path,
     state_dir: &Path,
+    log_filter: &str,
 ) -> Result<ManagedChild, LaunchError> {
     let mut command = command(ctx, Bin::Jjfsd);
     command
@@ -524,7 +541,7 @@ pub fn jjfsd_as(
         .arg(mount)
         .arg("--state-dir")
         .arg(state_dir)
-        .env("RUST_LOG", "jjfsd=info");
+        .env("RUST_LOG", log_filter);
     ManagedChild::spawn(name, command, ctx.logs.join(format!("{name}.log")))
         .map_err(|err| LaunchError::Failed(format!("cannot start {name}: {err}")))
 }
@@ -550,9 +567,20 @@ pub fn bash(ctx: &Ctx, cwd: &Path, script: &str, timeout: Duration) -> CmdOutput
     run_with_timeout(ctx, "bash", command, timeout)
 }
 
-/// The last lines of a log under the temporary root.
+/// The last lines of a log under the temporary root, without fuser's
+/// request lines ([`JJFSD_LOG_REQUESTS`]), which would crowd out jjfsd's
+/// own.
 pub fn log_tail(ctx: &Ctx, name: &str, lines: usize) -> String {
-    tail_file(&ctx.logs.join(name), lines)
+    let path = ctx.logs.join(name);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return format!("(no log at {})", path.display());
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.contains("fuser::request"))
+        .collect();
+    kept[kept.len().saturating_sub(lines)..].join("\n")
 }
 
 #[cfg(test)]

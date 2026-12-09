@@ -442,6 +442,7 @@ impl Stack {
             WORKSPACE_NAME,
             &second.mount,
             &second.jjfsd_state,
+            launch::JJFSD_LOG_REQUESTS,
         )
         .or_red();
         let jjfsd = second.jjfsd.insert(jjfsd);
@@ -499,6 +500,16 @@ impl Stack {
     /// The second mount (after [`Stack::start_second`]).
     pub fn second_mount(&self) -> &Path {
         &self.second.as_ref().expect("no second mount").mount
+    }
+
+    /// The second jjfsd's log (after [`Stack::start_second`]), which has a
+    /// line for every FUSE request it receives ([`launch::JJFSD_LOG_REQUESTS`]).
+    pub fn second_jjfsd_log(&self) -> &Path {
+        self.second
+            .as_ref()
+            .and_then(|second| second.jjfsd.as_ref())
+            .expect("no second jjfsd")
+            .log()
     }
 
     /// The second jj-daemon's backing workspace (after

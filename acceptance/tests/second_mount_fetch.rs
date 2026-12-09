@@ -30,18 +30,23 @@
 //! file, and writes no operation. A second fetch prints "Nothing changed."
 //! and changes nothing.
 //!
-//! Kernel caches: jjfsd gives negative entries a 1 s timeout and does not
-//! let the kernel cache directory listings, so `ls` always asks jjfsd. B's
-//! negative entry for the new file is created by the stat right before the
-//! fetch, its first lookup of that name. A stale negative entry is
-//! exercised only if the stat right after the fetch comes within 1 s of
-//! it: the test prints the time from the start of the first stat to the
-//! end of the second on stderr, and stops with a harness error, as
-//! `checkout_in_mount` does, when it is 1 s or more. That time includes
-//! the whole fetch, so on the server backend a fetch slower than 1 s is a
-//! harness error too. The file contents B read before are cached by the
-//! kernel, so `cat` after the fetch checks that the fetch invalidated
-//! them.
+//! Kernel caches: jjfsd gives negative entries a timeout (1 s at the pin)
+//! and does not let the kernel cache directory listings, so `ls` always
+//! asks jjfsd. B's negative entry for the new file is created by the stat
+//! right before the fetch, its first lookup of that name. A stale negative
+//! entry is exercised only if the kernel still holds it at the stat right
+//! after the fetch. The test checks that with a probe: right before that
+//! first stat, B stats [`NEVER`], a name no mount creates, and right after
+//! the stat that follows the fetch it stats it again. jjfsd-b logs every
+//! FUSE request ([`launch::JJFSD_LOG_REQUESTS`]); if the second stat of
+//! [`NEVER`] reached jjfsd as a lookup, the kernel did not keep negative
+//! entries that long (a timeout too short, none, or the fetch dropped it),
+//! and the test stops with a harness error, as `checkout_in_mount`'s probe
+//! does. Otherwise the new file's entry, made later, was live
+//! at the stat after the fetch too. The test also prints the time from the
+//! start of the first stat to the end of the second on stderr. The file
+//! contents B read before are cached by the kernel, so `cat` after the
+//! fetch checks that the fetch invalidated them.
 //!
 //! No jj command runs in B between A's edit and the fetch: B's reads there
 //! are `cat`, `ls` and `stat` only (`Stack::start_second`'s `jj status`
@@ -76,8 +81,11 @@ const A_BYTES: &str = "pub fn answer() -> u32 {\n    46\n}\n";
 const CREATED_BYTES: &str = "pub fn from_a() {}\n";
 /// jj-daemon snapshots a dirty mount within 2 s; the rest is margin.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
-/// jjfsd's timeout of negative entries in the kernel.
+/// jjfsd's timeout of negative entries in the kernel at the pin; the
+/// probe of [`NEVER`] checks the one of the jjfsd under test.
 const NEGATIVE_TTL: Duration = Duration::from_secs(1);
+/// A name in `src/` that no mount creates: the probe of negative entries.
+const NEVER: &str = "src/never-created.rs";
 /// What `jj workspace fetch` prints when the workspace is up to date.
 const NOTHING_CHANGED: &str = "Nothing changed.";
 
@@ -95,9 +103,18 @@ fn server() {
     });
 }
 
-/// `stat` of `CREATED` in `mount`: its size, or stat's error.
-fn stat_created(stack: &Stack, mount: &Path) -> String {
-    stack.sh_in(mount, &format!("stat -c %s {CREATED} 2>&1 || true"))
+/// `stat` of `path` in `mount`: its size, or stat's error.
+fn stat(stack: &Stack, mount: &Path, path: &str) -> String {
+    stack.sh_in(mount, &format!("stat -c %s {path} 2>&1 || true"))
+}
+
+/// How many FUSE lookups of `path`'s file name B's jjfsd has logged.
+fn lookups(stack: &Stack, path: &str) -> usize {
+    let log_path = stack.second_jjfsd_log();
+    let log = std::fs::read_to_string(log_path)
+        .unwrap_or_else(|err| panic!("{}: {err}", log_path.display()));
+    let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+    launch::logged_lookups(&log, name)
 }
 
 fn fetch(stack: &Stack, mount: &Path) -> CmdOutput {
@@ -159,14 +176,24 @@ fn body(backend: Backend) {
 
     // Before the fetch B still serves the fixture (the fetch-only design;
     // see the module doc); the stat of the new file is B's first lookup of
-    // it and the last command before the fetch.
+    // it and the last command before the fetch. Right before it, the probe
+    // makes B's negative entry for `NEVER`.
     check_eq!(
         stack.sh_in(&b, &format!("cat {EDITED}")),
         fixture_bytes,
         "{EDITED} in B before the fetch"
     );
+    let never = stat(&stack, &b, NEVER);
+    let never_lookups = lookups(&stack, NEVER);
+    assert!(
+        never.contains("No such file or directory") && never_lookups > 0,
+        "the probe: stat {NEVER} in B must fail with ENOENT and jjfsd-b must log its lookup, so \
+         that the test can tell whether the kernel keeps negative entries; stat printed \
+         {never:?}, and jjfsd-b logged {never_lookups} lookups of it (fuser's request log, {:?})",
+        launch::JJFSD_LOG_REQUESTS
+    );
     let before_stat = Instant::now();
-    let missing = stat_created(&stack, &b);
+    let missing = stat(&stack, &b, CREATED);
     check!(
         missing.contains("No such file or directory"),
         "stat {CREATED} in B before the fetch must fail with ENOENT: {missing}"
@@ -175,8 +202,12 @@ fn body(backend: Backend) {
     // B fetches at once and serves A's change; the stat of the new file is
     // the first command after the fetch.
     let output = fetch(&stack, &b);
-    let found = stat_created(&stack, &b);
+    let found = stat(&stack, &b, CREATED);
     let between = before_stat.elapsed();
+    // The probe again, at once: served by the kernel, it must reach no
+    // jjfsd.
+    let never_again = stat(&stack, &b, NEVER);
+    let never_lookups_after = lookups(&stack, NEVER);
     check!(
         output.success(),
         "jj workspace fetch in B: {}",
@@ -193,16 +224,21 @@ fn body(backend: Backend) {
         "stat {CREATED} in B, the first command after the fetch"
     );
     measure(
-        "from the stat before the fetch to the end of the one after it",
+        "from the stat before the fetch to the end of the one after it (bound: the pin's \
+         negative-entry timeout)",
         between,
         NEGATIVE_TTL,
     );
     // As in checkout_in_mount: a negative entry that may have expired
     // tests nothing, so the test stops with a harness error.
     assert!(
-        between < NEGATIVE_TTL,
-        "too slow to test negative entries: from the stat before the fetch to the end of the one \
-         after it took {between:?}, and jjfsd's negative entries last {NEGATIVE_TTL:?}"
+        never_again.contains("No such file or directory") && never_lookups_after == never_lookups,
+        "cannot test negative entries: B's negative entry for {NEVER}, made right before the stat \
+         of {CREATED} before the fetch, was gone after the stat that followed the fetch \
+         ({between:?} after the first stat began): jjfsd-b logged {never_lookups_after} lookups \
+         of it, not {never_lookups}, and stat printed {never_again:?}. Either jjfsd's negative \
+         entries last less than that (1 s at the pin) or not at all, or jjfsd dropped the probe's \
+         entry in the fetch."
     );
     check_eq!(
         stack.sh_in(&b, &format!("cat {EDITED}")),
