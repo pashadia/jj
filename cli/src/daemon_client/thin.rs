@@ -519,7 +519,9 @@ impl From<CommandError> for AttemptError {
 /// (jj-daemon restarting, a broken connection, an expired invocation, the
 /// server unreachable) starts over with back-off: connect, check
 /// compatibility, resolve the invocation and send the request again. Once
-/// output is printed, a failure is an error.
+/// output is printed, a failure is an error. Until jj reaches jj-daemon,
+/// it may be starting up, but only briefly: with jj-daemon down, jj fails
+/// within [`STARTUP_BUDGET`].
 ///
 /// A mutating command keeps one `transaction_id` across attempts, and
 /// jj-daemon runs a transaction at most once per id: sending it again gets
@@ -565,14 +567,9 @@ pub async fn run(
             Err(AttemptError::Client(err)) => err,
             Err(AttemptError::Command(err)) => return Err(err),
         };
-        match after_failure(&mut state, err, Instant::now(), backoff) {
-            Ok(err) => {
-                tracing::debug!(?err, "retrying the command through jj-daemon");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-            }
-            Err(err) => return Err(err),
-        }
+        let wait = after_failure(&mut state, err, Instant::now(), backoff)?;
+        tokio::time::sleep(wait).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -760,22 +757,30 @@ fn fetch_message(response: &v1alpha::FetchWorkspaceResponse) -> String {
 }
 
 /// Decides what follows an attempt that failed with `err` at `now`: `Ok`
-/// to try again after `backoff`, or the error to report.
+/// with how long to wait before trying again (`backoff`, cut to what is
+/// left before the deadline), or the error to report.
 fn after_failure(
     state: &mut AttemptState,
     err: ClientError,
     now: Instant,
     backoff: Duration,
-) -> Result<ClientError, CommandError> {
+) -> Result<Duration, CommandError> {
     // Once a transaction may have reached jj-daemon and the connection
     // broke, its outcome stays unknown until jj-daemon reports it, even if a
     // later attempt fails for another reason.
     state.outcome_unknown |= state.sent && err.leaves_outcome_unknown();
     // The budget runs from the first failure, not from the start: a command
     // may have run for a while (an editor open) before the connection broke.
-    let deadline = *state.deadline.get_or_insert(now + RETRY_BUDGET);
-    if err.is_retryable() && !state.printed && now + backoff < deadline {
-        return Ok(err);
+    // A jj-daemon that jj never reached gets only a moment to start up.
+    let budget = if state.reached || !matches!(err, ClientError::Unavailable { .. }) {
+        RETRY_BUDGET
+    } else {
+        STARTUP_BUDGET
+    };
+    let deadline = *state.deadline.get_or_insert(now + budget);
+    if err.is_retryable() && !state.printed && now < deadline {
+        tracing::debug!(?err, "retrying the command through jj-daemon");
+        return Ok(backoff.min(deadline - now));
     }
     // The transaction may have reached jj-daemon, and jj can't find out what
     // became of it.
@@ -844,13 +849,16 @@ struct AttemptState {
     /// Whether the invocation's warnings have been printed: each attempt
     /// resolves the invocation again and gets the same warnings.
     warned: bool,
+    /// Whether jj connected to jj-daemon in some attempt.
+    reached: bool,
     /// Whether the transaction may have reached jj-daemon.
     sent: bool,
     /// Whether the connection broke after the transaction may have reached
     /// jj-daemon, so that only jj-daemon's report can tell its outcome.
     outcome_unknown: bool,
-    /// When to stop retrying: set at the first failure, cleared when
-    /// jj-daemon reports progress (a running transaction finished).
+    /// When to stop retrying: set at the first failure, cleared when jj
+    /// first reaches jj-daemon and when jj-daemon reports progress (a
+    /// running transaction finished).
     deadline: Option<Instant>,
     /// The text the user last wrote in the editor, kept until jj-daemon
     /// reports that it used it.
@@ -860,6 +868,17 @@ struct AttemptState {
     /// The text to open the editor on when the command runs again under a
     /// new id, because the earlier attempt applied nothing.
     rerun_text: Option<String>,
+}
+
+impl AttemptState {
+    /// Records that jj connected to jj-daemon: retries from now on are for
+    /// a jj-daemon that may be restarting, with their own budget.
+    fn reached(&mut self) {
+        if !self.reached {
+            self.reached = true;
+            self.deadline = None;
+        }
+    }
 }
 
 fn outcome_unknown(err: ClientError) -> CommandError {
@@ -927,6 +946,7 @@ async fn attempt(
     state: &mut AttemptState,
 ) -> Result<(), AttemptError> {
     let client = Client::connect(&workspace.socket).await?;
+    state.reached();
     client.check_compatibility().await?;
     let (globals, rest) = split_globals(args);
     let cwd = env::current_dir().map_err(internal_error)?;
@@ -1745,6 +1765,32 @@ mod tests {
         let late = now + RETRY_BUDGET;
         let err = after_failure(&mut state, lost(), late, backoff).unwrap_err();
         assert_eq!(message(err), "Lost the connection to jj-daemon: closed");
+
+        // jj-daemon was never reached: it may be starting up, but only
+        // briefly.
+        let mut state = AttemptState::default();
+        assert!(after_failure(&mut state, unavailable(), now, backoff).is_ok());
+        assert_eq!(state.deadline, Some(now + STARTUP_BUDGET));
+        // Until the deadline itself, whatever the back-off: the last wait is
+        // cut to what is left.
+        let almost = now + STARTUP_BUDGET - Duration::from_millis(100);
+        let wait = after_failure(&mut state, unavailable(), almost, MAX_BACKOFF).unwrap();
+        assert_eq!(wait, Duration::from_millis(100));
+        let err =
+            after_failure(&mut state, unavailable(), now + STARTUP_BUDGET, backoff).unwrap_err();
+        assert!(message(err).starts_with("jj-daemon is not running"));
+        // Once reached, it may be restarting: the startup deadline is gone,
+        // and a failure from then on gets the restart budget.
+        state.reached();
+        assert_eq!(state.deadline, None);
+        let later = now + STARTUP_BUDGET;
+        assert!(after_failure(&mut state, unavailable(), later, backoff).is_ok());
+        assert_eq!(state.deadline, Some(later + RETRY_BUDGET));
+        let almost = later + RETRY_BUDGET - Duration::from_millis(1);
+        assert!(after_failure(&mut state, unavailable(), almost, backoff).is_ok());
+        // Reaching it again doesn't extend the budget.
+        state.reached();
+        assert_eq!(state.deadline, Some(later + RETRY_BUDGET));
 
         // Never once something was printed.
         let mut state = AttemptState {

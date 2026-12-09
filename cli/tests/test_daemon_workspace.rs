@@ -162,3 +162,62 @@ fn test_daemon_workspace_fetch_not_running_fails_fast() {
         "took {elapsed:?}"
     );
 }
+
+/// With jj-daemon down, jj fails after about a second with the error above,
+/// both when the socket is gone and when a stale socket refuses
+/// connections: a jj-daemon that is starting up gets that long to bind its
+/// socket, not the 5 s that one restarting during a command gets.
+#[test]
+fn test_daemon_workspace_not_running_fails_fast() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+    let first_line = |output: crate::common::CommandOutput| {
+        output.normalize_stderr_with(|s| s.lines().take(2).collect::<Vec<_>>().join("\n"))
+    };
+
+    let start = std::time::Instant::now();
+    let output = work_dir.run_jj(["status"]);
+    let elapsed = start.elapsed();
+    insta::assert_snapshot!(first_line(output), @r"
+    ------- stderr -------
+    Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)
+    Caused by: No such file or directory (os error 2)[EOF]
+    [exit status: 1]
+    ");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(900),
+        "took {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "took {elapsed:?}"
+    );
+
+    // A jj-daemon that was killed leaves its socket behind.
+    let run_dir = test_env.env_root().join("run/jj-daemon");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(
+        &run_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    drop(std::os::unix::net::UnixListener::bind(run_dir.join("daemon.sock")).unwrap());
+    let start = std::time::Instant::now();
+    let output = work_dir.run_jj(["status"]);
+    let elapsed = start.elapsed();
+    insta::assert_snapshot!(first_line(output), @r"
+    ------- stderr -------
+    Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)
+    Caused by: Connection refused (os error 111)[EOF]
+    [exit status: 1]
+    ");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(900),
+        "took {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "took {elapsed:?}"
+    );
+}
