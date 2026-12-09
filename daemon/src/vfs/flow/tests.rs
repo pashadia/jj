@@ -594,6 +594,12 @@ async fn test_snapshot_refuses_a_bad_file_id() {
     assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
     assert_eq!(err.reason, "VFS_INVALID_SNAPSHOT", "{err:?}");
     assert!(err.message.contains("dir/b"), "{err:?}");
+    // Not the user's to fix.
+    assert_eq!(
+        err.hints,
+        ["jjfsd sent an invalid snapshot entry; this is a bug in jjfsd"],
+        "{err:?}"
+    );
     assert_eq!(harness.repo().op_id(), &before);
     jjfsd.expect_no_request().await;
 
@@ -649,10 +655,67 @@ async fn test_snapshot_refuses_a_git_directory() {
         assert_eq!(err.reason, "VFS_INVALID_SNAPSHOT", "{err:?}");
         assert!(err.message.contains("clone/.git/HEAD"), "{err:?}");
         assert!(err.message.contains("move it out of the mount"), "{err:?}");
+        assert_eq!(err.hints.len(), 1, "{err:?}");
+        // The hint names the `.git` directory, not the file below it.
+        assert!(err.hints[0].contains("`clone/.git`"), "{err:?}");
+        assert!(err.hints[0].contains("remove or rename"), "{err:?}");
         jjfsd.expect_no_request().await;
         assert_eq!(harness.repo().op_id(), &before);
         assert_eq!(wc_value(&harness, "b"), None);
     }
+}
+
+/// Once the user deletes the `.git` directory that a snapshot refused,
+/// jjfsd reports the deletion, and the next snapshot records the other
+/// writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_after_deleting_a_refused_git_directory() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let file = jjfsd.write_file(b"b\n").await;
+    let b = changed(
+        "b",
+        Kind::File(v1alpha::changed_entry::File {
+            file_id: file.clone(),
+            executable: false,
+        }),
+    );
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        1,
+        vec![
+            b.clone(),
+            changed(
+                "clone/.git/HEAD",
+                Kind::File(v1alpha::changed_entry::File {
+                    file_id: file,
+                    executable: false,
+                }),
+            ),
+        ],
+    )
+    .await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_INVALID_SNAPSHOT", "{err:?}");
+
+    // The user deletes `clone/.git`: jjfsd reports the deletion in place of
+    // the file below it.
+    let snapshot = harness.snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        2,
+        vec![
+            b,
+            changed("clone/.git", Kind::Deleted(Default::default())),
+            changed("clone", Kind::Deleted(Default::default())),
+        ],
+    )
+    .await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    assert_eq!(harness.wc_files(), ["a", "b"]);
 }
 
 /// If jjfsd fails the checkout, the snapshot's operation stays unpublished.
@@ -2885,15 +2948,14 @@ async fn test_server_failure_after_the_check_leaves_the_record() {
     let record = harness.record_operation();
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let file = jjfsd.write_file(b"a\n").await;
-    // Writing the VFS state goes through this temporary file.
-    std::fs::create_dir(
-        harness
-            .backing
-            .join(".jj")
-            .join("working_copy")
-            .join("vfs_state.toml.tmp"),
-    )
-    .unwrap();
+    // Writing the VFS state goes through a temporary file in this
+    // directory, which can't be created while it is read-only.
+    let state_dir = harness.backing.join(".jj").join("working_copy");
+    let set_mode = |mode| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o555);
     let snapshot = harness.snapshot();
     answer_snapshot(
         &mut jjfsd,
@@ -2908,6 +2970,7 @@ async fn test_server_failure_after_the_check_leaves_the_record() {
     )
     .await;
     let err = snapshot.await.unwrap_err();
+    set_mode(0o755);
     assert!(err.message.contains("vfs_state.toml"), "{err:?}");
     jjfsd.expect_no_request().await;
     assert_eq!(harness.repo().op_id(), &before);
