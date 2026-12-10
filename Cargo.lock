@@ -3953,12 +3953,12 @@ version = "0.48.0"
 dependencies = [
  "fuser",
  "libc",
- "prost",
+ "prost 0.14.6",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
  "tokio",
- "tonic",
+ "tonic 0.14.9",
  "tonic-prost",
 ]
 
@@ -5473,7 +5473,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit",
+ "toml_edit 0.25.21+spec-1.1.0",
 ]
 
 [[package]]
