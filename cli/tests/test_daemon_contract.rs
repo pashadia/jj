@@ -2350,6 +2350,221 @@ fn test_quiet() {
     ");
 }
 
+/// Serves the stub services in `routes` on `socket` while `f` runs, as
+/// [`with_stub`] serves one.
+fn with_stub_routes<T>(socket: &Path, routes: tonic::service::Routes, f: impl FnOnce() -> T) -> T {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let socket_path = socket.to_owned();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                jj_daemon_api::endpoint::prepare(&socket_path).unwrap();
+                let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+                let incoming = futures::stream::unfold(listener, |listener| async move {
+                    let accepted = listener.accept().await.map(|(stream, _)| stream);
+                    Some((accepted, listener))
+                });
+                tonic::transport::Server::builder()
+                    .add_routes(routes)
+                    .serve_with_incoming_shutdown(incoming, async {
+                        stopped.await.ok();
+                    })
+                    .await
+                    .unwrap();
+                std::fs::remove_file(&socket_path).ok();
+            });
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "the stub didn't start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = f();
+    stop.send(()).unwrap();
+    thread.join().unwrap();
+    result
+}
+
+/// A jj-daemon that answers `ResolveInvocation` with a warning and `RunQuery`
+/// with a diagnostic, each followed by hints, as no real jj-daemon command
+/// does yet.
+#[derive(Clone)]
+struct HintingStub {
+    /// The `ui.quiet` that jj-daemon resolved.
+    quiet: bool,
+}
+
+#[tonic::async_trait]
+impl jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleService for HintingStub {
+    async fn check_compatibility(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::CheckCompatibilityRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::CheckCompatibilityResponse>, tonic::Status>
+    {
+        Ok(tonic::Response::new(
+            jj_daemon_api::v1alpha::CheckCompatibilityResponse {
+                protocol_version: jj_daemon_api::PROTOCOL_VERSION.to_owned(),
+                jj_version: env!("CARGO_PKG_VERSION").to_owned(),
+                ..Default::default()
+            },
+        ))
+    }
+
+    async fn get_daemon_status(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::GetDaemonStatusRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::DaemonStatus>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+
+    async fn drain_daemon(
+        &self,
+        _request: tonic::Request<jj_daemon_api::v1alpha::DrainDaemonRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::DrainDaemonResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("stub"))
+    }
+}
+
+#[tonic::async_trait]
+impl jj_daemon_api::v1alpha::invocation_service_server::InvocationService for HintingStub {
+    async fn resolve_invocation(
+        &self,
+        request: tonic::Request<jj_daemon_api::v1alpha::ResolveInvocationRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::Invocation>, tonic::Status> {
+        Ok(tonic::Response::new(jj_daemon_api::v1alpha::Invocation {
+            name: "invocations/stub".to_owned(),
+            expanded_args: request.into_inner().args,
+            quiet: self.quiet,
+            warnings: vec![jj_daemon_api::v1alpha::Diagnostic {
+                reason: "STUB_WARNING".to_owned(),
+                message: "A warning from ResolveInvocation".to_owned(),
+                hints: vec!["The warning's hint".to_owned()],
+            }],
+            ..Default::default()
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl jj_daemon_api::v1alpha::query_service_server::QueryService for HintingStub {
+    type RunQueryStream = futures::stream::Iter<
+        std::vec::IntoIter<Result<jj_daemon_api::v1alpha::RunQueryResponse, tonic::Status>>,
+    >;
+
+    async fn run_query(
+        &self,
+        _request: tonic::Request<tonic::Streaming<jj_daemon_api::v1alpha::RunQueryRequest>>,
+    ) -> Result<tonic::Response<Self::RunQueryStream>, tonic::Status> {
+        use jj_daemon_api::v1alpha::run_query_response::Payload;
+        let responses = [
+            Payload::Diagnostic(jj_daemon_api::v1alpha::Diagnostic {
+                reason: "STUB_DIAGNOSTIC".to_owned(),
+                message: "A diagnostic from RunQuery".to_owned(),
+                hints: vec![
+                    "The diagnostic's first hint".to_owned(),
+                    "Its second hint".to_owned(),
+                ],
+            }),
+            Payload::Rendered(b"output\n".to_vec()),
+        ]
+        .map(|payload| {
+            Ok(jj_daemon_api::v1alpha::RunQueryResponse {
+                payload: Some(payload),
+            })
+        });
+        Ok(tonic::Response::new(futures::stream::iter(
+            responses.to_vec(),
+        )))
+    }
+}
+
+/// Runs `jj log` against a [`HintingStub`] that resolved `ui.quiet` to
+/// `quiet`.
+fn run_against_hinting_stub(contract: &mut Contract, quiet: bool) -> CommandOutput {
+    use jj_daemon_api::v1alpha::invocation_service_server::InvocationServiceServer;
+    use jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleServiceServer;
+    use jj_daemon_api::v1alpha::query_service_server::QueryServiceServer;
+    contract.daemon.stop();
+    let stub = HintingStub { quiet };
+    let routes = tonic::service::Routes::new(LifecycleServiceServer::new(stub.clone()))
+        .add_service(InvocationServiceServer::new(stub.clone()))
+        .add_service(QueryServiceServer::new(stub));
+    let client = contract.daemon_env.work_dir("client");
+    with_stub_routes(&contract.daemon.socket, routes, || client.run_jj(["log"]))
+}
+
+#[test]
+fn test_hints_after_warnings_and_diagnostics() {
+    let mut contract = Contract::new();
+    // Each hint follows its message with the "Hint: " heading, as stock jj
+    // prints hints after a warning.
+    insta::assert_snapshot!(run_against_hinting_stub(&mut contract, false), @r"
+    output
+    [EOF]
+    ------- stderr -------
+    Warning: A warning from ResolveInvocation
+    Hint: The warning's hint
+    A diagnostic from RunQuery
+    Hint: The diagnostic's first hint
+    Hint: Its second hint
+    [EOF]
+    ");
+    // With `ui.quiet`, stock jj hides the hints but not the messages.
+    insta::assert_snapshot!(run_against_hinting_stub(&mut contract, true), @r"
+    output
+    [EOF]
+    ------- stderr -------
+    Warning: A warning from ResolveInvocation
+    A diagnostic from RunQuery
+    [EOF]
+    ");
+}
+
+#[test]
+fn test_quiet_reaches_the_client() {
+    use jj_daemon_api::v1alpha;
+    let contract = Contract::new();
+    let client_root = contract.daemon_env.env_root().join("client");
+    // `--quiet` and `--config ui.quiet=true` both arrive as this override.
+    let quiet = v1alpha::ConfigOverride {
+        source: Some(v1alpha::config_override::Source::NameValue(
+            v1alpha::NameValue {
+                name: "ui.quiet".to_owned(),
+                value: "true".to_owned(),
+            },
+        )),
+    };
+    let settings = block_on(async {
+        let client = connect(&client_root).await;
+        let mut settings = vec![];
+        for config_overrides in [vec![], vec![quiet]] {
+            let invocation = client
+                .resolve_invocation(v1alpha::ResolveInvocationRequest {
+                    cwd: Some(v1alpha::NativePath {
+                        encoding: Some(v1alpha::native_path::Encoding::UnixBytes(
+                            client_root.as_os_str().as_encoded_bytes().to_vec(),
+                        )),
+                    }),
+                    workspace: Some(v1alpha::WorkspaceRef {
+                        repository_id: "repo-1".to_owned(),
+                        workspace_name: "default".to_owned(),
+                    }),
+                    config_overrides,
+                    args: vec!["log".to_owned()],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            settings.push(invocation.quiet);
+        }
+        settings
+    });
+    assert_eq!(settings, [false, true]);
+}
+
 #[test]
 fn test_describe_stdin() {
     let contract = contract_with_history();

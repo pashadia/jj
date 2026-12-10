@@ -563,16 +563,16 @@ fn translate_query(
 }
 
 /// Configures `ui` from jj's defaults, the client settings jj-daemon
-/// resolved (pager, colour, editor) and the global flags, and returns that
-/// configuration.
+/// resolved (pager, colour, editor, `ui.quiet`) and the global flags, and
+/// returns that configuration.
 fn reset_ui(
     ui: &mut Ui,
-    client_settings: &HashMap<String, String>,
+    invocation: &v1alpha::Invocation,
     globals: &Globals,
 ) -> Result<StackedConfig, CommandError> {
     let mut raw = config_from_environment(default_config_layers());
     let mut settings = ConfigLayer::empty(ConfigSource::User);
-    for (key, value) in client_settings {
+    for (key, value) in &invocation.client_settings {
         let name: ConfigNamePathBuf = key.parse().map_err(internal_error)?;
         settings
             .set_value(&name, value.clone())
@@ -587,6 +587,9 @@ fn reset_ui(
     if globals.no_pager {
         args.set_value("ui.paginate", "never")
             .map_err(internal_error)?;
+    }
+    if invocation.quiet {
+        args.set_value("ui.quiet", true).map_err(internal_error)?;
     }
     raw.as_mut().add_layer(args);
     ui.reset(raw.as_ref())?;
@@ -1131,7 +1134,7 @@ async fn attempt(
             workspace: Some(workspace.workspace.clone()),
         })
         .await?;
-    let config = reset_ui(ui, &invocation.client_settings, &globals)?;
+    let config = reset_ui(ui, &invocation, &globals)?;
 
     let mut words: Vec<String> = vec!["jj".to_owned()];
     words.extend(globals.words.iter().cloned());
@@ -1198,6 +1201,7 @@ async fn attempt(
     if !state.warned {
         for warning in &invocation.warnings {
             writeln!(ui.warning_default(), "{}", warning.message).map_err(internal_error)?;
+            print_hints(ui, warning).map_err(internal_error)?;
         }
         state.warned = true;
     }
@@ -1220,7 +1224,8 @@ async fn attempt(
         .run_query(query, |payload| {
             let result = match payload {
                 Payload::Rendered(bytes) if print => ui.stdout().write_all(&bytes),
-                Payload::Diagnostic(diagnostic) => writeln!(ui.stderr(), "{}", diagnostic.message),
+                Payload::Diagnostic(diagnostic) => writeln!(ui.stderr(), "{}", diagnostic.message)
+                    .and_then(|()| print_hints(ui, &diagnostic)),
                 _ => return Ok(()),
             };
             state.printed = true;
@@ -1454,6 +1459,15 @@ fn transaction_outcome(
             })
         }
     }
+}
+
+/// Prints the hints that follow jj-daemon's `diagnostic`, as stock jj prints
+/// hints after a warning.
+fn print_hints(ui: &Ui, diagnostic: &v1alpha::Diagnostic) -> std::io::Result<()> {
+    for hint in &diagnostic.hints {
+        writeln!(ui.hint_default(), "{hint}")?;
+    }
+    Ok(())
 }
 
 /// Prints jj-daemon's error in `status` as a warning, with its causes and

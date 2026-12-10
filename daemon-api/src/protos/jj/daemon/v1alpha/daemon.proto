@@ -387,6 +387,9 @@ message Invocation {
       [(google.api.field_behavior) = OUTPUT_ONLY];
   // Non-fatal diagnostics (deprecated config, alias warnings).
   repeated Diagnostic warnings = 7 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // The resolved `ui.quiet` (--quiet, --config or a config file). The client
+  // applies it to what it prints itself, such as hints.
+  bool quiet = 8 [(google.api.field_behavior) = OUTPUT_ONLY];
 }
 
 // ===========================================================================
