@@ -18,7 +18,7 @@
 //! `cargo build -p jj-server -p cli` there), named by environment variables:
 //!
 //! * `JJ_SERVER_BIN`: the server, `target/debug/jj-server`;
-//! * `JJ_SERVER_JJ`: jj with jj-server's commands (`jj server init`),
+//! * `JJ_SERVER_CLI_BIN`: jj-server's own `jj`, with the `jj server` commands (`jj server init`),
 //!   `target/debug/jj`.
 //!
 //! They are ignored by default. Run them with
@@ -158,7 +158,7 @@ impl Drop for Daemon {
     }
 }
 
-/// Runs jj-server's jj (`JJ_SERVER_JJ`) in `dir`, with the test
+/// Runs jj-server's `jj` (`JJ_SERVER_CLI_BIN`) in `dir`, with the test
 /// environment's user and config, and returns its stdout. Panics if it
 /// fails.
 #[track_caller]
@@ -222,7 +222,9 @@ struct ServerRepo {
 impl ServerRepo {
     fn new() -> Self {
         let server_bin = PathBuf::from(std::env::var_os("JJ_SERVER_BIN").expect("JJ_SERVER_BIN"));
-        let server_jj_bin = PathBuf::from(std::env::var_os("JJ_SERVER_JJ").expect("JJ_SERVER_JJ"));
+        let server_jj_bin = PathBuf::from(
+            std::env::var_os("JJ_SERVER_CLI_BIN").expect("JJ_SERVER_CLI_BIN is not set"),
+        );
         let env = TestEnvironment::default();
         let server = Server::start(&server_bin);
         server_jj(
@@ -461,7 +463,7 @@ fn decode_hex(hex: &str) -> Vec<u8> {
 /// working copy is behind, then builds on them: being behind is not a
 /// conflict, as its commands load the head from jj-server.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_workspace() {
     let repo = ServerRepo::new();
     // `backing2` stands for another machine's copy of `ws1`: `jj server
@@ -515,7 +517,7 @@ fn test_daemon_server_workspace() {
 /// refused, and nothing on the server changes. The message doesn't send a
 /// non-VFS workspace to `jj workspace fetch`, which it doesn't have.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_refuses_a_record_it_did_not_build_on() {
     let repo = ServerRepo::new();
     let daemon1 = repo.daemon(1);
@@ -546,7 +548,7 @@ fn test_daemon_server_refuses_a_record_it_did_not_build_on() {
 /// rewrote `ws1@` meanwhile: "Concurrent checkout"). The record moved with
 /// the operation and the working copy didn't; the next command still runs.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_next_command_after_a_failed_checkout() {
     let repo = ServerRepo::new();
     let daemon1 = repo.daemon(1);
@@ -569,7 +571,7 @@ fn test_daemon_server_next_command_after_a_failed_checkout() {
 /// `--ignore-working-copy` doesn't update the working copy, but the
 /// operation still moves `ws1@` in the view: the record follows it.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_ignore_working_copy_moves_the_record() {
     let repo = ServerRepo::new();
     let daemon1 = repo.daemon(1);
@@ -593,7 +595,7 @@ fn test_daemon_server_ignore_working_copy_moves_the_record() {
 /// suggests: a fresh copy of the first machine's backing workspace, at the
 /// same path. jj-daemon reloads it instead of keeping its cached one.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_recopied_backing_is_reloaded() {
     let repo = ServerRepo::new();
     copy_dir(&repo.root().join("backing1"), &repo.root().join("backing2"));
@@ -691,7 +693,7 @@ impl ServerVfs {
 /// Another workspace of the repository publishes an operation; `jj workspace
 /// fetch` moves this one's working copy to it. Writes go on.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_vfs_fetch_after_another_workspace() {
     let test = ServerVfs::new();
     test.jjfsd().write("a.txt", b"a\n");
@@ -709,7 +711,7 @@ fn test_daemon_server_vfs_fetch_after_another_workspace() {
 /// An operation with `--ignore-working-copy`, then `jj workspace fetch`, on
 /// one machine: writes go on.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_vfs_fetch_after_ignore_working_copy() {
     let test = ServerVfs::new();
     test.jj(&["new"]).success();
@@ -724,7 +726,7 @@ fn test_daemon_server_vfs_fetch_after_ignore_working_copy() {
 /// the same content) records the head in the working copy, after another
 /// workspace published: writes go on.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_vfs_unchanged_snapshot_after_another_workspace() {
     let test = ServerVfs::new();
     test.jjfsd().write("a.txt", b"a\n");
@@ -741,7 +743,7 @@ fn test_daemon_server_vfs_unchanged_snapshot_after_another_workspace() {
 /// record was set (another workspace was cloned): the first write goes
 /// through.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_vfs_add_vfs_behind_the_head() {
     let test = ServerVfs::new_with(|repo| repo.clone_workspace("other", "other"));
     test.jjfsd().write("a.txt", b"a\n");
@@ -754,7 +756,7 @@ fn test_daemon_server_vfs_add_vfs_behind_the_head() {
 /// Another workspace rewrites `ws1@`'s tree; jjfsd restarts and serves it,
 /// and jj-daemon resets the working copy to the head. Writes go on.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_vfs_restarted_jjfsd_after_another_workspace() {
     let mut test = ServerVfs::new();
     test.jjfsd().write("a.txt", b"a\n");
@@ -777,7 +779,7 @@ fn test_daemon_server_vfs_restarted_jjfsd_after_another_workspace() {
 /// `root()`, so it holds only `.jj`, and `jj new <revision>` in the mount
 /// checks the revision out in the mount only.
 #[test]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_vfs_backing_without_a_checkout() {
     let repo = ServerRepo::new();
     std::fs::write(repo.root().join("backing1/content.txt"), "content\n").unwrap();

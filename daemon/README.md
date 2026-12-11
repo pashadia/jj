@@ -198,7 +198,7 @@ jj-daemon serves a backing jj workspace whose repository is local or in jj-serve
 ```sh
 cargo test -p jj-daemon -p jj-cli-lib -p jj-daemon-api   # unit tests
 cargo test -p jj-cli --test runner test_daemon            # contract and detection tests
-JJ_SERVER_BIN=.../jj-server JJ_SERVER_JJ=.../jj \
+JJ_SERVER_BIN=.../jj-server JJ_SERVER_CLI_BIN=.../jj \
   cargo test -p jj-cli --test runner test_daemon_server -- --ignored   # with jj-server
 ```
 

@@ -633,7 +633,7 @@ mod tests {
     /// in jj-server must not write the record too, without one, when a
     /// checkout finishes.
     #[test]
-    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
     fn test_server_working_copy_does_not_write_the_record() {
         let server = TestServer::start();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -651,7 +651,7 @@ mod tests {
     /// and its publish: the publish is refused, and its operation is not an
     /// operation head.
     #[test]
-    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
     fn test_server_record_moved_after_the_check_publishes_nothing() {
         use jj_lib::repo::Repo as _;
 
@@ -719,7 +719,7 @@ mod tests {
     /// it and moved the record on: the operation is published, so the retry
     /// succeeds rather than reporting the record as moved.
     #[test]
-    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
     fn test_server_retry_after_the_record_moved_on_is_published() {
         use jj_lib::repo::Repo as _;
 
