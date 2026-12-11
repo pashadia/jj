@@ -243,6 +243,15 @@ impl Harness {
         &self.services.0
     }
 
+    /// Bytes the harness's jj-server has sent so far ([`Self::new_server`]).
+    pub fn server_bytes_sent(&self) -> u64 {
+        self._server
+            .as_ref()
+            .expect("a harness with a jj-server")
+            .sent
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A connection to the socket.
     pub async fn channel(&self) -> Channel {
         connect(&self.socket).await
@@ -510,9 +519,12 @@ enum Backend {
 }
 
 /// A jj-server with in-memory storage (`JJ_SERVER_BIN`), killed on drop.
+/// Clients reach it through a proxy that counts the bytes it sends them.
 pub(crate) struct TestServer {
     child: std::process::Child,
     pub url: String,
+    /// Bytes jj-server has sent to its clients so far.
+    pub sent: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl TestServer {
@@ -544,9 +556,12 @@ impl TestServer {
         let address = address
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("jj-server didn't print its address");
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let proxy = counting_proxy(address, sent.clone());
         Self {
             child,
-            url: format!("http://{address}"),
+            url: format!("http://{proxy}"),
+            sent,
         }
     }
 
@@ -578,6 +593,52 @@ impl Drop for TestServer {
         self.child.kill().ok();
         self.child.wait().ok();
     }
+}
+
+/// Forwards connections on a new local port to `server`, adding the bytes
+/// the server sends back to `sent`, and returns that port's address.
+fn counting_proxy(server: String, sent: Arc<std::sync::atomic::AtomicU64>) -> std::net::SocketAddr {
+    use std::io::Read as _;
+    use std::io::Write as _;
+    use std::net::Shutdown;
+    use std::net::TcpStream;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(mut client) = client else { continue };
+            let mut upstream = match TcpStream::connect(&server) {
+                Ok(upstream) => upstream,
+                Err(err) => {
+                    // The client sees only a dropped connection, so say why.
+                    eprintln!("counting proxy: can't connect to jj-server at {server}: {err}");
+                    continue;
+                }
+            };
+            // Without it, Nagle's algorithm holds each small HTTP/2 write
+            // until the last one is acknowledged, which slows every call.
+            client.set_nodelay(true).ok();
+            upstream.set_nodelay(true).ok();
+            let (mut from_client, mut to_server) =
+                (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+            std::thread::spawn(move || {
+                std::io::copy(&mut from_client, &mut to_server).ok();
+                to_server.shutdown(Shutdown::Write).ok();
+            });
+            let sent = sent.clone();
+            std::thread::spawn(move || {
+                let mut buffer = vec![0; 64 * 1024];
+                while let Ok(n @ 1..) = upstream.read(&mut buffer) {
+                    if client.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                    sent.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                client.shutdown(Shutdown::Write).ok();
+            });
+        }
+    });
+    address
 }
 
 /// Connects to a jj-daemon socket.
@@ -797,21 +858,27 @@ impl ScriptedJjfsd {
         }
     }
 
-    /// Uploads a file and returns its id.
+    /// Uploads a file and returns its id. The content goes in messages of
+    /// at most the protocol's chunk size (one empty message for an empty
+    /// file).
     pub async fn write_file(&mut self, content: &[u8]) -> Vec<u8> {
-        let messages = [
-            v1alpha::WriteFileRequest {
-                msg: Some(v1alpha::write_file_request::Msg::Header(
-                    v1alpha::WriteFileHeader {
-                        workspace: Some(self.workspace.clone()),
-                        repo_path: "upload".to_owned(),
-                    },
-                )),
-            },
-            v1alpha::WriteFileRequest {
-                msg: Some(v1alpha::write_file_request::Msg::Data(content.to_vec())),
-            },
-        ];
+        let header = v1alpha::WriteFileRequest {
+            msg: Some(v1alpha::write_file_request::Msg::Header(
+                v1alpha::WriteFileHeader {
+                    workspace: Some(self.workspace.clone()),
+                    repo_path: "upload".to_owned(),
+                },
+            )),
+        };
+        let data = |data: &[u8]| v1alpha::WriteFileRequest {
+            msg: Some(v1alpha::write_file_request::Msg::Data(data.to_vec())),
+        };
+        let mut messages = vec![header];
+        if content.is_empty() {
+            messages.push(data(content));
+        } else {
+            messages.extend(content.chunks(jjfsd_proto::MAX_CHUNK_BYTES).map(data));
+        }
         self.objects
             .write_file(tokio_stream::iter(messages))
             .await
