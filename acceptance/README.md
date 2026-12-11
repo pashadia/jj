@@ -68,7 +68,7 @@ The pins are in one `env:` block at the top of
 `.github/workflows/acceptance.yml`:
 
 * `JJ_SERVER_REV`: jj-server `main`.
-* `JJ_VFS_REV`: jj-vfs `develop`.
+* `JJ_VFS_REV`: jj-vfs `main`.
 * `FORK_DAEMON_REV`: this fork's `main`. It is not necessarily this
   workspace's revision: the harness itself builds from here, the system
   under test from the pin.
