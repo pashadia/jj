@@ -93,8 +93,8 @@ jjfsd-proto = { git = "https://github.com/jj-vcs/jj-vfs", rev = "dfc245b7287b40b
 jsonschema = { version = "0.61.0", default-features = false }
 # jj-server's client library (jj-lib stores that talk to jj-server) and its
 # protocol types, pinned to a revision on jj-lib 0.48.
-jj-server-common = { git = "https://github.com/jj-vcs/jj-server", rev = "1458467d3b7ffa5881de001188b745efc078c234" }
-jj-server-lib = { git = "https://github.com/jj-vcs/jj-server", rev = "1458467d3b7ffa5881de001188b745efc078c234" }
+jj-server-common = { git = "https://github.com/jj-vcs/jj-server", rev = "cdc3bef41ea9d8885eae61107c84bf8bebc5b903" }
+jj-server-lib = { git = "https://github.com/jj-vcs/jj-server", rev = "cdc3bef41ea9d8885eae61107c84bf8bebc5b903" }
 libc = { version = "0.2.186" }
 maplit = "1.0.2"
 memchr = "2.8.2"

@@ -4356,7 +4356,7 @@ dependencies = [
 [[package]]
 name = "jj-server-common"
 version = "0.1.0"
-source = "git+https://github.com/jj-vcs/jj-server?rev=1458467d3b7ffa5881de001188b745efc078c234#1458467d3b7ffa5881de001188b745efc078c234"
+source = "git+https://github.com/jj-vcs/jj-server?rev=cdc3bef41ea9d8885eae61107c84bf8bebc5b903#cdc3bef41ea9d8885eae61107c84bf8bebc5b903"
 dependencies = [
  "prost 0.13.5",
  "protoc-bin-vendored",
@@ -4367,7 +4367,7 @@ dependencies = [
 [[package]]
 name = "jj-server-lib"
 version = "0.1.0"
-source = "git+https://github.com/jj-vcs/jj-server?rev=1458467d3b7ffa5881de001188b745efc078c234#1458467d3b7ffa5881de001188b745efc078c234"
+source = "git+https://github.com/jj-vcs/jj-server?rev=cdc3bef41ea9d8885eae61107c84bf8bebc5b903#cdc3bef41ea9d8885eae61107c84bf8bebc5b903"
 dependencies = [
  "async-trait",
  "bytes",
