@@ -3721,6 +3721,55 @@ async fn test_server_reattach_on_the_refused_tree_keeps_the_writes() {
     );
 }
 
+/// In jj-server: jj-daemon dies after jjfsd applied the snapshot's
+/// checkout, which retired the writes, and before the publish. Then only
+/// jj-server and the backing workspace's pending record hold the writes: a
+/// new jj-daemon, with nothing of the old one's memory, publishes them when
+/// jjfsd attaches again, and jj-server has the result.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_daemon_restart_between_checkout_and_publish_keeps_the_writes() {
+    let mut harness = Harness::new_server().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let before = harness.repo().op_id().clone();
+    let entry = written(&mut jjfsd, "a", b"from the mount\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    let ToJjfsd::CheckoutRequest(checkout) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    // jj-daemon dies here. The client library's staged writes would die with
+    // it, but they are process-wide and outlive `restart_daemon`: so what
+    // jj-server holds at this point is checked directly.
+    assert_pending_on_server(&harness);
+    // jjfsd applies the checkout, and jj-daemon never hears so.
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before, "nothing is published yet");
+    harness.restart_daemon().await;
+
+    // A restarted jjfsd attaches on the tree it checked out, with no entries.
+    let attached = ScriptedJjfsd::try_attach_at(&harness, checkout.root_tree_id.clone()).await;
+    assert!(attached.is_ok(), "{:?}", attached.err());
+    assert_eq!(pending_root(&harness), None);
+    assert_ne!(harness.repo().op_id(), &before, "the snapshot is published");
+    assert_eq!(
+        harness.record_operation(),
+        harness.repo().op_id().as_bytes()
+    );
+    let wc = harness.wc_commit();
+    assert_eq!(served_text(&wc.tree(), "a"), "from the mount\n");
+    assert_eq!(
+        root_of(&wc.tree()),
+        checkout.root_tree_id,
+        "the mount shows @"
+    );
+    let server = OnServer::of(&harness);
+    assert_eq!(server.operation(harness.repo().op_id()), Ok(()));
+    assert_eq!(server.commit(wc.id()), Ok(()));
+}
+
 /// Different files: both are in `@`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
