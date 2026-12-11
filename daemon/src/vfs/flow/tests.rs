@@ -3742,6 +3742,12 @@ async fn test_server_daemon_restart_between_checkout_and_publish_keeps_the_write
     // it, but they are process-wide and outlive `restart_daemon`: so what
     // jj-server holds at this point is checked directly.
     assert_pending_on_server(&harness);
+    let recorded = pending(&harness);
+    assert_eq!(
+        recorded.root, checkout.root_tree_id,
+        "the record is for the tree jjfsd is asked to check out"
+    );
+    let recorded_operation = recorded.operation_id.expect("an operation to publish");
     // jjfsd applies the checkout, and jj-daemon never hears so.
     drop(jjfsd);
     let err = snapshot.await.unwrap_err();
@@ -3754,6 +3760,11 @@ async fn test_server_daemon_restart_between_checkout_and_publish_keeps_the_write
     assert!(attached.is_ok(), "{:?}", attached.err());
     assert_eq!(pending_root(&harness), None);
     assert_ne!(harness.repo().op_id(), &before, "the snapshot is published");
+    assert_eq!(
+        harness.repo().op_id(),
+        &recorded_operation,
+        "the restarted daemon publishes the operation recorded before the restart"
+    );
     assert_eq!(
         harness.record_operation(),
         harness.repo().op_id().as_bytes()
