@@ -71,7 +71,8 @@ pub(crate) enum Content<'a> {
 
 /// A jj-daemon serving the VFS protocol for workspace `repo-1/default`.
 pub(crate) struct Harness {
-    pub services: Services,
+    /// `None` only while `restart_daemon` replaces it.
+    services: Option<Services>,
     pub socket: PathBuf,
     /// The backing workspace, canonical.
     pub backing: PathBuf,
@@ -157,49 +158,13 @@ impl Harness {
             &registry_path,
         )
         .unwrap();
-        let daemon = Daemon::new(
-            Arc::new(Notify::new()),
-            temp_dir.path().join("transactions"),
-            registry_path,
-        )
-        .unwrap();
-        daemon.vfs.set_environment(HashMap::from([
-            (
-                "HOME".to_owned(),
-                temp_dir.path().join("home").to_str().unwrap().to_owned(),
-            ),
-            (
-                "JJ_CONFIG".to_owned(),
-                temp_dir
-                    .path()
-                    .join("config.toml")
-                    .to_str()
-                    .unwrap()
-                    .to_owned(),
-            ),
-        ]));
-        // No head watcher unless a test starts one: it would race with the
-        // requests a test expects.
-        daemon.vfs.heads.set(super::heads::HeadPoll::Off);
-        let services = Services(Arc::new(daemon));
         let socket = temp_dir.path().join("daemon.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let router = tonic::transport::Server::builder()
-            .add_service(super::objects::server(services.clone()))
-            .add_service(super::control::server(services.clone()))
-            .add_service(crate::stats::server(services.clone()));
-        tokio::spawn(router.serve_with_incoming_shutdown(
-            UnixListenerStream::new(listener),
-            async {
-                stopped.await.ok();
-            },
-        ));
+        let (services, stop) = start_daemon(temp_dir.path(), &socket);
         Self {
             backing: dunce::canonicalize(&backing).unwrap(),
             temp_dir,
             _server: server,
-            services,
+            services: Some(services),
             socket,
             workspace: v1alpha::WorkspaceRef {
                 repository_id: "repo-1".to_owned(),
@@ -229,6 +194,33 @@ impl Harness {
         ]));
     }
 
+    /// Stops jj-daemon and starts a new one on the same registry, backing
+    /// workspace and socket, as after jj-daemon died and was started again:
+    /// the new one has none of the old one's memory. (The jj-server client
+    /// library's process-wide state stays: a test that needs it gone checks
+    /// jj-server itself.) Clients must connect again.
+    pub async fn restart_daemon(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+        // The old one holds its transaction records until its last user is
+        // gone.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let old = self.services.take().unwrap();
+        while Arc::strong_count(&old.0) > 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the old jj-daemon is still in use"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(old);
+        std::fs::remove_file(&self.socket).unwrap();
+        let (services, stop) = start_daemon(self.temp_dir.path(), &self.socket);
+        self.services = Some(services);
+        self.stop = Some(stop);
+    }
+
     /// Stops the jj-server the backing repository is in: every later call
     /// to it fails, as while the server is unreachable.
     pub fn kill_server(&mut self) {
@@ -240,7 +232,12 @@ impl Harness {
 
     /// The daemon state.
     pub fn daemon(&self) -> &Arc<Daemon> {
-        &self.services.0
+        &self.services().0
+    }
+
+    /// The daemon's gRPC services.
+    pub fn services(&self) -> &Services {
+        self.services.as_ref().expect("a running jj-daemon")
     }
 
     /// Bytes the harness's jj-server has sent so far ([`Self::new_server`]).
@@ -500,6 +497,43 @@ impl Harness {
         let tree = write_tree(&self.repo().store().clone(), files);
         self.set_wc_tree(tree)
     }
+}
+
+/// Starts a jj-daemon on the registry and configuration in `dir`, serving
+/// the VFS protocol on `socket`.
+fn start_daemon(dir: &Path, socket: &Path) -> (Services, tokio::sync::oneshot::Sender<()>) {
+    let daemon = Daemon::new(
+        Arc::new(Notify::new()),
+        dir.join("transactions"),
+        dir.join("workspaces.toml"),
+    )
+    .unwrap();
+    daemon.vfs.set_environment(HashMap::from([
+        (
+            "HOME".to_owned(),
+            dir.join("home").to_str().unwrap().to_owned(),
+        ),
+        (
+            "JJ_CONFIG".to_owned(),
+            dir.join("config.toml").to_str().unwrap().to_owned(),
+        ),
+    ]));
+    // No head watcher unless a test starts one: it would race with the
+    // requests a test expects.
+    daemon.vfs.heads.set(super::heads::HeadPoll::Off);
+    let services = Services(Arc::new(daemon));
+    let listener = UnixListener::bind(socket).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let router = tonic::transport::Server::builder()
+        .add_service(super::objects::server(services.clone()))
+        .add_service(super::control::server(services.clone()))
+        .add_service(crate::stats::server(services.clone()));
+    tokio::spawn(
+        router.serve_with_incoming_shutdown(UnixListenerStream::new(listener), async {
+            stopped.await.ok();
+        }),
+    );
+    (services, stop)
 }
 
 impl Drop for Harness {

@@ -458,7 +458,7 @@ async fn test_fetch_workspace_rpc() {
     };
 
     let response = harness
-        .services
+        .services()
         .fetch_workspace(request("repo-1", "default"))
         .await
         .unwrap()
@@ -479,7 +479,7 @@ async fn test_fetch_workspace_rpc() {
 
     let new_wc = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
     let head = harness.repo().op_id().clone();
-    let services = harness.services.clone();
+    let services = harness.services().clone();
     let fetching =
         tokio::spawn(async move { services.fetch_workspace(request("repo-1", "default")).await });
     answer_snapshot(&mut jjfsd, vec![]).await;
@@ -514,13 +514,13 @@ async fn test_fetch_workspace_rpc() {
     );
 
     let status = harness
-        .services
+        .services()
         .fetch_workspace(request("repo-1", "other"))
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
     let status = harness
-        .services
+        .services()
         .fetch_workspace(tonic::Request::new(api::FetchWorkspaceRequest::default()))
         .await
         .unwrap_err();
@@ -1102,7 +1102,7 @@ async fn test_fetch_rpc_takes_the_environment_only_when_served() {
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let before = harness.daemon().vfs.environment();
     let status = harness
-        .services
+        .services()
         .fetch_workspace(tonic::Request::new(api::FetchWorkspaceRequest {
             workspace: Some(api::WorkspaceRef {
                 repository_id: "repo-1".to_owned(),
@@ -1175,7 +1175,7 @@ async fn test_fetch_rpc_environment() {
     };
     let before = harness.daemon().vfs.environment();
     let status = harness
-        .services
+        .services()
         .fetch_workspace(request(HashMap::from([(
             "LD_PRELOAD".to_owned(),
             "x".to_owned(),
@@ -1188,7 +1188,7 @@ async fn test_fetch_rpc_environment() {
     let mut environment = before.clone();
     environment.insert("JJ_USER".to_owned(), "someone".to_owned());
     harness
-        .services
+        .services()
         .fetch_workspace(request(environment.clone()))
         .await
         .unwrap();
