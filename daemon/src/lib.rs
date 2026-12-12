@@ -28,6 +28,7 @@
 
 pub mod registry;
 pub mod stats;
+pub mod telemetry;
 pub mod workspace_add;
 
 pub use ledger::carry_over as ledger_carry_over;
@@ -185,6 +186,8 @@ pub async fn serve_with_options(
         stopping.vfs.stopping.send_replace(true);
     };
     tonic::transport::Server::builder()
+        // Each request in a span, of the caller's trace if it sends one.
+        .layer(telemetry::TraceLayer)
         .add_service(LifecycleServiceServer::new(services.clone()))
         .add_service(InvocationServiceServer::new(services.clone()))
         .add_service(QueryServiceServer::new(services.clone()))

@@ -83,6 +83,7 @@ fn tree_of(files: &[(String, Vec<u8>)]) -> (Vec<TreeEntry>, Vec<u8>) {
                     size_bytes: Some(content.len() as u64),
                 })),
             }),
+            // A canonical tree: git's own modes and order.
             raw_git_mode: None,
             raw_git_order: None,
         })

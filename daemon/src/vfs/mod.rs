@@ -368,7 +368,7 @@ pub(crate) fn loaded(
 pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Status> + Send + 'static,
 ) -> Result<T, Status> {
-    tokio::task::spawn_blocking(work)
+    tokio::task::spawn_blocking(crate::telemetry::in_current_span(work))
         .await
         .map_err(|err| Status::internal(format!("request panicked: {err}")))?
 }

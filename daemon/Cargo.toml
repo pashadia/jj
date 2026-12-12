@@ -30,13 +30,14 @@ dunce = { workspace = true }
 clru = { workspace = true }
 futures = { workspace = true }
 gix = { workspace = true }
+http = { workspace = true }
 hyper-util = { workspace = true }
 indexmap = { workspace = true }
 jj-cli = { workspace = true, default-features = false, features = ["git"] }
 jj-daemon-api = { workspace = true }
 jj-frontend = { workspace = true }
 jj-lib = { workspace = true, features = ["git"] }
-jj-server-common = { workspace = true }
+jj-server-common = { workspace = true, features = ["otlp"] }
 jj-server-lib = { workspace = true }
 jjfsd-proto = { workspace = true }
 pollster = { workspace = true }
@@ -55,10 +56,15 @@ tonic-prost = { workspace = true }
 # services, for a fake jj-server in tests.
 tonic-jj-server = { package = "tonic", version = "0.12.3" }
 tower = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 jj-cli-lib = { workspace = true }
 libc = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
 
 [lints]

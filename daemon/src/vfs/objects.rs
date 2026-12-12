@@ -48,6 +48,7 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::Streaming;
+use tracing::Instrument as _;
 
 use super::blocking;
 use super::loaded;
@@ -1028,32 +1029,35 @@ impl VfsObjects for Services {
             // jj-lib's `read_file` reads from the start of the file: ask
             // jj-server for the range instead.
             let daemon = self.0.clone();
-            tokio::spawn(async move {
-                let server = store
-                    .backend_impl::<JjServerBackend>()
-                    .expect("checked above");
-                let sent = send_server_range_counted(
-                    server,
-                    &path,
-                    &id,
-                    offset,
-                    request.length,
-                    // Known if the tree of the file was listed or the file
-                    // was stat'ed, as jjfsd does before it reads.
-                    daemon.vfs.cached_size(&id),
-                    tx.clone(),
-                    Some(&daemon.stats),
-                )
-                .await;
-                if let Err(status) = sent {
-                    tx.send(Err(status)).await.ok();
+            tokio::spawn(
+                async move {
+                    let server = store
+                        .backend_impl::<JjServerBackend>()
+                        .expect("checked above");
+                    let sent = send_server_range_counted(
+                        server,
+                        &path,
+                        &id,
+                        offset,
+                        request.length,
+                        // Known if the tree of the file was listed or the file
+                        // was stat'ed, as jjfsd does before it reads.
+                        daemon.vfs.cached_size(&id),
+                        tx.clone(),
+                        Some(&daemon.stats),
+                    )
+                    .await;
+                    if let Err(status) = sent {
+                        tx.send(Err(status)).await.ok();
+                    }
                 }
-            });
+                .instrument(tracing::Span::current()),
+            );
             return Ok(Response::new(ReceiverStream::new(rx)));
         }
         let mut remaining = request.length.unwrap_or(u64::MAX);
         let daemon = self.0.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(crate::telemetry::in_current_span(move || {
             let result = async {
                 let mut reader = store.read_file(&path, &id).await.map_err(backend_status)?;
                 // Counted once per call, with every byte read from the
@@ -1118,7 +1122,7 @@ impl VfsObjects for Services {
             if let Err(status) = result {
                 tx.blocking_send(Err(status)).ok();
             }
-        });
+        }));
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 

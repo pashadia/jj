@@ -46,6 +46,7 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::Streaming;
+use tracing::Instrument as _;
 
 use crate::engine;
 use crate::engine::Revsets;
@@ -248,7 +249,7 @@ async fn blocking<T: Send + 'static>(
     _root: Option<std::path::PathBuf>,
     work: impl FnOnce() -> Result<T, DaemonError> + Send + 'static,
 ) -> Result<T, Status> {
-    match tokio::task::spawn_blocking(work).await {
+    match tokio::task::spawn_blocking(crate::telemetry::in_current_span(work)).await {
         Ok(result) => result.map_err(Status::from),
         Err(join_error) => {
             // A panic while holding a workspace mutex poisons it, and the
@@ -788,17 +789,21 @@ impl TransactionService for Services {
             out_tx.clone(),
             answer_rx,
         );
-        tokio::spawn(async move {
-            let result = running.await;
-            out_tx
-                .send(Ok(v1alpha::ExecuteTransactionResponse {
-                    message: Some(v1alpha::execute_transaction_response::Message::Result(
-                        result,
-                    )),
-                }))
-                .await
-                .ok();
-        });
+        tokio::spawn(
+            async move {
+                let result = running.await;
+                out_tx
+                    .send(Ok(v1alpha::ExecuteTransactionResponse {
+                        message: Some(v1alpha::execute_transaction_response::Message::Result(
+                            result,
+                        )),
+                    }))
+                    .await
+                    .ok();
+            }
+            // In the request's span, which so ends with the transaction.
+            .instrument(tracing::Span::current()),
+        );
         Ok(Response::new(ReceiverStream::new(out_rx)))
     }
 
@@ -928,7 +933,7 @@ fn run_transaction(
                 result
             }
         };
-        let outcome = tokio::task::spawn_blocking(work).await;
+        let outcome = tokio::task::spawn_blocking(crate::telemetry::in_current_span(work)).await;
         let progress = std::mem::take(
             &mut *progress
                 .lock()
