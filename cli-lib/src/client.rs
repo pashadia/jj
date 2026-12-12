@@ -32,7 +32,6 @@ use jj_daemon_api::v1alpha::run_query_request;
 use jj_daemon_api::v1alpha::run_query_response;
 use jj_daemon_api::v1alpha::transaction_service_client::TransactionServiceClient;
 use jj_daemon_api::v1alpha::workspace_service_client::WorkspaceServiceClient;
-use tokio::net::UnixStream;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
@@ -112,7 +111,7 @@ impl Client {
                 }
             })?;
         }
-        let stream = connect_checked(&target).await.map_err(|err| {
+        let stream = endpoint::connect_checked(&target).await.map_err(|err| {
             if err.kind() == io::ErrorKind::PermissionDenied {
                 untrusted(err)
             } else {
@@ -130,7 +129,7 @@ impl Client {
                 async move {
                     let stream = match first {
                         Some(stream) => stream,
-                        None => connect_checked(&target).await?,
+                        None => endpoint::connect_checked(&target).await?,
                     };
                     Ok::<_, io::Error>(TokioIo::new(stream))
                 }
@@ -344,17 +343,4 @@ impl<T> tonic::codegen::tokio_stream::Stream for ReceiverStream<T> {
     ) -> std::task::Poll<Option<T>> {
         self.0.poll_recv(cx)
     }
-}
-
-/// Connects to `socket` and checks that the peer runs as this user.
-async fn connect_checked(socket: &Path) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(socket).await?;
-    let peer_uid = stream.peer_cred()?.uid();
-    if peer_uid != endpoint::euid() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("jj-daemon runs as another user (UID {peer_uid})"),
-        ));
-    }
-    Ok(stream)
 }

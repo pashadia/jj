@@ -18,7 +18,7 @@
 //! serves. Each workspace's `.jj/daemon.sock` is a symlink to it. Both sides
 //! use this module so they apply the same path rule and the same trust
 //! checks: the socket's directory belongs to the user and has mode 0700, and
-//! each side checks the peer's UID.
+//! each side checks the peer's UID ([`check_peer`], [`connect_checked`]).
 
 use std::ffi::OsStr;
 use std::fs;
@@ -55,6 +55,38 @@ pub fn socket_path(xdg_runtime_dir: Option<&OsStr>, uid: u32) -> PathBuf {
         _ => PathBuf::from(format!("/tmp/jj-daemon-{uid}")),
     };
     dir.join(SOCKET_FILE_NAME)
+}
+
+/// Checks that the peer of a connected socket runs as this process's
+/// effective UID: the one check both sides make on every connection, so
+/// that neither talks to another user's process, whoever created the
+/// socket.
+///
+/// # Errors
+///
+/// `PermissionDenied` naming the peer's UID (the message speaks of
+/// jj-daemon, as only clients show it), or an error reading the peer's
+/// credentials.
+pub fn check_peer(stream: &tokio::net::UnixStream) -> io::Result<()> {
+    let peer_uid = stream.peer_cred()?.uid();
+    if peer_uid != euid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("jj-daemon runs as another user (UID {peer_uid})"),
+        ));
+    }
+    Ok(())
+}
+
+/// Client side: connects to `socket` and [`check_peer`]s the other end.
+///
+/// # Errors
+///
+/// The connection fails, or [`check_peer`] fails.
+pub async fn connect_checked(socket: &Path) -> io::Result<tokio::net::UnixStream> {
+    let stream = tokio::net::UnixStream::connect(socket).await?;
+    check_peer(&stream)?;
+    Ok(stream)
 }
 
 /// Checks that `dir` is a directory (not a symlink to one), owned by this
@@ -219,6 +251,27 @@ mod tests {
         verify_private_dir(&dir).unwrap();
         let err = verify_private_dir(&link).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn test_connect_checked_accepts_this_user() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let socket = temp_dir.path().join(SOCKET_FILE_NAME);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let stream = connect_checked(&socket).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        // Both ends run as this user.
+        check_peer(&stream).unwrap();
+        check_peer(&accepted).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_connect_checked_without_a_listener() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let err = connect_checked(&temp_dir.path().join(SOCKET_FILE_NAME))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
