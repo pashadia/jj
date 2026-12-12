@@ -454,7 +454,7 @@ async fn test_writes_on_a_stored_unknown_base_are_merged_into_at() {
 
 /// The same, in jj-server: the snapshot also moves the workspace's record.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_writes_on_a_stored_unknown_base_are_merged_into_at() {
     let harness = Harness::new_server().await;
     let record = harness.record_operation();
@@ -556,7 +556,7 @@ async fn test_writes_on_a_missing_base_are_recorded_by_following_the_hint() {
 
 /// The same, in jj-server, whose store reports a missing tree its own way.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_writes_on_a_missing_base_are_recorded_by_following_the_hint() {
     let harness = Harness::new_server().await;
     writes_on_a_missing_base_are_recorded_by_following_the_hint(&harness).await;
@@ -2879,7 +2879,7 @@ async fn test_command_checkout_answer_lost_is_published_on_reattach() {
 /// In jj-server: a snapshot with writes publishes its operation together
 /// with the move of the workspace's record.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_snapshot_moves_the_record() {
     let harness = Harness::new_server().await;
     let record = harness.record_operation();
@@ -2900,7 +2900,7 @@ async fn test_server_snapshot_moves_the_record() {
 /// publishes the snapshot and moves the record: the record is still where
 /// the snapshot found it, whichever user publishes.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_reattach_as_another_user_publishes_the_pending_checkout() {
     let harness = Harness::new_server().await;
     let before = harness.repo().op_id().clone();
@@ -2941,7 +2941,7 @@ async fn test_server_reattach_as_another_user_publishes_the_pending_checkout() {
 /// asked jjfsd to check out (recording the pending checkout failed). The
 /// record doesn't move: nothing was published.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_failure_after_the_check_leaves_the_record() {
     let harness = Harness::new_server().await;
     let before = harness.repo().op_id().clone();
@@ -3116,7 +3116,7 @@ fn assert_pending_on_server(harness: &Harness) {
 /// before the snapshot, whose load of the operation heads flushes it. The
 /// commit and the operation are what the snapshot writes itself.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_holds_the_snapshot_before_jjfsd_retires_the_writes() {
     let harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -3251,7 +3251,7 @@ impl Drop for FaultyFlushes {
 /// In jj-server: a command's checkout goes to jjfsd only once the command's
 /// commit and operation are on jj-server.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_holds_a_command_before_jjfsd_checks_it_out() {
     let harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -3293,13 +3293,13 @@ async fn command_with_faulty_flush(fault: crate::server::FlushFault) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_failed_flush_stops_a_command_checkout() {
     command_with_faulty_flush(crate::server::FlushFault::Fail).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_command_objects_missing_after_the_flush_stop_its_checkout() {
     command_with_faulty_flush(crate::server::FlushFault::SendNothing).await;
 }
@@ -3357,7 +3357,7 @@ async fn snapshot_with_faulty_flush(fault: crate::server::FlushFault) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_failed_flush_keeps_the_writes_in_jjfsd() {
     snapshot_with_faulty_flush(crate::server::FlushFault::Fail).await;
 }
@@ -3367,7 +3367,7 @@ async fn test_server_failed_flush_keeps_the_writes_in_jjfsd() {
 /// refused for good and dropped them): jj-daemon finds them missing and
 /// doesn't ask jjfsd to check out.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_objects_missing_after_the_flush_keep_the_writes_in_jjfsd() {
     snapshot_with_faulty_flush(crate::server::FlushFault::SendNothing).await;
 }
@@ -3380,7 +3380,7 @@ async fn test_server_objects_missing_after_the_flush_keep_the_writes_in_jjfsd() 
 /// to merge into the other machine's `@` (as
 /// `test_server_reattach_on_the_refused_tree_keeps_the_writes` shows).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_failed_flush_in_the_redo_keeps_the_first_checkout() {
     let harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -3508,7 +3508,7 @@ async fn record_moved_during_checkout(
 /// re-attach merges it with the new head, keeping the writes in `@`, and
 /// publishes that with the record's move instead of dropping it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_reattach_after_the_record_moved_keeps_the_writes() {
     let harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -3570,7 +3570,7 @@ fn pending_on_disk(harness: &Harness) -> bool {
 /// later is safe, so the attach fails and the pending checkout stays: it
 /// holds the only record of the writes jjfsd retired.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_unreachable_at_reattach_keeps_the_pending_checkout() {
     let mut harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -3599,7 +3599,7 @@ async fn test_server_unreachable_at_reattach_keeps_the_pending_checkout() {
 /// must not publish the refused command after all: the mount follows the
 /// other machine's `@`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_refused_command_is_not_published_later() {
     let harness = Harness::new_server().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
@@ -3687,7 +3687,7 @@ async fn test_server_refused_command_is_not_published_later() {
 /// record, and the writes are in `@`. (This doesn't reach the merge in
 /// `drop_unsettled`; `reattach_on_a_third_tree_keeps_the_writes` does.)
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_reattach_on_the_refused_tree_keeps_the_writes() {
     let harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -3783,7 +3783,7 @@ async fn test_server_daemon_restart_between_checkout_and_publish_keeps_the_write
 
 /// Different files: both are in `@`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_record_moved_during_checkout_redoes_the_merge() {
     let (harness, _) = record_moved_during_checkout(("a", b"a\n"), ("x", b"x\n")).await;
     assert_eq!(harness.wc_files(), ["a", "x"]);
@@ -3791,7 +3791,7 @@ async fn test_server_record_moved_during_checkout_redoes_the_merge() {
 
 /// The same file: it is a conflict in `@` holding both versions.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_record_moved_during_checkout_conflicts_on_one_file() {
     let (_harness, wc) = record_moved_during_checkout(("f", b"mine\n"), ("f", b"theirs\n")).await;
     let tree = wc.tree();
@@ -4670,21 +4670,21 @@ const TRUNCATE: &[(&str, Option<&[u8]>)] = &[("f", Some(b""))];
 const WRITE: &[(&str, Option<&[u8]>)] = &[("f", Some(b"retries = B\n"))];
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_rename_over_a_file_after_a_redone_snapshot_conflicts() {
     let harness = Harness::new_server().await;
     same_line_in_two_mounts(harness, Elsewhere::Server, SED_TEMP, SED_RENAME).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_write_after_a_redone_snapshot_conflicts() {
     let harness = Harness::new_server().await;
     same_line_in_two_mounts(harness, Elsewhere::Server, TRUNCATE, WRITE).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_rename_over_a_file_in_one_snapshot_conflicts() {
     let harness = Harness::new_server().await;
     same_line_in_two_mounts(harness, Elsewhere::Server, SED_RENAME, &[]).await;
@@ -4849,7 +4849,7 @@ async fn test_settle_after_another_mount_published_keeps_one_at() {
 /// not only in an unpublished operation. (This doesn't reach the merge in
 /// `drop_unsettled`; `reattach_on_a_third_tree_keeps_the_writes` does.)
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_reattach_on_a_third_tree_keeps_the_writes() {
     let harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -4939,7 +4939,7 @@ async fn reattach_on_a_third_tree_keeps_the_writes(harness: Harness, elsewhere: 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_reattach_on_a_third_tree_after_a_lost_answer_keeps_the_writes() {
     reattach_on_a_third_tree_keeps_the_writes(Harness::new_server().await, Elsewhere::Server).await;
 }
@@ -5033,7 +5033,7 @@ async fn write_after_a_reattach_on_a_third_tree(harness: Harness, elsewhere: Els
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_write_after_a_reattach_on_a_third_tree_is_recorded() {
     write_after_a_reattach_on_a_third_tree(Harness::new_server().await, Elsewhere::Server).await;
 }
@@ -5107,7 +5107,7 @@ async fn write_on_a_third_tree_with_a_pending_snapshot(harness: Harness, elsewhe
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_write_on_a_third_tree_with_a_pending_snapshot_is_recorded() {
     write_on_a_third_tree_with_a_pending_snapshot(Harness::new_server().await, Elsewhere::Server)
         .await;
@@ -5483,7 +5483,7 @@ async fn refused_command(harness: &Harness) -> (ScriptedJjfsd, Vec<u8>) {
 /// tree as the base, instead of failing with `VFS_UNKNOWN_BASE` (and every
 /// later snapshot with it).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_write_after_a_refused_command_is_recorded() {
     let harness = Harness::new_server().await;
     let (mut jjfsd, moved) = refused_command(&harness).await;
@@ -5619,7 +5619,7 @@ async fn write_after_a_reattach_on_an_older_at(harness: Harness, elsewhere: Else
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_write_after_a_reattach_on_an_older_at_is_recorded() {
     write_after_a_reattach_on_an_older_at(Harness::new_server().await, Elsewhere::Server).await;
 }
@@ -5734,7 +5734,7 @@ async fn settle_with_unreadable_op_heads(harness: Harness, elsewhere: Elsewhere)
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_settle_with_unreadable_op_heads_keeps_the_record() {
     settle_with_unreadable_op_heads(Harness::new_server().await, Elsewhere::Server).await;
 }
@@ -5758,7 +5758,7 @@ async fn settle_with_stale_op_heads(harness: Harness, elsewhere: Elsewhere) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_settle_with_stale_op_heads_doesnt_merge_again() {
     settle_with_stale_op_heads(Harness::new_server().await, Elsewhere::Server).await;
 }
@@ -5773,7 +5773,7 @@ async fn test_settle_with_stale_op_heads_doesnt_merge_again() {
 /// command its operation's metadata says it is (not a snapshot): it isn't
 /// published, and the mount follows `@`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_refused_command_without_a_recorded_kind_is_not_published() {
     let harness = Harness::new_server().await;
     let (mut jjfsd, moved) = refused_command(&harness).await;
@@ -5901,7 +5901,7 @@ async fn write_after_a_dropped_record_on_an_older_at(harness: Harness, elsewhere
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_write_after_a_dropped_record_on_an_older_at_is_recorded() {
     write_after_a_dropped_record_on_an_older_at(Harness::new_server().await, Elsewhere::Server)
         .await;
@@ -6136,7 +6136,7 @@ async fn settle_by_a_merge_keeps_a_move_of_at(harness: Harness, elsewhere: Elsew
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_settle_by_a_merge_keeps_jj_new_elsewhere() {
     settle_by_a_merge_keeps_a_move_of_at(
         Harness::new_server().await,
@@ -6147,7 +6147,7 @@ async fn test_server_settle_by_a_merge_keeps_jj_new_elsewhere() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_settle_by_a_merge_keeps_jj_edit_elsewhere() {
     settle_by_a_merge_keeps_a_move_of_at(
         Harness::new_server().await,
@@ -6200,7 +6200,7 @@ async fn settle_after_edit_elsewhere_keeps_the_writes_in_their_change(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_settle_after_edit_elsewhere_keeps_the_writes_in_their_change() {
     settle_after_edit_elsewhere_keeps_the_writes_in_their_change(
         Harness::new_server().await,
@@ -6271,7 +6271,7 @@ async fn settle_again_after_a_crash_adds_no_conflict_side(harness: Harness, else
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_settle_again_after_a_crash_adds_no_conflict_side() {
     settle_again_after_a_crash_adds_no_conflict_side(
         Harness::new_server().await,
@@ -6326,7 +6326,7 @@ fn move_at_in_attempts(
 /// and publishes them; jjfsd checks out once to retire them, then follows
 /// `@`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_record_moved_before_the_check_redoes_the_merge() {
     let harness = Harness::new_server().await;
     harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
@@ -6384,7 +6384,7 @@ async fn two_redos_in_a_row(harness: Harness, elsewhere: Elsewhere) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_two_redos_in_a_row() {
     two_redos_in_a_row(Harness::new_server().await, Elsewhere::Server).await;
 }
@@ -6399,7 +6399,7 @@ async fn test_two_redos_in_a_row() {
 /// `WORKSPACE_MOVED_ON_SERVER`, having changed nothing: jjfsd checked
 /// nothing out and keeps the writes, and a later snapshot records them.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_record_moving_in_every_attempt_fails_the_snapshot() {
     let harness = Harness::new_server().await;
     harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
@@ -6512,7 +6512,7 @@ async fn redo_after_edit_elsewhere_rewrites_the_same_commit(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_redo_after_edit_elsewhere_rewrites_the_same_commit() {
     redo_after_edit_elsewhere_rewrites_the_same_commit(
         Harness::new_server().await,
@@ -6582,7 +6582,7 @@ async fn test_write_during_an_unknown_base_snapshot_is_merged_three_ways() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_write_during_an_unknown_base_snapshot_is_merged_three_ways() {
     write_during_an_unknown_base_snapshot_is_merged_three_ways(Harness::new_server().await).await;
 }
@@ -6684,7 +6684,7 @@ async fn test_unapplied_checkout_on_a_third_tree_merges_the_writes_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_unapplied_checkout_on_a_third_tree_merges_the_writes_once() {
     unapplied_checkout_on_a_third_tree_merges_the_writes_once(Harness::new_server().await).await;
 }
@@ -6742,7 +6742,7 @@ async fn test_unapplied_checkout_on_at_s_tree_merges_the_writes_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_unapplied_checkout_on_at_s_tree_merges_the_writes_once() {
     unapplied_checkout_on_at_s_tree_merges_the_writes_once(
         Harness::new_server().await,
@@ -6800,7 +6800,7 @@ async fn test_restart_on_at_s_tree_after_a_lost_answer_keeps_the_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_restart_on_at_s_tree_after_a_lost_answer_keeps_the_writes() {
     restart_on_at_s_tree_after_a_lost_answer_keeps_the_writes(Harness::new_server().await).await;
 }
@@ -6907,7 +6907,7 @@ async fn test_kind_of_an_old_record_of_a_fallback_merge_is_a_snapshot() {
 /// because the record moved again. The writes are merged into the head, not
 /// dropped as a refused command's.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_old_record_of_a_fallback_merge_keeps_the_writes() {
     let harness = Harness::new_server().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
@@ -7000,7 +7000,7 @@ async fn test_settle_after_the_change_was_abandoned_keeps_the_writes_in_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_settle_after_the_change_was_abandoned_keeps_the_writes_in_it() {
     settle_after_the_change_was_abandoned_keeps_the_writes_in_it(
         Harness::new_server().await,
@@ -7042,7 +7042,7 @@ async fn test_settle_of_writes_left_in_their_change_says_where_they_went() {
 /// (so the publish is refused after the writes were retired) and then at
 /// the check of every later attempt.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_settle_of_writes_left_in_their_change_says_where_they_went() {
     let harness = Harness::new_server().await;
     let old = harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
@@ -7113,7 +7113,7 @@ async fn test_fallback_redo_records_the_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_fallback_redo_records_the_writes() {
     fallback_redo_records_the_writes(Harness::new_server().await, Elsewhere::Server).await;
 }
@@ -7140,7 +7140,7 @@ async fn test_snapshot_with_a_malformed_base_is_an_unknown_base() {
 /// applied, isn't published later; the next snapshot tells the user so, as
 /// for an operation that can't be published with the local stores.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_refused_command_is_told_at_the_next_snapshot() {
     let harness = Harness::new_server().await;
     let (mut jjfsd, _) = refused_command(&harness).await;
@@ -7239,7 +7239,7 @@ async fn test_fallback_on_the_head_then_a_redo() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_fallback_on_the_head_then_a_redo() {
     fallback_on_the_head_then_a_redo(Harness::new_server().await, Elsewhere::Server, false).await;
 }
@@ -7250,7 +7250,7 @@ async fn test_fallback_with_a_gone_base_operation_then_a_redo() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_fallback_with_a_gone_base_operation_then_a_redo() {
     fallback_on_the_head_then_a_redo(Harness::new_server().await, Elsewhere::Server, true).await;
 }
@@ -7358,7 +7358,7 @@ async fn test_merged_already_stops_at_the_pending_operations_parents() {
 /// the operation are: a jj-daemon that stops before the publish leaves
 /// jjfsd serving it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_holds_a_conflicted_redo_tree_before_jjfsd_checks_it_out() {
     let harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -7414,7 +7414,7 @@ async fn test_server_holds_a_conflicted_redo_tree_before_jjfsd_checks_it_out() {
 /// jj-server sends. The whole snapshot (the check, the tree, the commit and
 /// the operation) must take far less than the file.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_snapshot_does_not_download_the_uploaded_files() {
     let harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -7450,7 +7450,7 @@ async fn test_server_snapshot_does_not_download_the_uploaded_files() {
 /// by its client, passes that check. Its read has no bytes to return, so
 /// the only check is that the empty content matches the id.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_snapshot_finds_an_empty_file_already_on_jj_server() {
     let harness = Harness::new_server().await;
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -7486,7 +7486,7 @@ async fn test_server_snapshot_finds_an_empty_file_already_on_jj_server() {
 /// In jj-server: a file id that jj-server doesn't have is still refused by
 /// that check, before anything is recorded.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_snapshot_refuses_a_file_jj_server_does_not_have() {
     let harness = Harness::new_server().await;
     let before = harness.repo().op_id().clone();

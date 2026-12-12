@@ -1684,7 +1684,7 @@ async fn test_serve_serves_vfs_objects() {
 /// In jj-server: `ReadTree` gives the sizes jj-server stores with the tree,
 /// and `ReadFile` reads the range asked for.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_read_tree_has_sizes_and_read_file_reads_a_range() {
     let harness = Harness::new_server().await;
     harness.set_wc_files(&[
@@ -1878,7 +1878,7 @@ async fn test_stats_failed_read_file_fetches_nothing() {
 /// jj-server sent: a whole read the file's size, a ranged one the range's
 /// length.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_stats_count_fetches_on_server() {
     let harness = Harness::new_server().await;
     let content = incompressible(3 * jjfsd_proto::MAX_CHUNK_BYTES + 5);

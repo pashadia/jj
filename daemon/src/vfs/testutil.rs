@@ -100,7 +100,7 @@ impl Harness {
 
     /// Starts a jj-daemon with a backing workspace made by `jj server init`
     /// in a memory jj-server, as the workspace `default`. Needs
-    /// `JJ_SERVER_BIN` and `JJ_SERVER_JJ`, as `test_daemon_server` does.
+    /// `JJ_SERVER_BIN` and `JJ_SERVER_CLI_BIN`, as `test_daemon_server` does.
     pub async fn new_server() -> Self {
         Self::with_backend(Backend::Server).await
     }
@@ -600,10 +600,10 @@ impl TestServer {
     }
 
     /// Makes `dir/name` a workspace `workspace_name` of a new repository,
-    /// with jj-server's jj (`JJ_SERVER_JJ`), as the user in
+    /// with jj-server's `jj` (`JJ_SERVER_CLI_BIN`), as the user in
     /// `dir/config.toml`.
     pub fn init(&self, dir: &Path, name: &str, workspace_name: &str) {
-        let binary = std::env::var_os("JJ_SERVER_JJ").expect("JJ_SERVER_JJ");
+        let binary = std::env::var_os("JJ_SERVER_CLI_BIN").expect("JJ_SERVER_CLI_BIN is not set");
         let output = std::process::Command::new(binary)
             .args(["server", "init", "--server", &self.url, "--create"])
             .args(["--name", "test", "--workspace-name", workspace_name, name])
