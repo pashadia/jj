@@ -83,6 +83,8 @@ fn tree_of(files: &[(String, Vec<u8>)]) -> (Vec<TreeEntry>, Vec<u8>) {
                     size_bytes: Some(content.len() as u64),
                 })),
             }),
+            raw_git_mode: None,
+            raw_git_order: None,
         })
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -463,6 +465,37 @@ async fn test_a_whole_read_fetches_the_file_once() {
     let read = read_through_daemon(&store, &FileId::new(id), 0, None)
         .await
         .unwrap();
+
+    assert_eq!(read, content);
+    assert_eq!(*fake.read_file_calls.lock().unwrap(), [(0, 0)]);
+}
+
+/// A whole read with the file's size known is checked as it streams, and
+/// sends all of the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_whole_read_with_a_known_size_sends_the_file() {
+    let content = content_of(3 << 20);
+    let id = git_blob_id(&content);
+    let (store, fake) = store_on(FakeServer {
+        files: HashMap::from([(id.clone(), content.clone())]),
+        ..FakeServer::default()
+    })
+    .await;
+    let server = store.backend_impl::<JjServerBackend>().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let id = FileId::new(id);
+    let size = Some(content.len() as u64);
+    let sending =
+        super::send_server_range_counted(server, RepoPath::root(), &id, 0, None, size, tx, None);
+    let receiving = async {
+        let mut read = vec![];
+        while let Some(chunk) = rx.recv().await {
+            read.extend_from_slice(&chunk.unwrap().data);
+        }
+        read
+    };
+    let (sent, read) = tokio::join!(sending, receiving);
+    sent.unwrap();
 
     assert_eq!(read, content);
     assert_eq!(*fake.read_file_calls.lock().unwrap(), [(0, 0)]);
