@@ -6455,6 +6455,13 @@ async fn test_head_moving_in_every_attempt_keeps_the_writes() {
         (1..=super::CLAIM_ATTEMPTS).collect::<Vec<_>>()
     );
     assert_eq!(err.reason, crate::server::HEAD_MOVED, "{err:?}");
+    // Unlike the refusal of a publish, which changed nothing, this one says
+    // the mount keeps the writes, and what to do.
+    assert!(
+        err.message.contains("The mount keeps the writes"),
+        "{err:?}"
+    );
+    assert_eq!(err.hints, [super::KEPT_WRITES_HINT], "{err:?}");
     assert_eq!(pending_root(&harness), Some(retire.root_tree_id.clone()));
     assert_eq!(harness.wc_files(), ["o", "x1", "x2", "x3", "x4", "x5"]);
 
