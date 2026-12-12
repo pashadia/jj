@@ -148,6 +148,7 @@ impl ScriptedJjfsd {
         let message = v1alpha::ControlFromJjfsd {
             msg: Some(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
                 workspace: Some(self.workspace.clone()),
+                stopping: false,
             })),
         };
         self.runtime.block_on(self.outbound.send(message)).unwrap();

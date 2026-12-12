@@ -800,6 +800,7 @@ async fn test_attach_errors() {
         &harness,
         FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(harness.workspace.clone()),
+            stopping: false,
         }),
     )
     .await
@@ -2267,6 +2268,7 @@ async fn test_background_snapshot_follows_a_moved_at() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            stopping: false,
         }))
         .await;
     answer_snapshot(&mut jjfsd, 2, vec![]).await;
@@ -2899,6 +2901,7 @@ async fn test_background_writes_with_an_unparsable_immutable_set_dont_wedge() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            stopping: false,
         }))
         .await;
     answer_snapshot(&mut jjfsd, 2, vec![entry]).await;
@@ -5307,6 +5310,7 @@ async fn test_background_snapshot_tells_the_next_command_where_writes_went() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            stopping: false,
         }))
         .await;
     answer_snapshot(&mut jjfsd, 2, vec![entry]).await;
@@ -5529,6 +5533,7 @@ async fn test_a_resolved_conflict_has_no_stale_warning() {
     let dirty = |jjfsd: &ScriptedJjfsd| {
         FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            stopping: false,
         })
     };
     let entry = written(&mut jjfsd, "a", b"mine\n").await;
@@ -6307,6 +6312,7 @@ async fn test_a_conflict_warning_stays_when_at_moves_on() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            stopping: false,
         }))
         .await;
     answer_snapshot(&mut jjfsd, 2, vec![entry]).await;

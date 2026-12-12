@@ -32,6 +32,17 @@ async fn dirty(jjfsd: &ScriptedJjfsd) {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            stopping: false,
+        }))
+        .await;
+}
+
+/// jjfsd's report that it is stopping.
+async fn dirty_stopping(jjfsd: &ScriptedJjfsd) {
+    jjfsd
+        .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
+            workspace: Some(jjfsd.workspace.clone()),
+            stopping: true,
         }))
         .await;
 }
@@ -582,4 +593,93 @@ async fn test_final_snapshots_give_up_after_the_timeout() {
         .unwrap();
     // Detaching fails the abandoned snapshot, which frees its thread.
     drop(jjfsd);
+}
+
+/// A report that jjfsd is stopping snapshots at once, though the last
+/// snapshot started less than 2 s ago.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stopping_skips_the_interval() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_millis(500));
+    dirty(&jjfsd).await;
+    jjfsd.expect_no_request().await;
+    dirty_stopping(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+    // That snapshot covered the report waiting for the interval.
+    clock.advance(Duration::from_secs(5));
+    jjfsd.expect_no_request().await;
+}
+
+/// A report that jjfsd is stopping snapshots at once also while a failed
+/// snapshot's retry is pending: jjfsd's wait is shorter than the backoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stopping_skips_the_backoff() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    fail_snapshot(&mut jjfsd).await;
+    clock.advance(Duration::from_secs(2));
+    fail_snapshot(&mut jjfsd).await;
+    clock.advance(Duration::from_secs(2));
+    fail_snapshot(&mut jjfsd).await;
+    // The next retry is due in 4 s.
+    clock.advance(Duration::from_millis(500));
+    dirty_stopping(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_secs(60));
+    jjfsd.expect_no_request().await;
+}
+
+/// While jjfsd is stopping, failed snapshots are tried again every second:
+/// its reports don't make that faster, and no backoff makes it slower.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failures_while_stopping_retry_every_second() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty_stopping(&jjfsd).await;
+    fail_snapshot(&mut jjfsd).await;
+    for report_again in [true, false, true, false] {
+        if report_again {
+            dirty_stopping(&jjfsd).await;
+        }
+        clock.advance(Duration::from_millis(900));
+        jjfsd.expect_no_request().await;
+        clock.advance(Duration::from_millis(100));
+        fail_snapshot(&mut jjfsd).await;
+    }
+    clock.advance(Duration::from_secs(1));
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_secs(60));
+    jjfsd.expect_no_request().await;
+}
+
+/// A jjfsd that attaches after the one that was stopping gets the usual
+/// backoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_new_jjfsd_after_a_stopping_one_gets_the_backoff() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut old = ScriptedJjfsd::attach(&harness).await;
+    dirty_stopping(&old).await;
+    fail_snapshot(&mut old).await;
+    let mut new = ScriptedJjfsd::attach(&harness).await;
+    // The retry waits for the interval again, then the backoff grows.
+    clock.advance(Duration::from_secs(1));
+    new.expect_no_request().await;
+    clock.advance(Duration::from_secs(1));
+    fail_snapshot(&mut new).await;
+    clock.advance(Duration::from_secs(1));
+    new.expect_no_request().await;
+    clock.advance(Duration::from_secs(1));
+    answer(&mut new, vec![]).await;
 }
