@@ -160,7 +160,11 @@ impl Session {
             self.take_pending(request_id);
             return Err(ControlFailure::Broken);
         };
-        permit.send(Ok(v1alpha::ControlFromDaemon { msg: Some(message) }));
+        permit.send(Ok(v1alpha::ControlFromDaemon {
+            msg: Some(message),
+            // jjfsd's work for the request joins the caller's trace.
+            trace_context: crate::telemetry::current_trace_context(),
+        }));
         tokio::select! {
             // An answer that came before the close counts.
             biased;
@@ -320,6 +324,7 @@ pub(crate) fn snapshot(
     daemon: &Daemon,
     key: &WorkspaceKey,
 ) -> Result<(v1alpha::SnapshotResult, Option<String>), ControlFailure> {
+    let _span = tracing::info_span!("jjfsd snapshot").entered();
     let sessions = &daemon.vfs.sessions;
     let session = sessions.session(key)?;
     let request_id = sessions.next_request_id();
@@ -350,6 +355,7 @@ pub(crate) fn checkout(
     root_tree_id: Vec<u8>,
     keep_entries_after_gen: Option<u64>,
 ) -> Result<(), ControlFailure> {
+    let _span = tracing::info_span!("jjfsd checkout").entered();
     let sessions = &daemon.vfs.sessions;
     let session = sessions.session(key)?;
     let request_id = sessions.next_request_id();
