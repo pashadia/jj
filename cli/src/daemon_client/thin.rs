@@ -669,9 +669,11 @@ pub async fn run(
         Some("--version" | "-V" | "version")
     ) {
         check_config_args(&globals)?;
+        record_command("version");
         return print_version(ui, workspace, &args, version).await;
     }
     if is_workspace_fetch(&rest) {
+        record_command("workspace");
         return fetch_workspace(ui, workspace, &globals, &rest).await;
     }
     check_globals(&globals)?;
@@ -690,6 +692,12 @@ pub async fn run(
         tokio::time::sleep(wait).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+}
+
+/// Records the command's name, one of jj's subcommands as parsed, in the
+/// command's span (see `run_if_daemon_workspace`): never its arguments.
+fn record_command(name: &str) {
+    tracing::Span::current().record("jj.command", name);
 }
 
 /// Whether the command is `jj workspace fetch`, which exists only in
@@ -1142,6 +1150,9 @@ async fn attempt(
     let matches = crate::commands::default_app()
         .try_get_matches_from(words)
         .map_err(CommandError::from)?;
+    if let Some(name) = matches.subcommand_name() {
+        record_command(name);
+    }
     // The global flags on the command line are handled above. jj-daemon
     // expands aliases only after it resolved the configuration, so global
     // flags that come from an alias (or `ui.default-command`) would be

@@ -18,6 +18,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
@@ -32,6 +33,9 @@ use jj_daemon_api::v1alpha::run_query_request;
 use jj_daemon_api::v1alpha::run_query_response;
 use jj_daemon_api::v1alpha::transaction_service_client::TransactionServiceClient;
 use jj_daemon_api::v1alpha::workspace_service_client::WorkspaceServiceClient;
+use tonic::metadata::MetadataMap;
+use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
@@ -54,6 +58,32 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// to check the latest head out; a minute more covers the rest. jj-daemon's
 /// tests check this against its limits.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30 + 5 * 60 + 2 * 60 + 60);
+
+/// The hook [`set_request_hook`] installed.
+static REQUEST_HOOK: OnceLock<fn(&mut MetadataMap)> = OnceLock::new();
+
+/// Has `hook` add to the metadata of every request this process sends
+/// jj-daemon from now on, such as the caller's trace context. Only the first
+/// call installs a hook; it returns whether this one did.
+pub fn set_request_hook(hook: fn(&mut MetadataMap)) -> bool {
+    REQUEST_HOOK.set(hook).is_ok()
+}
+
+/// Applies the [`set_request_hook`] hook, if any, to each request.
+#[derive(Clone, Copy, Debug, Default)]
+struct RequestHook;
+
+impl Interceptor for RequestHook {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        if let Some(hook) = REQUEST_HOOK.get() {
+            hook(request.metadata_mut());
+        }
+        Ok(request)
+    }
+}
 
 /// Waits for the answer to a unary call, at most [`ANSWER_TIMEOUT`].
 async fn answer<T>(
@@ -142,6 +172,11 @@ impl Client {
         })
     }
 
+    /// The channel, with the [`set_request_hook`] hook on each request.
+    fn hooked(&self) -> InterceptedService<Channel, RequestHook> {
+        InterceptedService::new(self.channel.clone(), RequestHook)
+    }
+
     /// The socket this client was connected through.
     pub fn socket(&self) -> &Path {
         &self.socket
@@ -175,8 +210,7 @@ impl Client {
             client_capabilities: CLIENT_CAPABILITIES.iter().map(|&c| c.to_owned()).collect(),
         };
         let response =
-            answer(LifecycleServiceClient::new(self.channel.clone()).check_compatibility(request))
-                .await?;
+            answer(LifecycleServiceClient::new(self.hooked()).check_compatibility(request)).await?;
         Ok(response)
     }
 
@@ -189,7 +223,7 @@ impl Client {
         &self,
         request: v1alpha::ResolveInvocationRequest,
     ) -> Result<v1alpha::Invocation, ClientError> {
-        answer(InvocationServiceClient::new(self.channel.clone()).resolve_invocation(request)).await
+        answer(InvocationServiceClient::new(self.hooked()).resolve_invocation(request)).await
     }
 
     /// `RunQuery`: runs a read-only query and passes each response payload
@@ -206,7 +240,7 @@ impl Client {
         let request = v1alpha::RunQueryRequest {
             message: Some(run_query_request::Message::Query(query)),
         };
-        let mut responses = QueryServiceClient::new(self.channel.clone())
+        let mut responses = QueryServiceClient::new(self.hooked())
             .run_query(tonic::codegen::tokio_stream::once(request))
             .await?
             .into_inner();
@@ -256,7 +290,7 @@ impl Client {
             }
         };
         send(execute_transaction_request::Message::Begin(spec)).await?;
-        let mut responses = TransactionServiceClient::new(self.channel.clone())
+        let mut responses = TransactionServiceClient::new(self.hooked())
             .execute_transaction(ReceiverStream(receiver))
             .await?
             .into_inner();
@@ -300,7 +334,7 @@ impl Client {
             name: format!("transactions/{transaction_id}"),
             workspace: Some(workspace.clone()),
         };
-        answer(TransactionServiceClient::new(self.channel.clone()).get_transaction(request)).await
+        answer(TransactionServiceClient::new(self.hooked()).get_transaction(request)).await
     }
 }
 
@@ -325,7 +359,7 @@ impl Client {
         };
         answer_within(
             FETCH_TIMEOUT,
-            WorkspaceServiceClient::new(self.channel.clone()).fetch_workspace(request),
+            WorkspaceServiceClient::new(self.hooked()).fetch_workspace(request),
         )
         .await
     }
