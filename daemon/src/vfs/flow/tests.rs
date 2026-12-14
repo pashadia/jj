@@ -169,6 +169,7 @@ async fn test_snapshot_writes_one_commit() {
             workspace: Some(harness.workspace.clone()),
             root_tree_id: wc.tree().tree_ids().as_resolved().unwrap().to_bytes(),
             keep_entries_after_gen: Some(7),
+            keep_paths: vec![],
         }
     );
     assert!(matches!(
@@ -815,6 +816,7 @@ async fn test_attach_errors() {
             }),
             root_tree_id: vec![1],
             instance_id: String::new(),
+            capabilities: vec![],
         }),
     )
     .await
@@ -878,6 +880,7 @@ async fn test_serve_stops_with_jjfsd_attached() {
                 workspace: Some(harness.workspace.clone()),
                 root_tree_id: ScriptedJjfsd::listed_root(&harness).await,
                 instance_id: String::new(),
+                capabilities: vec![],
             })),
         })
         .await
@@ -2057,6 +2060,7 @@ fn before_publish<'a>(
             None,
             &mut vec![],
             &mut crate::vfs::HeldNotices::default(),
+            &[],
         )
     }
 }
@@ -8797,6 +8801,17 @@ fn spawn_command(
     harness: &Harness,
     failure: PublishFailure,
 ) -> tokio::task::JoinHandle<CommandOutcome> {
+    spawn_command_keeping(harness, failure, &[])
+}
+
+/// [`spawn_command`] for a command that asks jjfsd to keep `keep_paths` on
+/// disk (as `jj file untrack` does).
+fn spawn_command_keeping(
+    harness: &Harness,
+    failure: PublishFailure,
+    keep_paths: &[&str],
+) -> tokio::task::JoinHandle<CommandOutcome> {
+    let keep_paths: Vec<String> = keep_paths.iter().map(|path| (*path).to_owned()).collect();
     let daemon = harness.daemon().clone();
     let workspace_ref = harness.workspace.clone();
     match failure {
@@ -8852,6 +8867,7 @@ fn spawn_command(
                     None,
                     &mut vec![],
                     &mut crate::vfs::HeldNotices::default(),
+                    &keep_paths,
                 )?;
                 ready = Some(operation.id().clone());
                 Ok(())
@@ -9066,6 +9082,35 @@ async fn test_strict_checkout_is_retried_after_writes_that_change_nothing() {
     let repo = harness.repo();
     assert_eq!(repo.operation().metadata().description, "new empty commit");
     assert_eq!(repo.operation().parent_ids(), [before]);
+}
+
+/// A command that keeps files on disk (`jj file untrack`) is refused as dirty
+/// by a write that changes nothing, and its retried checkout carries the same
+/// paths: without them jjfsd would delete the file the command promised to
+/// leave. The retirement checkout that follows the snapshot carries none.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_retried_strict_checkout_keeps_the_paths_of_the_command() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach_with_capabilities(
+        &harness,
+        vec![crate::vfs::control::KEEP_PATHS.to_owned()],
+    )
+    .await;
+    let command = spawn_command_keeping(&harness, PublishFailure::None, &["local.env", "x"]);
+    let refused = refuse_as_dirty(&mut jjfsd).await;
+    assert_eq!(refused.keep_paths, ["local.env", "x"]);
+    let entry = unchanged_write(&mut jjfsd).await;
+    answer_snapshot(&mut jjfsd, 4, vec![entry]).await;
+    let retire = answer_checkout(&mut jjfsd).await;
+    assert_eq!(retire.keep_entries_after_gen, Some(4));
+    assert!(retire.keep_paths.is_empty(), "{retire:?}");
+    let retried = answer_checkout(&mut jjfsd).await;
+    assert_eq!(retried.root_tree_id, refused.root_tree_id);
+    assert_eq!(retried.keep_entries_after_gen, None);
+    assert_eq!(retried.keep_paths, ["local.env", "x"], "{retried:?}");
+    let CommandOutcome { result, .. } = command.await.unwrap();
+    result.unwrap();
 }
 
 /// Writes keep coming: the retried strict checkout is refused too, and the

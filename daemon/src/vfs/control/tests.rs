@@ -48,6 +48,7 @@ fn session_with_queue(capacity: usize) -> (Session, Outbound) {
         closed: tokio::sync::watch::Sender::new(false),
         root: Default::default(),
         instance_id: String::new(),
+        capabilities: vec![],
         sent: Default::default(),
         stopping_reports: tokio::sync::watch::Sender::default(),
     };

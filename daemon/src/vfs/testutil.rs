@@ -852,11 +852,29 @@ impl ScriptedJjfsd {
         root: Vec<u8>,
         instance_id: &str,
     ) -> Result<Self, tonic::Status> {
+        Self::try_attach_with(harness, root, instance_id, vec![]).await
+    }
+
+    /// Like [`Self::attach`], announcing the capabilities `capabilities`.
+    pub async fn attach_with_capabilities(harness: &Harness, capabilities: Vec<String>) -> Self {
+        let root = Self::listed_root(harness).await;
+        Self::try_attach_with(harness, root, "", capabilities)
+            .await
+            .unwrap()
+    }
+
+    async fn try_attach_with(
+        harness: &Harness,
+        root: Vec<u8>,
+        instance_id: &str,
+        capabilities: Vec<String>,
+    ) -> Result<Self, tonic::Status> {
         let objects = harness.objects().await;
         let attach = v1alpha::control_from_jjfsd::Msg::Attach(v1alpha::ControlAttach {
             workspace: Some(harness.workspace.clone()),
             root_tree_id: root.clone(),
             instance_id: instance_id.to_owned(),
+            capabilities,
         });
         let (outbound, inbound, settings) = Self::open(harness, attach).await?;
         Ok(Self {
