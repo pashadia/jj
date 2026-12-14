@@ -167,6 +167,7 @@ async fn test_own_snapshots_do_not_wake_the_watcher() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         }))
         .await;
     answer(
@@ -316,6 +317,7 @@ async fn test_hung_head_read_does_not_block_commands() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         }))
         .await;
     answer(&mut jjfsd, vec![], false).await;
@@ -550,6 +552,7 @@ async fn dirty(jjfsd: &ScriptedJjfsd) {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         }))
         .await;
 }

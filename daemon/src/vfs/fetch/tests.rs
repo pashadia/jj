@@ -1245,6 +1245,7 @@ async fn test_fetch_shows_the_warning_of_a_background_snapshot() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         }))
         .await;
     answer_snapshot(

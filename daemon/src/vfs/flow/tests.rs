@@ -800,6 +800,7 @@ async fn test_attach_errors() {
         &harness,
         FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(harness.workspace.clone()),
+            ..Default::default()
         }),
     )
     .await
@@ -2241,6 +2242,7 @@ async fn test_background_snapshot_follows_a_moved_at() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         }))
         .await;
     answer_snapshot(&mut jjfsd, 2, vec![]).await;
@@ -2873,6 +2875,7 @@ async fn test_background_writes_with_an_unparsable_immutable_set_dont_wedge() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         }))
         .await;
     answer_snapshot(&mut jjfsd, 2, vec![entry]).await;
@@ -5281,6 +5284,7 @@ async fn test_background_snapshot_tells_the_next_command_where_writes_went() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         }))
         .await;
     answer_snapshot(&mut jjfsd, 2, vec![entry]).await;
@@ -5503,6 +5507,7 @@ async fn test_a_resolved_conflict_has_no_stale_warning() {
     let dirty = |jjfsd: &ScriptedJjfsd| {
         FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         })
     };
     let entry = written(&mut jjfsd, "a", b"mine\n").await;
@@ -6053,6 +6058,7 @@ async fn snapshot_after_a_reattach(
                         .await;
                     jjfsd.root = request.root_tree_id.clone();
                 }
+                ToJjfsd::Settings(_) => panic!("Settings come once, before any request"),
             },
         }
     }
@@ -6281,6 +6287,7 @@ async fn test_a_conflict_warning_stays_when_at_moves_on() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         }))
         .await;
     answer_snapshot(&mut jjfsd, 2, vec![entry]).await;
@@ -6992,6 +6999,7 @@ async fn write_after_a_dropped_record_on_an_older_at(harness: Harness, elsewhere
                         .await;
                     jjfsd.root = request.root_tree_id.clone();
                 }
+                ToJjfsd::Settings(_) => panic!("Settings come once, before any request"),
             },
         }
     };
@@ -7839,6 +7847,7 @@ async fn snapshot_reporting_entries_once(
                         .await;
                     jjfsd.root = request.root_tree_id.clone();
                 }
+                ToJjfsd::Settings(_) => panic!("Settings come once, before any request"),
             },
         }
     }

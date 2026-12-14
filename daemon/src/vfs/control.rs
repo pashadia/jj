@@ -16,7 +16,9 @@
 //! workspace, over which jj-daemon asks it to snapshot and to check out.
 //!
 //! jj-daemon tracks the attached jjfsd of each workspace (a later attach
-//! replaces an earlier one) and sends it one request at a time.
+//! replaces an earlier one) and sends it one request at a time. The first
+//! message it sends on a stream is `Settings` (`super::settings`), the reply
+//! to the attach, before any request.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -160,7 +162,10 @@ impl Session {
             self.take_pending(request_id);
             return Err(ControlFailure::Broken);
         };
-        permit.send(Ok(v1alpha::ControlFromDaemon { msg: Some(message) }));
+        permit.send(Ok(v1alpha::ControlFromDaemon {
+            msg: Some(message),
+            ..Default::default()
+        }));
         tokio::select! {
             // An answer that came before the close counts.
             biased;
@@ -436,6 +441,13 @@ impl VfsControl for Services {
             let workspace = workspace.clone();
             blocking(move || registry_entry(&daemon, &workspace).map(drop)).await?;
         }
+        // Read before the old session is touched: a jj-daemon that cannot read
+        // the ignore files refuses the attach and leaves everything as it was.
+        let settings = {
+            let daemon = daemon.clone();
+            let workspace = workspace.clone();
+            blocking(move || super::settings::build(&daemon, &workspace)).await?
+        };
         let key = key_of(&workspace);
         // The old stream's requests are void from now on, and no request
         // goes out until jjfsd's tree is reconciled with the working copy.
@@ -455,6 +467,14 @@ impl VfsControl for Services {
             .await?
         };
         let (outbound, rx) = mpsc::channel(16);
+        // The reply to the attach goes first, in a channel that nothing else
+        // can write to yet, so that no request can overtake it.
+        outbound
+            .try_send(Ok(v1alpha::ControlFromDaemon {
+                msg: Some(ToJjfsd::Settings(settings)),
+                ..Default::default()
+            }))
+            .expect("a new channel has room");
         let session = daemon.vfs.sessions.attach(
             key.clone(),
             outbound,

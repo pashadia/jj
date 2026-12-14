@@ -123,6 +123,12 @@ impl ScriptedJjfsd {
                 .unwrap()
                 .into_inner()
         });
+        // The reply to the attach comes first, before any request.
+        let settings = runtime.block_on(inbound.message()).unwrap().unwrap().msg;
+        assert!(
+            matches!(settings, Some(ToJjfsd::Settings(_))),
+            "the first message must be Settings, got {settings:?}"
+        );
         let answer_state = state.clone();
         let own_outbound = outbound.clone();
         runtime.spawn(async move {
@@ -148,6 +154,7 @@ impl ScriptedJjfsd {
         let message = v1alpha::ControlFromJjfsd {
             msg: Some(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
                 workspace: Some(self.workspace.clone()),
+                ..Default::default()
             })),
         };
         self.runtime.block_on(self.outbound.send(message)).unwrap();
@@ -277,6 +284,7 @@ impl ScriptedJjfsd {
 fn answer(state: &Mutex<JjfsdState>, request: ToJjfsd) -> FromJjfsd {
     let mut state = state.lock().unwrap();
     match request {
+        ToJjfsd::Settings(_) => panic!("Settings are sent once, as the first message"),
         ToJjfsd::SnapshotRequest(request) => {
             state.snapshots += 1;
             let result = v1alpha::SnapshotResult {
