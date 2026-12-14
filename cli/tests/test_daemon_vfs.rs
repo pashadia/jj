@@ -54,6 +54,19 @@ struct JjfsdState {
     snapshots: usize,
     /// A change made right after the next snapshot, during the command.
     during_command: Option<v1alpha::ChangedEntry>,
+    /// The `Settings` jj-daemon sent after the attach and the snapshot
+    /// requests, in the order they arrived: `Some` for settings, `None` for
+    /// a snapshot request.
+    resends: Vec<Option<v1alpha::Settings>>,
+    /// The settings last received, the attach's first.
+    last_settings: Option<v1alpha::Settings>,
+    /// Settings received and not yet followed by a snapshot request.
+    settings_pending: bool,
+    /// What jj-daemon did that the protocol's rules forbid: a `Settings`
+    /// equal to the last, two without a snapshot request between, or one
+    /// followed by a request other than a snapshot's. Checked when the test
+    /// ends.
+    violations: Vec<String>,
 }
 
 /// A jjfsd played by the test: it answers every snapshot with its pending
@@ -125,15 +138,34 @@ impl ScriptedJjfsd {
         });
         // The reply to the attach comes first, before any request.
         let settings = runtime.block_on(inbound.message()).unwrap().unwrap().msg;
-        assert!(
-            matches!(settings, Some(ToJjfsd::Settings(_))),
-            "the first message must be Settings, got {settings:?}"
-        );
+        let Some(ToJjfsd::Settings(settings)) = settings else {
+            panic!("the first message must be Settings, got {settings:?}");
+        };
+        state.lock().unwrap().last_settings = Some(settings);
         let answer_state = state.clone();
         let own_outbound = outbound.clone();
         runtime.spawn(async move {
             while let Ok(Some(message)) = inbound.message().await {
-                let reply = answer(&answer_state, message.msg.unwrap());
+                let message = message.msg.unwrap();
+                if let ToJjfsd::Settings(settings) = message {
+                    // Settings change what jjfsd does; nothing answers them.
+                    let mut state = answer_state.lock().unwrap();
+                    if state.settings_pending {
+                        state
+                            .violations
+                            .push("two Settings without a snapshot request between".to_owned());
+                    }
+                    if state.last_settings.as_ref() == Some(&settings) {
+                        state
+                            .violations
+                            .push(format!("Settings equal to the last: {settings:?}"));
+                    }
+                    state.settings_pending = true;
+                    state.last_settings = Some(settings.clone());
+                    state.resends.push(Some(settings));
+                    continue;
+                }
+                let reply = answer(&answer_state, message);
                 outbound
                     .send(v1alpha::ControlFromJjfsd { msg: Some(reply) })
                     .await
@@ -212,6 +244,22 @@ impl ScriptedJjfsd {
         self.state.lock().unwrap().checkouts.clone()
     }
 
+    /// The settings jj-daemon sent after the attach, and where each came
+    /// among the snapshot requests (`None`).
+    fn resends(&self) -> Vec<Option<v1alpha::Settings>> {
+        self.state.lock().unwrap().resends.clone()
+    }
+
+    /// What jj-daemon sent that the protocol forbids (see `JjfsdState`).
+    fn violations(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let mut violations = state.violations.clone();
+        if state.settings_pending {
+            violations.push("Settings never followed by a request".to_owned());
+        }
+        violations
+    }
+
     fn snapshots(&self) -> usize {
         self.state.lock().unwrap().snapshots
     }
@@ -283,10 +331,18 @@ impl ScriptedJjfsd {
 /// jjfsd's answer to a request.
 fn answer(state: &Mutex<JjfsdState>, request: ToJjfsd) -> FromJjfsd {
     let mut state = state.lock().unwrap();
+    if std::mem::take(&mut state.settings_pending)
+        && !matches!(request, ToJjfsd::SnapshotRequest(_))
+    {
+        state
+            .violations
+            .push(format!("Settings followed by {request:?}"));
+    }
     match request {
-        ToJjfsd::Settings(_) => panic!("Settings are sent once, as the first message"),
+        ToJjfsd::Settings(_) => unreachable!("Settings are recorded, not answered"),
         ToJjfsd::SnapshotRequest(request) => {
             state.snapshots += 1;
+            state.resends.push(None);
             let result = v1alpha::SnapshotResult {
                 request_id: request.request_id,
                 snapshot_gen: state.generation,
@@ -462,6 +518,10 @@ impl Drop for VfsTest {
         if let Some(thread) = self.thread.take() {
             thread.join().ok();
         }
+        if !std::thread::panicking() {
+            let violations = self.jjfsd.violations();
+            assert!(violations.is_empty(), "{violations:?}");
+        }
     }
 }
 
@@ -515,6 +575,105 @@ fn test_daemon_vfs_status_shows_pending_changes() {
     let ops = test.op_descriptions();
     test.jj(&["status"]).success();
     assert_eq!(test.op_descriptions(), ops);
+}
+
+/// An edit of the global excludes file between two commands reaches jjfsd as
+/// a `Settings` before the second command's snapshot request, and a command
+/// with no edit sends none.
+#[test]
+fn test_daemon_vfs_global_excludes_edit_is_sent_before_the_snapshot() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let global = test.env.home_dir().join(".config/git/ignore");
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(&global, b"*.o\n").unwrap();
+    test.jj(&["status"]).success();
+    test.jj(&["status"]).success();
+    let settled = test.jjfsd.resends().len();
+    // The fake jjfsd fails the test on any Settings that repeats the last or
+    // is not followed by a snapshot request. The first command may have sent
+    // settings (its environment came after the attach's); the second sent
+    // none.
+    let resends = test.jjfsd.resends();
+    assert_eq!(resends.last(), Some(&None), "{resends:?}");
+    assert_eq!(
+        resends.iter().filter(|r| r.is_none()).count(),
+        2,
+        "{resends:?}"
+    );
+
+    std::fs::write(&global, b"*.o\n.idea/\n").unwrap();
+    test.jj(&["status"]).success();
+    let resends = test.jjfsd.resends();
+    assert_eq!(resends.len(), settled + 2, "{resends:?}");
+    let sent = resends[resends.len() - 2].as_ref().expect("Settings first");
+    assert!(
+        sent.excludes
+            .iter()
+            .any(|file| file.content == b"*.o\n.idea/\n"),
+        "{sent:?}"
+    );
+    assert_eq!(resends.last(), Some(&None), "then the snapshot request");
+}
+
+/// The repository's own git config of the backing repository.
+fn backing_git_config(test: &VfsTest) -> PathBuf {
+    test.env
+        .env_root()
+        .join("backing/.jj/repo/store/git/config")
+}
+
+/// Changing `core.excludesFile` in the repository's own config between two
+/// commands reaches jjfsd as a `Settings` with the new file's bytes before the
+/// second command's snapshot request: the daemon reads the configuration
+/// again, not the copy its backend loaded.
+#[test]
+fn test_daemon_vfs_core_excludes_file_change_is_sent_before_the_snapshot() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let first = test.env.env_root().join("first-excludes");
+    let second = test.env.env_root().join("second-excludes");
+    std::fs::write(&first, b"first\n").unwrap();
+    std::fs::write(&second, b"second\n").unwrap();
+    let config = backing_git_config(&test);
+    let original = std::fs::read(&config).unwrap();
+    let set = |path: &Path| {
+        let mut content = original.clone();
+        content.extend(format!("[core]\n\texcludesFile = {}\n", path.display()).bytes());
+        std::fs::write(&config, content).unwrap();
+    };
+    set(&first);
+    test.jj(&["status"]).success();
+    let before = test.jjfsd.resends().len();
+    set(&second);
+    test.jj(&["status"]).success();
+    let resends = test.jjfsd.resends();
+    assert_eq!(resends.len(), before + 2, "{resends:?}");
+    let sent = resends[resends.len() - 2].as_ref().expect("Settings first");
+    assert_eq!(sent.excludes[0].origin, second.display().to_string());
+    assert_eq!(sent.excludes[0].content, b"second\n");
+    assert_eq!(resends.last(), Some(&None), "then the snapshot request");
+}
+
+/// A repository config that no longer parses fails the command, as in stock
+/// jj, and no snapshot request goes out with the old excludes.
+#[test]
+fn test_daemon_vfs_broken_git_config_fails_the_command_without_a_snapshot() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    test.jj(&["status"]).success();
+    let snapshots = test.jjfsd.snapshots();
+    let config = backing_git_config(&test);
+    let mut content = std::fs::read(&config).unwrap();
+    content.extend(b"[broken\n");
+    std::fs::write(&config, content).unwrap();
+    let output = test.jj(&["status"]);
+    assert!(!output.status.success(), "{output}");
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Cannot open the git repository"),
+        "{output}"
+    );
+    assert_eq!(test.jjfsd.snapshots(), snapshots, "no snapshot request");
 }
 
 /// `jj describe` describes a commit that includes the pending changes.

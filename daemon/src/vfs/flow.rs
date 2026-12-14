@@ -76,7 +76,9 @@ pub(crate) fn key_of_invocation(invocation: &Invocation) -> WorkspaceKey {
 /// The error a command fails with when jjfsd fails a request.
 pub(crate) fn control_error(err: ControlFailure) -> DaemonError {
     let code = match err {
-        ControlFailure::NotAttached => tonic::Code::FailedPrecondition,
+        ControlFailure::NotAttached | ControlFailure::Settings(_) => {
+            tonic::Code::FailedPrecondition
+        }
         ControlFailure::Dirty(_) => tonic::Code::Aborted,
         _ => tonic::Code::Unavailable,
     };
@@ -89,6 +91,12 @@ pub(crate) fn control_error(err: ControlFailure) -> DaemonError {
     // have changed before it (say, operation heads were merged).
     let hint = match err {
         ControlFailure::NotAttached => None,
+        // Before the snapshot request, which was not sent.
+        ControlFailure::Settings(_) => Some(
+            "The ignore settings for jjfsd could not be read (an ignore file, the git \
+             configuration or the workspace), so nothing was snapshotted and the mount is \
+             unchanged. Fix what the error names and run the command again.",
+        ),
         // Only the command's strict checkout is refused as dirty, after its
         // snapshot was recorded and published.
         ControlFailure::Dirty(_) => Some(
