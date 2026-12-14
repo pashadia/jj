@@ -90,6 +90,11 @@ pub(crate) struct Loaded {
 /// jj-daemon's VFS state, shared by every connection.
 #[derive(Default)]
 pub(crate) struct VfsState {
+    /// Whether the excludes' git configuration is read without the user's and
+    /// the system's global files and without the process environment (only
+    /// the repository's own config). Set by tests, so that they do not
+    /// depend on the developer's `~/.gitconfig`.
+    pub(crate) isolate_git_config: std::sync::atomic::AtomicBool,
     /// The environment jj-daemon resolves configuration with for its own
     /// work in VFS workspaces (loading stores; later, snapshots that jjfsd
     /// asks for). It starts as jj-daemon's own environment and follows the
