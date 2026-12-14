@@ -129,9 +129,17 @@ pub struct WorkspaceAddVfsArgs {
     #[arg(long)]
     pub mount: PathBuf,
     /// The local jj workspace jj-daemon runs this workspace's commands in.
-    /// Required until jj-daemon loads workspaces from jj-server.
+    /// Required until jj-daemon loads workspaces from jj-server. With
+    /// `--server`, a missing or empty directory, which `add-vfs` makes the
+    /// backing workspace of the existing workspace.
     #[arg(long)]
     pub backing: Option<PathBuf>,
+    /// The jj-server whose repository `--repository-id` already has the
+    /// workspace `--workspace-name`: `add-vfs` makes `--backing` this
+    /// machine's backing workspace of it, without a copy of another
+    /// machine's and without adding a workspace.
+    #[arg(long, value_name = "URL")]
+    pub server: Option<String>,
 }
 
 /// Registers a VFS workspace: jjfsd serves it on `mount`, and jj-daemon
@@ -142,23 +150,51 @@ pub fn run_vfs(args: &WorkspaceAddVfsArgs, registry_path: &Path) -> Result<(), B
         .backing
         .as_ref()
         .ok_or("--backing is required until jj-daemon loads workspaces from jj-server")?;
+    registry::check_ids(&args.repository_id, &args.workspace_name)?;
+    // With --server, the backing workspace is made here, in a directory that
+    // may be created too.
+    let created_backing = match &args.server {
+        Some(_) => create_dir(backing)?,
+        None => None,
+    };
     let backing_root = dunce::canonicalize(backing).map_err(|err| {
         format!(
             "Cannot use {} as backing workspace: {err}",
             backing.display()
         )
     })?;
-    if !backing_root.join(".jj").is_dir() {
+    if args.server.is_some() {
+        if fs::read_dir(&backing_root)?.next().is_some() {
+            return Err(format!(
+                "The backing workspace {} is not empty; with --server, add-vfs makes it",
+                backing_root.display()
+            )
+            .into());
+        }
+    } else if !backing_root.join(".jj").is_dir() {
         return Err(format!("{} is not a jj workspace", backing_root.display()).into());
     }
-    registry::check_ids(&args.repository_id, &args.workspace_name)?;
     // The mount point itself may be created; jjfsd serves what is in it.
-    let created = create_dir(&args.mount)?;
+    let created = match create_dir(&args.mount) {
+        Ok(created) => created,
+        Err(err) => {
+            remove_created(backing, created_backing.as_deref());
+            return Err(err.into());
+        }
+    };
     let registered = dunce::canonicalize(&args.mount)
         .map_err(Box::<dyn Error>::from)
         .and_then(|client_root| {
             check_mount_against_registered(&client_root, registry_path)?;
             check_mount(&client_root, &backing_root)?;
+            if let Some(server) = &args.server {
+                crate::vfs::join_backing(
+                    &backing_root,
+                    server,
+                    &args.repository_id,
+                    &args.workspace_name,
+                )?;
+            }
             let entry = registry::Entry {
                 repository_id: args.repository_id.clone(),
                 workspace_name: args.workspace_name.clone(),
@@ -166,16 +202,23 @@ pub fn run_vfs(args: &WorkspaceAddVfsArgs, registry_path: &Path) -> Result<(), B
                 client_root,
                 kind: registry::Kind::Vfs,
             };
-            registry::add(registry_path, &entry)?;
+            if let Err(err) = registry::add(registry_path, &entry) {
+                if args.server.is_some() {
+                    fs::remove_dir_all(entry.backing_root.join(".jj")).ok();
+                }
+                return Err(err.into());
+            }
             Ok(entry)
         });
     let entry = match registered {
         Ok(entry) => entry,
         Err(err) => {
             remove_created(&args.mount, created.as_deref());
+            remove_created(backing, created_backing.as_deref());
             return Err(err);
         }
     };
+    // A backing workspace made with --server has a VFS working copy already.
     crate::vfs::make_vfs_working_copy(&entry.backing_root)?;
     println!(
         "Registered VFS workspace {} of repository {} on {}",
@@ -387,6 +430,7 @@ mod tests {
             workspace_name: "ws".to_owned(),
             mount: temp_dir.join("mnt"),
             backing,
+            server: None,
         }
     }
 
@@ -558,6 +602,29 @@ mod tests {
         let err = run_vfs(&vfs_args(temp_dir.path(), Some(not_jj)), &registry_path).unwrap_err();
         assert!(err.to_string().contains("is not a jj workspace"), "{err}");
         assert_eq!(registry::load(&registry_path).unwrap(), vec![]);
+    }
+
+    /// With `--server`, `add-vfs` makes the backing workspace: it refuses a
+    /// directory that isn't empty, before it reaches jj-server or makes the
+    /// mount.
+    #[test]
+    fn test_add_vfs_with_server_needs_an_empty_backing_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backing = temp_dir.path().join("backing");
+        init_backing(&backing);
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        let args = WorkspaceAddVfsArgs {
+            server: Some("http://127.0.0.1:1".to_owned()),
+            ..vfs_args(temp_dir.path(), Some(backing))
+        };
+        let err = run_vfs(&args, &registry_path).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is not empty; with --server, add-vfs makes it"),
+            "{err}"
+        );
+        assert_eq!(registry::load(&registry_path).unwrap(), vec![]);
+        assert!(!temp_dir.path().join("mnt").exists());
     }
 
     /// Runs `add-vfs` with `mount` and `backing` (relative to `temp_dir`) and

@@ -432,6 +432,59 @@ pub(crate) fn make_vfs_working_copy(
     Ok(())
 }
 
+/// Makes `backing_root`, an empty directory, the backing workspace of the
+/// workspace `workspace_name` of the repository `repository_id` in the
+/// jj-server at `server_url`, as another machine serves it: a VFS working
+/// copy at the workspace's `@` in the repository's latest operation. Adds no
+/// workspace to the view and writes no record on jj-server. Refuses a
+/// workspace the repository doesn't have. On an error, removes the `.jj` it
+/// made.
+pub(crate) fn join_backing(
+    backing_root: &std::path::Path,
+    server_url: &str,
+    repository_id: &str,
+    workspace_name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use jj_lib::repo::Repo as _;
+
+    let jj_dir = backing_root.join(".jj");
+    std::fs::create_dir(&jj_dir)?;
+    let joined = (|| {
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )?;
+        let repo_dir = jj_dir.join("repo");
+        std::fs::create_dir(&repo_dir)?;
+        let repo = crate::server::init_repo(&repo_dir, server_url, repository_id, &settings)?;
+        let name = jj_lib::ref_name::WorkspaceNameBuf::from(workspace_name);
+        let wc_id = repo.view().get_wc_commit_id(&name).ok_or_else(|| {
+            format!(
+                "Repository {repository_id} on {server_url} has no workspace {workspace_name}; \
+                 add-vfs joins one that exists"
+            )
+        })?;
+        let tree = repo.store().get_commit(wc_id)?.tree();
+        let state_path = jj_dir.join("working_copy");
+        std::fs::create_dir(&state_path)?;
+        working_copy::VfsWorkingCopy::init(
+            repo.store().clone(),
+            state_path,
+            name.clone(),
+            repo.op_id().clone(),
+            tree,
+        )?;
+        // jj's local list of the repository's workspaces on this machine:
+        // `jj server clone` writes it too.
+        repo.loader().workspace_store().add(&name, backing_root)?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })();
+    if joined.is_err() {
+        std::fs::remove_dir_all(&jj_dir).ok();
+    }
+    joined
+}
+
 impl VfsState {
     /// The command lock of a VFS workspace.
     pub(crate) fn command_lock_of(&self, key: &WorkspaceKey) -> Arc<Mutex<()>> {

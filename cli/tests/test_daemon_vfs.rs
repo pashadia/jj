@@ -372,6 +372,7 @@ impl VfsTest {
                 workspace_name: "default".to_owned(),
                 mount: mount.clone(),
                 backing: Some(env.env_root().join("backing")),
+                server: None,
             },
             &registry,
         )
@@ -751,6 +752,7 @@ impl OtherMachine {
                 workspace_name: "default".to_owned(),
                 mount: mount.clone(),
                 backing: Some(backing),
+                server: None,
             },
             &registry,
         )
