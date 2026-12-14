@@ -47,6 +47,7 @@ pub(crate) mod sizes;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub(crate) mod throttle;
+pub(crate) mod untrack;
 pub(crate) mod working_copy;
 
 use std::collections::HashMap;
