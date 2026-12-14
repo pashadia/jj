@@ -67,10 +67,10 @@ env:
   # The pins: full commit ids, in one place.
   # jj-vcs/jj-server, branch main.
   JJ_SERVER_REV: cdc3bef41ea9d8885eae61107c84bf8bebc5b903
-  # jj-vcs/jj-vfs, branch develop.
-  JJ_VFS_REV: 391c6a52d83d40a52a0f0f93f29897dc36ddc30f
+  # jj-vcs/jj-vfs, branch main.
+  JJ_VFS_REV: c518b0140eb332807c6f60ddb044781f63c6d1a0
   # pashadia/jj, branch main.
-  FORK_DAEMON_REV: cbf31eef4428f9e59a2567890b0cd4f7352dc715
+  FORK_DAEMON_REV: 10a7c76eb5d28b432544162f4bb78dab1bc63d6e
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # jj-server's rust-toolchain.toml says "stable"; build everything with the
