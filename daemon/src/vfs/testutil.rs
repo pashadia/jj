@@ -802,6 +802,9 @@ pub(crate) struct ScriptedJjfsd {
     /// The root tree it serves: from `ListWorkspaces`, then from the
     /// checkouts the test answers.
     pub root: Vec<u8>,
+    /// The `Settings` jj-daemon replied to the attach with, the first
+    /// message on the stream.
+    pub settings: v1alpha::Settings,
     objects: VfsObjectsClient<Channel>,
     outbound: tokio::sync::mpsc::Sender<v1alpha::ControlFromJjfsd>,
     inbound: tonic::Streaming<v1alpha::ControlFromDaemon>,
@@ -849,10 +852,11 @@ impl ScriptedJjfsd {
             root_tree_id: root.clone(),
             instance_id: instance_id.to_owned(),
         });
-        let (outbound, inbound) = Self::open(harness, attach).await?;
+        let (outbound, inbound, settings) = Self::open(harness, attach).await?;
         Ok(Self {
             workspace: harness.workspace.clone(),
             root,
+            settings,
             objects,
             outbound,
             inbound,
@@ -875,7 +879,36 @@ impl ScriptedJjfsd {
         Self::open(harness, first).await.map(drop)
     }
 
+    /// Opens a `Control` stream like [`Self::open_raw`] and takes its first
+    /// message, which must be the `Settings` reply to the attach.
     async fn open(
+        harness: &Harness,
+        first: v1alpha::control_from_jjfsd::Msg,
+    ) -> Result<
+        (
+            tokio::sync::mpsc::Sender<v1alpha::ControlFromJjfsd>,
+            tonic::Streaming<v1alpha::ControlFromDaemon>,
+            v1alpha::Settings,
+        ),
+        tonic::Status,
+    > {
+        let (outbound, mut inbound) = Self::open_raw(harness, first).await?;
+        let message = tokio::time::timeout(std::time::Duration::from_secs(20), inbound.message())
+            .await
+            .expect("no Settings from jj-daemon")?
+            .expect("the stream ended before Settings")
+            .msg;
+        match message {
+            Some(v1alpha::control_from_daemon::Msg::Settings(settings)) => {
+                Ok((outbound, inbound, settings))
+            }
+            other => panic!("the first message must be Settings, got {other:?}"),
+        }
+    }
+
+    /// Opens a `Control` stream whose first message is `first`, and reads
+    /// nothing from it.
+    pub async fn open_raw(
         harness: &Harness,
         first: v1alpha::control_from_jjfsd::Msg,
     ) -> Result<
