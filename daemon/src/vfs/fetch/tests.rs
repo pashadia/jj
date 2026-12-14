@@ -1283,6 +1283,86 @@ async fn test_fetch_shows_the_warning_of_a_background_snapshot() {
     );
 }
 
+/// A background snapshot merges the mount's write into a moved `@`, which
+/// conflicts, and publishes the merge: the working copy is at the head. But
+/// jjfsd refuses the checkout of `@` (a write came meanwhile), so the mount
+/// still serves its own bytes, without markers. A fetch then is not up to
+/// date: it snapshots, and checks `@`'s tree, with the markers, out on
+/// jjfsd.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_after_a_refused_follow_shows_at() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    publish_elsewhere(&harness, &[("a", Content::File(b"other\n"))]);
+    let file = jjfsd.write_file(b"mine\n").await;
+    let background = harness.background_snapshot();
+    answer_snapshot(
+        &mut jjfsd,
+        vec![changed(
+            "a",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    // The checkout that retires the write, then `@`'s, which jjfsd refuses.
+    answer_checkout(&mut jjfsd).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    assert_eq!(request.keep_entries_after_gen, None);
+    jjfsd
+        .send(FromJjfsd::Error(v1alpha::ControlError {
+            request_id: request.request_id,
+            code: v1alpha::ControlErrorCode::Dirty.into(),
+            message: "dirty entries".to_owned(),
+        }))
+        .await;
+    background.await.unwrap();
+    assert!(harness.wc_commit().has_conflict(), "the merge conflicts");
+    assert_eq!(&recorded(&harness).0, harness.repo().op_id(), "at the head");
+    assert_ne!(
+        jjfsd.root,
+        root_of(&harness.wc_commit()),
+        "the mount lags @"
+    );
+    assert_eq!(pending_root(&harness), None);
+
+    let mut fetching = std::pin::pin!(fetch(&harness));
+    let request = match jjfsd.race(&mut fetching).await {
+        Ok(fetched) => panic!("fetch returned {fetched:?}, but the mount doesn't show @"),
+        Err(ToJjfsd::SnapshotRequest(request)) => request,
+        Err(request) => panic!("expected a snapshot request: {request:?}"),
+    };
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: request.request_id,
+            snapshot_gen: 2,
+            entries: vec![],
+            base_root_tree_id: jjfsd.root.clone(),
+        }))
+        .await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.keep_entries_after_gen, None, "a strict checkout");
+    let fetched = fetching.await.unwrap();
+    let wc = harness.wc_commit();
+    assert_eq!(checkout.root_tree_id, root_of(&wc), "the mount shows @");
+    assert!(
+        matches!(
+            fetched,
+            Fetched::Updated {
+                checked_out: true,
+                ..
+            }
+        ),
+        "{fetched:?}"
+    );
+    jjfsd.expect_no_request().await;
+}
+
 /// jj waits for `FetchWorkspace` longer than jj-daemon may take: the wait
 /// for the command lock, the snapshot and the checkout, each at its limit.
 /// A jj that gave up earlier would report a fetch that is still running.
