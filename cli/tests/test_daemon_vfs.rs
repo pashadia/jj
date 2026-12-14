@@ -83,6 +83,13 @@ pub(crate) struct ScriptedJjfsd {
 
 impl ScriptedJjfsd {
     pub(crate) fn start(socket: &Path, workspace: v1alpha::WorkspaceRef) -> Self {
+        Self::start_with(socket, workspace, true)
+    }
+
+    /// [`Self::start`]; `keeps` says whether it attaches with the capability
+    /// to keep files at a checkout, as a current jjfsd does (an older one has
+    /// none).
+    pub(crate) fn start_with(socket: &Path, workspace: v1alpha::WorkspaceRef, keeps: bool) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -126,6 +133,11 @@ impl ScriptedJjfsd {
                         workspace: Some(workspace.clone()),
                         root_tree_id: root,
                         instance_id: String::new(),
+                        capabilities: if keeps {
+                            vec!["checkout.keep_paths".to_owned()]
+                        } else {
+                            vec![]
+                        },
                     })),
                 })
                 .await
@@ -418,6 +430,16 @@ impl VfsTest {
     /// [`Self::new`], with jj-daemon polling the operation heads every
     /// `head_poll`.
     fn with_head_poll(files: &[(&str, &str)], head_poll: Option<Duration>) -> Self {
+        Self::with_options(files, head_poll, true)
+    }
+
+    /// [`Self::new`] with a jjfsd that attaches without the capability to keep
+    /// files at a checkout (one older than the field).
+    fn without_keep(files: &[(&str, &str)]) -> Self {
+        Self::with_options(files, None, false)
+    }
+
+    fn with_options(files: &[(&str, &str)], head_poll: Option<Duration>, keeps: bool) -> Self {
         let env = TestEnvironment::default();
         env.run_jj_in(".", ["git", "init", "backing"]).success();
         let backing = env.work_dir("backing");
@@ -470,12 +492,13 @@ impl VfsTest {
             assert!(Instant::now() < deadline, "jj-daemon didn't start");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let jjfsd = ScriptedJjfsd::start(
+        let jjfsd = ScriptedJjfsd::start_with(
             &socket,
             v1alpha::WorkspaceRef {
                 repository_id: "repo-1".to_owned(),
                 workspace_name: "default".to_owned(),
             },
+            keeps,
         );
         Self {
             env,
@@ -1849,4 +1872,286 @@ fn test_daemon_vfs_two_watching_mounts_follow_each_other() {
         assert!(output.stdout.raw().starts_with("hello from"), "{output}");
     }
     assert_eq!(test.jjfsd.root(), other.jjfsd.root());
+}
+
+/// A mount whose `@` tracks `local.env`, an ignored file, next to the
+/// `.gitignore` that ignores it, and `a.txt`, which nothing ignores. The
+/// `.gitignore` is a write in the mount, recorded by the next command's
+/// snapshot.
+fn tracked_ignored_file() -> VfsTest {
+    let test = VfsTest::new(&[("a.txt", "a\n"), ("local.env", "SECRET=1\n")]);
+    test.jjfsd.write(".gitignore", b"*.env\n");
+    test.jj(&["status"]).success();
+    test
+}
+
+/// `jj file untrack` of an ignored tracked file: the command's checkout of
+/// the tree without the file carries the path, which tells jjfsd to keep the
+/// file on disk as an overlay entry; nothing is printed, as in stock jj.
+#[test]
+fn test_daemon_vfs_file_untrack_keeps_an_ignored_file() {
+    let test = tracked_ignored_file();
+    let before = test.jjfsd.checkouts().len();
+
+    let output = test.jj(&["file", "untrack", "local.env"]);
+    assert!(output.status.success(), "{output}");
+    assert_eq!(output.stdout.raw(), "", "{output}");
+    assert_eq!(output.stderr.raw(), "", "{output}");
+
+    let checkouts = test.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), before + 1, "{checkouts:?}");
+    let checkout = checkouts.last().unwrap();
+    assert_eq!(checkout.keep_paths, ["local.env"], "{checkout:?}");
+    assert_eq!(checkout.keep_entries_after_gen, None);
+    assert_eq!(checkout.root_tree_id, test.jjfsd.daemon_root());
+    assert_eq!(test.op_descriptions()[0], "untrack paths");
+    // The tree of `@` no longer has the file (a deletion against the parent),
+    // and the next snapshot reports nothing new.
+    let output = test.jj(&["status"]).success();
+    let stdout = output.stdout.into_raw();
+    assert!(stdout.contains("D local.env"), "{stdout}");
+    assert!(!stdout.contains("a.txt"), "{stdout}");
+    let output = test.jj(&["file", "show", "a.txt"]).success();
+    assert_eq!(output.stdout.raw(), "a\n");
+    let output = test.jj(&["file", "show", "local.env"]);
+    assert!(!output.status.success(), "{output}");
+}
+
+/// With `--ignore-working-copy` or `--at-op` no checkout with the keep list
+/// is sent, yet the operation would be published without the path and the
+/// next command's ordinary checkout would delete the file. Like stock jj,
+/// refuse before anything changes.
+fn assert_untrack_refused_with_flag(flag: &[&str], hint: &str) {
+    let test = tracked_ignored_file();
+    let checkouts = test.jjfsd.checkouts().len();
+    let ops = test.op_descriptions();
+
+    let mut args = flag.to_vec();
+    args.extend(["file", "untrack", "local.env"]);
+    let output = test.jj(&args);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("This command must be able to update the working copy."),
+        "{output}"
+    );
+    assert!(output.stderr.raw().contains(hint), "{output}");
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
+    // The file is still tracked and still on disk after the next command.
+    test.jj(&["file", "show", "local.env"]).success();
+    test.jj(&["status"]).success();
+    assert_eq!(test.jjfsd.checkouts().last().unwrap().keep_paths.len(), 0);
+}
+
+#[test]
+fn test_daemon_vfs_file_untrack_refuses_ignore_working_copy() {
+    assert_untrack_refused_with_flag(
+        &["--ignore-working-copy"],
+        "Don't use --ignore-working-copy.",
+    );
+}
+
+#[test]
+fn test_daemon_vfs_file_untrack_refuses_at_op() {
+    assert_untrack_refused_with_flag(&["--at-op", "@-"], "Don't use --at-op.");
+}
+
+/// Only untrack marks a checkout: the snapshot's checkout and every other
+/// command's carry no paths, so jjfsd deletes what they remove, as before.
+#[test]
+fn test_daemon_vfs_other_checkouts_keep_nothing() {
+    let test = tracked_ignored_file();
+    test.jjfsd.write("new.txt", b"new\n");
+    test.jj(&["new", "root()"]).success();
+    test.jj(&["new"]).success();
+    test.jj(&["describe", "-m", "x"]).success();
+    test.jj(&["edit", "@-"]).success();
+    test.jj(&["commit", "-m", "y"]).success();
+    let checkouts = test.jjfsd.checkouts();
+    assert!(checkouts.len() >= 3, "{checkouts:?}");
+    for checkout in &checkouts {
+        assert!(checkout.keep_paths.is_empty(), "{checkout:?}");
+    }
+}
+
+/// A path no rule ignores fails as in stock jj, before anything changes: no
+/// operation, and no checkout.
+#[test]
+fn test_daemon_vfs_file_untrack_refuses_a_path_that_is_not_ignored() {
+    let test = tracked_ignored_file();
+    let checkouts = test.jjfsd.checkouts().len();
+    let ops = test.op_descriptions();
+
+    let output = test.jj(&["file", "untrack", "a.txt"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: 'a.txt' is not ignored.
+    Hint: Files that are not ignored will be added back by the next command.
+    Make sure they're ignored, then try again.
+    [EOF]
+    [exit status: 1]
+    ");
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
+
+    // One path that is, and one that is not: the same, and nothing goes.
+    let output = test.jj(&["file", "untrack", "a.txt", "local.env"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Error: 'a.txt' is not ignored."),
+        "{output}"
+    );
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
+    test.jj(&["file", "show", "local.env"]).success();
+}
+
+/// A file in a directory that a rule ignores, and a rule in a nested
+/// `.gitignore`, count as ignored; a `.gitignore` inside an ignored directory
+/// does not un-ignore anything.
+#[test]
+fn test_daemon_vfs_file_untrack_follows_the_nested_rules() {
+    let test = VfsTest::new(&[
+        ("target/out.o", "o\n"),
+        ("sub/keep.txt", "k\n"),
+        ("sub/x.log", "l\n"),
+        ("sub/y.log", "l\n"),
+    ]);
+    test.jjfsd.write(".gitignore", b"target/\n");
+    test.jjfsd.write("sub/.gitignore", b"*.log\n!y.log\n");
+    test.jj(&["status"]).success();
+
+    // `sub/y.log` is un-ignored by its negation, `sub/keep.txt` never was.
+    let output = test.jj(&["file", "untrack", "sub/y.log"]);
+    assert!(
+        output.stderr.raw().contains("'sub/y.log' is not ignored."),
+        "{output}"
+    );
+    let output = test.jj(&["file", "untrack", "sub/keep.txt", "sub/y.log"]);
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("'sub/keep.txt' and 1 other files are not ignored."),
+        "{output}"
+    );
+
+    test.jj(&["file", "untrack", "target", "sub/x.log"])
+        .success();
+    let checkout = test.jjfsd.checkouts().pop().unwrap();
+    let mut keep = checkout.keep_paths.clone();
+    keep.sort();
+    assert_eq!(keep, ["sub/x.log", "target/out.o"]);
+}
+
+/// Several paths, one of them with a space: stock jj parses each argument on
+/// its own, a bare path with a space included. The paths are one fileset on
+/// the wire, which must still parse.
+#[test]
+fn test_daemon_vfs_file_untrack_takes_several_paths_one_with_a_space() {
+    let test = VfsTest::new(&[
+        ("a.txt", "a\n"),
+        ("local.env", "SECRET=1\n"),
+        ("my file.env", "SECRET=2\n"),
+    ]);
+    test.jjfsd.write(".gitignore", b"*.env\n");
+    test.jj(&["status"]).success();
+
+    let output = test.jj(&["file", "untrack", "my file.env", "local.env"]);
+    assert!(output.status.success(), "{output}");
+    let checkout = test.jjfsd.checkouts().pop().unwrap();
+    let mut keep = checkout.keep_paths.clone();
+    keep.sort();
+    assert_eq!(keep, ["local.env", "my file.env"], "{checkout:?}");
+    let output = test.jj(&["status"]).success();
+    let stdout = output.stdout.into_raw();
+    assert!(stdout.contains("D my file.env"), "{stdout}");
+    assert!(stdout.contains("D local.env"), "{stdout}");
+}
+
+/// A fileset that matches nothing tracked changes nothing, with the warning
+/// stock jj prints.
+#[test]
+fn test_daemon_vfs_file_untrack_with_no_match_changes_nothing() {
+    let test = tracked_ignored_file();
+    let checkouts = test.jjfsd.checkouts().len();
+    let ops = test.op_descriptions();
+    let output = test.jj(&["file", "untrack", "nothing.env"]);
+    assert!(output.status.success(), "{output}");
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Warning: No matching entries for paths: nothing.env"),
+        "{output}"
+    );
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
+}
+
+/// A jjfsd that does not say it keeps files would ignore `keep_paths` and
+/// delete the file: jj refuses the command before anything changes.
+#[test]
+fn test_daemon_vfs_file_untrack_refuses_a_jjfsd_that_cannot_keep() {
+    let test = VfsTest::without_keep(&[("a.txt", "a\n"), ("local.env", "SECRET=1\n")]);
+    test.jjfsd.write(".gitignore", b"*.env\n");
+    test.jj(&["status"]).success();
+    let checkouts = test.jjfsd.checkouts().len();
+    let ops = test.op_descriptions();
+
+    let output = test.jj(&["file", "untrack", "local.env"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    assert!(
+        output.stderr.raw().contains("jjfsd is too old to keep"),
+        "{output}"
+    );
+    assert!(output.stderr.raw().contains("Hint: "), "{output}");
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
+    // The file is still tracked.
+    test.jj(&["file", "show", "local.env"]).success();
+    // Other commands are unaffected.
+    test.jj(&["new", "root()"]).success();
+}
+
+/// A path in a conflict cannot be kept (jjfsd serves its materialized
+/// text), so untrack refuses it before anything changes.
+#[test]
+fn test_daemon_vfs_file_untrack_refuses_a_conflicted_path() {
+    let test = tracked_ignored_file();
+    // Two sides of `local.env`, merged into a conflict.
+    test.jj(&["new", "-m", "left", "@-"]).success();
+    test.jjfsd.write("local.env", b"left\n");
+    test.jj(&["status"]).success();
+    let left = test
+        .jj(&["log", "--no-graph", "-r", "@", "-T", "change_id.short(12)"])
+        .success()
+        .stdout
+        .into_raw();
+    test.jj(&["new", "-m", "right", "@-"]).success();
+    test.jjfsd.write("local.env", b"right\n");
+    test.jj(&["status"]).success();
+    test.jj(&["new", &left, "@"]).success();
+    test.jjfsd.write(".gitignore", b"*.env\n");
+    test.jj(&["status"]).success();
+    let output = test.jj(&["file", "show", "local.env"]).success();
+    assert!(output.stdout.raw().contains("<<<<<<<"), "{output}");
+    let checkouts = test.jjfsd.checkouts().len();
+    let ops = test.op_descriptions();
+
+    let output = test.jj(&["file", "untrack", "local.env"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    assert!(
+        output.stderr.raw().contains("'local.env' is in a conflict"),
+        "{output}"
+    );
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
 }
