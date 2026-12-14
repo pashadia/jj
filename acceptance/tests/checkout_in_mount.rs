@@ -123,7 +123,7 @@ const AFTER_BYTES: &str = "written after the checkout\n";
 /// Appended to `src/lib.rs` through a handle opened before `jj edit`.
 const APPENDED: &str = "// appended after the checkout\n";
 /// Every system call in the mount must return within this.
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long jjfsd lets the kernel keep a negative entry, at the pin.
 const NEGATIVE_TTL: Duration = Duration::from_secs(1);
 /// Added to [`NEGATIVE_TTL`] before [`warm`]'s ENOENT lookups.
@@ -851,14 +851,14 @@ fn mount_problems(mount: &Path, expected: &Tree, previous: &Tree) -> Vec<String>
 /// Runs `call`, system calls in the mount, on its own thread: `None` if it
 /// has not returned within [`CALL_TIMEOUT`]. A thread left blocked in the
 /// mount returns when teardown stops jjfsd.
-fn bounded<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) fn bounded<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || sender.send(call()));
     receiver.recv_timeout(CALL_TIMEOUT).ok()
 }
 
 /// An I/O error with its errno.
-fn describe(err: &std::io::Error) -> String {
+pub(crate) fn describe(err: &std::io::Error) -> String {
     match err.raw_os_error() {
         Some(errno) => format!("{err} (errno {errno})"),
         None => err.to_string(),

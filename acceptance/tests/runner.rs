@@ -22,6 +22,7 @@ mod daemon_unavailable;
 mod diverged_mount;
 mod editor_saves;
 mod fetch_over_unsnapshotted_write;
+mod file_identity_in_mount;
 mod file_operations_snapshot;
 mod head_watcher;
 mod jj_commands_in_mount;
