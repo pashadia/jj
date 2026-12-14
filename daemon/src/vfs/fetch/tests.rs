@@ -1034,6 +1034,8 @@ async fn test_fetch_settles_a_pending_record_while_attached() {
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
             transaction_id: None,
+            instance_id: None,
+            writes_elsewhere: false,
         })
         .unwrap();
     let new_wc = publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);

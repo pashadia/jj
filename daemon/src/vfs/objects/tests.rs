@@ -102,6 +102,7 @@ async fn write_file(
             v1alpha::WriteFileHeader {
                 workspace: Some(harness.workspace.clone()),
                 repo_path: "dir/new".to_owned(),
+                length: None,
             },
         )),
     }];
@@ -693,6 +694,7 @@ async fn test_write_file_streams_into_the_store() {
             v1alpha::WriteFileHeader {
                 workspace: Some(harness.workspace.clone()),
                 repo_path: "dir/new".to_owned(),
+                length: None,
             },
         )),
     })
@@ -823,6 +825,7 @@ async fn test_write_file_refuses_a_second_header_on_git() {
             v1alpha::WriteFileHeader {
                 workspace: Some(harness.workspace.clone()),
                 repo_path: "dir/new".to_owned(),
+                length: None,
             },
         )),
     };
@@ -851,6 +854,7 @@ fn upload_header(harness: &Harness) -> v1alpha::WriteFileRequest {
             v1alpha::WriteFileHeader {
                 workspace: Some(harness.workspace.clone()),
                 repo_path: "dir/new".to_owned(),
+                length: None,
             },
         )),
     }

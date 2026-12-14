@@ -338,6 +338,8 @@ fn state_with_pending(store: &Arc<Store>, base: MergedTree) -> tempfile::TempDir
             kind: super::PendingKind::Snapshot,
             base_tree: Some(base),
             transaction_id: None,
+            instance_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            writes_elsewhere: false,
         }),
     }
     .write(dir.path())
@@ -371,6 +373,28 @@ fn test_pending_kind_is_written_and_missing_reads_as_unrecorded() {
         });
         let read = super::State::read(&store, dir.path()).unwrap();
         assert_eq!(read.pending.unwrap().kind, super::PendingKind::Unrecorded);
+    }
+}
+
+/// A pending snapshot records the instance id of the jjfsd its checkout
+/// went to; a state file without one (written before jj-daemon kept it)
+/// still reads, with no id.
+#[test]
+fn test_pending_instance_id_is_written_and_missing_reads_as_none() {
+    for (_dir, store) in stores() {
+        let base = write_tree(&store, &[]);
+        let dir = state_with_pending(&store, base);
+        let read = super::State::read(&store, dir.path()).unwrap();
+        assert_eq!(
+            read.pending.unwrap().instance_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        edit_state(&dir, |doc| {
+            doc.remove("pending_instance_id");
+        });
+        let read = super::State::read(&store, dir.path()).unwrap();
+        assert_eq!(read.pending.unwrap().instance_id, None);
     }
 }
 

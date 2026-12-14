@@ -816,12 +816,24 @@ impl ScriptedJjfsd {
             .root_tree_id
     }
 
-    /// Connects and attaches, saying it serves `root`.
+    /// Connects and attaches, saying it serves `root`, without an instance
+    /// id (as a jjfsd older than the field).
     pub async fn try_attach_at(harness: &Harness, root: Vec<u8>) -> Result<Self, tonic::Status> {
+        Self::try_attach_as(harness, root, "").await
+    }
+
+    /// Connects and attaches as the jjfsd process `instance_id`, saying it
+    /// serves `root`.
+    pub async fn try_attach_as(
+        harness: &Harness,
+        root: Vec<u8>,
+        instance_id: &str,
+    ) -> Result<Self, tonic::Status> {
         let objects = harness.objects().await;
         let attach = v1alpha::control_from_jjfsd::Msg::Attach(v1alpha::ControlAttach {
             workspace: Some(harness.workspace.clone()),
             root_tree_id: root.clone(),
+            instance_id: instance_id.to_owned(),
         });
         let (outbound, inbound) = Self::open(harness, attach).await?;
         Ok(Self {
@@ -933,6 +945,7 @@ impl ScriptedJjfsd {
                 v1alpha::WriteFileHeader {
                     workspace: Some(self.workspace.clone()),
                     repo_path: "upload".to_owned(),
+                    length: None,
                 },
             )),
         };

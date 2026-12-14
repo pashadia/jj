@@ -112,6 +112,7 @@ impl ScriptedJjfsd {
                     msg: Some(FromJjfsd::Attach(v1alpha::ControlAttach {
                         workspace: Some(workspace.clone()),
                         root_tree_id: root,
+                        instance_id: String::new(),
                     })),
                 })
                 .await
@@ -161,6 +162,7 @@ impl ScriptedJjfsd {
                     v1alpha::WriteFileHeader {
                         workspace: Some(self.workspace.clone()),
                         repo_path: path.to_owned(),
+                        length: None,
                     },
                 )),
             },
