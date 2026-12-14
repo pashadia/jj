@@ -137,11 +137,6 @@ pub async fn serve_with_options(
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let shutdown = Arc::new(Notify::new());
-    // Held until the socket is removed: a jj-daemon that serves on this
-    // socket already, whatever its ledger, keeps it.
-    let socket_lock = endpoint::lock(&socket_path)?;
-    // Before the socket: a jj-daemon that may not start mustn't replace
-    // another one's socket.
     let ledger_dir = ledger_dir.unwrap_or_else(|| ledger::dir_for_registry(&registry_path));
     let listening = format!(
         "jj-daemon: listening on {} (pid {}), workspaces in {}, transactions in {}",
@@ -150,7 +145,23 @@ pub async fn serve_with_options(
         registry_path.display(),
         ledger_dir.display()
     );
-    let daemon = Daemon::new(shutdown.clone(), ledger_dir, registry_path)?;
+    // Taking either lock may wait up to two seconds (see
+    // `endpoint::try_lock_with_wait`), so take them off the runtime's
+    // threads.
+    let (socket_lock, daemon) = tokio::task::spawn_blocking({
+        let socket_path = socket_path.clone();
+        let shutdown = shutdown.clone();
+        move || -> std::io::Result<_> {
+            // Held until the socket is removed: a jj-daemon that serves on
+            // this socket already, whatever its ledger, keeps it.
+            let socket_lock = endpoint::lock(&socket_path)?;
+            // Before the socket: a jj-daemon that may not start mustn't
+            // replace another one's socket.
+            let daemon = Daemon::new(shutdown, ledger_dir, registry_path)?;
+            Ok((socket_lock, daemon))
+        }
+    })
+    .await??;
     daemon.vfs.heads.set(options.head_poll);
     daemon.vfs.set_upload_limits(options.uploads);
     endpoint::prepare(&socket_path)?;

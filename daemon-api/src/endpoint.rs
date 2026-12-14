@@ -28,6 +28,9 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
 /// File name of the socket in its directory.
 pub const SOCKET_FILE_NAME: &str = "daemon.sock";
@@ -140,7 +143,7 @@ pub fn lock(socket: &Path) -> io::Result<fs::File> {
         .truncate(false)
         .mode(0o600)
         .open(socket.with_file_name(name))?;
-    match file.try_lock() {
+    match try_lock_with_wait(&file) {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
@@ -151,6 +154,30 @@ pub fn lock(socket: &Path) -> io::Result<fs::File> {
             ),
         )),
         Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// How long [`try_lock_with_wait`] waits for a held lock.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Takes an exclusive lock on `file` like [`fs::File::try_lock`], but while
+/// the lock is held, tries again for up to two seconds before returning
+/// [`fs::TryLockError::WouldBlock`].
+///
+/// A lock its holder has just released can stay held for a moment. The lock
+/// belongs to the open file description, and a child process forked by any
+/// thread of the holder's process shares that description until it calls
+/// exec, close-on-exec or not. A lock still held after the wait means
+/// contention, most likely another live jj-daemon.
+pub fn try_lock_with_wait(file: &fs::File) -> Result<(), fs::TryLockError> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -279,5 +306,71 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let err = verify_private_dir(&temp_dir.path().join("missing")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// Runs `true` from another thread, as another test or task would, with
+    /// a child that sleeps for 300 ms between fork and exec. Returns once the
+    /// child has forked: from then until it execs, the child holds every
+    /// descriptor that was open at the fork, the parent's locks included.
+    /// Other tests' descriptors too, so the sleep is kept short.
+    fn spawn_slow_exec() -> thread::JoinHandle<()> {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let (mut forked, forked_writer) = io::pipe().unwrap();
+        let child = thread::spawn(move || {
+            let fd = forked_writer.as_raw_fd();
+            let pre_exec = move || {
+                let delay = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 300_000_000,
+                };
+                // SAFETY: write and nanosleep are async-signal-safe, and
+                // `fd` stays open until `status` returns.
+                unsafe {
+                    libc::write(fd, [0_u8].as_ptr().cast(), 1);
+                    libc::nanosleep(&raw const delay, std::ptr::null_mut());
+                }
+                Ok(())
+            };
+            let mut command = std::process::Command::new("true");
+            // SAFETY: `pre_exec` only makes async-signal-safe calls and
+            // allocates nothing.
+            unsafe {
+                command.pre_exec(pre_exec);
+            }
+            command.status().unwrap();
+            drop(forked_writer);
+        });
+        // Fails at EOF if the child never got to pre_exec.
+        forked.read_exact(&mut [0]).unwrap();
+        child
+    }
+
+    #[test]
+    fn test_lock_waits_for_a_child_between_fork_and_exec() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let socket = temp_dir.path().join("run/daemon.sock");
+        let first = lock(&socket).unwrap();
+        let child = spawn_slow_exec();
+        drop(first);
+        // The child still holds the lock until it execs.
+        lock(&socket).unwrap();
+        child.join().unwrap();
+    }
+
+    #[test]
+    fn test_lock_refuses_a_live_holder() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let socket = temp_dir.path().join("run/daemon.sock");
+        let _first = lock(&socket).unwrap();
+        let start = Instant::now();
+        let err = lock(&socket).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+        assert!(
+            err.to_string()
+                .starts_with("Another jj-daemon is serving on")
+        );
+        assert!(start.elapsed() >= LOCK_WAIT);
     }
 }
