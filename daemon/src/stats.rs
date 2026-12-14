@@ -235,16 +235,9 @@ pub async fn get_stats(
         .connect_with_connector(tower::service_fn(move |_| {
             let socket = socket.clone();
             async move {
-                let stream = tokio::net::UnixStream::connect(socket).await?;
                 // As jj does: only this user's jj-daemon is asked.
-                let peer_uid = stream.peer_cred()?.uid();
-                if peer_uid != jj_daemon_api::endpoint::euid() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("jj-daemon runs as another user (UID {peer_uid})"),
-                    ));
-                }
-                Ok(hyper_util::rt::TokioIo::new(stream))
+                let stream = jj_daemon_api::endpoint::connect_checked(&socket).await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
             }
         }))
         .await?;

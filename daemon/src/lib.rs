@@ -157,10 +157,9 @@ pub async fn serve_with_options(
     let listener = UnixListener::bind(&socket_path)?;
     // Only now: a jj-daemon that refused to start never says it listens.
     eprintln!("{listening}");
-    let uid = endpoint::euid();
     // Owner-only: drop connections from other users.
-    let incoming = UnixListenerStream::new(listener).filter(move |stream| match stream {
-        Ok(stream) => stream.peer_cred().is_ok_and(|cred| cred.uid() == uid),
+    let incoming = UnixListenerStream::new(listener).filter(|stream| match stream {
+        Ok(stream) => endpoint::check_peer(stream).is_ok(),
         Err(_) => true,
     });
     let services = Services(Arc::new(daemon));

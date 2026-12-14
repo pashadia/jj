@@ -4170,6 +4170,7 @@ dependencies = [
  "prost-types 0.14.6",
  "rustix",
  "tempfile",
+ "tokio",
  "tonic 0.14.9",
  "tonic-prost",
 ]
