@@ -123,6 +123,85 @@ jobs:
       # and mold as the linker. It keeps the build and the cache small.
       - run: cargo +1.97.1 test --config .cargo/config-ci.toml --workspace --no-fail-fast
 
+  # The tests that need a real jj-server: `#[ignore]`d, so that `test` passes
+  # without one (daemon/src/vfs/flow/tests.rs, daemon/src/vfs/objects/tests.rs,
+  # daemon/src/server.rs and cli/tests/test_daemon_server.rs). jj-server and
+  # its CLI are built at the pin that the acceptance tests use, read from
+  # acceptance.yml, so that the two workflows never test different servers.
+  server-tests:
+    name: server-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # The pin is a full commit id in acceptance.yml's `env`.
+      - name: Read the jj-server pin
+        id: pin
+        run: |
+          rev=$(yq '.env.JJ_SERVER_REV' .github/workflows/acceptance.yml)
+          if ! [[ $rev =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::JJ_SERVER_REV in acceptance.yml is not a commit id: $rev"
+            exit 1
+          fi
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "jj-server: \`jj-vcs/jj-server\` at \`$rev\`" >> "$GITHUB_STEP_SUMMARY"
+      # Every `#[ignore]`d test must be in jj-daemon or jj-cli, or the run
+      # below would skip it.
+      - name: Check where the ignored tests are
+        run: |
+          if grep -rl --include='*.rs' '#\[ignore' . | grep -Ev '^(\./)?(daemon|cli)/'; then
+            echo "::error::#[ignore]d tests outside daemon/ and cli/: add their packages to the run below"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jj-vcs/jj-server
+          ref: ${{ steps.pin.outputs.rev }}
+          path: ext/jj-server
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.97.1
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36
+        with:
+          make-default: false
+      # One cache per repository: their target directories never mix.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: jj-server-${{ steps.pin.outputs.rev }}
+          workspaces: ext/jj-server -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest
+      # As acceptance.yml builds them. jj-server's rust-toolchain.toml says
+      # "stable": build it with the fork's toolchain.
+      - name: Build jj-server and its CLI
+        working-directory: ext/jj-server
+        env:
+          RUSTUP_TOOLCHAIN: 1.97.1
+          CARGO_INCREMENTAL: 0
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: cargo build --locked -p jj-server --bin jj-server -p cli --bin jj
+      - name: Build the tests
+        run: >-
+          cargo +1.97.1 nextest run --config .cargo/config-ci.toml --locked
+          --profile server -p jj-daemon -p jj-cli --run-ignored only --no-run
+      # nextest runs every test in its own process.
+      - name: Run the tests
+        env:
+          JJ_SERVER_BIN: ${{ github.workspace }}/ext/jj-server/target/debug/jj-server
+          # jj-server's CLI binary is also named jj.
+          JJ_SERVER_JJ: ${{ github.workspace }}/ext/jj-server/target/debug/jj
+        run: >-
+          cargo +1.97.1 nextest run --config .cargo/config-ci.toml --locked
+          --profile server -p jj-daemon -p jj-cli --run-ignored only
+
   # On a push to `main`, after the checks pass: build jj for Linux x86_64 and upload it
   # to the team's GCS bucket, gs://jj-improvements-dev-binaries:
   #
