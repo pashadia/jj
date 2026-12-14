@@ -23,15 +23,19 @@
 //! file, which is replaced atomically): it loads no repository and takes no
 //! lock, so a slow store never holds up a command.
 //!
-//! When the heads are not just R's operation, and differ from the heads it
-//! last acted on, the watcher wakes the workspace's snapshot task, as
-//! jjfsd's `WorkspaceDirty` does ([`super::throttle`]) but without waiting
-//! for the 2 s snapshot interval: under the command lock, that snapshot
-//! records the mount's writes, merging them into the current `@`, and
-//! checks `@`'s tree out on jjfsd. Its own operations, and a command's,
+//! When the heads are not just R's operation, and one of them is not among
+//! the heads it last acted on, the watcher wakes the workspace's snapshot
+//! task, as jjfsd's `WorkspaceDirty` does ([`super::throttle`]) but without
+//! waiting for the 2 s snapshot interval: under the command lock, that
+//! snapshot records the mount's writes, merging them into the current `@`,
+//! and checks `@`'s tree out on jjfsd. Its own operations, and a command's,
 //! move R to the head, so they don't wake it again; heads it already acted
 //! on (say, concurrent operations nothing merged) don't either, so an idle
-//! mount never loops.
+//! mount never loops. A poll may be stale by the time the snapshot gets the
+//! command lock (a command that was publishing has moved R to the head
+//! since): a wake from the watcher alone then reads the heads again, and
+//! asks jjfsd for nothing if the working copy is settled at the head (see
+//! [`super::flow::background_snapshot`]).
 //!
 //! A poll that fails, or doesn't return within [`HEAD_POLL_TIMEOUT`], is
 //! retried after twice the delay, up to [`super::throttle::MAX_RETRY`]; no
@@ -114,6 +118,9 @@ pub(crate) struct Watchers {
     /// How many polls were skipped because a read still ran, for tests.
     #[cfg(test)]
     pub(crate) skipped: AtomicUsize,
+    /// How many times the watchers woke a snapshot task, for tests.
+    #[cfg(test)]
+    pub(crate) woke: AtomicUsize,
 }
 
 /// Makes reads of the operation heads hang while held.
@@ -274,9 +281,17 @@ struct Observed {
 }
 
 /// Whether a poll that saw `observed` should wake the snapshot task, which
-/// last acted on `acted_on`.
+/// last acted on `acted_on`: when the heads are not just R's operation, and
+/// one of them is new to the task. Heads that only lost some of those it
+/// acted on are no new operation: the simple operation-heads store writes a
+/// new head before it removes the old one, so a poll can catch a publish
+/// half done and see both; the next poll, while the snapshot that the first
+/// one woke hasn't moved R yet, sees only the new head, which that
+/// snapshot loads already.
 fn should_reconcile(observed: &Observed, acted_on: Option<&[OperationId]>) -> bool {
-    observed.heads != [observed.recorded.clone()] && acted_on != Some(observed.heads.as_slice())
+    observed.heads != [observed.recorded.clone()]
+        && acted_on
+            .is_none_or(|acted_on| observed.heads.iter().any(|head| !acted_on.contains(head)))
 }
 
 /// Reads the operation heads, then R's operation, loading `source` first
@@ -392,8 +407,15 @@ async fn watch(
                 if daemon.vfs.take_follow_skipped(&key) {
                     acted_on = None;
                 }
+                // Settled at the head: the heads acted on are history, and
+                // must not hide one of them should it come back.
+                if observed.heads == [observed.recorded.clone()] {
+                    acted_on = None;
+                }
                 if !*closed.borrow() && should_reconcile(&observed, acted_on.as_deref()) {
                     acted_on = Some(observed.heads);
+                    #[cfg(test)]
+                    daemon.vfs.heads.woke.fetch_add(1, Ordering::SeqCst);
                     daemon.vfs.workspace_follow(&daemon, &key);
                 }
             }

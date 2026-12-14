@@ -428,6 +428,121 @@ fn test_should_reconcile() {
     assert!(!should_reconcile(&at(&[2], 1), Some(&[op(2)])));
     assert!(should_reconcile(&at(&[3], 1), Some(&[op(2)])));
     assert!(!should_reconcile(&at(&[1, 2], 3), Some(&[op(1), op(2)])));
+    // A publish caught half done, then completed: no new operation.
+    assert!(!should_reconcile(&at(&[2], 1), Some(&[op(1), op(2)])));
+    assert!(should_reconcile(&at(&[2, 3], 1), Some(&[op(1), op(2)])));
+}
+
+/// A poll catches another machine's publish half done: the simple
+/// operation-heads store writes the new head before it removes the old one,
+/// so the poll sees both. The next poll, while the follow that the first
+/// one woke still waits for jjfsd (so R is still the old operation), sees
+/// only the new head. That is no new operation: it doesn't wake the
+/// snapshot task again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_heads_settling_during_a_follow_do_not_wake_again() {
+    let (harness, clock) = watched_harness().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let old_head = harness.repo().op_id().clone();
+    let store = harness.repo().store().clone();
+    let moved = write_tree(
+        &store,
+        &[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))],
+    );
+    harness.set_wc_tree_behind_jjfsd(moved.clone());
+    // Mid-publish: the new head is written, the old one not removed yet.
+    let old_head_file = harness
+        .backing
+        .join(".jj/repo/op_heads/heads")
+        .join(old_head.hex());
+    std::fs::write(&old_head_file, "").unwrap();
+    clock.advance(HEAD_POLL_INTERVAL);
+    // The follow asks for a snapshot; jjfsd doesn't answer yet.
+    let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    // The publish completes.
+    std::fs::remove_file(&old_head_file).unwrap();
+    // At least one whole poll while the follow waits: heads [new], R old.
+    let heads = &harness.daemon().vfs.heads;
+    let entered = heads.hang.entered();
+    advance_until(&clock, || heads.hang.entered() >= entered + 2).await;
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: request.request_id,
+            snapshot_gen: 1,
+            entries: vec![],
+            base_root_tree_id: jjfsd.root.clone(),
+        }))
+        .await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    assert_eq!(request.root_tree_id, root_of(&moved));
+    jjfsd.root = request.root_tree_id.clone();
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: request.request_id,
+        }))
+        .await;
+    // One follow, one snapshot: nothing more.
+    expect_quiet(&clock, &mut jjfsd, 10).await;
+    assert_eq!(heads.woke.load(Ordering::SeqCst), 1, "one wake");
+}
+
+/// A command in the mount publishes an operation that keeps `@`'s tree
+/// (say, `jj describe`), and a poll reads the heads before the command
+/// moves R to it: R moves only when the working copy finishes, after the
+/// publish. The snapshot that the poll wakes waits for the command lock; by
+/// then the command has brought the working copy to the head, so it asks
+/// jjfsd for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_follow_woken_during_a_command_asks_nothing_after_it() {
+    let (harness, clock) = watched_harness().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    // The command holds the command lock from start to end.
+    let lock = harness
+        .daemon()
+        .vfs
+        .command_lock_of(&crate::vfs::key_of(&harness.workspace));
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let command = std::thread::spawn(move || {
+        let _command = crate::vfs::lock_command(&lock);
+        locked_tx.send(()).unwrap();
+        release_rx.recv().ok();
+    });
+    locked_rx.await.unwrap();
+    // It publishes its operation...
+    let described = harness.set_wc_tree_behind_jjfsd(harness.wc_commit().tree());
+    // ... and a whole poll runs before the working copy records it.
+    let heads = &harness.daemon().vfs.heads;
+    let entered = heads.hang.entered();
+    advance_until(&clock, || heads.hang.entered() >= entered + 2).await;
+    assert_eq!(
+        heads.woke.load(Ordering::SeqCst),
+        1,
+        "the poll woke the task"
+    );
+    jjfsd.expect_no_request().await;
+    // The working copy finishes at the operation, as the command's does.
+    let mut workspace = harness.load_backing_workspace();
+    let mut locked = workspace.start_working_copy_mutation().block_on().unwrap();
+    crate::vfs::flow::vfs_locked(&mut locked).set_commit_id(Some(described.id().clone()));
+    locked
+        .finish(harness.repo().op_id().clone())
+        .block_on()
+        .unwrap();
+    release_tx.send(()).unwrap();
+    command.join().unwrap();
+    // The woken snapshot finds the working copy at the head, and leaves the
+    // decision to the watcher's next poll.
+    let key = crate::vfs::key_of(&harness.workspace);
+    wait_until(|| harness.daemon().vfs.take_follow_skipped(&key)).await;
+    expect_quiet(&clock, &mut jjfsd, 10).await;
+    assert_eq!(heads.woke.load(Ordering::SeqCst), 1, "one wake");
 }
 
 /// Sends jjfsd's `WorkspaceDirty`.

@@ -4929,12 +4929,11 @@ async fn reattach_on_a_third_tree_keeps_the_writes(harness: Harness, elsewhere: 
             harness.repo().op_id().as_bytes()
         );
     }
-    // The view lags `@`: a snapshot brings the mount there.
-    let snapshot = harness.snapshot();
-    answer_snapshot(&mut jjfsd, 1, vec![]).await;
-    let checkout = answer_checkout(&mut jjfsd).await;
-    snapshot.await.unwrap();
-    assert_eq!(checkout.root_tree_id, root_of(&harness.wc_commit().tree()));
+    // The view lags `@`: a snapshot, the attach's or a command's, brings the
+    // mount there.
+    let result = snapshot_after_a_reattach(&harness, &mut jjfsd, 1, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(jjfsd.root, root_of(&harness.wc_commit().tree()));
     until_recorded_at_head(&harness).await;
 }
 
@@ -4990,6 +4989,51 @@ async fn snapshot_answering_checkouts(
     }
 }
 
+/// A command's snapshot right after an attach whose view lags `@`: under
+/// the command lock, so the snapshot that the attach asks for in the
+/// background (when jj-daemon's 2 s interval allows, which a slow jj-server
+/// can make come first) runs before or after it. The first snapshot request
+/// gets `entries`; later ones get none, as jjfsd retired the entries at the
+/// first snapshot's checkout. Answers every checkout, until the command's
+/// snapshot ends; returns its result.
+async fn snapshot_after_a_reattach(
+    harness: &Harness,
+    jjfsd: &mut ScriptedJjfsd,
+    snapshot_gen: u64,
+    entries: Vec<v1alpha::ChangedEntry>,
+) -> Result<std::sync::Arc<jj_lib::repo::ReadonlyRepo>, crate::error::DaemonError> {
+    let snapshot = harness.locked_snapshot();
+    answer_snapshot(jjfsd, snapshot_gen, entries).await;
+    let mut snapshot_gen = snapshot_gen;
+    let mut snapshot = std::pin::pin!(snapshot);
+    loop {
+        tokio::select! {
+            result = &mut snapshot => break result,
+            request = jjfsd.next_request() => match request {
+                ToJjfsd::SnapshotRequest(request) => {
+                    snapshot_gen += 1;
+                    jjfsd
+                        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+                            request_id: request.request_id,
+                            snapshot_gen,
+                            entries: vec![],
+                            base_root_tree_id: jjfsd.root.clone(),
+                        }))
+                        .await;
+                }
+                ToJjfsd::CheckoutRequest(request) => {
+                    jjfsd
+                        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+                            request_id: request.request_id,
+                        }))
+                        .await;
+                    jjfsd.root = request.root_tree_id.clone();
+                }
+            },
+        }
+    }
+}
+
 /// A snapshot's checkout answer is lost, another machine or mount moves
 /// `@`, and jjfsd restarts on `@` at head (a third tree, X). The attach
 /// merges the lost snapshot's writes into `@`. A write the mount then
@@ -5019,7 +5063,7 @@ async fn write_after_a_reattach_on_a_third_tree(harness: Harness, elsewhere: Els
 
     // The attach's snapshot, or a command's, sees a write made on X.
     let entry = written(&mut jjfsd, "c", b"c\n").await;
-    let result = snapshot_answering_checkouts(&harness, &mut jjfsd, 1, vec![entry]).await;
+    let result = snapshot_after_a_reattach(&harness, &mut jjfsd, 1, vec![entry]).await;
     assert!(result.is_ok(), "{:?}", result.err());
     assert_eq!(harness.wc_files(), ["a", "c", "o", "x"]);
     let wc = harness.wc_commit();
@@ -5605,7 +5649,7 @@ async fn write_after_a_reattach_on_an_older_at(harness: Harness, elsewhere: Else
     assert_eq!(pending_root(&harness), None);
 
     let entry = written(&mut jjfsd, "c", b"c\n").await;
-    let result = snapshot_answering_checkouts(&harness, &mut jjfsd, 1, vec![entry]).await;
+    let result = snapshot_after_a_reattach(&harness, &mut jjfsd, 1, vec![entry]).await;
     assert!(result.is_ok(), "{:?}", result.err());
     assert_eq!(harness.wc_files(), ["a", "c", "o", "x", "y"]);
     let wc = harness.wc_commit();
