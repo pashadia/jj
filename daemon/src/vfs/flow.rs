@@ -3373,11 +3373,32 @@ pub(crate) fn settle_failed_publish(
     })
 }
 
-/// A snapshot that jjfsd's `WorkspaceDirty` causes: under the workspace's
-/// command lock, with the configuration of a command there. Its notices
-/// (such as where writes went) wait for the workspace's next command. Call
-/// from a blocking thread.
-pub(crate) fn background_snapshot(daemon: &Daemon, key: &WorkspaceKey) -> Result<(), DaemonError> {
+/// What asked for a background snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// jjfsd's `WorkspaceDirty` (or an attach whose view lags `@`), or a
+    /// retry of a failed snapshot.
+    Dirty,
+    /// The head watcher alone: a poll saw heads other than R's operation.
+    Follow,
+}
+
+/// A snapshot that jjfsd's `WorkspaceDirty` or the head watcher causes:
+/// under the workspace's command lock, with the configuration of a command
+/// there. Its notices (such as where writes went) wait for the workspace's
+/// next command. Call from a blocking thread.
+///
+/// A snapshot that only the head watcher asked for asks jjfsd for nothing
+/// if the working copy is settled at the head by the time it holds the
+/// locks (see [`settled_at_head`]): the poll that woke it ran while a
+/// command was publishing (R moves to the head only after the publish), and
+/// the command has brought the working copy and jjfsd to `@` since. A poll
+/// now would not wake it.
+pub(crate) fn background_snapshot(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    cause: Cause,
+) -> Result<(), DaemonError> {
     let workspace = jjfsd_proto::v1alpha::WorkspaceRef {
         repository_id: key.0.clone(),
         workspace_name: key.1.clone(),
@@ -3389,6 +3410,14 @@ pub(crate) fn background_snapshot(daemon: &Daemon, key: &WorkspaceKey) -> Result
     let _command = super::lock_command(&lock);
     let cached = daemon.workspaces.get(&invocation)?;
     let mut locked = daemon.workspaces.lock(&cached)?;
+    // An error in the check means "not settled": the snapshot runs, and
+    // reports it if it persists.
+    if cause == Cause::Follow && settled_at_head(daemon, key, &mut locked).unwrap_or(false) {
+        // The head watcher decides again at its next poll, rather than
+        // trusting the heads it acted on, should this check ever be wrong.
+        daemon.vfs.follow_was_skipped(key);
+        return Ok(());
+    }
     // No command to tell: the next one gets the notices. The queued ones
     // stay as they are, for that command: they aren't this snapshot's.
     let mut notices = vec![];
@@ -3412,6 +3441,64 @@ pub(crate) fn background_snapshot(daemon: &Daemon, key: &WorkspaceKey) -> Result
     );
     daemon.vfs.queue_notices(key, notices);
     result.map(drop)
+}
+
+/// Whether the working copy of `workspace` is settled at the head: the
+/// operation heads are just R's operation, no checkout is pending, the
+/// working copy records `@`'s commit and tree there, and jjfsd serves that
+/// tree. Then a snapshot without writes would do nothing, and jjfsd's
+/// writes, if any, are reported by its `WorkspaceDirty`.
+///
+/// Caller holds the workspace lock and the workspace's command lock, so
+/// that nothing moves R or `@`'s checkout meanwhile.
+fn settled_at_head(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    workspace: &mut Workspace,
+) -> Result<bool, DaemonError> {
+    let Some(served) = daemon.vfs.sessions.served_root(key) else {
+        return Ok(false);
+    };
+    let repo_loader = workspace.repo_loader().clone();
+    let name = workspace.workspace_name().to_owned();
+    // Reads the state on disk again; dropped without a change.
+    let mut locked = workspace
+        .start_working_copy_mutation()
+        .block_on()
+        .map_err(backend)?;
+    let wc = vfs_locked(&mut locked);
+    if wc.pending().is_some() {
+        return Ok(false);
+    }
+    let recorded = wc.old_operation_id().clone();
+    let heads = repo_loader
+        .op_heads_store()
+        .get_op_heads()
+        .block_on()
+        .map_err(backend)?;
+    if heads != [recorded.clone()] {
+        return Ok(false);
+    }
+    let operation = repo_loader
+        .load_operation(&recorded)
+        .block_on()
+        .map_err(backend)?;
+    let view = operation.view().block_on().map_err(backend)?;
+    let Some(wc_id) = view.get_wc_commit_id(&name) else {
+        return Ok(false);
+    };
+    if wc.old_commit_id() != Some(wc_id) {
+        return Ok(false);
+    }
+    let tree = repo_loader
+        .store()
+        .get_commit(wc_id)
+        .map_err(backend)?
+        .tree();
+    if wc.old_tree().tree_ids_and_labels() != tree.tree_ids_and_labels() {
+        return Ok(false);
+    }
+    Ok(flatten(&tree).block_on().map_err(backend)?.to_bytes() == served)
 }
 
 #[cfg(test)]

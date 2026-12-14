@@ -251,17 +251,22 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         // follow, and not while a retry is pending, so that a failing
         // workspace isn't snapshotted more often than the interval allows.
         let mut follow = false;
-        tokio::select! {
+        // Whether anything but the head watcher asked for this snapshot: a
+        // report from jjfsd or a retry.
+        let mut dirty = tokio::select! {
             biased;
             // jj-daemon stops.
             _ = stopping.wait_for(|stopping| *stopping) => return,
-            () = wake_ups.follow.notified() => follow = retry.is_none(),
+            () = wake_ups.follow.notified() => {
+                follow = retry.is_none();
+                !follow
+            }
             // Not while a retry is pending: jjfsd reports the workspace
             // dirty again after each walk or upload it fails, which would
             // cut the backoff short. The retry covers the report.
-            () = wake_ups.dirty.notified(), if retry.is_none() => {}
-            () = retry_due => {}
-        }
+            () = wake_ups.dirty.notified(), if retry.is_none() => true,
+            () = retry_due => true,
+        };
         let throttle = &daemon.vfs.throttle;
         #[cfg(test)]
         if throttle
@@ -284,8 +289,15 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
             }
         }
         // This snapshot covers every report and follow until now.
-        futures::FutureExt::now_or_never(wake_ups.dirty.notified());
+        dirty |= futures::FutureExt::now_or_never(wake_ups.dirty.notified()).is_some();
         futures::FutureExt::now_or_never(wake_ups.follow.notified());
+        // A wake from the head watcher alone may come from a poll that a
+        // command made stale; the snapshot checks the heads again.
+        let cause = if dirty {
+            super::flow::Cause::Dirty
+        } else {
+            super::flow::Cause::Follow
+        };
         // The attempt counts toward the interval even if it fails before
         // `flow::snapshot` marks a start.
         let attempt_start = throttle.clock().now();
@@ -293,7 +305,9 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         let snapshot = {
             let daemon = daemon.clone();
             let key = key.clone();
-            tokio::task::spawn_blocking(move || super::flow::background_snapshot(&daemon, &key))
+            tokio::task::spawn_blocking(move || {
+                super::flow::background_snapshot(&daemon, &key, cause)
+            })
         };
         let result = match snapshot.await {
             Ok(result) => result,

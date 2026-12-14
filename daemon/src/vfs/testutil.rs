@@ -382,9 +382,27 @@ impl Harness {
     pub fn snapshot(
         &self,
     ) -> impl Future<Output = Result<Arc<ReadonlyRepo>, crate::error::DaemonError>> + use<> {
+        self.snapshot_with(false)
+    }
+
+    /// [`Self::snapshot`], under the workspace's command lock, as a command
+    /// takes it: a background snapshot (say, the one an attach asks for
+    /// when jjfsd's view lags `@`) runs before or after it, not during it.
+    pub fn locked_snapshot(
+        &self,
+    ) -> impl Future<Output = Result<Arc<ReadonlyRepo>, crate::error::DaemonError>> + use<> {
+        self.snapshot_with(true)
+    }
+
+    fn snapshot_with(
+        &self,
+        command_lock: bool,
+    ) -> impl Future<Output = Result<Arc<ReadonlyRepo>, crate::error::DaemonError>> + use<> {
         let daemon = self.daemon().clone();
         let workspace = self.workspace.clone();
         let handle = tokio::task::spawn_blocking(move || {
+            let lock = command_lock.then(|| daemon.vfs.command_lock_of(&super::key_of(&workspace)));
+            let _command = lock.as_deref().map(super::lock_command);
             let entry = super::registry_entry(&daemon, &workspace).unwrap();
             let invocation = super::background_invocation(&daemon, &entry)?;
             let cached = daemon.workspaces.get(&invocation)?;
@@ -470,8 +488,9 @@ impl Harness {
     ) -> impl Future<Output = Result<(), crate::error::DaemonError>> + use<> {
         let daemon = self.daemon().clone();
         let key = super::key_of(&self.workspace);
-        let handle =
-            tokio::task::spawn_blocking(move || super::flow::background_snapshot(&daemon, &key));
+        let handle = tokio::task::spawn_blocking(move || {
+            super::flow::background_snapshot(&daemon, &key, super::flow::Cause::Dirty)
+        });
         async move { handle.await.unwrap() }
     }
 
