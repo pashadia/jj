@@ -23,7 +23,10 @@
 //! 1. asks a [`HeadSource`] for the workspace's latest head (with jj-server:
 //!    `GetWorkspace`). The local source merges several operation heads into
 //!    one, as any command does, which writes that merge operation;
-//! 2. stops if the working copy is at that operation, with nothing pending;
+//! 2. stops if the working copy is at that operation, with nothing pending,
+//!    and the mount shows `@` there (a snapshot whose checkout of `@` jjfsd
+//!    refused leaves the working copy at the head with the mount's writes
+//!    only, see [`shows_at`]);
 //! 3. loads the head: the local operation heads, merged with the source's
 //!    head if it is neither one of them nor behind them, as concurrent
 //!    operations are merged (which writes and publishes the merge);
@@ -292,16 +295,31 @@ fn fetch_inner(
         merged.set(true);
     }
     let name = workspace.workspace_name().to_owned();
-    let (old_operation_id, pending) = {
+    let (old_operation_id, pending, old_commit_id, old_tree) = {
         // Read from disk, as the cached workspace may hold an older state.
         let mut locked = workspace
             .start_working_copy_mutation()
             .block_on()
             .map_err(backend)?;
         let wc = vfs_locked(&mut locked);
-        (wc.old_operation_id().clone(), wc.pending().is_some())
+        (
+            wc.old_operation_id().clone(),
+            wc.pending().is_some(),
+            wc.old_commit_id().cloned(),
+            wc.old_tree().clone(),
+        )
     };
-    if old_operation_id == head && !pending {
+    if old_operation_id == head
+        && !pending
+        && shows_at(
+            daemon,
+            key,
+            &workspace,
+            &head,
+            old_commit_id.as_ref(),
+            &old_tree,
+        )?
+    {
         // Nothing to snapshot: the notices that earlier background
         // snapshots kept for the next command are this fetch's. They are
         // taken once the repository is loaded: if that fails, they stay.
@@ -445,6 +463,52 @@ fn fetch_inner(
         working_copy_commit_id: commit.id().clone(),
         checked_out,
     })
+}
+
+/// Whether the mount shows `@` at `head`, where the working copy is: the
+/// working copy records `@`'s tree (and commit, if any), and an attached
+/// jjfsd serves that tree. A snapshot can leave the working copy at the head with
+/// another tree: one that merged the mount's writes into a moved `@`, and
+/// whose checkout of `@` jjfsd refused for a write made meanwhile. jjfsd
+/// then serves the writes as they were, without the changes made to `@`
+/// elsewhere (or the conflict markers between them), until a snapshot
+/// brings it to `@`. Without an attached jjfsd there is nothing to check
+/// out, and the attach brings the mount to `@`.
+fn shows_at(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    workspace: &Workspace,
+    head: &OperationId,
+    commit_id: Option<&CommitId>,
+    tree: &jj_lib::merged_tree::MergedTree,
+) -> Result<bool, DaemonError> {
+    let Some(served) = daemon.vfs.sessions.served_root(key) else {
+        return Ok(true);
+    };
+    let repo_loader = workspace.repo_loader();
+    let operation = repo_loader
+        .load_operation(head)
+        .block_on()
+        .map_err(backend)?;
+    let view = operation.view().block_on().map_err(backend)?;
+    let Some(wc_id) = view.get_wc_commit_id(workspace.workspace_name()) else {
+        // Nothing to show: the snapshot reports the missing `@`.
+        return Ok(false);
+    };
+    // A working copy that jjfsd's first attach initialized records no
+    // commit yet.
+    if commit_id.is_some_and(|id| id != wc_id) {
+        return Ok(false);
+    }
+    let wc_tree = repo_loader
+        .store()
+        .get_commit(wc_id)
+        .map_err(backend)?
+        .tree();
+    if tree.tree_ids_and_labels() != wc_tree.tree_ids_and_labels() {
+        return Ok(false);
+    }
+    Ok(flatten(&wc_tree).block_on().map_err(backend)?.to_bytes() == served)
 }
 
 /// The working copy's report from `user` (the user's templates), else from
