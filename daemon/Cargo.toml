@@ -54,6 +54,7 @@ tower = { workspace = true }
 
 [dev-dependencies]
 jj-cli-lib = { workspace = true }
+libc = { workspace = true }
 tempfile = { workspace = true }
 # The tonic of jj-server's generated services, for a fake jj-server in tests.
 tonic-jj-server = { package = "tonic", version = "0.12.3" }

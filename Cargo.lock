@@ -4146,6 +4146,7 @@ dependencies = [
  "jj-server-common",
  "jj-server-lib",
  "jjfsd-proto",
+ "libc",
  "pollster",
  "prost 0.14.6",
  "prost-types 0.14.6",
@@ -4166,6 +4167,7 @@ dependencies = [
 name = "jj-daemon-api"
 version = "0.48.0"
 dependencies = [
+ "libc",
  "prost 0.14.6",
  "prost-types 0.14.6",
  "rustix",

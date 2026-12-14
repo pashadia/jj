@@ -440,7 +440,7 @@ fn lock(dir: &Path) -> io::Result<fs::File> {
         .truncate(false)
         .mode(0o600)
         .open(dir.join(LOCK_FILE))?;
-    match file.try_lock() {
+    match jj_daemon_api::endpoint::try_lock_with_wait(&file) {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
@@ -1010,6 +1010,50 @@ mod tests {
         Ledger::new(temp_dir.path().join("other")).unwrap();
         drop(first);
         Ledger::new(dir).unwrap();
+    }
+
+    /// Another thread runs `true` with a child that sleeps for 300 ms
+    /// between fork and exec. Once the child has forked and until it execs,
+    /// it holds every descriptor that was open at the fork, the ledger's lock
+    /// included. Other tests' descriptors too, so the sleep is kept short.
+    #[test]
+    fn test_new_waits_for_a_child_between_fork_and_exec() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().join("transactions");
+        let first = Ledger::new(dir.clone()).unwrap();
+        let (mut forked, forked_writer) = io::pipe().unwrap();
+        let child = std::thread::spawn(move || {
+            let fd = forked_writer.as_raw_fd();
+            let pre_exec = move || {
+                let delay = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 300_000_000,
+                };
+                // SAFETY: write and nanosleep are async-signal-safe, and
+                // `fd` stays open until `status` returns.
+                unsafe {
+                    libc::write(fd, [0_u8].as_ptr().cast(), 1);
+                    libc::nanosleep(&raw const delay, std::ptr::null_mut());
+                }
+                Ok(())
+            };
+            let mut command = std::process::Command::new("true");
+            // SAFETY: `pre_exec` only makes async-signal-safe calls and
+            // allocates nothing.
+            unsafe {
+                command.pre_exec(pre_exec);
+            }
+            command.status().unwrap();
+            drop(forked_writer);
+        });
+        // Fails at EOF if the child never got to pre_exec.
+        forked.read_exact(&mut [0]).unwrap();
+        drop(first);
+        Ledger::new(dir).unwrap();
+        child.join().unwrap();
     }
 
     #[test]
