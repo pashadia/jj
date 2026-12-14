@@ -47,6 +47,7 @@ fn session_with_queue(capacity: usize) -> (Session, Outbound) {
         one_at_a_time: Default::default(),
         closed: tokio::sync::watch::Sender::new(false),
         root: Default::default(),
+        instance_id: String::new(),
     };
     (session, rx)
 }

@@ -117,6 +117,9 @@ pub(crate) struct Session {
     /// The root tree jjfsd serves: from its attach, then from each checkout
     /// it applied.
     root: Mutex<Vec<u8>>,
+    /// The jjfsd process's instance id, from its attach: empty if it sent
+    /// none (a jjfsd older than the field).
+    instance_id: String,
 }
 
 impl Session {
@@ -219,6 +222,7 @@ impl Sessions {
         key: WorkspaceKey,
         outbound: mpsc::Sender<Result<v1alpha::ControlFromDaemon, Status>>,
         root: Vec<u8>,
+        instance_id: String,
     ) -> Arc<Session> {
         let session = Arc::new(Session {
             id: self.next_session.fetch_add(1, Ordering::SeqCst),
@@ -227,6 +231,7 @@ impl Sessions {
             one_at_a_time: tokio::sync::Mutex::new(()),
             closed: tokio::sync::watch::Sender::new(false),
             root: Mutex::new(root),
+            instance_id,
         });
         // A new attach replaces the old stream.
         let old = self
@@ -308,11 +313,13 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Handle::current().block_on(future)
 }
 
-/// Asks the workspace's jjfsd for a snapshot. Call from a blocking thread.
+/// Asks the workspace's jjfsd for a snapshot, and returns it with the
+/// instance id of the jjfsd that answered, if it sent one. Call from a
+/// blocking thread.
 pub(crate) fn snapshot(
     daemon: &Daemon,
     key: &WorkspaceKey,
-) -> Result<v1alpha::SnapshotResult, ControlFailure> {
+) -> Result<(v1alpha::SnapshotResult, Option<String>), ControlFailure> {
     let sessions = &daemon.vfs.sessions;
     let session = sessions.session(key)?;
     let request_id = sessions.next_request_id();
@@ -321,7 +328,10 @@ pub(crate) fn snapshot(
         workspace: Some(workspace_ref(key)),
     });
     let result = match block_on(session.request(request_id, message, SNAPSHOT_TIMEOUT)) {
-        Ok(Answer::Snapshot(result)) => Ok(result),
+        Ok(Answer::Snapshot(result)) => Ok((
+            result,
+            (!session.instance_id.is_empty()).then(|| session.instance_id.clone()),
+        )),
         Ok(Answer::Error(error)) => Err(ControlFailure::Failed(error.message)),
         Ok(Answer::CheckoutDone) => Err(ControlFailure::Unexpected("snapshot")),
         Err(err) => Err(err),
@@ -364,6 +374,15 @@ pub(crate) fn checkout(
     };
     close_if_uncertain(sessions, key, &session, &result);
     result
+}
+
+/// Drops the workspace's session, so that jjfsd attaches again: after a
+/// snapshot's checkout that jjfsd answered with an error, which may follow a
+/// partial retire, the next attach says which instance id jjfsd holds now.
+/// Call from a blocking thread, with the workspace's command lock, so that
+/// no newer session can be the one dropped.
+pub(crate) fn detach(daemon: &Daemon, key: &WorkspaceKey) {
+    daemon.vfs.sessions.close(key);
 }
 
 /// Drops the session after an answer that leaves jjfsd's state unknown, so
@@ -428,16 +447,20 @@ impl VfsControl for Services {
             let daemon = daemon.clone();
             let workspace = workspace.clone();
             let root = attach.root_tree_id.clone();
+            let instance_id = attach.instance_id.clone();
             blocking(move || {
-                super::flow::reconcile_attach(&daemon, &workspace, &root).map_err(Status::from)
+                super::flow::reconcile_attach(&daemon, &workspace, &root, &instance_id)
+                    .map_err(Status::from)
             })
             .await?
         };
         let (outbound, rx) = mpsc::channel(16);
-        let session = daemon
-            .vfs
-            .sessions
-            .attach(key.clone(), outbound, attach.root_tree_id);
+        let session = daemon.vfs.sessions.attach(
+            key.clone(),
+            outbound,
+            attach.root_tree_id,
+            attach.instance_id,
+        );
         let mut reader_closed = session.closed.subscribe();
         let session_closed = session.closed.subscribe();
         let mut reader_stopping = daemon.vfs.stopping.subscribe();

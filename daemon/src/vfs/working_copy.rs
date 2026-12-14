@@ -140,13 +140,26 @@ pub(crate) struct Pending {
     /// What wrote the operation: a snapshot (the mount's writes) or a
     /// command.
     pub kind: PendingKind,
-    /// For a snapshot whose writes went into `@`: the tree the writes were
-    /// made on (`tree` is that tree with the writes), so that they can be
-    /// merged into another `@` again.
+    /// For a snapshot with an operation: the tree the writes were made on
+    /// (`tree` is that tree with the writes), so that an attach on it tells
+    /// that jjfsd didn't apply the checkout, and writes that went into `@`
+    /// can be merged into another `@` again. A record written before
+    /// jj-daemon kept it for every snapshot has one only for writes that
+    /// went into `@`.
     pub base_tree: Option<MergedTree>,
     /// A command's: the transaction it runs in, if any, whose ledger record
     /// is updated once the checkout is settled.
     pub transaction_id: Option<String>,
+    /// A snapshot's: the instance id of the jjfsd process the checkout was
+    /// sent to (see `ControlAttach.instance_id`), if it sent one. None in a
+    /// record written before jj-daemon kept it.
+    pub instance_id: Option<String>,
+    /// A snapshot's whose writes went into another commit than `@` (`@`
+    /// moved away from the change they were made on): `base_tree` is then
+    /// only the tree they were made on, and `commit_id` is `@`, not the
+    /// commit with the writes. False in a record written before jj-daemon
+    /// kept it, which has a base tree only for writes that went into `@`.
+    pub writes_elsewhere: bool,
 }
 
 /// What wrote a pending checkout's operation.
@@ -198,8 +211,9 @@ fn read_pending(
             Some("command") => PendingKind::Command,
             Some(_) => return Err(format!("{prefix}kind")),
         },
-        // Absent when the writes didn't go into `@`; malformed is an error,
-        // as for the other fields.
+        // Absent without an operation, or in a record of an older jj-daemon
+        // whose writes didn't go into `@`; malformed is an error, as for the
+        // other fields.
         base_tree: {
             let base = format!("{prefix}base_");
             let present = ["tree_ids", "conflict_labels"]
@@ -211,6 +225,13 @@ fn read_pending(
             }
         },
         transaction_id: hex("transaction_id").map(str::to_owned),
+        instance_id: hex("instance_id").map(str::to_owned),
+        writes_elsewhere: match doc.get(&format!("{prefix}writes_elsewhere")) {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| format!("{prefix}writes_elsewhere"))?,
+        },
     }))
 }
 
@@ -242,6 +263,12 @@ fn write_pending(doc: &mut toml_edit::DocumentMut, prefix: &str, pending: &Pendi
     }
     if let Some(id) = &pending.transaction_id {
         doc[&format!("{prefix}transaction_id")] = toml_edit::value(id.as_str());
+    }
+    if let Some(id) = &pending.instance_id {
+        doc[&format!("{prefix}instance_id")] = toml_edit::value(id.as_str());
+    }
+    if pending.writes_elsewhere {
+        doc[&format!("{prefix}writes_elsewhere")] = toml_edit::value(true);
     }
 }
 

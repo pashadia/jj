@@ -223,7 +223,12 @@ pub(crate) const CHECKOUT_UNCERTAIN: &str = "VFS_CHECKOUT_UNCERTAIN";
 /// * the pending root: jjfsd applied that checkout. Its operation, if any, is published, and
 ///   the working copy records its tree (see [`settle_applied_with`]);
 /// * the working copy's root: jjfsd didn't apply it, and the record is
-///   dropped;
+///   dropped. Except a snapshot's whose operation is unpublished: jjfsd may
+///   have restarted and lost its writes (even on this tree, if `@` moved to
+///   a commit with the same tree), or may still hold them, perhaps changed
+///   since. The record stays, and this returns false, for
+///   [`settle_on_snapshot_base`], which never drops it unmerged unless
+///   jjfsd is known to hold the writes still;
 /// * anything else: the record stays, and this returns false.
 ///
 /// Returns whether nothing is pending any more. Caller holds the workspace
@@ -244,6 +249,12 @@ pub(crate) const CHECKOUT_UNCERTAIN: &str = "VFS_CHECKOUT_UNCERTAIN";
 /// * with the local stores, the operation can't be read any more (`jj op
 ///   abandon`, `jj util gc`): the writes, which are in the tree jjfsd
 ///   serves, are recorded again (see [`record_lost_writes`]).
+///
+/// On the working copy's root, a snapshot's record whose operation heads
+/// can't be read (a jj-server that doesn't answer) fails the snapshot or
+/// attach too, and the record stays: whether its operation is published,
+/// and so whether dropping it would lose writes, is unknown. jjfsd retries
+/// the attach.
 pub(crate) fn settle_pending(
     daemon: &Daemon,
     workspace: &mut Workspace,
@@ -306,6 +317,14 @@ pub(crate) fn settle_pending(
         .to_bytes()
         == served
     {
+        // An unpublished snapshot's operation is never dropped unmerged
+        // (see [`settle_on_snapshot_base`]): jjfsd, which didn't apply the
+        // checkout, may have restarted and lost the writes, even though it
+        // serves the working copy's tree (`@` moved to a commit with that
+        // tree, say).
+        if is_unpublished_snapshot(&repo_loader, &pending)? {
+            return Ok(false);
+        }
         // Read before the record goes: if that fails, the record stays.
         let outcome = dropped_outcome(&repo_loader, claim.is_none(), &pending)?;
         log_dropped(key, &pending);
@@ -625,7 +644,8 @@ struct WcRecord<'a> {
 /// the next snapshot merges later writes into `@` against that tree, and
 /// brings the mount to `@`.
 ///
-/// If the writes went into `@` (`base_tree`), they go where
+/// If the writes went into `@` (`base_tree`, without `writes_elsewhere`),
+/// they go where
 /// [`record_writes`] puts writes made on that commit (see [`choose_target`]):
 /// into `@` if `@` is still that change or descends from it, else into that
 /// change, with the same notice (`@` moved elsewhere, as with `jj edit`).
@@ -686,7 +706,11 @@ fn merge_after_move(
             return Ok((head.op_id().clone(), head_wc.id().clone()));
         }
         let mut notice = None;
-        let rewritten = match &applied.base_tree {
+        let into_at = applied
+            .base_tree
+            .as_ref()
+            .filter(|_| !applied.writes_elsewhere);
+        let rewritten = match into_at {
             Some(base_tree) => 'rewrite: {
                 // The writes' change at head, as `record_writes` resolves it.
                 // The change of the commit they were written into (`@` then),
@@ -1262,52 +1286,80 @@ fn log_unpublishable(key: &WorkspaceKey, id: &OperationId, err: &DaemonError) {
 
 /// What [`settle_on_snapshot_base`] did with a pending snapshot.
 enum OnSnapshotBase {
-    /// jjfsd doesn't serve the tree its writes were made on, or nothing is
-    /// pending: [`drop_unsettled`] settles it.
+    /// Nothing shows that jjfsd still holds the writes, or nothing is
+    /// pending: [`drop_unsettled`] settles it, merging an unpublished
+    /// operation.
     No,
-    /// jjfsd serves that tree, and only a snapshot tells whether it still
-    /// holds the writes: the record stays for it.
+    /// Only a snapshot tells whether jjfsd still holds the writes: the
+    /// record stays for it.
     Left,
-    /// jjfsd serves that tree and still holds the writes: the record is
-    /// dropped, and the snapshot records them. With the dropped operation
-    /// and its rewrite of `@`, if they load: recording the same writes on
-    /// the same head within the same second gives that very commit, which
-    /// jj-lib refuses to write again, so the snapshot merges that operation
-    /// with the head instead (as after a refused publish; see
-    /// [`record_writes`]).
+    /// jjfsd still holds the writes: the snapshot records them, and its
+    /// record replaces this one (dropped at once if it has no entries). With the dropped operation and the commit it
+    /// wrote them into, if they load: recording the same writes on the same
+    /// head within the same second gives that very commit, which jj-lib
+    /// refuses to write again, so the snapshot merges that operation with
+    /// the head instead (as after a refused publish; see [`record_writes`]).
     Dropped(Option<(Operation, Commit)>),
 }
 
-/// Settles, when it can, a pending snapshot that [`settle_pending`]
-/// couldn't settle and that jjfsd serves the base of: `served` is the root
-/// of the tree its writes were made on (`base_tree`), which is not the
-/// tree the working copy records. The writes were made on a third tree, or
-/// on `@`'s tree at head while the working copy was behind.
+/// Whether `pending` is a snapshot's with an operation that is neither
+/// published nor gone: one that may hold the only record of the mount's
+/// writes. An error reading the operation heads fails the caller and keeps
+/// the record.
+fn is_unpublished_snapshot(
+    repo_loader: &jj_lib::repo::RepoLoader,
+    pending: &Pending,
+) -> Result<bool, DaemonError> {
+    let Some(id) = &pending.operation_id else {
+        return Ok(false);
+    };
+    Ok(kind_of(repo_loader, pending)? == PendingKind::Snapshot
+        && !is_published(repo_loader, id)?
+        && !is_lost(repo_loader, id))
+}
+
+/// Settles, when it can, a pending snapshot whose checkout jjfsd didn't
+/// apply (it serves another root than the pending one; see
+/// [`settle_pending`]). `instance_id` is the attached jjfsd's (see
+/// `ControlAttach.instance_id`), and `entries` are a snapshot's, on
+/// `served`; None for an attach.
 ///
-/// jjfsd then either didn't apply the checkout, and still holds the writes
-/// as dirty entries on that tree; or it applied it, retiring them, and
-/// restarted on a root `ListWorkspaces` gave that happens to be that tree
-/// (`@`'s at head, when the writes were made on it), and the writes are
-/// only in the pending operation. [`drop_unsettled`] assumes the latter and
-/// merges that operation into `@`: in the former case, the next snapshot
-/// would merge the same writes again, from jjfsd's entries (a conflict
-/// gets each side twice).
+/// The invariant: a snapshot's unpublished operation is dropped unmerged
+/// only when the jjfsd that holds its writes is known to hold them still.
+/// Otherwise ([`OnSnapshotBase::No`]) [`drop_unsettled`] merges it, so that
+/// writes jjfsd retired, or lost in a restart, are never left only in an
+/// unpublished operation. jjfsd retires no write until a checkout with
+/// `keep_entries_after_gen`, so:
 ///
-/// `entries` (a snapshot's, on `served`) tell the two apart: a jjfsd that
-/// didn't apply the checkout reports an entry at, or above, every path the
-/// writes changed, as it retires none until a checkout with
-/// `keep_entries_after_gen`. The record is then dropped, and the snapshot
-/// records the writes, once (in the dropped operation, if it is the same
-/// rewrite). Otherwise (a restarted jjfsd, which keeps no
-/// entries) it returns [`OnSnapshotBase::No`], for [`drop_unsettled`].
-/// Without entries (an attach), the record stays for the snapshot that
-/// follows the attach.
+/// * the record's instance id and the attached jjfsd's, both known: the
+///   same process still holds every write, and the snapshot records them
+///   from its entries, whatever paths those are (it reports no entry for a
+///   name created and removed since the base) and whatever tree it serves.
+///   The operation is superseded: left unpublished, with the newer content
+///   winning without a conflict. Another process holds none of them: the
+///   operation is merged.
+/// * either id unknown (a jjfsd older than the field, or a record written
+///   before jj-daemon kept it): only a snapshot on the tree the writes were
+///   made on (`base_tree`) can tell, if it reports an entry at, or above,
+///   every path the writes changed. Then jjfsd still holds them, or it
+///   restarted and every path was written again since, which this can't
+///   tell apart and where recording what the mount serves loses nothing it
+///   shows. Otherwise the operation is merged: the snapshot's entries, new
+///   writes made since a restart, go on top of its writes (a path both
+///   wrote with different content is a conflict, as nothing tells which is
+///   newer).
+///
+/// An attach leaves the record for the snapshot that follows it, where the
+/// entries decide, unless the ids already tell that the operation must be
+/// merged.
 fn settle_on_snapshot_base(
     workspace: &mut Workspace,
     key: &WorkspaceKey,
     served: &[u8],
     entries: Option<&[jjfsd_proto::v1alpha::ChangedEntry]>,
+    instance_id: Option<&str>,
 ) -> Result<OnSnapshotBase, DaemonError> {
+    let repo_loader = workspace.repo_loader().clone();
     let mut locked = workspace
         .start_working_copy_mutation()
         .block_on()
@@ -1316,58 +1368,90 @@ fn settle_on_snapshot_base(
     let Some(pending) = wc.pending().cloned() else {
         return Ok(OnSnapshotBase::No);
     };
-    let Some(base_tree) = &pending.base_tree else {
+    let Some(id) = pending.operation_id.clone() else {
         return Ok(OnSnapshotBase::No);
     };
-    if flatten(base_tree).block_on().map_err(backend)?.to_bytes() != served {
+    if !is_unpublished_snapshot(&repo_loader, &pending)? {
         return Ok(OnSnapshotBase::No);
+    }
+    let known = pending
+        .instance_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .zip(instance_id.filter(|id| !id.is_empty()));
+    match known {
+        Some((recorded, attached)) if recorded != attached => {
+            return Ok(OnSnapshotBase::No);
+        }
+        Some(_) => {}
+        None => {
+            let Some(base_tree) = &pending.base_tree else {
+                return Ok(OnSnapshotBase::No);
+            };
+            if flatten(base_tree).block_on().map_err(backend)?.to_bytes() != served {
+                return Ok(OnSnapshotBase::No);
+            }
+            if let Some(entries) = entries {
+                let held = diff_paths(base_tree, &pending.tree).iter().all(|path| {
+                    entries.iter().any(|entry| {
+                        let at = entry.repo_path.as_str();
+                        at.is_empty()
+                            || path == at
+                            || path
+                                .strip_prefix(at)
+                                .is_some_and(|below| below.starts_with('/'))
+                    })
+                });
+                if !held {
+                    return Ok(OnSnapshotBase::No);
+                }
+            }
+        }
     }
     let Some(entries) = entries else {
         return Ok(OnSnapshotBase::Left);
     };
-    let held = diff_paths(base_tree, &pending.tree).iter().all(|path| {
-        entries.iter().any(|entry| {
-            let at = entry.repo_path.as_str();
-            at.is_empty()
-                || path == at
-                || path
-                    .strip_prefix(at)
-                    .is_some_and(|below| below.starts_with('/'))
-        })
-    });
-    if !held {
-        return Ok(OnSnapshotBase::No);
+    eprintln!(
+        "jj-daemon: workspace {} of repository {}: jjfsd still holds the writes of pending \
+         operation {}, whose checkout it didn't apply, so the snapshot records them; that \
+         operation is superseded and stays unpublished",
+        key.1,
+        key.0,
+        id.hex()
+    );
+    // The record goes once the snapshot's own record replaces it (see
+    // [`record_writes`]): if recording fails, and jjfsd then crashes, it
+    // still names the writes. Without entries nothing replaces it, and
+    // jjfsd holds nothing of the operation: it goes now.
+    if entries.is_empty() {
+        wc.clear_pending().map_err(backend)?;
     }
-    if let Some(id) = &pending.operation_id {
-        // jjfsd may also have applied the checkout, restarted on this tree,
-        // and had every path written again since: this can't tell, and the
-        // snapshot records what the mount serves either way.
-        eprintln!(
-            "jj-daemon: workspace {} of repository {}: jjfsd has writes on every path that \
-             pending operation {} changed, so the snapshot records them; dropping the record of \
-             that operation, which is not merged",
-            key.1,
-            key.0,
-            id.hex()
-        );
-    }
-    wc.clear_pending().map_err(backend)?;
-    let repo_loader = workspace.repo_loader();
-    let written = pending
-        .operation_id
-        .as_ref()
-        .zip(pending.commit_id.as_ref())
-        .and_then(|(operation_id, commit_id)| {
-            let operation = repo_loader.load_operation(operation_id).block_on().ok()?;
-            let commit = repo_loader.store().get_commit(commit_id).ok()?;
+    let store = repo_loader.store();
+    let written = repo_loader
+        .load_operation(&id)
+        .block_on()
+        .ok()
+        .and_then(|operation| {
+            // The commit with the writes: `@` in the operation, unless they
+            // went elsewhere, where the operation names it.
+            let commit = if pending.writes_elsewhere {
+                writes_in_of(&operation, store).map(|(commit, _)| commit)
+            } else {
+                pending
+                    .commit_id
+                    .as_ref()
+                    .and_then(|commit_id| store.get_commit(commit_id).ok())
+            }?;
             Some((operation, commit))
         });
     Ok(OnSnapshotBase::Dropped(written))
 }
 
-/// Drops a pending checkout that [`settle_pending`] couldn't settle: jjfsd
-/// serves neither its tree nor the working copy's (a restarted jjfsd serves
-/// `@` at head, which another machine or mount moved meanwhile).
+/// Drops a pending checkout that [`settle_pending`] couldn't settle, and
+/// [`settle_on_snapshot_base`] couldn't show jjfsd still holds the writes
+/// of: jjfsd didn't apply it, and may have restarted (a restarted jjfsd
+/// serves `@` at head, which another machine or mount may have moved
+/// meanwhile, or the working copy's tree).
 ///
 /// A snapshot's operation that isn't published may hold writes that jjfsd
 /// retired before it restarted: they are merged into the current `@` (see
@@ -1543,12 +1627,16 @@ fn log_merged_unsettled(key: &WorkspaceKey, id: &OperationId, merged: &Operation
 }
 
 /// Reconciles the working copy with the tree jjfsd says it serves when it
-/// attaches. First a pending checkout is settled from `root` (see
-/// [`settle_pending`]); one that jjfsd serves neither side of is dropped,
-/// except a snapshot whose base jjfsd serves, which stays for the snapshot
-/// that follows (see [`settle_on_snapshot_base`]): the attach then returns
-/// true. Then, if `root` is `@`'s tree at head (a restarted jjfsd serves
-/// what `ListWorkspaces` gives), the working copy records `@`.
+/// attaches, as the jjfsd process `instance_id` (empty if it sent none).
+/// First a pending checkout is settled from `root` (see [`settle_pending`]).
+/// A snapshot's unpublished operation whose checkout jjfsd didn't apply
+/// either stays for the snapshot that follows, whose entries tell whether
+/// jjfsd still holds its writes (see [`settle_on_snapshot_base`]): the
+/// attach then returns true; or, if nothing can show that (another jjfsd
+/// process, or no snapshot on the tree the writes were made on), is merged
+/// into `@` at once (see [`drop_unsettled`]). Any other record jjfsd didn't
+/// apply is dropped. Then, if `root` is `@`'s tree at head (a restarted
+/// jjfsd serves what `ListWorkspaces` gives), the working copy records `@`.
 ///
 /// Any root is accepted: a view behind the working copy or `@` is not an
 /// error. Returns whether the view lags `@`, so that the caller brings it
@@ -1559,6 +1647,7 @@ pub(crate) fn reconcile_attach(
     daemon: &Daemon,
     workspace: &jjfsd_proto::v1alpha::WorkspaceRef,
     root: &[u8],
+    instance_id: &str,
 ) -> Result<bool, DaemonError> {
     let entry = super::registry_entry(daemon, workspace)
         .map_err(|status| DaemonError::precondition("VFS_NOT_SERVED", status.message()))?;
@@ -1583,7 +1672,13 @@ pub(crate) fn reconcile_attach(
     // that follows the attach (see [`settle_on_snapshot_base`]).
     let mut left = false;
     if matches!(settled, Ok(false)) {
-        settled = match settle_on_snapshot_base(&mut workspace, &workspace_key, root, None) {
+        settled = match settle_on_snapshot_base(
+            &mut workspace,
+            &workspace_key,
+            root,
+            None,
+            Some(instance_id),
+        ) {
             Ok(OnSnapshotBase::Left) => {
                 left = true;
                 Ok(true)
@@ -1926,7 +2021,8 @@ fn snapshot_once(
 ) -> Result<Snapshotted, DaemonError> {
     let key = key_of_invocation(invocation);
     daemon.vfs.snapshot_started(&key);
-    let result = control::snapshot(daemon, &key).map_err(control_error)?;
+    // With the instance id of the jjfsd that answered.
+    let (result, instance_id) = control::snapshot(daemon, &key).map_err(control_error)?;
     // A checkout whose answer was lost, or whose record a failure left:
     // the base tells whether jjfsd applied it; on the tree a pending
     // snapshot's writes were made on, the entries do.
@@ -1944,6 +2040,7 @@ fn snapshot_once(
             &key,
             &result.base_root_tree_id,
             Some(&result.entries),
+            instance_id.as_deref(),
         )? {
             OnSnapshotBase::Dropped(written) => dropped = written,
             OnSnapshotBase::No | OnSnapshotBase::Left => drop_unsettled(
@@ -2013,6 +2110,7 @@ fn snapshot_once(
         &immutability,
         claim.as_ref(),
         &result,
+        instance_id.as_deref(),
         dropped,
     )?;
     let mut snapshotted = recorded.snapshotted;
@@ -2202,6 +2300,7 @@ fn record_writes(
     immutability: &Immutability<'_>,
     claim: Option<&crate::server::Claim>,
     result: &jjfsd_proto::v1alpha::SnapshotResult,
+    instance_id: Option<&str>,
     dropped: Option<(Operation, Commit)>,
 ) -> Result<WritesRecorded, DaemonError> {
     let key = &key_of_invocation(invocation);
@@ -2345,8 +2444,10 @@ fn record_writes(
         let mut notice = None;
         // Whether merging the writes made new conflicts, in this attempt.
         let new_conflicts;
-        // The tree the writes were merged into, if they went into `@`.
-        let mut redo_base = None;
+        // Whether the writes went into a rewrite of `@` at head (merged
+        // three ways with the tree they were made on); otherwise into another
+        // commit, or the fallback's merge.
+        let mut into_at = false;
         let (recorded, wc_id) = if let Some(Target {
             commit: target,
             at,
@@ -2451,7 +2552,7 @@ fn record_writes(
                 previous = Some((unpublished.operation().clone(), written_to.clone()));
             }
             if at && !on_top && !matches!(recorded, Recorded::Nothing) {
-                redo_base = Some(base_tree.clone());
+                into_at = true;
             }
             if at && new_tree_conflicts && !unknown_base && !matches!(recorded, Recorded::Nothing) {
                 notice = Some(format!(
@@ -2682,18 +2783,27 @@ fn record_writes(
         // lost, its next attach tells, and the operation is published then.
         // After a refused publish, this replaces the refused operation's
         // record: jjfsd serves the same tree for both.
+        let pending = Pending {
+            // Nothing to publish: the working copy records the head.
+            at_operation_id: operation_id.is_none().then(|| head.op_id().clone()),
+            root: with_writes_root.clone(),
+            tree: with_writes.clone(),
+            commit_id: Some(wc_id.clone()),
+            kind: crate::vfs::working_copy::PendingKind::Snapshot,
+            // The tree the writes were made on, wherever they went: if
+            // the answer is lost, an attach on it tells that jjfsd
+            // didn't apply the checkout.
+            base_tree: operation_id.is_some().then(|| base_tree.clone()),
+            transaction_id: None,
+            // The jjfsd that answered the snapshot, which the checkout
+            // goes to: if it attaches again, it still holds every write
+            // it didn't apply.
+            instance_id: instance_id.map(str::to_owned),
+            writes_elsewhere: operation_id.is_some() && !into_at,
+            operation_id,
+        };
         vfs_locked(&mut locked)
-            .record_pending(Pending {
-                // Nothing to publish: the working copy records the head.
-                at_operation_id: operation_id.is_none().then(|| head.op_id().clone()),
-                operation_id,
-                root: with_writes_root.clone(),
-                tree: with_writes.clone(),
-                commit_id: Some(wc_id.clone()),
-                kind: crate::vfs::working_copy::PendingKind::Snapshot,
-                base_tree: redo_base,
-                transaction_id: None,
-            })
+            .record_pending(pending.clone())
             .map_err(backend)?;
         // Retire the entries the snapshot saw, keeping later ones on top of W
         // (see above). Once: after a refused publish, jjfsd serves W already.
@@ -2709,7 +2819,36 @@ fn record_writes(
                     // The re-attach publishes it.
                     return Err(uncertain_checkout(err));
                 }
-                clear_refused(key, vfs_locked(&mut locked).clear());
+                if pending.operation_id.is_none() {
+                    clear_refused(key, vfs_locked(&mut locked).clear());
+                    return Err(control_error(err));
+                }
+                // The operation holds writes jjfsd didn't retire, or retired
+                // in part: the record stays, with the instance id of the
+                // jjfsd that answered the snapshot, for the next snapshot or
+                // attach to supersede or merge it (see
+                // [`settle_on_snapshot_base`]), so that a jjfsd that exits now
+                // loses none of them. An answered failure may come after
+                // jjfsd retired some entries (its apply pass failed halfway),
+                // which its instance id then no longer vouches for: the
+                // session is dropped, so that jjfsd attaches again with the
+                // id it holds now (a new one after such a failure; see
+                // `ControlAttach.instance_id`).
+                if matches!(err, ControlFailure::Failed(_) | ControlFailure::Dirty(_)) {
+                    control::detach(daemon, key);
+                }
+                eprintln!(
+                    "jj-daemon: workspace {} of repository {}: the checkout of snapshot operation \
+                     {} failed ({}); its record stays, for the next snapshot or attach to settle",
+                    key.1,
+                    key.0,
+                    pending
+                        .operation_id
+                        .as_ref()
+                        .map(|id| id.hex())
+                        .unwrap_or_default(),
+                    err
+                );
                 return Err(control_error(err));
             }
             retired = true;
@@ -3037,6 +3176,8 @@ fn follow(
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
             transaction_id: None,
+            instance_id: None,
+            writes_elsewhere: false,
         };
         match check_out_recorded(daemon, key, wc, pending, None) {
             Ok(()) => {}
@@ -3156,6 +3297,8 @@ pub(crate) fn check_out_before_publish(
             kind: PendingKind::Command,
             base_tree: None,
             transaction_id: transaction_id.map(str::to_owned),
+            instance_id: None,
+            writes_elsewhere: false,
         };
         check_out_recorded(daemon, &key, &mut { wc }, pending, None)
     };
