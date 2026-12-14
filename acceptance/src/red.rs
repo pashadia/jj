@@ -53,7 +53,13 @@ pub enum Need {
     /// needs it, so the process code (`waitid` with `WNOWAIT`) runs on Linux
     /// only. FUSE implies it.
     Linux,
+    /// [`SMALL_FS`] names a directory with `local/` and `server/`, each a
+    /// small filesystem of its own that the test may fill.
+    SmallFs,
 }
+
+/// The variable for [`Need::SmallFs`].
+pub const SMALL_FS: &str = "JJ_ACCEPTANCE_SMALL_FS";
 
 /// Everything a test on a full stack needs: every binary and FUSE.
 pub const STACK_LOCAL: &[Need] = &[
@@ -151,6 +157,15 @@ fn missing(needs: &[Need]) -> Vec<String> {
             Need::Linux => {
                 if !cfg!(target_os = "linux") {
                     missing.push(format!("needs Linux (this is {})", std::env::consts::OS));
+                }
+            }
+            Need::SmallFs => {
+                if std::env::var_os(SMALL_FS).is_none_or(|dir| dir.is_empty()) {
+                    missing.push(format!(
+                        "{SMALL_FS} is unset: it names a directory with `local/` and `server/`, \
+                         each a small filesystem of its own that the test fills (see \
+                         acceptance/README.md)"
+                    ));
                 }
             }
         }

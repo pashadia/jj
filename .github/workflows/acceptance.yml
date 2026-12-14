@@ -213,6 +213,15 @@ jobs:
           ls -l "$(command -v fusermount3)" /dev/fuse
           fusermount3 --version
 
+      # disk_full fills jjfsd's state directory: one small filesystem per
+      # backend, as the two may run at the same time.
+      - name: Set up small filesystems
+        run: |
+          for backend in local server; do
+            sudo mkdir -p "/mnt/small-fs/$backend"
+            sudo mount -t tmpfs -o "size=16m,uid=$(id -u),gid=$(id -g),mode=0700" tmpfs "/mnt/small-fs/$backend"
+          done
+
       - name: Build jj-server and its CLI
         working-directory: ext/jj-server
         run: cargo build --locked -p jj-server --bin jj-server -p cli --bin jj
@@ -245,6 +254,7 @@ jobs:
           JJ_DAEMON_BIN: ${{ runner.temp }}/bins/jj-daemon
           JJFSD_BIN: ${{ runner.temp }}/bins/jjfsd
           JJ_BIN: ${{ runner.temp }}/bins/jj
+          JJ_ACCEPTANCE_SMALL_FS: /mnt/small-fs
         run: cargo nextest run --profile acceptance -p jj-acceptance
       - name: Report
         if: always()
