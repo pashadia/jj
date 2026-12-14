@@ -761,7 +761,7 @@ fn merge_after_move(
             Err(err) => return Err(err),
         }
     }
-    Err(DaemonError::precondition(
+    let mut err = DaemonError::precondition(
         if claim.is_some() {
             crate::server::WORKSPACE_MOVED_ON_SERVER
         } else {
@@ -772,7 +772,9 @@ fn merge_after_move(
              the writes, and jj-daemon records them at the next snapshot",
             name.as_symbol()
         ),
-    ))
+    );
+    err.hints.push(KEPT_WRITES_HINT.to_owned());
+    Err(err)
 }
 
 /// The operation attribute with which a snapshot's operation names the
@@ -1947,10 +1949,17 @@ fn kept_moving(name: &WorkspaceName, err: DaemonError) -> DaemonError {
              snapshot. The mount keeps the writes, and jj-daemon records them at the next snapshot",
             name.as_symbol()
         ),
-        hints: vec![],
+        // The refusal's own hint says nothing was changed: here the mount
+        // kept the writes.
+        hints: vec![KEPT_WRITES_HINT.to_owned()],
         ..err
     }
 }
+
+/// The hint of a snapshot that gave up publishing while the mount keeps its
+/// writes: they aren't lost, and the next snapshot records them.
+const KEPT_WRITES_HINT: &str = "Nothing is lost: run `jj status` once the other jj process or \
+                                mount has stopped publishing, and it records the mount's writes.";
 
 /// Whether `err` refused a snapshot's publish because another machine or
 /// mount published first: in jj-server, a move of the workspace's record;

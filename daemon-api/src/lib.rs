@@ -109,6 +109,19 @@ pub mod reason {
     /// stopped or failed while it published the operation, so the
     /// transaction may or may not have been applied.
     pub const TRANSACTION_UNRESOLVED: &str = "TRANSACTION_UNRESOLVED";
+    /// `FAILED_PRECONDITION`: in a workspace whose repository is in
+    /// jj-server, another client moved the workspace's record (its `@`) to
+    /// an operation this command or snapshot didn't build on. A command
+    /// changed nothing and may be run again once the other change is
+    /// published. A VFS snapshot that gave up after several attempts says
+    /// whether the mount keeps its writes; if it does, the next snapshot
+    /// records them.
+    pub const WORKSPACE_MOVED_ON_SERVER: &str = "WORKSPACE_MOVED_ON_SERVER";
+    /// `FAILED_PRECONDITION`: with the local stores, another jj process or
+    /// mount published an operation while a VFS snapshot was being
+    /// recorded, in every attempt. The mount keeps the writes, and the next
+    /// snapshot records them.
+    pub const VFS_HEAD_MOVED: &str = "VFS_HEAD_MOVED";
 }
 
 /// Environment variables a client may forward in `ResolveInvocation`, plus

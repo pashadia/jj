@@ -69,7 +69,7 @@ use crate::error::DaemonError;
 
 /// The reason of the error when jj-server's record of a workspace is at an
 /// operation the command didn't build on.
-pub const WORKSPACE_MOVED_ON_SERVER: &str = "WORKSPACE_MOVED_ON_SERVER";
+pub const WORKSPACE_MOVED_ON_SERVER: &str = jj_daemon_api::reason::WORKSPACE_MOVED_ON_SERVER;
 
 /// The reason of the error when objects written in jj-server's client
 /// library couldn't be sent to jj-server.
@@ -533,7 +533,7 @@ pub fn publish_alone(repo_loader: &RepoLoader, operation: &Operation) -> Result<
 }
 
 /// The reason [`publish_on_heads`] refuses with.
-pub const HEAD_MOVED: &str = "VFS_HEAD_MOVED";
+pub const HEAD_MOVED: &str = jj_daemon_api::reason::VFS_HEAD_MOVED;
 
 /// [`publish_alone`], only if `operation` builds on every operation head:
 /// otherwise another process (another mount's jj-daemon) published first,
