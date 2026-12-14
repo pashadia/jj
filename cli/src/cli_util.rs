@@ -1122,47 +1122,18 @@ impl WorkspaceCommandEnvironment {
     #[cfg(feature = "git")]
     #[instrument(skip_all)]
     pub fn base_ignores(&self, store: &Store) -> Result<Arc<GitIgnoreFile>, GitIgnoreError> {
-        let get_excludes_file_path = |config: &gix::config::File| -> Option<PathBuf> {
-            // TODO: maybe use path() and interpolate(), which can process non-utf-8
-            // path on Unix.
-            if let Some(value) = config.string("core.excludesFile") {
-                let home_dir = self.command.config_env().home_dir();
-                let path = str::from_utf8(&value)
-                    .ok()
-                    .map(|value| jj_lib::file_util::expand_home_path(value, home_dir))?;
-                // The configured path is usually absolute, but if it's relative,
-                // the "git" command would read the file at the work-tree directory.
-                Some(self.workspace_root().join(path))
-            } else {
-                xdg_config_home().map(|x| x.join("git").join("ignore"))
-            }
-        };
-
-        fn xdg_config_home() -> Option<PathBuf> {
-            if let Ok(x) = std::env::var("XDG_CONFIG_HOME")
-                && !x.is_empty()
-            {
-                return Some(PathBuf::from(x));
-            }
-            etcetera::home_dir().ok().map(|home| home.join(".config"))
-        }
-
-        let mut git_ignores = GitIgnoreFile::empty();
-        if let Ok(git_backend) = jj_lib::git::get_git_backend(store) {
-            let git_repo = git_backend.git_repo();
-            if let Some(excludes_file_path) = get_excludes_file_path(&git_repo.config_snapshot()) {
-                git_ignores = git_ignores.chain_with_file(RepoPath::root(), excludes_file_path)?;
-            }
-            git_ignores = git_ignores.chain_with_file(
-                RepoPath::root(),
-                git_backend.git_repo_path().join("info").join("exclude"),
-            )?;
-        } else if let Ok(git_config) = gix::config::File::from_globals()
-            && let Some(excludes_file_path) = get_excludes_file_path(&git_config)
-        {
-            git_ignores = git_ignores.chain_with_file(RepoPath::root(), excludes_file_path)?;
-        }
-        Ok(git_ignores)
+        // The files come from `base_ignore_files`, so that whoever else needs
+        // their bytes (jj-daemon sends them to its VFS mount) reads exactly
+        // these, in this order.
+        base_ignore_files(
+            store,
+            self.command.config_env().home_dir(),
+            self.workspace_root(),
+        )?
+        .iter()
+        .try_fold(GitIgnoreFile::empty(), |chain, file| {
+            chain.chain(RepoPath::root(), &file.path, &file.content)
+        })
     }
 
     pub fn template_aliases_map(&self) -> &TemplateAliasesMap {
@@ -4843,6 +4814,195 @@ pub fn shell_quote(s: &str) -> Cow<'_, str> {
     // shlex::try_quote fails if `s` has a nul byte, which
     // shouldn't usually happen. Fall back to unquoted on error.
     shlex::try_quote(s).unwrap_or(s.into())
+}
+
+/// A file of the base ignore rules of a workspace: stock jj's global excludes
+/// file and the repository's `.git/info/exclude`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseIgnoreFile {
+    /// Where the file was read from.
+    pub path: PathBuf,
+    /// The file's bytes as read.
+    pub content: Vec<u8>,
+}
+
+/// The files that make up the base ignore rules of the workspace at
+/// `workspace_root` whose repository is behind `store`, lowest precedence
+/// first, with the bytes that were read: the global excludes file
+/// (`core.excludesFile`, else `$XDG_CONFIG_HOME/git/ignore`, else
+/// `$HOME/.config/git/ignore`), then the backing git repository's
+/// `info/exclude`. A file that does not exist is left out. `home_dir` expands
+/// a leading `~/` in `core.excludesFile`. `WorkspaceCommandHelper::base_ignores`
+/// chains exactly these files, so the two cannot drift.
+#[cfg(feature = "git")]
+pub fn base_ignore_files(
+    store: &Store,
+    home_dir: Option<&Path>,
+    workspace_root: &Path,
+) -> Result<Vec<BaseIgnoreFile>, GitIgnoreError> {
+    fn xdg_config_home() -> Option<PathBuf> {
+        if let Ok(x) = std::env::var("XDG_CONFIG_HOME")
+            && !x.is_empty()
+        {
+            return Some(PathBuf::from(x));
+        }
+        etcetera::home_dir().ok().map(|home| home.join(".config"))
+    }
+
+    base_ignore_files_with_config_home(store, home_dir, workspace_root, xdg_config_home())
+}
+
+/// [`base_ignore_files`] with the directory that holds `git/ignore` given
+/// instead of read from `$XDG_CONFIG_HOME` and `$HOME`, which tests cannot
+/// change safely.
+#[cfg(feature = "git")]
+pub fn base_ignore_files_with_config_home(
+    store: &Store,
+    home_dir: Option<&Path>,
+    workspace_root: &Path,
+    config_home: Option<PathBuf>,
+) -> Result<Vec<BaseIgnoreFile>, GitIgnoreError> {
+    let mut files = vec![];
+    for path in base_ignore_file_paths(store, home_dir, workspace_root, config_home, None) {
+        // Like `GitIgnoreFile::chain_with_file`: a path that is not a file is
+        // skipped.
+        if path.is_file() {
+            let content = std::fs::read(&path).map_err(|source| GitIgnoreError::ReadFile {
+                path: path.clone(),
+                source,
+            })?;
+            files.push(BaseIgnoreFile { path, content });
+        }
+    }
+    Ok(files)
+}
+
+/// The paths of the base ignore files, lowest precedence first, whether they
+/// exist or not: [`base_ignore_files_with_config_home`] reads them. The global
+/// excludes file comes from `core.excludesFile` as the repository's git
+/// configuration has it, which gix loads with this process's environment; with
+/// `global_git_config` given (loaded from another environment, see
+/// [`global_git_config_with_environment`]), that file replaces the global
+/// layers of the repository's configuration, and the repository's own layers
+/// stay on top of it.
+#[cfg(feature = "git")]
+pub fn base_ignore_file_paths(
+    store: &Store,
+    home_dir: Option<&Path>,
+    workspace_root: &Path,
+    config_home: Option<PathBuf>,
+    global_git_config: Option<gix::config::File>,
+) -> Vec<PathBuf> {
+    let get_excludes_file_path = |config: &gix::config::File| -> Option<PathBuf> {
+        // TODO: maybe use path() and interpolate(), which can process non-utf-8
+        // path on Unix.
+        if let Some(value) = config.string("core.excludesFile") {
+            let path = str::from_utf8(&value)
+                .ok()
+                .map(|value| jj_lib::file_util::expand_home_path(value, home_dir))?;
+            // The configured path is usually absolute, but if it's relative,
+            // the "git" command would read the file at the work-tree directory.
+            Some(workspace_root.join(path))
+        } else {
+            config_home.as_ref().map(|x| x.join("git").join("ignore"))
+        }
+    };
+
+    let mut paths = vec![];
+    if let Ok(git_backend) = jj_lib::git::get_git_backend(store) {
+        let git_repo = git_backend.git_repo();
+        let snapshot = git_repo.config_snapshot();
+        let excludes_file_path = match global_git_config {
+            Some(globals) => {
+                get_excludes_file_path(&with_repository_layers(globals, snapshot.plumbing()))
+            }
+            None => get_excludes_file_path(&snapshot),
+        };
+        if let Some(excludes_file_path) = excludes_file_path {
+            paths.push(excludes_file_path);
+        }
+        paths.push(git_backend.git_repo_path().join("info").join("exclude"));
+    } else if let Some(git_config) =
+        global_git_config.or_else(|| gix::config::File::from_globals().ok())
+        && let Some(excludes_file_path) = get_excludes_file_path(&git_config)
+    {
+        paths.push(excludes_file_path);
+    }
+    paths
+}
+
+/// `globals` with the sections of `repository_config` that do not come from
+/// the global layers (the repository's own, and the environment's overrides)
+/// on top.
+#[cfg(feature = "git")]
+fn with_repository_layers(
+    mut globals: gix::config::File,
+    repository_config: &gix::config::File,
+) -> gix::config::File {
+    use gix::config::Source;
+    let mut own = repository_config.clone();
+    let global_ids: Vec<_> = own
+        .sections_and_ids()
+        .filter(|(section, _)| {
+            matches!(
+                section.meta().source,
+                Source::GitInstallation | Source::System | Source::Git | Source::User
+            )
+        })
+        .map(|(_, id)| id)
+        .collect();
+    for id in global_ids {
+        own.remove_section_by_id(id);
+    }
+    globals
+        .append(own)
+        .expect("appending a section list cannot fail");
+    globals
+}
+
+/// The global git configuration (system, `$XDG_CONFIG_HOME/git/config`,
+/// `~/.gitconfig`, or `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM`) as git and
+/// gix resolve it in a process whose environment is `env`.
+#[cfg(feature = "git")]
+pub fn global_git_config_with_environment(
+    env: &std::collections::HashMap<String, String>,
+    home_dir: Option<&Path>,
+) -> Result<gix::config::File, Box<dyn std::error::Error + Send + Sync>> {
+    use gix::config::file::Metadata;
+    use gix::config::source::Kind;
+
+    let mut lookup = |name: &str| env.get(name).map(std::ffi::OsString::from);
+    let metas = [Kind::GitInstallation, Kind::System, Kind::Global]
+        .iter()
+        .flat_map(|kind| kind.sources())
+        .filter_map(|source| {
+            let path = source
+                .storage_location(&mut lookup)
+                .and_then(|p| p.is_file().then_some(p));
+            Metadata {
+                path,
+                source: *source,
+                level: 0,
+                trust: gix::sec::Trust::Full,
+            }
+            .into()
+        })
+        .collect::<Vec<Metadata>>();
+    let options = gix::config::file::init::Options {
+        includes: gix::config::file::includes::Options::follow_without_conditional(home_dir),
+        ..Default::default()
+    };
+    Ok(gix::config::File::from_paths_metadata(metas, options)?.unwrap_or_default())
+}
+
+/// Without the `git` feature there are no base ignore rules.
+#[cfg(not(feature = "git"))]
+pub fn base_ignore_files(
+    _store: &Store,
+    _home_dir: Option<&Path>,
+    _workspace_root: &Path,
+) -> Result<Vec<BaseIgnoreFile>, GitIgnoreError> {
+    Ok(vec![])
 }
 
 #[cfg(test)]
