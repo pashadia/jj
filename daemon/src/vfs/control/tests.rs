@@ -172,7 +172,7 @@ async fn fill_queue(session: &Session) {
             .outbound
             .send(Ok(v1alpha::ControlFromDaemon {
                 msg: Some(snapshot_request(0)),
-                trace_context: Default::default(),
+                ..Default::default()
             }))
             .await
             .unwrap();
