@@ -45,6 +45,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::time::Duration;
 
 use crate::fixture;
@@ -217,13 +218,20 @@ impl Stack {
     /// in the mount. A missing feature fails with `RED:` at the first step
     /// that needs it.
     pub fn start(backend: Backend) -> Self {
-        Self::start_with(backend, false, launch::JJFSD_LOG)
+        Self::start_with(backend, false, launch::JJFSD_LOG, None)
+    }
+
+    /// [`Stack::start`], with jjfsd's state directory (`--state-dir`) at
+    /// `jjfsd_state` instead of under the temporary root, so that a test
+    /// can put it on a filesystem of its own.
+    pub fn start_with_jjfsd_state(backend: Backend, jjfsd_state: PathBuf) -> Self {
+        Self::start_with(backend, false, launch::JJFSD_LOG, Some(jjfsd_state))
     }
 
     /// [`Stack::start`], with jjfsd logging every FUSE request it receives
     /// ([`launch::JJFSD_LOG_REQUESTS`]; see [`Stack::jjfsd_log`]).
     pub fn start_logging_requests(backend: Backend) -> Self {
-        Self::start_with(backend, false, launch::JJFSD_LOG_REQUESTS)
+        Self::start_with(backend, false, launch::JJFSD_LOG_REQUESTS, None)
     }
 
     /// [`Stack::start`], with jj-server's store in SQLite under the
@@ -232,10 +240,15 @@ impl Stack {
     /// the same repositories and workspaces. On the local backend, the same
     /// as [`Stack::start`].
     pub fn start_restartable(backend: Backend) -> Self {
-        Self::start_with(backend, true, launch::JJFSD_LOG)
+        Self::start_with(backend, true, launch::JJFSD_LOG, None)
     }
 
-    fn start_with(backend: Backend, restartable: bool, jjfsd_log: &'static str) -> Self {
+    fn start_with(
+        backend: Backend,
+        restartable: bool,
+        jjfsd_log: &'static str,
+        jjfsd_state: Option<PathBuf>,
+    ) -> Self {
         let ctx = Ctx::new();
         let root = ctx.root.clone();
         let mut stack = Self {
@@ -243,7 +256,7 @@ impl Stack {
             mount: root.join("mnt"),
             socket: root.join("run/d.sock"),
             registry: root.join("registry.toml"),
-            jjfsd_state: root.join("jjfsd-state"),
+            jjfsd_state: jjfsd_state.unwrap_or_else(|| root.join("jjfsd-state")),
             backing: None,
             fixture_commit: String::new(),
             server: None,
@@ -905,6 +918,17 @@ impl Stack {
             Process::Jjfsd => self.jjfsd.as_mut(),
         };
         child.expect("the process is not running").kill();
+    }
+
+    /// Stops `process` with SIGTERM, as a clean shutdown does, and gives it
+    /// `grace` to exit before SIGKILL. Returns how it ended.
+    pub fn stop(&mut self, process: Process, grace: Duration) -> ExitStatus {
+        let child = match process {
+            Process::JjServer => self.server.as_mut().map(|server| &mut server.child),
+            Process::JjDaemon => self.daemon.as_mut(),
+            Process::Jjfsd => self.jjfsd.as_mut(),
+        };
+        child.expect("the process is not running").stop(grace)
     }
 
     /// Starts `process` again after [`Stack::kill`]. jj-server starts again
