@@ -553,6 +553,12 @@ fn start_daemon(dir: &Path, socket: &Path) -> (Services, tokio::sync::oneshot::S
     // No head watcher unless a test starts one: it would race with the
     // requests a test expects.
     daemon.vfs.heads.set(super::heads::HeadPoll::Off);
+    // The excludes' git configuration must not depend on the developer's or
+    // CI's `~/.gitconfig`, nor on the test process's environment.
+    daemon
+        .vfs
+        .isolate_git_config
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let services = Services(Arc::new(daemon));
     let listener = UnixListener::bind(socket).unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

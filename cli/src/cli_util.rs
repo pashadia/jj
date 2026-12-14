@@ -4862,37 +4862,82 @@ pub fn base_ignore_files_with_config_home(
     workspace_root: &Path,
     config_home: Option<PathBuf>,
 ) -> Result<Vec<BaseIgnoreFile>, GitIgnoreError> {
-    let mut files = vec![];
-    for path in base_ignore_file_paths(store, home_dir, workspace_root, config_home, None) {
-        // Like `GitIgnoreFile::chain_with_file`: a path that is not a file is
-        // skipped.
-        if path.is_file() {
-            let content = std::fs::read(&path).map_err(|source| GitIgnoreError::ReadFile {
-                path: path.clone(),
-                source,
-            })?;
-            files.push(BaseIgnoreFile { path, content });
-        }
-    }
-    Ok(files)
+    let paths = base_ignore_paths(store, home_dir, workspace_root, config_home);
+    read_base_ignore_files(&paths)
 }
 
-/// The paths of the base ignore files, lowest precedence first, whether they
-/// exist or not: [`base_ignore_files_with_config_home`] reads them. The global
-/// excludes file comes from `core.excludesFile` as the repository's git
-/// configuration has it, which gix loads with this process's environment; with
-/// `global_git_config` given (loaded from another environment, see
-/// [`global_git_config_with_environment`]), that file replaces the global
-/// layers of the repository's configuration, and the repository's own layers
-/// stay on top of it.
+/// The paths [`base_ignore_files_with_config_home`] reads, lowest precedence
+/// first, whether or not the files exist: the global excludes file (when one
+/// can be named) and the backing git repository's `info/exclude`.
+///
+/// `core.excludesFile` comes from the git configuration that the repository's
+/// backend loaded when it was opened, which a long-lived process keeps; see
+/// [`base_ignore_paths_reloading`] for one that reads it again.
 #[cfg(feature = "git")]
-pub fn base_ignore_file_paths(
+pub fn base_ignore_paths(
+    store: &Store,
+    home_dir: Option<&Path>,
+    workspace_root: &Path,
+    config_home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let Ok(paths) = ignore_paths::<std::convert::Infallible>(
+        store,
+        home_dir,
+        workspace_root,
+        config_home,
+        None,
+        &|_, _| Ok(None),
+    );
+    paths
+}
+
+/// [`base_ignore_paths`] with the git configuration read again from disk, so
+/// that a changed `core.excludesFile` is seen: the repository is opened afresh
+/// with the backend's own options (strict config included, as in stock jj)
+/// changed by `adjust`. A configuration that no longer opens is an error,
+/// never a silent fallback to the old one.
+#[cfg(feature = "git")]
+pub fn base_ignore_paths_reloading(
     store: &Store,
     home_dir: Option<&Path>,
     workspace_root: &Path,
     config_home: Option<PathBuf>,
     global_git_config: Option<gix::config::File>,
-) -> Vec<PathBuf> {
+    adjust: &dyn Fn(gix::open::Options) -> gix::open::Options,
+) -> Result<Vec<PathBuf>, Box<dyn std::error::Error + Send + Sync>> {
+    ignore_paths(
+        store,
+        home_dir,
+        workspace_root,
+        config_home,
+        global_git_config,
+        &|git_repo, git_repo_path| {
+            gix::ThreadSafeRepository::open_opts(
+                git_repo_path,
+                adjust(git_repo.open_options().clone().open_path_as_is(true)),
+            )
+            .map(|repo| Some(repo.to_thread_local()))
+            .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)
+        },
+    )
+}
+
+/// Gives the repository whose configuration to use instead of the backend's,
+/// if any.
+#[cfg(feature = "git")]
+type ReopenRepo<'a, E> = &'a dyn Fn(&gix::Repository, &Path) -> Result<Option<gix::Repository>, E>;
+
+/// The shared body: `reopen` gives the repository whose configuration to use
+/// instead of the backend's, if any.
+#[cfg(feature = "git")]
+fn ignore_paths<E>(
+    store: &Store,
+    home_dir: Option<&Path>,
+    workspace_root: &Path,
+    config_home: Option<PathBuf>,
+    global_git_config: Option<gix::config::File>,
+    reopen: ReopenRepo<'_, E>,
+) -> Result<Vec<PathBuf>, E> {
     let get_excludes_file_path = |config: &gix::config::File| -> Option<PathBuf> {
         // TODO: maybe use path() and interpolate(), which can process non-utf-8
         // path on Unix.
@@ -4911,6 +4956,8 @@ pub fn base_ignore_file_paths(
     let mut paths = vec![];
     if let Ok(git_backend) = jj_lib::git::get_git_backend(store) {
         let git_repo = git_backend.git_repo();
+        let reloaded = reopen(&git_repo, git_backend.git_repo_path())?;
+        let git_repo = reloaded.as_ref().unwrap_or(&git_repo);
         let snapshot = git_repo.config_snapshot();
         let excludes_file_path = match global_git_config {
             Some(globals) => {
@@ -4928,7 +4975,28 @@ pub fn base_ignore_file_paths(
     {
         paths.push(excludes_file_path);
     }
-    paths
+    Ok(paths)
+}
+
+/// Reads the base ignore files at `paths`, as [`GitIgnoreFile::chain_with_file`]
+/// does: a path that is not a file is skipped, and a file that cannot be read
+/// is an error.
+#[cfg(feature = "git")]
+pub fn read_base_ignore_files(paths: &[PathBuf]) -> Result<Vec<BaseIgnoreFile>, GitIgnoreError> {
+    let mut files = vec![];
+    for path in paths {
+        if path.is_file() {
+            let content = std::fs::read(path).map_err(|source| GitIgnoreError::ReadFile {
+                path: path.clone(),
+                source,
+            })?;
+            files.push(BaseIgnoreFile {
+                path: path.clone(),
+                content,
+            });
+        }
+    }
+    Ok(files)
 }
 
 /// `globals` with the sections of `repository_config` that do not come from
