@@ -59,6 +59,17 @@ pub struct Published {
     pub notices: Vec<String>,
 }
 
+/// Why `before_publish` stopped a publish. Either way the operation is left
+/// written but unpublished.
+#[derive(Debug)]
+pub enum BeforePublishError {
+    /// Nothing was applied: the operation is never published.
+    NotApplied(DaemonError),
+    /// It may have been applied (jjfsd may have checked the new `@` out),
+    /// and the operation may be published later.
+    Uncertain(DaemonError),
+}
+
 /// Publishes `tx` with `description` in the workspace `workspace`. The
 /// caller holds the workspace lock.
 ///
@@ -69,13 +80,13 @@ pub struct Published {
 /// operation this one builds on, the operation stays unpublished and the
 /// error is returned.
 ///
-/// `before_publish` is called with the written operation before it is
-/// published; a VFS workspace checks the new `@` out on jjfsd there. An
-/// error from it leaves the operation unpublished and is returned. An error
-/// with reason `VFS_CHECKOUT_UNCERTAIN` calls `publishing` first: the
-/// operation may still be published later. Otherwise `publishing` is called
-/// once publishing starts: from then on, the operation may be in the
-/// operation log even if this returns an error.
+/// `before_publish` is called with the workspace and the written operation
+/// before it is published; a VFS workspace checks the new `@` out on jjfsd
+/// there. An error from it leaves the operation unpublished and is returned.
+/// [`BeforePublishError::Uncertain`] calls `publishing` first: the operation
+/// may still be published later. Otherwise `publishing` is called once
+/// publishing starts: from then on, the operation may be in the operation log
+/// even if this returns an error.
 ///
 /// # Errors
 ///
@@ -85,10 +96,10 @@ pub struct Published {
 pub fn publish(
     tx: Transaction,
     description: &str,
-    _workspace: &Workspace,
+    workspace: &mut Workspace,
     _invocation: &Invocation,
     claim: Option<&Claim>,
-    before_publish: impl FnOnce(&Operation) -> Result<(), DaemonError>,
+    before_publish: impl FnOnce(&mut Workspace, &Operation) -> Result<(), BeforePublishError>,
     publishing: impl FnOnce(),
 ) -> Result<Published, DaemonError> {
     let unpublished = tx
@@ -106,16 +117,19 @@ pub fn publish(
             return Err(err);
         }
     };
-    if let Err(err) = before_publish(unpublished.operation()) {
+    if let Err(err) = before_publish(workspace, unpublished.operation()) {
         // Kept in the stores, but not published.
         drop(unpublished.leave_unpublished());
-        if err.reason == crate::vfs::flow::CHECKOUT_UNCERTAIN {
-            // jjfsd may have applied the checkout: the operation is
-            // published when jjfsd attaches again with the new tree. So the
-            // outcome is unknown, as when publishing fails half-way.
-            publishing();
-        }
-        return Err(err);
+        return Err(match err {
+            BeforePublishError::NotApplied(err) => err,
+            BeforePublishError::Uncertain(err) => {
+                // jjfsd may have applied the checkout: the operation is
+                // published when jjfsd attaches again with the new tree. So
+                // the outcome is unknown, as when publishing fails half-way.
+                publishing();
+                err
+            }
+        });
     }
     publishing();
     let repo = match claim.zip(checked.as_ref()) {
@@ -151,6 +165,8 @@ pub fn publish(
 pub fn publish_operation(
     unpublished: UnpublishedOperation,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    #[cfg(test)]
+    injected_head_update_failure(unpublished.operation())?;
     // Updating the operation heads adds the new head before it removes the
     // old ones, so an error here may come after the operation is a head.
     unpublished
@@ -174,6 +190,8 @@ pub fn publish_written_operation(
         .load_operation(id)
         .block_on()
         .map_err(DaemonError::internal)?;
+    #[cfg(test)]
+    injected_head_update_failure(&operation)?;
     match claim {
         Some(claim) => {
             let checked = claim.check(&operation)?;
@@ -181,6 +199,36 @@ pub fn publish_written_operation(
         }
         None => crate::server::publish_alone(repo_loader, &operation),
     }
+}
+
+/// Operations on top of these operations fail to publish, at the head
+/// update and before they become heads, this many more times. For tests;
+/// keyed by parent, so that tests running at the same time don't meet.
+#[cfg(test)]
+static HEAD_UPDATE_FAILURES: std::sync::Mutex<Vec<(OperationId, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Makes the next `count` publishes of operations whose parents include
+/// `parent` fail at the head update, before the operation becomes a head.
+#[cfg(test)]
+pub(crate) fn fail_head_updates(parent: OperationId, count: usize) {
+    HEAD_UPDATE_FAILURES.lock().unwrap().push((parent, count));
+}
+
+/// The failure [`fail_head_updates`] asks for, if any, for `operation`.
+#[cfg(test)]
+fn injected_head_update_failure(operation: &Operation) -> Result<(), DaemonError> {
+    let mut failures = HEAD_UPDATE_FAILURES.lock().unwrap();
+    let Some((_, count)) = failures
+        .iter_mut()
+        .find(|(parent, count)| *count > 0 && operation.parent_ids().contains(parent))
+    else {
+        return Ok(());
+    };
+    *count -= 1;
+    Err(DaemonError::internal(
+        "test failure at the operation heads update",
+    ))
 }
 
 #[cfg(test)]
@@ -261,7 +309,7 @@ mod tests {
     fn test_concurrent_publishes_are_accepted() {
         let temp_dir = tempfile::tempdir().unwrap();
         let (config, settings) = settings();
-        let (workspace, repo) =
+        let (mut workspace, repo) =
             Workspace::init_simple(&settings, temp_dir.path(), WorkspaceName::DEFAULT)
                 .block_on()
                 .unwrap();
@@ -285,20 +333,20 @@ mod tests {
         let first = publish(
             first,
             "first",
-            &workspace,
+            &mut workspace,
             &invocation,
             None,
-            |_| Ok(()),
+            |_, _| Ok(()),
             || {},
         )
         .unwrap();
         let second = publish(
             second,
             "second",
-            &workspace,
+            &mut workspace,
             &invocation,
             None,
-            |_| Ok(()),
+            |_, _| Ok(()),
             || {},
         )
         .unwrap();

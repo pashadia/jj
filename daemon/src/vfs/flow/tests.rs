@@ -1034,6 +1034,30 @@ async fn test_reattach_with_the_old_root_drops_the_pending_checkout() {
 }
 
 /// The flattened root tree jjfsd serves for `tree`.
+/// The `before_publish` of a command that publishes as `execute` does: it
+/// checks the new `@` out on jjfsd first.
+fn before_publish<'a>(
+    daemon: &'a crate::service::Daemon,
+    invocation: &'a crate::invocation::Invocation,
+) -> impl FnOnce(
+    &mut jj_lib::workspace::Workspace,
+    &jj_lib::operation::Operation,
+) -> Result<(), crate::publish::BeforePublishError>
++ 'a {
+    move |workspace, operation| {
+        super::check_out_before_publish(
+            daemon,
+            workspace,
+            invocation,
+            true,
+            operation,
+            None,
+            &mut vec![],
+            &mut crate::vfs::HeldNotices::default(),
+        )
+    }
+}
+
 fn root_of(tree: &jj_lib::merged_tree::MergedTree) -> Vec<u8> {
     crate::vfs::flatten::flatten(tree)
         .block_on()
@@ -1287,6 +1311,7 @@ async fn test_snapshot_settles_a_pending_checkout_from_its_base() {
             commit_id: None,
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         })
         .unwrap();
     // jjfsd applied it.
@@ -1976,6 +2001,7 @@ async fn test_settled_follow_records_its_operation() {
             commit_id: Some(moved.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         })
         .unwrap();
     jjfsd.root = root_of(&moved.tree());
@@ -2813,7 +2839,7 @@ async fn test_command_checkout_answer_lost_is_published_on_reattach() {
         let entry = crate::vfs::registry_entry(&daemon, &workspace_ref).unwrap();
         let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
         let cached = daemon.workspaces.get(&invocation).unwrap();
-        let workspace = daemon.workspaces.lock(&cached).unwrap();
+        let mut workspace = daemon.workspaces.lock(&cached).unwrap();
         let repo = workspace
             .repo_loader()
             .load_at_head(None)
@@ -2835,12 +2861,10 @@ async fn test_command_checkout_answer_lost_is_published_on_reattach() {
         let result = crate::publish::publish(
             tx,
             "new empty commit",
-            &workspace,
+            &mut workspace,
             &invocation,
             None,
-            |operation| {
-                super::check_out_before_publish(&daemon, &workspace, &invocation, true, operation)
-            },
+            before_publish(&daemon, &invocation),
             || publishing = true,
         );
         (result.map(drop), publishing)
@@ -3166,7 +3190,7 @@ fn server_command(
         let entry = crate::vfs::registry_entry(&daemon, &workspace_ref).unwrap();
         let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
         let cached = daemon.workspaces.get(&invocation).unwrap();
-        let workspace = daemon.workspaces.lock(&cached).unwrap();
+        let mut workspace = daemon.workspaces.lock(&cached).unwrap();
         let claim = crate::server::Claim::of(&workspace, &invocation.settings)
             .unwrap()
             .unwrap();
@@ -3195,12 +3219,10 @@ fn server_command(
         crate::publish::publish(
             tx,
             "new commit",
-            &workspace,
+            &mut workspace,
             &invocation,
             Some(&claim),
-            |operation| {
-                super::check_out_before_publish(&daemon, &workspace, &invocation, true, operation)
-            },
+            before_publish(&daemon, &invocation),
             || {},
         )
         .map(drop)
@@ -3610,7 +3632,7 @@ async fn test_server_refused_command_is_not_published_later() {
         let entry = crate::vfs::registry_entry(&daemon, &workspace_ref).unwrap();
         let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
         let cached = daemon.workspaces.get(&invocation).unwrap();
-        let workspace = daemon.workspaces.lock(&cached).unwrap();
+        let mut workspace = daemon.workspaces.lock(&cached).unwrap();
         let claim = crate::server::Claim::of(&workspace, &invocation.settings)
             .unwrap()
             .unwrap();
@@ -3634,12 +3656,10 @@ async fn test_server_refused_command_is_not_published_later() {
         crate::publish::publish(
             tx,
             "new empty commit",
-            &workspace,
+            &mut workspace,
             &invocation,
             Some(&claim),
-            |operation| {
-                super::check_out_before_publish(&daemon, &workspace, &invocation, true, operation)
-            },
+            before_publish(&daemon, &invocation),
             || {},
         )
         .map(drop)
@@ -3862,6 +3882,7 @@ async fn test_settle_of_an_already_published_operation() {
             commit_id: Some(moved.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         },
     );
     jjfsd.root = root_of(&moved.tree());
@@ -3898,6 +3919,7 @@ async fn test_settle_of_an_unpublishable_operation_drops_the_record() {
             commit_id: None,
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         },
     );
     // jjfsd applied that checkout.
@@ -4150,6 +4172,7 @@ async fn test_settle_of_a_lost_snapshot_records_its_writes_again() {
             commit_id: Some(written.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         },
     );
     // jjfsd applied that checkout.
@@ -4448,6 +4471,7 @@ async fn test_lost_snapshot_and_new_writes_on_a_moved_at_keep_its_change() {
             commit_id: Some(lost_commit.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         },
     );
     jjfsd.root = root_of(&with_writes);
@@ -4821,6 +4845,7 @@ async fn test_settle_after_another_mount_published_keeps_one_at() {
             commit_id: Some(written_wc.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: Some(wc.tree()),
+            transaction_id: None,
         },
     );
     jjfsd.root = root_of(&with_writes);
@@ -5083,6 +5108,7 @@ async fn write_on_a_third_tree_with_a_pending_snapshot(harness: Harness, elsewhe
             commit_id: Some(written_wc.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: Some(wc.tree()),
+            transaction_id: None,
         },
     );
     move_at_elsewhere(
@@ -5311,6 +5337,7 @@ async fn test_a_failed_background_snapshot_keeps_what_it_settled() {
             commit_id: Some(written_commit.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         },
     );
     jjfsd.root = root_of(&with_writes);
@@ -5382,6 +5409,7 @@ async fn test_lost_snapshot_of_an_abandoned_change_doesnt_revive_it() {
             commit_id: Some(lost_commit.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         },
     );
     jjfsd.root = root_of(&with_writes);
@@ -5423,7 +5451,7 @@ async fn refused_command(harness: &Harness) -> (ScriptedJjfsd, Vec<u8>) {
         let entry = crate::vfs::registry_entry(&daemon, &workspace_ref).unwrap();
         let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
         let cached = daemon.workspaces.get(&invocation).unwrap();
-        let workspace = daemon.workspaces.lock(&cached).unwrap();
+        let mut workspace = daemon.workspaces.lock(&cached).unwrap();
         let claim = crate::server::Claim::of(&workspace, &invocation.settings)
             .unwrap()
             .unwrap();
@@ -5447,12 +5475,10 @@ async fn refused_command(harness: &Harness) -> (ScriptedJjfsd, Vec<u8>) {
         crate::publish::publish(
             tx,
             "new empty commit",
-            &workspace,
+            &mut workspace,
             &invocation,
             Some(&claim),
-            |operation| {
-                super::check_out_before_publish(&daemon, &workspace, &invocation, true, operation)
-            },
+            before_publish(&daemon, &invocation),
             || {},
         )
         .map(drop)
@@ -5547,6 +5573,7 @@ async fn test_write_after_an_unpublishable_command_is_recorded() {
             commit_id: None,
             kind: crate::vfs::working_copy::PendingKind::Command,
             base_tree: None,
+            transaction_id: None,
         },
     );
     // jjfsd applied that checkout, and the mount writes on it.
@@ -5676,6 +5703,7 @@ async fn settle_published_snapshot_with_faulty_op_heads(
         commit_id: Some(x_wc.id().clone()),
         kind: crate::vfs::working_copy::PendingKind::Snapshot,
         base_tree: Some(base.tree()),
+        transaction_id: None,
     };
     let fault = match fault {
         crate::vfs::testutil::OpHeadsFault::Stale(_) => {
@@ -5834,6 +5862,7 @@ async fn write_after_a_dropped_record_on_an_older_at(harness: Harness, elsewhere
             commit_id: None,
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: None,
+            transaction_id: None,
         },
     );
     drop(jjfsd);
@@ -6071,6 +6100,7 @@ fn pending_snapshot(
             commit_id: Some(written_wc.id().clone()),
             kind: crate::vfs::working_copy::PendingKind::Snapshot,
             base_tree: into_at.then(|| wc.tree()),
+            transaction_id: None,
         },
     );
     jjfsd.root = root_of(&with_writes);
@@ -7516,4 +7546,660 @@ async fn test_server_snapshot_refuses_a_file_jj_server_does_not_have() {
     assert!(err.message.contains("names no object"), "{err:?}");
     jjfsd.expect_no_request().await;
     assert_eq!(harness.repo().op_id(), &before);
+}
+
+/// How [`spawn_command`]'s publish fails.
+#[derive(Clone, Copy)]
+enum PublishFailure {
+    None,
+    /// After the checkout, at the head update, before the operation
+    /// becomes a head, this many times (the command's publish, then the
+    /// publishes that settle it).
+    BeforeHead(usize),
+    /// As `BeforeHead(1)`, but the error says what jj-server answers when
+    /// another machine moved the workspace's record.
+    MovedOnServer,
+    /// After the operation became a head, as when removing the old heads
+    /// fails.
+    AfterHead,
+}
+
+/// What [`spawn_command`]'s command did.
+struct CommandOutcome {
+    result: Result<(), crate::error::DaemonError>,
+    /// Whether the publish started.
+    publishing: bool,
+    /// What `settle_failed_publish` made of a failed publish.
+    failed: Option<super::FailedPublish>,
+}
+
+/// Runs a command that makes a new empty `@` (operation "new empty
+/// commit"), published as `execute` publishes it: the new `@` is checked out
+/// on jjfsd first, and a publish that fails after that is settled with
+/// `settle_failed_publish`, whose outcome makes the error.
+fn spawn_command(
+    harness: &Harness,
+    failure: PublishFailure,
+) -> tokio::task::JoinHandle<CommandOutcome> {
+    let daemon = harness.daemon().clone();
+    let workspace_ref = harness.workspace.clone();
+    match failure {
+        PublishFailure::BeforeHead(count) => {
+            crate::publish::fail_head_updates(harness.repo().op_id().clone(), count);
+        }
+        PublishFailure::MovedOnServer => {
+            crate::publish::fail_head_updates(harness.repo().op_id().clone(), 1);
+        }
+        PublishFailure::None | PublishFailure::AfterHead => {}
+    }
+    tokio::task::spawn_blocking(move || {
+        let entry = crate::vfs::registry_entry(&daemon, &workspace_ref).unwrap();
+        let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
+        let lock = daemon
+            .vfs
+            .command_lock_of(&super::key_of_invocation(&invocation));
+        let _command = crate::vfs::lock_command(&lock);
+        let cached = daemon.workspaces.get(&invocation).unwrap();
+        let mut workspace = daemon.workspaces.lock(&cached).unwrap();
+        let repo = workspace
+            .repo_loader()
+            .load_at_head(None)
+            .block_on()
+            .unwrap();
+        let name = workspace.workspace_name().to_owned();
+        let mut tx = repo.start_transaction();
+        let root_commit = repo.store().root_commit_id().clone();
+        let new = tx
+            .repo_mut()
+            .new_commit(vec![root_commit], repo.store().empty_merged_tree())
+            .set_description("new")
+            .write()
+            .block_on()
+            .unwrap();
+        tx.repo_mut().set_wc_commit(name, new.id().clone()).unwrap();
+        tx.repo_mut().rebase_descendants().block_on().unwrap();
+        let mut publishing = false;
+        let mut ready = None;
+        let published = crate::publish::publish(
+            tx,
+            "new empty commit",
+            &mut workspace,
+            &invocation,
+            None,
+            |workspace, operation| {
+                super::check_out_before_publish(
+                    &daemon,
+                    workspace,
+                    &invocation,
+                    true,
+                    operation,
+                    None,
+                    &mut vec![],
+                    &mut crate::vfs::HeldNotices::default(),
+                )?;
+                ready = Some(operation.id().clone());
+                Ok(())
+            },
+            || publishing = true,
+        );
+        let published = match failure {
+            PublishFailure::AfterHead => published.and_then(|_| {
+                Err(crate::error::DaemonError::internal(
+                    "test failure after the operation heads were updated",
+                ))
+            }),
+            PublishFailure::MovedOnServer => published.map_err(|err| crate::error::DaemonError {
+                reason: crate::server::WORKSPACE_MOVED_ON_SERVER,
+                ..err
+            }),
+            _ => published,
+        };
+        let (result, failed) = match (published, ready) {
+            (Ok(_), _) => (Ok(()), None),
+            (Err(err), None) => (Err(err), None),
+            (Err(err), Some(operation_id)) => {
+                let failed = super::settle_failed_publish(
+                    &daemon,
+                    &mut workspace,
+                    &invocation,
+                    &operation_id,
+                    &err,
+                );
+                (Err(failed.error(err)), Some(failed))
+            }
+        };
+        CommandOutcome {
+            result,
+            publishing,
+            failed,
+        }
+    })
+}
+
+/// A command's publish fails after jjfsd checked its new `@` out, and jj-server
+/// answers that another machine moved the workspace, so the operation didn't
+/// become a head. jj-daemon checks the old tree out on jjfsd again and forgets
+/// the record: the command failed and changed nothing, and the next snapshot
+/// doesn't publish it after all.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_command_refused_by_the_server_reverts_the_mount() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    harness.unique_head();
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let old_root = jjfsd.root.clone();
+    let command = spawn_command(&harness, PublishFailure::MovedOnServer);
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.keep_entries_after_gen, None);
+    assert_ne!(checkout.root_tree_id, old_root);
+    // The mount is brought back, strictly, so that no write is lost.
+    let revert = answer_checkout(&mut jjfsd).await;
+    assert_eq!(revert.root_tree_id, old_root);
+    assert_eq!(revert.keep_entries_after_gen, None);
+    let CommandOutcome { result, failed, .. } = command.await.unwrap();
+    assert_eq!(failed, Some(super::FailedPublish::Reverted));
+    let err = result.unwrap_err();
+    assert!(err.message.contains("changed nothing"), "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before);
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(recorded(&harness), (before.clone(), old_root));
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    assert_eq!(snapshot.await.unwrap().op_id(), &before);
+    assert_eq!(
+        harness.repo().op_id(),
+        &before,
+        "the refused command was published"
+    );
+    jjfsd.expect_no_request().await;
+}
+
+/// As above, and jjfsd refuses the checkout back (a write came in
+/// meanwhile). The record stays, and the next snapshot, whose base is the
+/// command's tree, settles it as a re-attach would: the command's operation
+/// is published (here the store works again; jj-server would refuse it
+/// again, and a command refused as moved is dropped then).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_refused_revert_keeps_the_record() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    harness.unique_head();
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let command = spawn_command(&harness, PublishFailure::MovedOnServer);
+    let checkout = answer_checkout(&mut jjfsd).await;
+    refuse_as_dirty(&mut jjfsd).await;
+    let CommandOutcome { result, failed, .. } = command.await.unwrap();
+    assert_eq!(failed, Some(super::FailedPublish::Unsettled));
+    let err = result.unwrap_err();
+    assert!(err.message.contains("couldn't settle"), "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before);
+    assert_eq!(pending_root(&harness), Some(checkout.root_tree_id.clone()));
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    let repo = snapshot.await.unwrap();
+    assert_eq!(repo.operation().metadata().description, "new empty commit");
+    assert_eq!(pending_root(&harness), None);
+    until_recorded_at_head(&harness).await;
+}
+
+/// A command's publish fails at the head update, and nothing says that the
+/// operation didn't become a head (with a remote operation-heads store, the
+/// update may have happened): the old tree isn't checked out again, the
+/// record stays, and the next snapshot publishes the operation.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_command_publish_failure_after_checkout_keeps_the_record() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    harness.unique_head();
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let command = spawn_command(&harness, PublishFailure::BeforeHead(1));
+    let checkout = answer_checkout(&mut jjfsd).await;
+    let CommandOutcome { result, failed, .. } = command.await.unwrap();
+    assert_eq!(failed, Some(super::FailedPublish::Unsettled));
+    let err = result.unwrap_err();
+    assert!(err.message.contains("couldn't settle"), "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before);
+    assert_eq!(pending_root(&harness), Some(checkout.root_tree_id.clone()));
+    jjfsd.expect_no_request().await;
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    let repo = snapshot.await.unwrap();
+    assert_eq!(repo.operation().metadata().description, "new empty commit");
+    assert_eq!(pending_root(&harness), None);
+    until_recorded_at_head(&harness).await;
+}
+
+/// A command's publish fails after its operation became a head: the
+/// command was applied, and the working copy records its `@`, which jjfsd
+/// already serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_command_publish_failure_after_head_update_records_the_new_at() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let command = spawn_command(&harness, PublishFailure::AfterHead);
+    let checkout = answer_checkout(&mut jjfsd).await;
+    let CommandOutcome { result, failed, .. } = command.await.unwrap();
+    assert_eq!(failed, Some(super::FailedPublish::Applied));
+    result.unwrap_err();
+    let repo = harness.repo();
+    assert_eq!(repo.operation().metadata().description, "new empty commit");
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(
+        recorded(&harness),
+        (repo.op_id().clone(), checkout.root_tree_id)
+    );
+    jjfsd.expect_no_request().await;
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    assert_eq!(snapshot.await.unwrap().op_id(), repo.op_id());
+    jjfsd.expect_no_request().await;
+}
+
+/// Answers the next request, a strict `CheckoutRequest`, with `Dirty`.
+async fn refuse_as_dirty(jjfsd: &mut ScriptedJjfsd) -> v1alpha::CheckoutRequest {
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    assert_eq!(request.keep_entries_after_gen, None);
+    jjfsd
+        .send(FromJjfsd::Error(v1alpha::ControlError {
+            request_id: request.request_id,
+            code: v1alpha::ControlErrorCode::Dirty.into(),
+            message: "the mount has writes".to_owned(),
+        }))
+        .await;
+    request
+}
+
+/// `a` written again with the content it has: a write that changes
+/// nothing.
+async fn unchanged_write(jjfsd: &mut ScriptedJjfsd) -> v1alpha::ChangedEntry {
+    written(jjfsd, "a", b"a\n").await
+}
+
+/// A write during a command that changes nothing (a file saved unchanged)
+/// makes jjfsd refuse the strict checkout. jj-daemon snapshots it, which
+/// writes nothing, and the second strict checkout succeeds: the command is
+/// published.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_strict_checkout_is_retried_after_writes_that_change_nothing() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let command = spawn_command(&harness, PublishFailure::None);
+    let refused = refuse_as_dirty(&mut jjfsd).await;
+    let entry = unchanged_write(&mut jjfsd).await;
+    answer_snapshot(&mut jjfsd, 4, vec![entry]).await;
+    // The snapshot retires the write.
+    let retire = answer_checkout(&mut jjfsd).await;
+    assert_eq!(retire.keep_entries_after_gen, Some(4));
+    let retried = answer_checkout(&mut jjfsd).await;
+    assert_eq!(retried.root_tree_id, refused.root_tree_id);
+    assert_eq!(retried.keep_entries_after_gen, None);
+    let CommandOutcome { result, .. } = command.await.unwrap();
+    result.unwrap();
+    let repo = harness.repo();
+    assert_eq!(repo.operation().metadata().description, "new empty commit");
+    assert_eq!(repo.operation().parent_ids(), [before]);
+}
+
+/// Writes keep coming: the retried strict checkout is refused too, and the
+/// command fails with the error and a hint about the cause and the remedy.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_strict_checkout_refused_twice_fails_with_a_hint() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let command = spawn_command(&harness, PublishFailure::None);
+    refuse_as_dirty(&mut jjfsd).await;
+    let entry = unchanged_write(&mut jjfsd).await;
+    answer_snapshot(&mut jjfsd, 4, vec![entry]).await;
+    answer_checkout(&mut jjfsd).await;
+    refuse_as_dirty(&mut jjfsd).await;
+    let CommandOutcome {
+        result, publishing, ..
+    } = command.await.unwrap();
+    let err = result.unwrap_err();
+    assert_eq!(err.reason, "VFS_FILES_CHANGED", "{err:?}");
+    assert!(
+        err.message
+            .contains("files changed during the command; retry"),
+        "{err:?}"
+    );
+    assert!(
+        err.hints.iter().any(|hint| hint.contains("Pause it")),
+        "{err:?}"
+    );
+    assert!(!publishing);
+    assert_eq!(harness.repo().op_id(), &before);
+    assert_eq!(pending_root(&harness), None);
+    jjfsd.expect_no_request().await;
+}
+
+/// The writes during the command change a file: the snapshot records them
+/// (publishing its own operation), and the command's `@` doesn't have them,
+/// so it isn't checked out again: the command fails, with the hint.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_strict_checkout_isnt_retried_over_recorded_writes() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let command = spawn_command(&harness, PublishFailure::None);
+    refuse_as_dirty(&mut jjfsd).await;
+    let entry = written(&mut jjfsd, "b", b"b\n").await;
+    answer_snapshot(&mut jjfsd, 4, vec![entry]).await;
+    answer_checkout(&mut jjfsd).await;
+    let CommandOutcome { result, .. } = command.await.unwrap();
+    let err = result.unwrap_err();
+    assert_eq!(err.reason, "VFS_FILES_CHANGED", "{err:?}");
+    assert!(
+        err.hints.iter().any(|hint| hint.contains("pause it")),
+        "{err:?}"
+    );
+    assert_eq!(
+        harness.repo().operation().metadata().description,
+        "snapshot working copy"
+    );
+    assert_eq!(harness.wc_files(), ["a", "b"]);
+    jjfsd.expect_no_request().await;
+}
+
+/// jjfsd refuses a checkout, and forgetting the pending record fails too
+/// (a test hook fails it): the snapshot fails with
+/// jjfsd's refusal, not with the state's error. The record left behind
+/// names a tree jjfsd doesn't serve, and the next snapshot drops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_refused_checkout_keeps_its_error_when_the_record_cant_be_cleared() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let store = harness.repo().store().clone();
+    let moved = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("b", Content::File(b"b\n"))],
+    ));
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    crate::vfs::working_copy::fail_next_clear(harness.backing.join(".jj").join("working_copy"));
+    jjfsd
+        .send(FromJjfsd::Error(v1alpha::ControlError {
+            request_id: request.request_id,
+            code: v1alpha::ControlErrorCode::Internal.into(),
+            message: "disk full".to_owned(),
+        }))
+        .await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CONTROL_FAILED", "{err:?}");
+    assert_eq!(pending_root(&harness), Some(root_of(&moved.tree())));
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![]).await;
+    let checkout = answer_checkout(&mut jjfsd).await;
+    assert_eq!(checkout.root_tree_id, root_of(&moved.tree()));
+    snapshot.await.unwrap();
+    until_recorded_at_head(&harness).await;
+}
+
+/// A dropped pending checkout is logged as what it was: a snapshot's
+/// operation may hold writes, a command's is only what the command would
+/// have done. The kind and the command's transaction survive in the state
+/// file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dropped_record_is_logged_by_kind() {
+    use crate::vfs::working_copy::Pending;
+    use crate::vfs::working_copy::PendingKind;
+    let harness = Harness::new().await;
+    let tree = harness.wc_commit().tree();
+    let pending = |kind| Pending {
+        kind,
+        operation_id: Some(jj_lib::op_store::OperationId::new(vec![0xab; 64])),
+        at_operation_id: None,
+        root: root_of(&tree),
+        tree: tree.clone(),
+        commit_id: None,
+        base_tree: None,
+        transaction_id: None,
+    };
+    let snapshot = super::dropped_message(&pending(PendingKind::Snapshot)).unwrap();
+    assert!(snapshot.contains("may hold writes"), "{snapshot}");
+    let command = super::dropped_message(&pending(PendingKind::Command)).unwrap();
+    assert!(
+        command.contains("the command failed and changed nothing"),
+        "{command}"
+    );
+    assert!(!command.contains("may hold writes"), "{command}");
+
+    record_pending(
+        &harness,
+        Pending {
+            transaction_id: Some("t-1".to_owned()),
+            ..pending(PendingKind::Command)
+        },
+    );
+    let workspace = harness.load_backing_workspace();
+    let wc = workspace
+        .working_copy()
+        .downcast_ref::<crate::vfs::working_copy::VfsWorkingCopy>()
+        .unwrap();
+    let pending = wc.pending().unwrap();
+    assert_eq!(pending.kind, PendingKind::Command);
+    assert_eq!(pending.transaction_id.as_deref(), Some("t-1"));
+}
+
+/// Marks transaction `id` in `harness`'s ledger as finished unresolved.
+fn unresolved_transaction(harness: &Harness, id: &str) {
+    let workspace = jj_daemon_api::v1alpha::WorkspaceRef {
+        repository_id: harness.workspace.repository_id.clone(),
+        workspace_name: harness.workspace.workspace_name.clone(),
+    };
+    let ledger = &harness.daemon().ledger;
+    ledger.begin(id, &workspace).unwrap();
+    let result = jj_daemon_api::v1alpha::TransactionResult {
+        transaction: Some(jj_daemon_api::v1alpha::Transaction {
+            name: format!("transactions/{id}"),
+            state: jj_daemon_api::v1alpha::TransactionState::Unresolved.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    ledger.finish(id, &workspace, result).1.unwrap();
+}
+
+/// The state and operations `harness`'s ledger records for `id`.
+fn ledger_state(
+    harness: &Harness,
+    id: &str,
+) -> (jj_daemon_api::v1alpha::TransactionState, Vec<Vec<u8>>) {
+    let crate::ledger::Lookup::Done(_, result) = harness.daemon().ledger.lookup(id).unwrap() else {
+        panic!("{id} isn't done");
+    };
+    let transaction = result.transaction.unwrap();
+    (transaction.state(), transaction.operation_ids)
+}
+
+/// A command's pending checkout, of transaction `t1`, whose operation is
+/// published already (its publish failed after the head update, and
+/// settling it failed too).
+fn published_command_pending(harness: &Harness) -> jj_lib::op_store::OperationId {
+    let store = harness.repo().store().clone();
+    let tree = crate::vfs::testutil::write_tree(&store, &[("x", Content::File(b"x\n"))]);
+    let published = harness.repo().op_id().clone();
+    unresolved_transaction(harness, "t1");
+    record_pending(
+        harness,
+        crate::vfs::working_copy::Pending {
+            kind: crate::vfs::working_copy::PendingKind::Command,
+            operation_id: Some(published.clone()),
+            at_operation_id: None,
+            root: root_of(&tree),
+            tree,
+            commit_id: None,
+            base_tree: None,
+            transaction_id: Some("t1".to_owned()),
+        },
+    );
+    published
+}
+
+/// jjfsd re-attaches with a root that is neither side of a command's pending
+/// checkout, whose operation is published: the record is dropped, but the
+/// command was applied, and the ledger says so, so that a client doesn't run
+/// it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dropped_record_of_a_published_command_isnt_failed() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    harness.unique_head();
+    let jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let published = published_command_pending(&harness);
+    drop(jjfsd);
+    let store = harness.repo().store().clone();
+    let unknown = crate::vfs::testutil::write_tree(&store, &[("y", Content::File(b"y\n"))]);
+    let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, root_of(&unknown))
+        .await
+        .unwrap();
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(
+        ledger_state(&harness, "t1"),
+        (
+            jj_daemon_api::v1alpha::TransactionState::SucceededWithErrors,
+            vec![published.to_bytes()]
+        )
+    );
+}
+
+/// As above, with jjfsd serving the old tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_old_tree_record_of_a_published_command_isnt_failed() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    harness.unique_head();
+    let jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let old_root = jjfsd.root.clone();
+    let published = published_command_pending(&harness);
+    drop(jjfsd);
+    let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, old_root)
+        .await
+        .unwrap();
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(
+        ledger_state(&harness, "t1"),
+        (
+            jj_daemon_api::v1alpha::TransactionState::SucceededWithErrors,
+            vec![published.to_bytes()]
+        )
+    );
+}
+
+/// A command's pending checkout is dropped (jjfsd serves another tree) while
+/// its operation isn't among the heads read. Only a read that can be trusted
+/// says the command changed nothing: with the local stores, it can; with
+/// jj-server, the operation heads may come from a store that lags, so the
+/// outcome stays unknown and the ledger keeps the transaction unresolved.
+/// A published operation is applied either way, and an unreadable heads
+/// store is an error (the record then stays).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dropped_command_outcome_distrusts_a_lagging_heads_read() {
+    use crate::vfs::testutil::OpHeadsFault;
+    use crate::vfs::working_copy::Pending;
+    use crate::vfs::working_copy::PendingKind;
+
+    let harness = Harness::new().await;
+    let before = harness.repo().op_id().clone();
+    let published = harness
+        .repo()
+        .start_transaction()
+        .commit("test: the command")
+        .block_on()
+        .unwrap();
+    let tree = harness.wc_commit().tree();
+    let pending = |kind| Pending {
+        operation_id: Some(published.op_id().clone()),
+        at_operation_id: None,
+        root: root_of(&tree),
+        tree: tree.clone(),
+        commit_id: None,
+        kind,
+        base_tree: None,
+        transaction_id: Some("t1".to_owned()),
+    };
+    let command = pending(PendingKind::Command);
+    let outcome = |faults, local_stores, pending: &Pending| {
+        super::dropped_outcome(
+            &harness.repo_loader_with_op_heads_faults(faults),
+            local_stores,
+            pending,
+        )
+    };
+    let lagging = || vec![OpHeadsFault::Stale(vec![before.clone()])];
+    // The heads read is right: published.
+    assert_eq!(outcome(vec![], true, &command).unwrap(), Some(true));
+    assert_eq!(outcome(vec![], false, &command).unwrap(), Some(true));
+    // It lags: not published for sure only with the local stores.
+    assert_eq!(outcome(lagging(), true, &command).unwrap(), Some(false));
+    assert_eq!(outcome(lagging(), false, &command).unwrap(), None);
+    // It fails: the record must stay.
+    outcome(vec![OpHeadsFault::Fail], false, &command).unwrap_err();
+    outcome(vec![OpHeadsFault::Fail], true, &command).unwrap_err();
+    // A snapshot has no transaction to settle.
+    let snapshot = pending(PendingKind::Snapshot);
+    assert_eq!(outcome(lagging(), true, &snapshot).unwrap(), None);
+}
+
+/// A command's publish fails after the checkout, and the mount gets writes
+/// on top of the command's tree. The snapshot that settles the record
+/// publishes the command's operation, which fails again: the snapshot fails,
+/// the record stays (it holds the only trace of the command), and nothing
+/// is lost. The next snapshot publishes the command's operation, then the
+/// writes go on top of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_command_record_whose_settle_publish_fails_again_keeps_the_writes() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    harness.unique_head();
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let command = spawn_command(&harness, PublishFailure::BeforeHead(2));
+    let checkout = answer_checkout(&mut jjfsd).await;
+    let CommandOutcome { failed, .. } = command.await.unwrap();
+    assert_eq!(failed, Some(super::FailedPublish::Unsettled));
+    // A write on top of the command's tree.
+    let entry = written(&mut jjfsd, "b", b"b\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![entry.clone()]).await;
+    let err = snapshot.await.unwrap_err();
+    assert!(
+        err.message.contains("test failure at the operation heads"),
+        "{err:?}"
+    );
+    assert_eq!(harness.repo().op_id(), &before);
+    assert_eq!(pending_root(&harness), Some(checkout.root_tree_id.clone()));
+    jjfsd.expect_no_request().await;
+
+    // The publish works now.
+    let repo = snapshot_answering_checkouts(&harness, &mut jjfsd, 2, vec![entry])
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.operation().metadata().description,
+        "snapshot working copy"
+    );
+    let command_op = repo.operation().parents().block_on().unwrap().remove(0);
+    assert_eq!(command_op.metadata().description, "new empty commit");
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(harness.wc_files(), ["b"]);
+    until_recorded_at_head(&harness).await;
 }
