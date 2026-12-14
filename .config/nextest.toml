@@ -5,6 +5,16 @@ slow-timeout = { period = "10s" }
 slow-timeout = { period = "10s", terminate-after = 10 }
 fail-fast = false
 
+# The tests that need jj-server (`#[ignore]`d, run with `--run-ignored only`
+# by fork-ci's `server-tests` job). Every test runs to the end, and a test
+# that fails and then passes is reported as FLAKY without failing the run. A
+# test that hangs is ended after 5 minutes (5 periods of 60 s) and fails with
+# its name, before the job's timeout.
+[profile.server]
+fail-fast = false
+retries = 1
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # The acceptance tests (`acceptance/`), run with `--profile acceptance`. Every
 # test starts its own processes and FUSE mount: at most two at a time. A hung
 # test is terminated after 2 minutes (4 periods of 30 s); the read test reads
