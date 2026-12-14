@@ -65,8 +65,8 @@ permissions:
 
 env:
   # The pins: full commit ids, in one place.
-  # jj-vcs/jj-server, branch develop.
-  JJ_SERVER_REV: 44dc85e08caf2b146c06f65d497c48eb27e8139d
+  # jj-vcs/jj-server, branch main.
+  JJ_SERVER_REV: cdc3bef41ea9d8885eae61107c84bf8bebc5b903
   # jj-vcs/jj-vfs, branch develop.
   JJ_VFS_REV: 391c6a52d83d40a52a0f0f93f29897dc36ddc30f
   # pashadia/jj, branch main.

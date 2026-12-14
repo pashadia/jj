@@ -654,7 +654,7 @@ async fn server_file_exists(
     id: &FileId,
 ) -> Result<(), BackendError> {
     use futures::StreamExt as _;
-    let mut chunks = server.read_file_range(path, id, 0, Some(1)).await?;
+    let mut chunks = server.read_file_range(path, id, 0, Some(1), None).await?;
     let fetched = stats.fetch(path.as_internal_file_string());
     if let Some(chunk) = chunks.next().await.transpose()? {
         fetched.add_bytes(chunk.len() as u64);

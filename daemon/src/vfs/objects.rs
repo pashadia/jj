@@ -400,7 +400,7 @@ async fn send_server_range(
     length: Option<u64>,
     tx: tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
 ) -> Result<(), Status> {
-    send_server_range_counted(server, path, id, offset, length, tx, None).await
+    send_server_range_counted(server, path, id, offset, length, None, tx, None).await
 }
 
 /// Sends `length` bytes of file `id` from byte `offset`, or to the end of the
@@ -409,18 +409,26 @@ async fn send_server_range(
 /// are ready together go out in one message of up to `MAX_CHUNK_BYTES`. Stops
 /// as soon as the receiver goes away, even while jj-server sends nothing.
 /// The read counts as one fetch of the file in `stats`, if given, with the
-/// bytes jj-server sent.
+/// bytes jj-server sent. `size` is the file's size, if known: with it, jj-server
+/// checks a whole-file read as it streams, however large the file is. Without
+/// it, jj-server buffers a read from 0 with no `length` to check it, and ends
+/// the read of a file over 512 MiB with an error.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a read's range, size, channel and stats"
+)]
 async fn send_server_range_counted(
     server: &JjServerBackend,
     path: &RepoPath,
     id: &FileId,
     offset: u64,
     length: Option<u64>,
+    size: Option<u64>,
     tx: tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
     stats: Option<&crate::stats::Stats>,
 ) -> Result<(), Status> {
     let chunks = server
-        .read_file_range(path, id, offset, length)
+        .read_file_range(path, id, offset, length, size)
         .await
         .map_err(backend_status)?;
     // Counted once per call, with the bytes jj-server sends.
@@ -1030,6 +1038,9 @@ impl VfsObjects for Services {
                     &id,
                     offset,
                     request.length,
+                    // Known if the tree of the file was listed or the file
+                    // was stat'ed, as jjfsd does before it reads.
+                    daemon.vfs.cached_size(&id),
                     tx.clone(),
                     Some(&daemon.stats),
                 )
