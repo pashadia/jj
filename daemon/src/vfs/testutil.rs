@@ -843,6 +843,7 @@ impl ScriptedJjfsd {
             workspace: Some(harness.workspace.clone()),
             root_tree_id: root.clone(),
             instance_id: instance_id.to_owned(),
+            capabilities: vec![],
         });
         let (outbound, inbound, settings) = Self::open(harness, attach).await?;
         Ok(Self {

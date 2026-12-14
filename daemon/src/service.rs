@@ -269,6 +269,7 @@ const DAEMON_CAPABILITIES: &[&str] = &[
     capability::WORKSPACE_FETCH,
     capability::TRANSACTION_COMMIT,
     capability::DESCRIPTION_TRAILERS,
+    capability::FILE_UNTRACK,
 ];
 
 #[tonic::async_trait]
@@ -1329,6 +1330,11 @@ fn execute(
     // rebase.") print no "Nothing changed." line, as in jj.
     let mut early_exit = false;
     let mut tx_lines: Vec<query::ReportLine> = Vec::new();
+    // `jj file untrack`: the files jjfsd keeps on disk at the checkout of the
+    // new `@`, and whether the command reports the working copy (stock's
+    // doesn't).
+    let mut keep_paths: Vec<String> = Vec::new();
+    let mut untracked = false;
     for (index, step) in spec.steps.iter().enumerate() {
         let step_index = i32::try_from(index).map_err(DaemonError::internal)?;
         let context = Context {
@@ -1557,6 +1563,109 @@ fn execute(
                     }
                 }
                 StepValue::default()
+            }
+            v1alpha::action::Action::SetTracking(tracking) => {
+                // Only `jj file untrack`, only in a VFS workspace: jjfsd must
+                // keep the files on disk (see `vfs::untrack`).
+                if tracking.track {
+                    return Err(DaemonError::unimplemented(
+                        "jj file track is not in the demo daemon",
+                    ));
+                }
+                if !invocation.vfs {
+                    return Err(DaemonError::unimplemented(
+                        "jj file untrack runs only in a VFS workspace",
+                    ));
+                }
+                // Without a checkout of this command no keep list reaches
+                // jjfsd, and the next command's ordinary checkout would delete
+                // the file. Like stock jj, refuse before anything changes
+                // (`--at-op` first: it implies `--ignore-working-copy`).
+                if !matches!(invocation.at_operation.as_deref(), None | Some("@")) {
+                    return Err(untrack_needs_working_copy("Don't use --at-op."));
+                }
+                if spec.snapshot_policy() == v1alpha::SnapshotPolicy::Skip {
+                    return Err(untrack_needs_working_copy(
+                        "Don't use --ignore-working-copy.",
+                    ));
+                }
+                // Standalone, as the proto says.
+                if spec.steps.len() != 1 {
+                    return Err(DaemonError::invalid(
+                        "STANDALONE_ACTION",
+                        "set_tracking must be the only step",
+                    ));
+                }
+                // An older jjfsd would ignore `keep_paths` and delete the files.
+                let key = crate::vfs::flow::key_of_invocation(invocation);
+                let keeps = daemon
+                    .vfs
+                    .sessions
+                    .keeps_paths(&key)
+                    .map_err(crate::vfs::flow::control_error)?;
+                if !keeps {
+                    return Err(DaemonError {
+                        hints: vec![
+                            "Upgrade jjfsd and restart the mount, then run the command again. \
+                             Nothing was changed."
+                                .to_owned(),
+                        ],
+                        ..DaemonError::precondition(
+                            "VFS_KEEP_UNSUPPORTED",
+                            "jjfsd is too old to keep untracked files on disk, so `jj file \
+                             untrack` would delete them.",
+                        )
+                    });
+                }
+                let Some(wc_id) = old_wc.clone() else {
+                    return Err(DaemonError::precondition(
+                        "NO_WORKING_COPY",
+                        "This command requires a working copy",
+                    ));
+                };
+                if !spec.ignore_immutable {
+                    revsets.check_rewritable(base.as_ref(), std::slice::from_ref(&wc_id))?;
+                }
+                let wc_commit = base
+                    .store()
+                    .get_commit(&wc_id)
+                    .map_err(DaemonError::internal)?;
+                let outcome = crate::vfs::untrack::untrack(
+                    daemon,
+                    &crate::vfs::flow::key_of_invocation(invocation),
+                    &revsets,
+                    &wc_commit,
+                    &tracking.fileset,
+                )?;
+                if !outcome.unmatched.is_empty() {
+                    base_lines.push(query::ReportLine::Warning(format!(
+                        "No matching entries for paths: {}",
+                        outcome.unmatched.join(", ")
+                    )));
+                }
+                match outcome.tree {
+                    None => {
+                        // Nothing tracked matched: nothing to change.
+                        early_exit = true;
+                        StepValue::default()
+                    }
+                    Some(new_tree) => {
+                        let new_commit = tx
+                            .repo_mut()
+                            .rewrite_commit(&wc_commit)
+                            .block_on()
+                            .set_tree(new_tree)
+                            .write()
+                            .block_on()
+                            .map_err(DaemonError::internal)?;
+                        keep_paths = outcome.keep_paths;
+                        untracked = true;
+                        StepValue {
+                            commit: Some(new_commit.id().clone()),
+                            commits: vec![new_commit.id().clone()],
+                        }
+                    }
+                }
             }
             v1alpha::action::Action::SetRef(set_ref) => {
                 if set_ref.kind() != v1alpha::RefKind::Bookmark {
@@ -2091,6 +2200,8 @@ fn execute(
             undo_parent.unwrap_or_default()
         ),
         v1alpha::CommandKind::Custom => spec.custom_description.clone(),
+        // As stock `jj file untrack` describes its operation.
+        v1alpha::CommandKind::File => "untrack paths".to_owned(),
         _ => {
             return Err(DaemonError::unimplemented(
                 "command kind not implemented in the demo daemon",
@@ -2237,6 +2348,7 @@ fn execute(
                 Some(spec.transaction_id.as_str()).filter(|id| !id.is_empty()),
                 &mut late_notices,
                 held,
+                &keep_paths,
             )?;
             ready = Some(operation.id().clone());
             Ok(())
@@ -2355,7 +2467,8 @@ fn execute(
         if rebased > 0 {
             out.extend_from_slice(format!("Rebased {rebased} descendant commits.\n").as_bytes());
         }
-        if may_update_working_copy {
+        // Stock's untrack prints no working-copy report.
+        if may_update_working_copy && !untracked {
             out.extend(query::render_wc_report(
                 &head,
                 &revsets,
@@ -3835,5 +3948,16 @@ mod tests {
         let info =
             jj_daemon_api::protos::google::rpc::ErrorInfo::decode(info.value.as_slice()).unwrap();
         assert_eq!(info.reason, reason::TRANSACTION_UNRESOLVED);
+    }
+}
+
+/// Stock jj's refusal of a command that must update the working copy.
+fn untrack_needs_working_copy(hint: &str) -> DaemonError {
+    DaemonError {
+        hints: vec![hint.to_owned()],
+        ..DaemonError::precondition(
+            "WORKING_COPY_NOT_WRITABLE",
+            "This command must be able to update the working copy.",
+        )
     }
 }
