@@ -33,24 +33,32 @@
 //! unpublished operation. jj-daemon is the only writer of the record: the
 //! working copy it loads doesn't write it.
 
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use jj_lib::backend::BackendInitError;
 use jj_lib::backend::CommitId;
 use jj_lib::default_backend_factories::default_backend_factories;
+use jj_lib::default_backend_factories::default_submodule_store_initializer;
 use jj_lib::default_backend_factories::default_working_copy_factories;
+use jj_lib::default_backend_factories::default_workspace_store_initializer;
 use jj_lib::local_working_copy::LocalWorkingCopyFactory;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
+use jj_lib::op_store::RootOperationData;
 use jj_lib::operation::Operation;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::ref_name::WorkspaceNameBuf;
+use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::RepoLoader;
 use jj_lib::settings::UserSettings;
+use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::store::Store;
 use jj_lib::store_factories::StoreFactories;
+use jj_lib::store_factories::StoreInitializers;
 use jj_lib::working_copy::WorkingCopy;
 use jj_lib::working_copy::WorkingCopyFactory;
 use jj_lib::working_copy::WorkingCopyStateError;
@@ -59,6 +67,10 @@ use jj_lib::workspace::Workspace;
 use jj_server_common::workspace::GetWorkspaceRequest;
 use jj_server_common::workspace::WorkspaceState;
 use jj_server_lib::StoreFactoriesExt as _;
+use jj_server_lib::backend::JjServerBackend;
+use jj_server_lib::index_store::JjServerIndexStore;
+use jj_server_lib::op_heads_store::JjServerOpHeadsStore;
+use jj_server_lib::op_store::JjServerOpStore;
 use jj_server_lib::util::JjServerConfig;
 use jj_server_lib::working_copy::JjServerWorkingCopy;
 use jj_server_lib::working_copy::JjServerWorkingCopyFactory;
@@ -140,6 +152,56 @@ impl WorkingCopyFactory for ServerWorkingCopyFactory {
     ) -> Result<Box<dyn WorkingCopy>, WorkingCopyStateError> {
         LocalWorkingCopyFactory {}.load_working_copy(store, working_copy_path, state_path, settings)
     }
+}
+
+/// Makes `repo_dir` (an empty `.jj/repo`) the local half of the repository
+/// `repo_id` in the jj-server at `server_url`, as `jj server clone` does, and
+/// loads the repository at its head. Unlike the clone, it adds no workspace
+/// to the view and writes no workspace record on jj-server: a second machine
+/// serves a workspace that is already there.
+pub(crate) fn init_repo(
+    repo_dir: &Path,
+    server_url: &str,
+    repo_id: &str,
+    settings: &UserSettings,
+) -> Result<Arc<ReadonlyRepo>, Box<dyn std::error::Error>> {
+    let backend = |_settings: &UserSettings, store_path: &Path| {
+        let backend = JjServerBackend::init_in_project(
+            store_path,
+            server_url,
+            None,
+            None,
+            Some(repo_id),
+            false,
+        )
+        .map_err(BackendInitError)?;
+        Ok(Box::new(backend) as Box<dyn jj_lib::backend::Backend>)
+    };
+    let op_store = |_settings: &UserSettings, store_path: &Path, _root: RootOperationData| {
+        let op_store = JjServerOpStore::load(store_path).map_err(BackendInitError)?;
+        Ok(Box::new(op_store) as Box<dyn jj_lib::op_store::OpStore>)
+    };
+    let op_heads_store = |_settings: &UserSettings, store_path: &Path, _root: &OperationId| {
+        let op_heads_store = JjServerOpHeadsStore::load(store_path).map_err(BackendInitError)?;
+        Ok(Box::new(op_heads_store) as Box<dyn jj_lib::op_heads_store::OpHeadsStore>)
+    };
+    let index_store = |settings: &UserSettings, store_path: &Path| {
+        let index_store =
+            JjServerIndexStore::init(settings, store_path).map_err(BackendInitError)?;
+        Ok(Box::new(index_store) as Box<dyn jj_lib::index_store::IndexStore>)
+    };
+    let signer = signer_from_settings(settings)?;
+    let repo = StoreInitializers {
+        backend: &backend,
+        workspace_store: default_workspace_store_initializer(),
+        op_store: &op_store,
+        op_heads_store: &op_heads_store,
+        index_store: &index_store,
+        submodule_store: default_submodule_store_initializer(),
+    }
+    .init_repo(settings, repo_dir, signer)
+    .block_on()?;
+    Ok(repo.loader().load_at_head(None).block_on()?)
 }
 
 /// The jj-server repository of a backing workspace, or None if its

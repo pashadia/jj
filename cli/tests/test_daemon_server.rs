@@ -619,10 +619,78 @@ fn test_daemon_server_recopied_backing_is_reloaded() {
 /// `ws1` on `backing1`, unless made with [`ServerVfs::serve`].
 struct ServerVfs {
     repo: ServerRepo,
+    mount: Mount,
+}
+
+/// One machine's mount of a VFS workspace in jj-server: its jj-daemon,
+/// with the state directory `state<n>`, and its scripted jjfsd.
+struct Mount {
+    dir: String,
     workspace_name: String,
     jjfsd: Option<crate::test_daemon_vfs::ScriptedJjfsd>,
     _daemon: Daemon,
     socket: PathBuf,
+}
+
+impl Mount {
+    /// Serves the backing workspace `backing`, of the workspace
+    /// `workspace_name`, on the mount `dir`, as machine `n`. With `server`,
+    /// `add-vfs` makes the backing workspace.
+    fn add(
+        repo: &ServerRepo,
+        n: u32,
+        dir: &str,
+        backing: &str,
+        workspace_name: &str,
+        server: Option<&str>,
+    ) -> Self {
+        let socket = repo.socket_dir.path().join(n.to_string()).join("d.sock");
+        let state = repo.root().join(format!("state{n}"));
+        std::fs::create_dir_all(&state).unwrap();
+        let mount = repo.root().join(dir);
+        jj_daemon::workspace_add::run_vfs(
+            &jj_daemon::workspace_add::WorkspaceAddVfsArgs {
+                repository_id: repo.repo_id.clone(),
+                workspace_name: workspace_name.to_owned(),
+                mount: mount.clone(),
+                backing: Some(repo.root().join(backing)),
+                server: server.map(str::to_owned),
+            },
+            &state.join("workspaces.toml"),
+        )
+        .unwrap();
+        crate::test_daemon_vfs::write_marker_for(&mount, &socket, &repo.repo_id, workspace_name);
+        let daemon = Daemon::start(&socket, &state);
+        let mut mount = Self {
+            dir: dir.to_owned(),
+            workspace_name: workspace_name.to_owned(),
+            jjfsd: None,
+            _daemon: daemon,
+            socket,
+        };
+        mount.restart_jjfsd(repo);
+        mount
+    }
+
+    /// Starts jjfsd again: it attaches with the tree jj-daemon lists.
+    fn restart_jjfsd(&mut self, repo: &ServerRepo) {
+        self.jjfsd = None;
+        self.jjfsd = Some(crate::test_daemon_vfs::ScriptedJjfsd::start(
+            &self.socket,
+            jjfsd_proto::v1alpha::WorkspaceRef {
+                repository_id: repo.repo_id.clone(),
+                workspace_name: self.workspace_name.clone(),
+            },
+        ));
+    }
+
+    fn jjfsd(&self) -> &crate::test_daemon_vfs::ScriptedJjfsd {
+        self.jjfsd.as_ref().unwrap()
+    }
+
+    fn jj(&self, repo: &ServerRepo, args: &[&str]) -> crate::common::CommandOutput {
+        repo.env.work_dir(&self.dir).run_jj(args)
+    }
 }
 
 impl ServerVfs {
@@ -640,51 +708,21 @@ impl ServerVfs {
     /// Serves the backing workspace `backing`, of the workspace
     /// `workspace_name`, on `mount`.
     fn serve(repo: ServerRepo, backing: &str, workspace_name: &str) -> Self {
-        let socket = repo.socket_dir.path().join("1").join("d.sock");
-        let state = repo.root().join("state1");
-        std::fs::create_dir_all(&state).unwrap();
-        let mount = repo.root().join("mount");
-        jj_daemon::workspace_add::run_vfs(
-            &jj_daemon::workspace_add::WorkspaceAddVfsArgs {
-                repository_id: repo.repo_id.clone(),
-                workspace_name: workspace_name.to_owned(),
-                mount: mount.clone(),
-                backing: Some(repo.root().join(backing)),
-            },
-            &state.join("workspaces.toml"),
-        )
-        .unwrap();
-        crate::test_daemon_vfs::write_marker_for(&mount, &socket, &repo.repo_id, workspace_name);
-        let daemon = Daemon::start(&socket, &state);
-        let mut test = Self {
-            repo,
-            workspace_name: workspace_name.to_owned(),
-            jjfsd: None,
-            _daemon: daemon,
-            socket,
-        };
-        test.restart_jjfsd();
-        test
+        let mount = Mount::add(&repo, 1, "mount", backing, workspace_name, None);
+        Self { repo, mount }
     }
 
     /// Starts jjfsd again: it attaches with the tree jj-daemon lists.
     fn restart_jjfsd(&mut self) {
-        self.jjfsd = None;
-        self.jjfsd = Some(crate::test_daemon_vfs::ScriptedJjfsd::start(
-            &self.socket,
-            jjfsd_proto::v1alpha::WorkspaceRef {
-                repository_id: self.repo.repo_id.clone(),
-                workspace_name: self.workspace_name.clone(),
-            },
-        ));
+        self.mount.restart_jjfsd(&self.repo);
     }
 
     fn jjfsd(&self) -> &crate::test_daemon_vfs::ScriptedJjfsd {
-        self.jjfsd.as_ref().unwrap()
+        self.mount.jjfsd()
     }
 
     fn jj(&self, args: &[&str]) -> crate::common::CommandOutput {
-        self.repo.env.work_dir("mount").run_jj(args)
+        self.mount.jj(&self.repo, args)
     }
 }
 
@@ -822,6 +860,84 @@ fn test_daemon_server_vfs_backing_without_a_checkout() {
         .filter(|path| !path.starts_with(backing.join(".jj")))
         .collect();
     assert_eq!(files, Vec::<PathBuf>::new());
+}
+
+/// A second machine joins `ws1` with `add-vfs --server`: no copy of the
+/// first machine's backing workspace and no temporary workspace. Both mounts
+/// serve the same `@`, the second follows the first, and its own command
+/// works; joining adds no operation and leaves `ws1`'s record alone.
+#[test]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+fn test_daemon_server_vfs_second_machine_joins_the_workspace() {
+    // `observer` reads the operation log and the records: the backing
+    // workspaces have VFS working copies, which jj-server's jj can't load.
+    let test = ServerVfs::new_with(|repo| repo.clone_workspace("observer", "observer"));
+    test.jjfsd().write("a.txt", b"a\n");
+    test.jj(&["status"]).success();
+    let op_log = test.repo.op_log("observer");
+    let record = test.repo.record("observer");
+    let url = test.repo.server.url.clone();
+
+    let b = Mount::add(
+        &test.repo,
+        2,
+        "mount2",
+        "machine-b/backing",
+        "ws1",
+        Some(&url),
+    );
+    assert_eq!(b.jjfsd().root(), test.jjfsd().root());
+    assert_eq!(b.jjfsd().read("a.txt"), b"a\n");
+    assert_eq!(test.repo.op_log("observer"), op_log);
+    assert_eq!(test.repo.record("observer"), record);
+
+    // A writes; B, idle, follows it.
+    test.jjfsd().write("hello.txt", b"hello from A\n");
+    test.jj(&["status"]).success();
+    let a_root = test.jjfsd().root();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.jjfsd().root() != a_root {
+        assert!(Instant::now() < deadline, "B didn't follow A");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // B's own command, then A sees it.
+    let output = b.jj(&test.repo, &["describe", "-m", "from B"]);
+    assert!(output.status.success(), "{output}");
+    let output = test.jj(&["log", "--no-graph", "-r", "@", "-T", "description"]);
+    assert_eq!(output.stdout.raw(), "from B\n", "{output}");
+}
+
+/// `add-vfs --server` refuses a workspace the repository doesn't have, and
+/// leaves nothing behind: no backing workspace, no mount, no registration.
+#[test]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see the module docs)"]
+fn test_daemon_server_vfs_join_refuses_a_missing_workspace() {
+    let repo = ServerRepo::new();
+    let state = repo.root().join("state2");
+    std::fs::create_dir_all(&state).unwrap();
+    let registry = state.join("workspaces.toml");
+    let err = jj_daemon::workspace_add::run_vfs(
+        &jj_daemon::workspace_add::WorkspaceAddVfsArgs {
+            repository_id: repo.repo_id.clone(),
+            workspace_name: "nope".to_owned(),
+            mount: repo.root().join("mount2"),
+            backing: Some(repo.root().join("machine-b/backing")),
+            server: Some(repo.server.url.clone()),
+        },
+        &registry,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("has no workspace nope"), "{err}");
+    assert!(!repo.root().join("machine-b").exists());
+    assert!(!repo.root().join("mount2").exists());
+    assert!(
+        !registry.exists()
+            || std::fs::read_to_string(&registry)
+                .unwrap()
+                .trim()
+                .is_empty()
+    );
 }
 
 /// The regular files under `dir`, recursively.

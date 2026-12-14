@@ -154,6 +154,7 @@ impl Harness {
                 workspace_name: "default".to_owned(),
                 mount: mount.clone(),
                 backing: Some(backing.clone()),
+                server: None,
             },
             &registry_path,
         )

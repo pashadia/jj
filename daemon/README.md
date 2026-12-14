@@ -73,8 +73,7 @@ jj-server's client library keeps small files, symlinks, trees, commits, views an
 
 jj-server needs `PublishOperation` with `workspace` (jj-server's `docs/decisions/oplog-reconciliation.md`); an older server ignores the field, and jj-daemon then fails the command, as the record didn't move.
 
-Known gap:
-- `jj server clone` refuses an existing workspace name, so a second machine serving the same workspace needs a copy of the first one's backing workspace for now.
+A second machine serves an existing workspace with `add-vfs --server URL`, as `jj server clone` refuses an existing workspace name: `add-vfs` makes the backing workspace in the missing or empty `--backing` directory, with jj-server's stores, and gives it a VFS working copy at the workspace's `@` in the latest operation. It adds no workspace to the view and writes no record on jj-server, and refuses a workspace the repository doesn't have.
 
 ## Commands
 
@@ -82,7 +81,7 @@ Known gap:
 |---|---|
 | `jj-daemon serve [--socket PATH] [--registry PATH]` | Serve requests in the foreground until interrupted |
 | `jj-daemon workspace add DEST --backing DIR [--repository-id ID] [--workspace-name NAME] [--socket PATH] [--registry PATH]` | Create a jj-daemon workspace |
-| `jj-daemon workspace add-vfs --repository-id ID --workspace-name NAME --mount DIR [--backing DIR] [--registry PATH]` | Register a workspace that jjfsd serves on the mount `DIR` (see "The VFS protocol") |
+| `jj-daemon workspace add-vfs --repository-id ID --workspace-name NAME --mount DIR [--backing DIR] [--server URL] [--registry PATH]` | Register a workspace that jjfsd serves on the mount `DIR` (see "The VFS protocol") |
 | `jj-daemon socket-path` | Print the default socket |
 | `jj-daemon debug stats [--socket PATH]` | Print a running jj-daemon's counters as JSON (see "Counters") |
 
@@ -112,7 +111,7 @@ jj-daemon never scans the client's directory, and `jj workspace update-stale` is
 
 jj-daemon also serves `jjfsd.v1alpha` (crate `jjfsd-proto` from [jj-vfs](https://github.com/jj-vcs/jj-vfs), pinned to a revision in the root `Cargo.toml`) on the same socket, for jjfsd, the FUSE daemon that serves a workspace as a mount. jjfsd is given the socket with `--daemon-socket` and serves it as the mount's `.jj/daemon.sock`, so jj and jjfsd always reach the same jj-daemon.
 
-A VFS workspace is registered with `jj-daemon workspace add-vfs`. Its registry entry has `kind = "vfs"` and `client_root` = the mount; nothing is written into the mount, whose `.jj` jjfsd serves. It refuses a mount that is the backing workspace, is inside it or holds it, one that is inside or holds another registered workspace's backing workspace or directory, and one that isn't empty (one with a `.jj` included); a missing mount is created. It prints the jjfsd command that serves the workspace, with jj-daemon's default socket. `--backing` names the local jj workspace jj-daemon runs the commands in; it is required: the backing workspace may keep its repository in jj-server (see "A repository in jj-server"). Only VFS workspaces are listed to and served for jjfsd.
+A VFS workspace is registered with `jj-daemon workspace add-vfs`. Its registry entry has `kind = "vfs"` and `client_root` = the mount; nothing is written into the mount, whose `.jj` jjfsd serves. It refuses a mount that is the backing workspace, is inside it or holds it, one that is inside or holds another registered workspace's backing workspace or directory, and one that isn't empty (one with a `.jj` included); a missing mount is created. It prints the jjfsd command that serves the workspace, with jj-daemon's default socket. `--backing` names the local jj workspace jj-daemon runs the commands in; it is required: the backing workspace may keep its repository in jj-server (see "A repository in jj-server"), and with `--server` `add-vfs` makes it. Only VFS workspaces are listed to and served for jjfsd.
 
 Snapshot entries are validated: before it applies any entry, jj-daemon checks all of them and fails the snapshot with `VFS_INVALID_SNAPSHOT` (naming the path) if one is bad: a path with a `.git` or `.jj` component at any depth (jj never records those), a path or symlink target containing NUL, an entry with no kind, a `file_id` or `tree_id` whose length isn't the store's, an id that doesn't exist in the store, or an id of the wrong kind (a tree where a file is named, or the reverse). Nothing is recorded then, and jjfsd keeps its writes.
 
