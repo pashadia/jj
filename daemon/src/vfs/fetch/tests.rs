@@ -208,6 +208,7 @@ async fn test_fetch_checks_out_a_head_moved_elsewhere() {
             workspace: Some(harness.workspace.clone()),
             root_tree_id: root_of(&new_wc),
             keep_entries_after_gen: None,
+            keep_paths: vec![],
         }
     );
     let fetched = fetching.await.unwrap();
