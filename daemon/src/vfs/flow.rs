@@ -185,7 +185,8 @@ impl PendingRecord for &VfsWorkingCopy {
 }
 
 /// Checks `pending`'s tree out on jjfsd, keeping the writes after
-/// `keep_entries_after_gen` if any. The checkout is recorded first: if
+/// `keep_entries_after_gen` if any, and the files at `keep_paths` (see
+/// [`control::checkout_keeping`]). The checkout is recorded first: if
 /// jjfsd applies it but its answer is lost, its next attach settles it.
 /// A checkout that jjfsd certainly didn't apply is forgotten; one it may
 /// have applied stays recorded ([`uncertain_checkout`]).
@@ -195,10 +196,11 @@ fn check_out_recorded(
     wc: &mut impl PendingRecord,
     pending: Pending,
     keep_entries_after_gen: Option<u64>,
+    keep_paths: &[String],
 ) -> Result<(), DaemonError> {
     let root = pending.root.clone();
     wc.record(pending)?;
-    match control::checkout(daemon, key, root, keep_entries_after_gen) {
+    match control::checkout_keeping(daemon, key, root, keep_entries_after_gen, keep_paths) {
         Ok(()) => Ok(()),
         Err(err) if err.is_uncertain() => Err(uncertain_checkout(err)),
         Err(err) => {
@@ -3187,7 +3189,7 @@ fn follow(
             instance_id: None,
             writes_elsewhere: false,
         };
-        match check_out_recorded(daemon, key, wc, pending, None) {
+        match check_out_recorded(daemon, key, wc, pending, None, &[]) {
             Ok(()) => {}
             // A write since the snapshot: the next snapshot records it.
             Err(err) if err.reason == "VFS_FILES_CHANGED" => return Ok(None),
@@ -3234,6 +3236,10 @@ fn wc_commit_of(view: &jj_lib::view::View, name: &WorkspaceName) -> Result<Commi
 /// command; retry" without publishing, and a hint about writers that keep
 /// writing.
 ///
+/// `keep_paths` are the files `jj file untrack` asks jjfsd to keep on disk
+/// although the new tree lacks them; every other command passes none, and its
+/// checkout deletes such files. They go with the retried checkout too.
+///
 /// Does nothing outside VFS workspaces, or when the command doesn't update
 /// the working copy (`--at-operation`, `--ignore-working-copy`).
 #[expect(clippy::too_many_arguments)]
@@ -3246,6 +3252,7 @@ pub(crate) fn check_out_before_publish(
     transaction_id: Option<&str>,
     notices: &mut Vec<String>,
     held: &mut HeldNotices,
+    keep_paths: &[String],
 ) -> Result<(), BeforePublishError> {
     if !may_update_working_copy || !is_vfs(workspace) {
         return Ok(());
@@ -3308,7 +3315,7 @@ pub(crate) fn check_out_before_publish(
             instance_id: None,
             writes_elsewhere: false,
         };
-        check_out_recorded(daemon, &key, &mut { wc }, pending, None)
+        check_out_recorded(daemon, &key, &mut { wc }, pending, None, keep_paths)
     };
     let dirty = match checkout(workspace) {
         Ok(()) => return Ok(()),

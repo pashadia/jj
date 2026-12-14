@@ -447,6 +447,17 @@ fn translate(
             let paragraphs = (!paragraphs.is_empty()).then_some(paragraphs.as_slice());
             Ok(Request::Transaction(recipes::commit(context, paragraphs)))
         }
+        "file" if matches!(sub.subcommand(), Some(("untrack", _))) => {
+            let Some(("untrack", args)) = sub.subcommand() else {
+                return Err(unsupported("file"));
+            };
+            // An older jj-daemon would not keep the files on disk.
+            require(compatibility, capability::FILE_UNTRACK)?;
+            Ok(Request::Transaction(recipes::file_untrack(
+                context,
+                &raw_strings(args, "paths"),
+            )))
+        }
         "describe" | "desc" => {
             // jj-daemon edits the description either from -m or in the
             // editor, not one and then the other.

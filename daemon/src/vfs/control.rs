@@ -130,10 +130,17 @@ pub(crate) struct Session {
     /// The jjfsd process's instance id, from its attach: empty if it sent
     /// none (a jjfsd older than the field).
     instance_id: String,
+    /// What jjfsd said it can do, from its attach (`ControlAttach.capabilities`):
+    /// empty from a jjfsd older than the field.
+    capabilities: Vec<String>,
     /// The settings last sent on this stream, with what is needed to tell
     /// whether the next ones differ. Changed only under `one_at_a_time`.
     sent: Mutex<super::settings::Sent>,
 }
+
+/// The `ControlAttach.capabilities` name of a jjfsd that keeps the files of
+/// `CheckoutRequest.keep_paths`.
+pub(crate) const KEEP_PATHS: &str = "checkout.keep_paths";
 
 /// Where the settings sent before a request come from.
 type SettingsSource<'a> = (&'a Daemon, &'a v1alpha::WorkspaceRef);
@@ -296,6 +303,7 @@ impl Sessions {
         outbound: mpsc::Sender<Result<v1alpha::ControlFromDaemon, Status>>,
         root: Vec<u8>,
         instance_id: String,
+        capabilities: Vec<String>,
         sent: super::settings::Sent,
     ) -> Arc<Session> {
         let session = Arc::new(Session {
@@ -306,6 +314,7 @@ impl Sessions {
             closed: tokio::sync::watch::Sender::new(false),
             root: Mutex::new(root),
             instance_id,
+            capabilities,
             sent: Mutex::new(sent),
         });
         // A new attach replaces the old stream.
@@ -350,6 +359,17 @@ impl Sessions {
     pub(crate) fn served_root(&self, key: &WorkspaceKey) -> Option<Vec<u8>> {
         let session = self.session(key).ok()?;
         Some(session.root.lock().expect("root lock").clone())
+    }
+
+    /// Whether the workspace's attached jjfsd keeps the files of
+    /// `CheckoutRequest.keep_paths` ([`KEEP_PATHS`]); an older one would ignore
+    /// the field and delete them.
+    pub(crate) fn keeps_paths(&self, key: &WorkspaceKey) -> Result<bool, ControlFailure> {
+        Ok(self
+            .session(key)?
+            .capabilities
+            .iter()
+            .any(|name| name == KEEP_PATHS))
     }
 
     fn session(&self, key: &WorkspaceKey) -> Result<Arc<Session>, ControlFailure> {
@@ -431,14 +451,35 @@ pub(crate) fn checkout(
     root_tree_id: Vec<u8>,
     keep_entries_after_gen: Option<u64>,
 ) -> Result<(), ControlFailure> {
+    checkout_keeping(daemon, key, root_tree_id, keep_entries_after_gen, &[])
+}
+
+/// [`checkout`] that also asks jjfsd to keep the files at `keep_paths` on
+/// disk as overlay entries, although the new tree no longer has them (set only
+/// by `jj file untrack`; see `CheckoutRequest.keep_paths`). Every other
+/// checkout passes none, so jjfsd deletes such files as before.
+pub(crate) fn checkout_keeping(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    root_tree_id: Vec<u8>,
+    keep_entries_after_gen: Option<u64>,
+    keep_paths: &[String],
+) -> Result<(), ControlFailure> {
     let sessions = &daemon.vfs.sessions;
     let session = sessions.session(key)?;
+    // Never to a jjfsd that would ignore the field and delete the files.
+    if !keep_paths.is_empty() && !session.capabilities.iter().any(|name| name == KEEP_PATHS) {
+        return Err(ControlFailure::Failed(
+            "jjfsd cannot keep files across a checkout".to_owned(),
+        ));
+    }
     let request_id = sessions.next_request_id();
     let message = ToJjfsd::CheckoutRequest(v1alpha::CheckoutRequest {
         request_id,
         workspace: Some(workspace_ref(key)),
         root_tree_id: root_tree_id.clone(),
         keep_entries_after_gen,
+        keep_paths: keep_paths.to_vec(),
     });
     let timeout = sessions.checkout_timeout();
     let result = match block_on(session.request(request_id, message, timeout)) {
@@ -556,6 +597,7 @@ impl VfsControl for Services {
             outbound,
             attach.root_tree_id,
             attach.instance_id,
+            attach.capabilities,
             sent,
         );
         let mut reader_closed = session.closed.subscribe();

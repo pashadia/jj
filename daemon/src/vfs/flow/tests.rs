@@ -169,6 +169,7 @@ async fn test_snapshot_writes_one_commit() {
             workspace: Some(harness.workspace.clone()),
             root_tree_id: wc.tree().tree_ids().as_resolved().unwrap().to_bytes(),
             keep_entries_after_gen: Some(7),
+            keep_paths: vec![],
         }
     );
     assert!(matches!(
@@ -815,6 +816,7 @@ async fn test_attach_errors() {
             }),
             root_tree_id: vec![1],
             instance_id: String::new(),
+            capabilities: vec![],
         }),
     )
     .await
@@ -877,6 +879,7 @@ async fn test_serve_stops_with_jjfsd_attached() {
                 workspace: Some(harness.workspace.clone()),
                 root_tree_id: ScriptedJjfsd::listed_root(&harness).await,
                 instance_id: String::new(),
+                capabilities: vec![],
             })),
         })
         .await
@@ -2021,6 +2024,7 @@ fn before_publish<'a>(
             None,
             &mut vec![],
             &mut crate::vfs::HeldNotices::default(),
+            &[],
         )
     }
 }
@@ -8809,6 +8813,7 @@ fn spawn_command(
                     None,
                     &mut vec![],
                     &mut crate::vfs::HeldNotices::default(),
+                    &[],
                 )?;
                 ready = Some(operation.id().clone());
                 Ok(())
