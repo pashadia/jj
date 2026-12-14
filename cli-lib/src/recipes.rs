@@ -211,6 +211,24 @@ pub fn commit(context: &Context, paragraphs: Option<&[String]>) -> v1alpha::Tran
     spec(context, v1alpha::CommandKind::Commit, steps)
 }
 
+/// `jj file untrack PATHS`: one `SetTracking` step with `track = false`.
+/// jj parses each path as a fileset and takes their union.
+#[must_use]
+pub fn file_untrack(context: &Context, paths: &[String]) -> v1alpha::TransactionSpec {
+    let steps = vec![step(
+        "untrack",
+        A::SetTracking(v1alpha::SetTrackingAction {
+            fileset: match paths {
+                [path] => path.clone(),
+                paths => union(paths),
+            },
+            track: false,
+            include_ignored: false,
+        }),
+    )];
+    spec(context, v1alpha::CommandKind::File, steps)
+}
+
 /// `jj describe [REVS] [-m ...]`.
 #[must_use]
 pub fn describe(
@@ -628,6 +646,28 @@ mod tests {
                 add_trailers: false,
             })
         );
+    }
+
+    /// `jj file untrack` is one standalone untracking step: one path as it is,
+    /// several as a union, never `track`.
+    #[test]
+    fn test_file_untrack() {
+        let fileset = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+            let spec = file_untrack(&context(), &paths);
+            assert_eq!(spec.command(), v1alpha::CommandKind::File);
+            let [step] = spec.steps.as_slice() else {
+                panic!("one step expected: {spec:?}");
+            };
+            let Some(A::SetTracking(tracking)) = step.action.as_ref().unwrap().action.clone()
+            else {
+                panic!("not a set_tracking step: {step:?}");
+            };
+            assert!(!tracking.track && !tracking.include_ignored);
+            tracking.fileset
+        };
+        assert_eq!(fileset(&["a b.env"]), "a b.env");
+        assert_eq!(fileset(&["a", "b"]), "(a)|(b)");
     }
 
     /// `jj new` without `-m` leaves the description to jj-daemon, which

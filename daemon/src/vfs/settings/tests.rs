@@ -81,6 +81,7 @@ async fn test_settings_are_the_first_reply_to_an_attach() {
             workspace: Some(harness.workspace.clone()),
             root_tree_id: root,
             instance_id: String::new(),
+            capabilities: vec![],
         }),
     )
     .await
