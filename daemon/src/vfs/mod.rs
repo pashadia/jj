@@ -42,6 +42,7 @@ pub(crate) mod flatten;
 pub(crate) mod flow;
 pub(crate) mod heads;
 pub(crate) mod objects;
+pub(crate) mod settings;
 pub(crate) mod sizes;
 #[cfg(test)]
 pub(crate) mod testutil;

@@ -888,6 +888,16 @@ async fn test_serve_stops_with_jjfsd_attached() {
         .await
         .unwrap()
         .into_inner();
+    // The reply to the attach: the Settings come before anything else.
+    let settings = inbound
+        .message()
+        .await
+        .unwrap()
+        .expect("the stream ended before the Settings");
+    assert!(
+        matches!(settings.msg, Some(ToJjfsd::Settings(_))),
+        "expected the Settings first, got {settings:?}"
+    );
     stop.send(()).unwrap();
     // Before the stream ends, a final snapshot records jjfsd's writes.
     let request = tokio::time::timeout(std::time::Duration::from_secs(20), inbound.message())
@@ -6084,6 +6094,7 @@ async fn snapshot_after_a_reattach(
                         .await;
                     jjfsd.root = request.root_tree_id.clone();
                 }
+                ToJjfsd::Settings(_) => panic!("Settings come once, before any request"),
             },
         }
     }
@@ -7024,6 +7035,7 @@ async fn write_after_a_dropped_record_on_an_older_at(harness: Harness, elsewhere
                         .await;
                     jjfsd.root = request.root_tree_id.clone();
                 }
+                ToJjfsd::Settings(_) => panic!("Settings come once, before any request"),
             },
         }
     };
@@ -7878,6 +7890,7 @@ async fn snapshot_reporting_entries_once(
                         .await;
                     jjfsd.root = request.root_tree_id.clone();
                 }
+                ToJjfsd::Settings(_) => panic!("Settings come once, before any request"),
             },
         }
     }
