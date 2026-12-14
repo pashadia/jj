@@ -262,6 +262,16 @@ async fn test_an_unreadable_excludes_file_is_left_out_not_fatal() {
         .map(|file| PathBuf::from(&file.origin))
         .collect();
     assert_eq!(origins, [exclude]);
+
+    // The mount is still attached, and the next snapshot (a command, not an
+    // unmount) fails naming the file, as in stock jj, until it is readable.
+    let mut jjfsd = jjfsd;
+    let err = harness.snapshot().await.unwrap_err();
+    assert!(
+        err.to_string().contains(&ignore.display().to_string()),
+        "{err}"
+    );
+    jjfsd.expect_no_request().await;
 }
 
 #[test]
@@ -287,4 +297,294 @@ fn test_excludes_locations_follow_the_given_environment() {
     let (home, config) = super::excludes_locations(&env(&[]), Some(PathBuf::from("/own")));
     assert_eq!(home, Some(PathBuf::from("/own")));
     assert_eq!(config, Some(PathBuf::from("/own/.config")));
+}
+
+/// A git-backed workspace whose global excludes file is
+/// `<returned dir>/git/ignore`, from the client's `$XDG_CONFIG_HOME`.
+async fn harness_with_global_excludes(content: &[u8]) -> (Harness, tempfile::TempDir) {
+    let harness = Harness::new_git().await;
+    let config_home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(config_home.path().join("git")).unwrap();
+    std::fs::write(config_home.path().join("git/ignore"), content).unwrap();
+    let mut environment = harness.daemon().vfs.environment();
+    environment.insert(
+        "XDG_CONFIG_HOME".to_owned(),
+        config_home.path().display().to_string(),
+    );
+    harness.daemon().vfs.set_environment(environment);
+    (harness, config_home)
+}
+
+/// The path of the backing git repository's `info/exclude`.
+fn exclude_path(harness: &Harness) -> PathBuf {
+    let workspace = harness.load_backing_workspace();
+    let git_backend = jj_lib::git::get_git_backend(workspace.repo_loader().store()).unwrap();
+    git_backend.git_repo_path().join("info").join("exclude")
+}
+
+/// The excludes of `settings` as (origin, bytes).
+fn excludes(settings: &v1alpha::Settings) -> Vec<(PathBuf, Vec<u8>)> {
+    settings
+        .excludes
+        .iter()
+        .map(|file| (PathBuf::from(&file.origin), file.content.clone()))
+        .collect()
+}
+
+/// Runs a snapshot of an unchanged workspace as a command would, answering
+/// jjfsd's side, and returns the `Settings` messages jj-daemon sent before
+/// the snapshot request, in order. Anything but `Settings` before the
+/// request, or after the answer, fails the test.
+async fn snapshot_settings(harness: &Harness, jjfsd: &mut ScriptedJjfsd) -> Vec<v1alpha::Settings> {
+    let snapshot = harness.snapshot();
+    let mut before = vec![];
+    loop {
+        match jjfsd.next_request().await {
+            ToJjfsd::Settings(settings) => before.push(settings),
+            ToJjfsd::SnapshotRequest(request) => {
+                let base_root_tree_id = jjfsd.root.clone();
+                jjfsd
+                    .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+                        request_id: request.request_id,
+                        snapshot_gen: 1,
+                        entries: vec![],
+                        base_root_tree_id,
+                    }))
+                    .await;
+                break;
+            }
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+    snapshot.await.unwrap();
+    jjfsd.expect_no_request().await;
+    before
+}
+
+/// Editing the global excludes file between two commands: the second
+/// command's snapshot request is preceded by a `Settings` with the new bytes,
+/// and a third command with no edit gets none.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_edited_global_excludes_file_is_sent_before_the_snapshot() {
+    let (harness, config_home) = harness_with_global_excludes(b"*.o\n").await;
+    let global = config_home.path().join("git/ignore");
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    assert_eq!(
+        excludes(&jjfsd.settings)[0],
+        (global.clone(), b"*.o\n".to_vec())
+    );
+    assert!(snapshot_settings(&harness, &mut jjfsd).await.is_empty());
+
+    std::fs::write(&global, b"*.o\n.idea/\n").unwrap();
+    let sent = snapshot_settings(&harness, &mut jjfsd).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(excludes(&sent[0])[0], (global, b"*.o\n.idea/\n".to_vec()));
+    assert_eq!(sent[0].jj_lib_version, JJ_LIB_VERSION);
+
+    assert!(snapshot_settings(&harness, &mut jjfsd).await.is_empty());
+}
+
+/// A `.git/info/exclude` that did not exist at attach, created later, is
+/// sent before the next snapshot; so is its removal.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_repository_exclude_created_after_attach_is_sent() {
+    let harness = Harness::new_git().await;
+    let exclude = exclude_path(&harness);
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::remove_file(&exclude).ok();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    assert!(
+        excludes(&jjfsd.settings)
+            .iter()
+            .all(|(path, _)| *path != exclude)
+    );
+    assert!(snapshot_settings(&harness, &mut jjfsd).await.is_empty());
+
+    std::fs::write(&exclude, b"target/\n").unwrap();
+    let sent = snapshot_settings(&harness, &mut jjfsd).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        excludes(&sent[0]).last().unwrap(),
+        &(exclude.clone(), b"target/\n".to_vec())
+    );
+
+    std::fs::remove_file(&exclude).unwrap();
+    let sent = snapshot_settings(&harness, &mut jjfsd).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(excludes(&sent[0]).iter().all(|(path, _)| *path != exclude));
+}
+
+/// Changing `core.excludesFile` in the repository's git config to another
+/// file is seen by the next snapshot: the cached backend's copy of the
+/// configuration is not what is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_changed_core_excludes_file_is_sent() {
+    let (harness, _config_home) = harness_with_global_excludes(b"from-xdg\n").await;
+    let other = tempfile::tempdir().unwrap();
+    let first = other.path().join("first-excludes");
+    let second = other.path().join("second-excludes");
+    std::fs::write(&first, b"first\n").unwrap();
+    std::fs::write(&second, b"second\n").unwrap();
+    let workspace = harness.load_backing_workspace();
+    let git_backend = jj_lib::git::get_git_backend(workspace.repo_loader().store()).unwrap();
+    let git_config = git_backend.git_repo_path().join("config");
+    let original = std::fs::read(&git_config).unwrap();
+    let set_excludes_file = |path: &std::path::Path| {
+        let mut config = original.clone();
+        config.extend(format!("[core]\n\texcludesFile = {}\n", path.display()).bytes());
+        std::fs::write(&git_config, config).unwrap();
+    };
+
+    set_excludes_file(&first);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    assert_eq!(
+        excludes(&jjfsd.settings)[0],
+        (first.clone(), b"first\n".to_vec())
+    );
+    assert!(snapshot_settings(&harness, &mut jjfsd).await.is_empty());
+
+    set_excludes_file(&second);
+    let sent = snapshot_settings(&harness, &mut jjfsd).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        excludes(&sent[0])[0],
+        (second.clone(), b"second\n".to_vec())
+    );
+
+    // Removing it falls back to `$XDG_CONFIG_HOME/git/ignore`.
+    std::fs::write(&git_config, &original).unwrap();
+    let sent = snapshot_settings(&harness, &mut jjfsd).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(excludes(&sent[0])[0].1, b"from-xdg\n");
+}
+
+/// Rewriting a file with the bytes it has, which moves its mtime, resends
+/// nothing: the stat says "maybe", the bytes say "no".
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_rewrite_with_the_same_bytes_is_not_sent() {
+    let (harness, config_home) = harness_with_global_excludes(b"*.o\n").await;
+    let global = config_home.path().join("git/ignore");
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    std::fs::write(&global, b"*.o\n").unwrap();
+    assert!(snapshot_settings(&harness, &mut jjfsd).await.is_empty());
+    std::fs::write(&global, b"*.o\n").unwrap();
+    assert!(snapshot_settings(&harness, &mut jjfsd).await.is_empty());
+}
+
+/// Overwrites `path` in place with `content` of the same size, then restores
+/// the mtime it had: only the ctime and the bytes show the edit.
+fn edit_keeping_size_and_mtime(path: &std::path::Path, content: &[u8]) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    assert_eq!(file.metadata().unwrap().len(), content.len() as u64);
+    std::io::Write::write_all(&mut &file, content).unwrap();
+    file.set_modified(mtime).unwrap();
+}
+
+/// An edit of the same size, within the same mtime tick as the write that
+/// attach read, is still seen: the file was read within `RACY_WINDOW` of its
+/// mtime, so every check reads it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_same_size_edit_with_the_same_recent_mtime_is_sent() {
+    let (harness, config_home) = harness_with_global_excludes(b"aaaa\n").await;
+    let global = config_home.path().join("git/ignore");
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    edit_keeping_size_and_mtime(&global, b"bbbb\n");
+    let sent = snapshot_settings(&harness, &mut jjfsd).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(excludes(&sent[0])[0].1, b"bbbb\n");
+}
+
+/// The same with a file that is older than `RACY_WINDOW` when read, so that
+/// the racy rule does not apply to it: only the stat's ctime, which no tool
+/// can set back, shows the edit (`edit_keeping_size_and_mtime` restores the
+/// size and the mtime). The test waits past the window because setting the
+/// old mtime up moves the ctime to now.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_same_size_edit_with_the_same_old_mtime_is_sent() {
+    let (harness, config_home) = harness_with_global_excludes(b"aaaa\n").await;
+    let global = config_home.path().join("git/ignore");
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&global)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    tokio::time::sleep(super::RACY_WINDOW + Duration::from_millis(500)).await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    assert!(snapshot_settings(&harness, &mut jjfsd).await.is_empty());
+    edit_keeping_size_and_mtime(&global, b"bbbb\n");
+    let sent = snapshot_settings(&harness, &mut jjfsd).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(excludes(&sent[0])[0].1, b"bbbb\n");
+}
+
+/// An excludes file that cannot be read fails the command, as it does in
+/// stock jj, and no snapshot request is sent; once the file is readable
+/// again, the next snapshot sends the settings and then the request, and
+/// nothing was lost in between.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_unreadable_excludes_file_fails_the_command_and_sends_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (harness, config_home) = harness_with_global_excludes(b"*.o\n").await;
+    let global = config_home.path().join("git/ignore");
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    std::fs::write(&global, b"*.o\n*.a\n").unwrap();
+    std::fs::set_permissions(&global, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        std::fs::read(&global).is_err(),
+        "the test needs a file it cannot read (not root)"
+    );
+
+    let err = harness.snapshot().await.unwrap_err();
+    assert!(
+        err.to_string().contains(&global.display().to_string()),
+        "{err}"
+    );
+    jjfsd.expect_no_request().await;
+
+    std::fs::set_permissions(&global, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let sent = snapshot_settings(&harness, &mut jjfsd).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(excludes(&sent[0])[0].1, b"*.o\n*.a\n");
+}
+
+/// A git configuration that no longer parses fails the command, as stock jj
+/// (which opens the repository with strict config) does, and no snapshot
+/// request goes out with the excludes of the old configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_broken_git_config_fails_the_command_and_sends_nothing() {
+    let (harness, _config_home) = harness_with_global_excludes(b"from-xdg\n").await;
+    let other = tempfile::tempdir().unwrap();
+    let first = other.path().join("first-excludes");
+    std::fs::write(&first, b"secret.key\n").unwrap();
+    let workspace = harness.load_backing_workspace();
+    let git_backend = jj_lib::git::get_git_backend(workspace.repo_loader().store()).unwrap();
+    let git_config = git_backend.git_repo_path().join("config");
+    let original = std::fs::read(&git_config).unwrap();
+    let mut config = original.clone();
+    config.extend(format!("[core]\n\texcludesFile = {}\n", first.display()).bytes());
+    std::fs::write(&git_config, &config).unwrap();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    assert_eq!(excludes(&jjfsd.settings)[0].1, b"secret.key\n");
+
+    let second = other.path().join("second-excludes");
+    std::fs::write(&second, b"other\n").unwrap();
+    config.extend(format!("[core]\n\texcludesFile = {}\n[broken\n", second.display()).bytes());
+    std::fs::write(&git_config, &config).unwrap();
+    let err = harness.snapshot().await.unwrap_err();
+    assert!(
+        err.to_string().contains("Cannot open the git repository"),
+        "{err}"
+    );
+    jjfsd.expect_no_request().await;
+
+    // Repaired, the next snapshot sends the settings, then the request.
+    std::fs::write(&git_config, &original).unwrap();
+    let sent = snapshot_settings(&harness, &mut jjfsd).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(excludes(&sent[0])[0].1, b"from-xdg\n");
 }
