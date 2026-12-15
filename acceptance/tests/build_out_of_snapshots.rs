@@ -50,8 +50,9 @@
 //! * `rm -rf target` (`cargo clean`): `jj status` is clean; an edit of a
 //!   tracked file is then listed, and clean again once undone; after a
 //!   further restart of jjfsd its state directory holds no `lost-*` entry
-//!   and the overlay's data directory no file. The first restart, too,
-//!   must leave no `lost-*` entry.
+//!   and the overlay's data directory no file, the mount shows no
+//!   `target`, and `jj status` is clean. The first restart, too, must leave
+//!   no `lost-*` entry.
 //!
 //! Known red until jjfsd keeps ignored files in an overlay of its own: at
 //! the pin, jjfsd reports every new path to jj-daemon, which applies no
@@ -73,6 +74,7 @@ use jj_acceptance::check;
 use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::red;
+use jj_acceptance::red::measure;
 use jj_acceptance::run_test;
 use jj_acceptance::stack::Process;
 use jj_acceptance::status;
@@ -192,11 +194,16 @@ fn build_stays_out(stack: &mut Stack) {
     let status_started = Instant::now();
     run_jj(stack, &["status"]);
     stack.sh_ok(TARGET);
+    let renamed = status_started.elapsed();
+    measure(
+        "the rename to target/ ended after the start of jj status",
+        renamed,
+        RENAME_BY,
+    );
     assert!(
-        status_started.elapsed() < RENAME_BY,
+        renamed < RENAME_BY,
         "too slow to rule out a snapshot of cargo's temporary directory: the rename to target/ \
-         ended {:?} after the start of jj status",
-        status_started.elapsed()
+         ended {renamed:?} after the start of jj status, not within {RENAME_BY:?}"
     );
     stack.sh_ok(&format!("first=1 last={half}\n{CRATES}"));
     check_clean(stack, &start, "during the build");
@@ -259,6 +266,14 @@ fn build_stays_out(stack: &mut Stack) {
         left.is_empty(),
         "after `rm -rf target` and a restart of jjfsd, its state directory holds:\n{left}"
     );
+    // What the mount shows, whatever jjfsd's layout: no `target`, and
+    // nothing to snapshot.
+    let shown = stack.sh_ok("ls -a");
+    check!(
+        !shown.lines().any(|name| name == "target"),
+        "after `rm -rf target` and a restart of jjfsd, the mount shows target again:\n{shown}"
+    );
+    check_clean(stack, &start, "after the last restart of jjfsd");
 }
 
 /// The `lost-*` entries in jjfsd's state directory, one per line.
