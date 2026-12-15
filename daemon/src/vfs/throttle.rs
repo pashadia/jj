@@ -228,9 +228,18 @@ impl Throttle {
     /// jjfsd reports that the workspace is dirty and that it is stopping
     /// (`WorkspaceDirty.stopping`): it unmounts after a short wait, so the
     /// task snapshots at once, without waiting for the interval or a failed
-    /// snapshot's backoff. Called on jj-daemon's runtime.
-    pub(crate) fn workspace_stopping(&self, daemon: &Arc<Daemon>, key: &WorkspaceKey) {
-        self.wake(daemon, key).stopping.notify_one();
+    /// snapshot's backoff. `session` is the reporting jjfsd's session: the
+    /// report counts only while that jjfsd is attached. Called on
+    /// jj-daemon's runtime.
+    pub(crate) fn workspace_stopping(
+        &self,
+        daemon: &Arc<Daemon>,
+        key: &WorkspaceKey,
+        session: u64,
+    ) {
+        let wake = self.wake(daemon, key);
+        *wake.stopping_session.lock().expect("stopping session lock") = Some(session);
+        wake.stopping.notify_one();
     }
 
     /// The head watcher saw an operation the working copy doesn't record:
@@ -252,6 +261,19 @@ struct Wake {
     /// jjfsd's `WorkspaceDirty` with `stopping`: snapshot at once, also
     /// while a retry is pending.
     stopping: Notify,
+    /// The session of the jjfsd that reported `stopping` last. A permit of
+    /// `stopping` can outlive that jjfsd: a jjfsd that attaches next isn't
+    /// stopping.
+    stopping_session: std::sync::Mutex<Option<u64>>,
+}
+
+impl Wake {
+    /// Whether the jjfsd that reported `stopping` last is the one attached
+    /// to `key` now.
+    fn reporter_attached(&self, daemon: &Daemon, key: &WorkspaceKey) -> bool {
+        let reporter = *self.stopping_session.lock().expect("stopping session lock");
+        reporter.is_some() && reporter == daemon.vfs.sessions.session_id(key)
+    }
 }
 
 /// Snapshots the workspace whenever it is dirty, throttled, and whenever
@@ -297,7 +319,7 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
             }
             // jjfsd unmounts soon: no interval, no backoff.
             () = wake_ups.stopping.notified() => {
-                jjfsd_stops = true;
+                jjfsd_stops = wake_ups.reporter_attached(&daemon, &key);
                 true
             }
             // Not while a retry is pending: jjfsd reports the workspace
@@ -332,7 +354,9 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
             tokio::select! {
                 () = clock.sleep_until(due) => {}
                 () = wake_ups.follow.notified(), if retry.is_none() => follow = true,
-                () = wake_ups.stopping.notified() => jjfsd_stops = true,
+                () = wake_ups.stopping.notified() => {
+                    jjfsd_stops = wake_ups.reporter_attached(&daemon, &key);
+                }
             }
         }
         // jjfsd reports its writes again after each snapshot that fails.
@@ -341,7 +365,8 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         }
         // This snapshot covers every report and follow until now.
         dirty |= futures::FutureExt::now_or_never(wake_ups.dirty.notified()).is_some();
-        jjfsd_stops |= futures::FutureExt::now_or_never(wake_ups.stopping.notified()).is_some();
+        jjfsd_stops |= futures::FutureExt::now_or_never(wake_ups.stopping.notified()).is_some()
+            && wake_ups.reporter_attached(&daemon, &key);
         dirty |= jjfsd_stops;
         futures::FutureExt::now_or_never(wake_ups.follow.notified());
         // A wake from the head watcher alone may come from a poll that a

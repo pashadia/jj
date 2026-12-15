@@ -683,3 +683,31 @@ async fn test_a_new_jjfsd_after_a_stopping_one_gets_the_backoff() {
     clock.advance(Duration::from_secs(1));
     answer(&mut new, vec![]).await;
 }
+
+/// A stopping report that a replaced jjfsd left behind doesn't count for the
+/// jjfsd attached after it: that one's failed snapshots get the usual
+/// backoff, not a retry every second.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_stale_stopping_report_does_not_count_for_a_new_jjfsd() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut old = ScriptedJjfsd::attach(&harness).await;
+    dirty_stopping(&old).await;
+    let ToJjfsd::SnapshotRequest(_) = old.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    // Reported while that snapshot runs: the report waits for the task.
+    dirty_stopping(&old).await;
+    old.expect_no_request().await;
+    // A new jjfsd attaches, and the old one goes, failing its snapshot.
+    let mut new = ScriptedJjfsd::attach(&harness).await;
+    drop(old);
+    // The new jjfsd isn't stopping: its snapshot waits for the interval.
+    clock.advance(Duration::from_secs(2));
+    fail_snapshot(&mut new).await;
+    clock.advance(Duration::from_secs(1));
+    new.expect_no_request().await;
+    clock.advance(Duration::from_secs(1));
+    answer(&mut new, vec![]).await;
+}
