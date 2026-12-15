@@ -96,6 +96,62 @@ fn test_daemon_workspace_not_running() {
     ");
 }
 
+/// jj starts a trace for each command also with the sampler that jj-daemon
+/// and jjfsd get, `parentbased_always_off`, but exports nothing for a command
+/// whose `TRACEPARENT` is not sampled.
+#[cfg(feature = "otel")]
+#[test]
+fn test_daemon_workspace_command_is_traced_whatever_the_sampler() {
+    use std::io::Read as _;
+    use std::io::Write as _;
+
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+
+    // A collector that takes every export, and passes on its request line.
+    let collector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", collector.local_addr().unwrap());
+    let (sender, exports) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in collector.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 1024];
+            let len = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..len]).into_owned();
+            sender
+                .send(request.lines().next().unwrap_or_default().to_owned())
+                .unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .unwrap();
+        }
+    });
+    let status = |traceparent: Option<&str>| {
+        let output = work_dir.run_jj_with(|cmd| {
+            cmd.arg("status")
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint)
+                .env("OTEL_TRACES_SAMPLER", "parentbased_always_off");
+            if let Some(traceparent) = traceparent {
+                cmd.env("TRACEPARENT", traceparent);
+            }
+            cmd
+        });
+        // jj-daemon isn't running; the command's span is exported anyway, by
+        // the time jj exits.
+        assert_eq!(output.status.code(), Some(1), "{output}");
+        exports.try_iter().collect::<Vec<_>>()
+    };
+
+    assert_eq!(status(None), ["POST /v1/traces HTTP/1.1"]);
+    assert_eq!(
+        status(Some(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+        )),
+        Vec::<String>::new()
+    );
+}
+
 #[test]
 fn test_daemon_workspace_identity_errors() {
     let test_env = TestEnvironment::default();

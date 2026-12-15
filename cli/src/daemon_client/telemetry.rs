@@ -27,8 +27,9 @@
 //! is exported, by jj or by jj-daemon. Like the rest, this needs an OTLP
 //! endpoint: without one, `TRACEPARENT` is not read and nothing is sent to
 //! jj-daemon. `OTEL_RESOURCE_ATTRIBUTES` is added to the exported resource.
-//! The exporter has no TLS, so an `https://` endpoint is refused with a
-//! warning: the collector is meant to run on the same machine.
+//! `OTEL_TRACES_SAMPLER` is ignored (see [`sampler`]). The exporter has no
+//! TLS, so an `https://` endpoint is refused with a warning: the collector is
+//! meant to run on the same machine or on a private network.
 
 use opentelemetry::propagation::Extractor;
 use opentelemetry::propagation::Injector;
@@ -89,6 +90,7 @@ pub(super) fn install() -> Option<Guard> {
         .ok()?;
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_batch_exporter(exporter)
+        .with_sampler(sampler())
         .with_resource(
             opentelemetry_sdk::Resource::builder()
                 .with_service_name("jj")
@@ -102,6 +104,16 @@ pub(super) fn install() -> Option<Guard> {
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer)).ok()?;
     jj_cli_lib::set_request_hook(inject_current_context);
     Some(guard)
+}
+
+/// Every command is traced, unless `TRACEPARENT` says that its trace is not
+/// sampled. Setting it here overrides `OTEL_TRACES_SAMPLER`: jj-daemon and
+/// jjfsd, which often run with the same environment, want
+/// `parentbased_always_off` there, to trace commands but not their own
+/// background work, and with it jj would start no trace for them to continue.
+fn sampler() -> opentelemetry_sdk::trace::Sampler {
+    use opentelemetry_sdk::trace::Sampler;
+    Sampler::ParentBased(Box::new(Sampler::AlwaysOn))
 }
 
 /// The OTLP endpoint, if it is configured with `https://`, which the exporter
