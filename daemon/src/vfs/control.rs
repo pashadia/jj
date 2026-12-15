@@ -534,7 +534,10 @@ impl VfsControl for Services {
                 };
                 match message.msg {
                     Some(FromJjfsd::WorkspaceDirty(dirty)) if dirty.stopping => {
-                        daemon.vfs.throttle.workspace_stopping(&daemon, &key);
+                        daemon
+                            .vfs
+                            .throttle
+                            .workspace_stopping(&daemon, &key, session.id);
                     }
                     Some(FromJjfsd::WorkspaceDirty(_)) => daemon.vfs.workspace_dirty(&daemon, &key),
                     Some(FromJjfsd::SnapshotResult(result)) => {
