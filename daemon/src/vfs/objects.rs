@@ -819,7 +819,9 @@ pub(super) async fn upload_with<T: Send + 'static>(
         .name("jj-daemon-upload".to_owned())
         .spawn({
             let held = held.clone();
-            move || {
+            // In the request's span: the jj-server calls the backend makes
+            // for the upload carry its trace context.
+            crate::telemetry::in_current_span(move || {
                 // Held until the backend is done, even if this future is
                 // dropped.
                 let _turn = turn;
@@ -827,7 +829,7 @@ pub(super) async fn upload_with<T: Send + 'static>(
                 let mut reader = ReceiverStream::new(rx).chain(end).into_async_read();
                 // A panic drops `written_tx`, which the call reports.
                 written_tx.send(write(&mut reader)).ok();
-            }
+            })
         })
         .map_err(|err| Status::unavailable(format!("cannot start an upload thread: {err}")))?;
     let forwarded = forward_upload(inbound, &tx, idle_timeout, uploads, expected, &held).await;

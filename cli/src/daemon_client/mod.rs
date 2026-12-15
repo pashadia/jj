@@ -76,9 +76,11 @@ pub fn run_if_daemon_workspace(version: &'static str) -> Option<u8> {
         .expect("default config should be valid, env vars are stringly typed");
     #[cfg(all(unix, feature = "otel"))]
     let spans = telemetry::install();
-    // The command's span, error and pager included: its requests to
-    // jj-daemon carry its trace context when spans are exported (see
-    // `telemetry`). `thin::run` records the command's name.
+    // The command's span, error output included: its requests to jj-daemon
+    // carry its trace context when spans are exported (see `telemetry`).
+    // `thin::run` records the command's name. It ends before the wait for
+    // the pager to quit, but includes the time jj is blocked writing to it,
+    // once the output fills the pipe.
     let span = tracing::info_span!(
         "jj",
         jj.command = tracing::field::Empty,
@@ -92,20 +94,25 @@ pub fn run_if_daemon_workspace(version: &'static str) -> Option<u8> {
         Ok(Some(workspace)) => run(&mut ui, &workspace, scanned.args, version),
         Err(err) => Err(user_error(err)),
     };
-    // Prints the outcome the way stock jj does. The status follows the exit
-    // code, not the result: `jj log --help` is an `Err` that exits 0, and a
-    // closed pipe (`jj log | head`) is not an error either.
+    // Prints the outcome the way stock jj does.
     let exit_code = handle_command_result(&mut ui, result);
-    if exit_code != 0 && exit_code != BROKEN_PIPE_EXIT_CODE {
+    if is_failure(exit_code) {
         span.record("otel.status_code", "ERROR");
     }
-    ui.finalize_pager();
     drop(entered);
     drop(span);
+    ui.finalize_pager();
     // Sends jj's span, closed above, once the runtime is gone.
     #[cfg(all(unix, feature = "otel"))]
     drop(spans);
     Some(exit_code)
+}
+
+/// Whether the command's span reports an error. This follows the exit code,
+/// not the result: `jj log --help` is an `Err` that exits 0, and a closed
+/// pipe (`jj log | head`) is not an error either.
+fn is_failure(exit_code: u8) -> bool {
+    exit_code != 0 && exit_code != BROKEN_PIPE_EXIT_CODE
 }
 
 fn not_a_daemon_workspace(root: &Path) -> CommandError {
@@ -252,6 +259,16 @@ mod tests {
     use super::*;
     use crate::command_error::CommandErrorKind;
     use crate::command_error::ErrorHint;
+
+    /// The command's span reports an error for a failed command, not for
+    /// success (also `--help`) or a closed pipe.
+    #[test]
+    fn test_span_status_follows_the_exit_code() {
+        assert!(!is_failure(0));
+        assert!(is_failure(1));
+        assert!(is_failure(2));
+        assert!(!is_failure(BROKEN_PIPE_EXIT_CODE));
+    }
 
     /// jj-daemon's error with `code`, `reason` and the hint `hint`.
     fn status(code: tonic::Code, reason: &str, hint: &str) -> tonic::Status {

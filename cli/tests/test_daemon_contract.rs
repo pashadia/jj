@@ -1105,6 +1105,30 @@ fn test_records_stay_in_test_directory() {
     );
 }
 
+/// The exported span names the command, never its arguments.
+#[cfg(feature = "otel")]
+#[test]
+fn test_exported_span_names_the_command() {
+    let contract = Contract::new();
+    let (endpoint, exports) = crate::test_daemon_workspace::fake_collector();
+    // jj drops the span if the collector takes longer than half a second,
+    // which can happen on a loaded machine: try a few times.
+    let export = (0..5).find_map(|_| {
+        let output = contract.daemon_env.work_dir("client").run_jj_with(|cmd| {
+            cmd.args(["log", "-r", "description(needle)"])
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint)
+        });
+        assert!(output.status.success(), "{output}");
+        exports.try_iter().next()
+    });
+    let (_, body) = export.expect("nothing was exported");
+    let body = String::from_utf8_lossy(&body);
+    // In protobuf, the attribute's value follows its name.
+    let (_, value) = body.split_once("jj.command").expect("no jj.command");
+    assert!(value.chars().take(8).collect::<String>().contains("log"));
+    assert!(!body.contains("needle"));
+}
+
 /// A repository with two commits, `first` (`@-`, with `a.txt`) and `second`
 /// (`@`, with `b.txt`), on both sides.
 fn contract_with_history() -> Contract {

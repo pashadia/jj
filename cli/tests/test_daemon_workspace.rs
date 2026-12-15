@@ -38,6 +38,47 @@ fn write_daemon_workspace(work_dir: &TestWorkDir, identity: Option<&str>, addres
     }
 }
 
+/// An OpenTelemetry collector that takes every export. Returns its endpoint,
+/// and each export's request line and body.
+#[cfg(feature = "otel")]
+pub(crate) fn fake_collector() -> (String, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+    use std::io::BufRead as _;
+    use std::io::Read as _;
+    use std::io::Write as _;
+
+    let collector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", collector.local_addr().unwrap());
+    let (sender, exports) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in collector.incoming() {
+            let mut stream = std::io::BufReader::new(stream.unwrap());
+            let mut request_line = String::new();
+            stream.read_line(&mut request_line).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                stream.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                let (name, value) = header.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            // Before the answer, so that it is there once jj has exited.
+            sender.send((request_line.trim().to_owned(), body)).ok();
+            stream
+                .into_inner()
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .unwrap();
+        }
+    });
+    (endpoint, exports)
+}
+
 #[test]
 fn test_regular_workspace_with_vfs() {
     let test_env = TestEnvironment::default();
@@ -102,31 +143,11 @@ fn test_daemon_workspace_not_running() {
 #[cfg(feature = "otel")]
 #[test]
 fn test_daemon_workspace_command_is_traced_whatever_the_sampler() {
-    use std::io::Read as _;
-    use std::io::Write as _;
-
     let test_env = TestEnvironment::default();
     let work_dir = test_env.work_dir("ws");
     write_daemon_workspace(&work_dir, Some(IDENTITY), true);
 
-    // A collector that takes every export, and passes on its request line.
-    let collector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}", collector.local_addr().unwrap());
-    let (sender, exports) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for stream in collector.incoming() {
-            let mut stream = stream.unwrap();
-            let mut request = [0; 1024];
-            let len = stream.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..len]).into_owned();
-            sender
-                .send(request.lines().next().unwrap_or_default().to_owned())
-                .unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .unwrap();
-        }
-    });
+    let (endpoint, exports) = fake_collector();
     let status = |traceparent: Option<&str>| {
         let output = work_dir.run_jj_with(|cmd| {
             cmd.arg("status")
@@ -140,15 +161,50 @@ fn test_daemon_workspace_command_is_traced_whatever_the_sampler() {
         // jj-daemon isn't running; the command's span is exported anyway, by
         // the time jj exits.
         assert_eq!(output.status.code(), Some(1), "{output}");
-        exports.try_iter().collect::<Vec<_>>()
+        exports
+            .try_iter()
+            .map(|(request_line, _)| request_line)
+            .collect::<Vec<_>>()
     };
 
-    assert_eq!(status(None), ["POST /v1/traces HTTP/1.1"]);
+    // jj drops the span if the collector takes longer than half a second,
+    // which can happen on a loaded machine: try a few times.
+    let exported = (0..5).map(|_| status(None)).find(|lines| !lines.is_empty());
+    assert_eq!(exported.unwrap(), ["POST /v1/traces HTTP/1.1"]);
     assert_eq!(
         status(Some(
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
         )),
         Vec::<String>::new()
+    );
+}
+
+/// A collector that takes the connection and never answers holds jj up for
+/// half a second at exit, not for the SDK's 5 s.
+#[cfg(feature = "otel")]
+#[test]
+fn test_daemon_workspace_stalled_collector_does_not_hold_up_jj() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+
+    // The kernel accepts connections into the backlog; nobody reads them.
+    let collector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let run = |endpoint: &str| {
+        let start = std::time::Instant::now();
+        let output = work_dir.run_jj_with(|cmd| {
+            cmd.arg("status")
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+        });
+        assert_eq!(output.status.code(), Some(1), "{output}");
+        start.elapsed()
+    };
+    let without = run("");
+    let with = run(&format!("http://{}", collector.local_addr().unwrap()));
+    // Well over 0.5 s for a loaded machine, well under 5 s.
+    assert!(
+        with < without + std::time::Duration::from_secs(3),
+        "{with:?} with the collector, {without:?} without"
     );
 }
 
