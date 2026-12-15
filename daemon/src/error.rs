@@ -54,6 +54,9 @@ impl DaemonError {
     /// An error with the message, cause chain and hints of jj-cli's
     /// `CommandError`, so that the client prints what stock jj prints.
     pub fn from_command_error(reason: &'static str, err: &CommandError) -> Self {
+        if let Some(refused) = Self::auth_refused(&*err.error) {
+            return refused;
+        }
         let code = match err.kind {
             CommandErrorKind::User | CommandErrorKind::Config | CommandErrorKind::Cli => {
                 tonic::Code::InvalidArgument
@@ -85,6 +88,59 @@ impl DaemonError {
     /// which stock jj reports as a config error with its hints.
     pub fn config(err: jj_lib::config::ConfigGetError) -> Self {
         Self::from_command_error(jj_daemon_api::reason::CONFIG, &CommandError::from(err))
+    }
+
+    /// The error of a call to a store: [`Self::auth_refused`] if jj-server
+    /// refused it, otherwise INTERNAL with `err`'s message and cause chain.
+    pub fn from_store_error(err: &(dyn std::error::Error + 'static)) -> Self {
+        if let Some(refused) = Self::auth_refused(err) {
+            return refused;
+        }
+        Self {
+            sources: iter::successors(err.source(), |&err| err.source())
+                .map(|err| err.to_string())
+                .collect(),
+            ..Self::internal(err)
+        }
+    }
+
+    /// `SERVER_AUTH_FAILED` if `err` or one of its causes is jj-server's
+    /// refusal of the request (a status `UNAUTHENTICATED` or
+    /// `PERMISSION_DENIED` from jj-server's client library, whose tonic
+    /// these types are), with `err`'s whole chain as the cause, so that
+    /// jj-server's own message stays visible.
+    pub fn auth_refused(err: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        let status = causes(err)
+            .filter_map(|err| err.downcast_ref::<tonic_jj_server::Status>())
+            .find(|status| {
+                matches!(
+                    status.code(),
+                    tonic_jj_server::Code::Unauthenticated
+                        | tonic_jj_server::Code::PermissionDenied
+                )
+            })?;
+        // jj-server also answers PERMISSION_DENIED when its own storage
+        // refuses it, which no token fixes.
+        let (code, message, hint) = if status.code() == tonic_jj_server::Code::Unauthenticated {
+            (
+                tonic::Code::Unauthenticated,
+                "jj-server refused the request: missing or invalid token",
+                "Set JJ_SERVER_CLIENT_AUTH_TOKEN in jj-daemon's environment to a token that \
+                 jj-server accepts for this repository, then restart jj-daemon.",
+            )
+        } else {
+            (
+                tonic::Code::PermissionDenied,
+                "jj-server refused the request: permission denied",
+                "If the token is the cause, set JJ_SERVER_CLIENT_AUTH_TOKEN in jj-daemon's \
+                 environment to one that allows the request, then restart jj-daemon.",
+            )
+        };
+        Some(Self {
+            sources: causes(err).map(|err| err.to_string()).collect(),
+            hints: vec![hint.to_owned()],
+            ..Self::new(code, jj_daemon_api::reason::SERVER_AUTH_FAILED, message)
+        })
     }
 
     /// INTERNAL from a displayable error.
@@ -128,6 +184,81 @@ impl DaemonError {
     /// NOT_FOUND.
     pub fn not_found(reason: &'static str, message: impl fmt::Display) -> Self {
         Self::new(tonic::Code::NotFound, reason, message)
+    }
+}
+
+/// `err` and its causes, without the `#[error(transparent)]` wrappers: one
+/// prints as the error it holds, and its `source()` skips that error. With
+/// jj-server, that is the status of a refused commit or operation read or
+/// write.
+fn causes<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    iter::successors(Some(unwrap_transparent(err)), |&err| {
+        err.source().map(unwrap_transparent)
+    })
+}
+
+/// The error inside jj-lib's transparent wrappers around `err`, which may be
+/// nested (a `RepoLoaderError` of an `OpStoreError::Other`), or `err`.
+fn unwrap_transparent<'a>(
+    mut err: &'a (dyn std::error::Error + 'static),
+) -> &'a (dyn std::error::Error + 'static) {
+    while let Some(inner) = transparent_inner(err) {
+        err = inner;
+    }
+    err
+}
+
+/// The error a transparent variant of jj-lib's errors holds.
+fn transparent_inner<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a (dyn std::error::Error + 'static)> {
+    use jj_lib::backend::BackendError;
+    use jj_lib::index::IndexError;
+    use jj_lib::op_store::OpStoreError;
+    use jj_lib::op_walk::OpsetEvaluationError;
+    use jj_lib::repo::EditCommitError;
+    use jj_lib::repo::RepoLoaderError;
+    use jj_lib::revset::RevsetEvaluationError;
+    use jj_lib::revset::RevsetResolutionError;
+
+    if let Some(BackendError::Other(inner)) = err.downcast_ref() {
+        return Some(inner.as_ref());
+    }
+    if let Some(OpStoreError::Other(inner)) = err.downcast_ref() {
+        return Some(inner.as_ref());
+    }
+    if let Some(IndexError::Other(inner)) = err.downcast_ref() {
+        return Some(inner.as_ref());
+    }
+    if let Some(RevsetEvaluationError::Other(inner)) = err.downcast_ref() {
+        return Some(inner.as_ref());
+    }
+    if let Some(RevsetResolutionError::Other(inner)) = err.downcast_ref() {
+        return Some(inner.as_ref());
+    }
+    if let Some(err) = err.downcast_ref::<RepoLoaderError>() {
+        return Some(match err {
+            RepoLoaderError::Backend(inner) => inner,
+            RepoLoaderError::Index(inner) => inner,
+            RepoLoaderError::IndexStore(inner) => inner,
+            RepoLoaderError::OpHeadsStoreError(inner) => inner,
+            RepoLoaderError::OpStore(inner) => inner,
+            RepoLoaderError::TransactionCommit(inner) => inner,
+        });
+    }
+    if let Some(err) = err.downcast_ref::<OpsetEvaluationError>() {
+        return Some(match err {
+            OpsetEvaluationError::OpsetResolution(inner) => inner,
+            OpsetEvaluationError::OpHeadsStore(inner) => inner,
+            OpsetEvaluationError::OpStore(inner) => inner,
+        });
+    }
+    match err.downcast_ref::<EditCommitError>()? {
+        EditCommitError::BackendError(inner) => Some(inner),
+        EditCommitError::IndexError(inner) => Some(inner),
+        _ => None,
     }
 }
 
@@ -204,5 +335,101 @@ impl From<DaemonError> for tonic::Status {
         use prost::Message as _;
         let details = err.to_rpc_status();
         Self::with_details(err.code, err.message, details.encode_to_vec().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only jj-server's own refusals count, through causes too; another
+    /// status, or the same code from jj-daemon's tonic, doesn't.
+    #[test]
+    fn test_auth_refused() {
+        use tonic_jj_server::Status;
+        let read =
+            |status: Status| jj_lib::op_heads_store::OpHeadsStoreError::Read(Box::new(status));
+        let err = DaemonError::auth_refused(&read(Status::permission_denied("not yours"))).unwrap();
+        assert_eq!(err.code, tonic::Code::PermissionDenied);
+        assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
+        assert_eq!(err.sources[0], "Failed to read operation heads");
+        assert!(err.sources[1].contains("not yours"), "{err:?}");
+        assert!(DaemonError::auth_refused(&read(Status::unavailable("down"))).is_none());
+        assert!(DaemonError::auth_refused(&tonic::Status::unauthenticated("ours")).is_none());
+    }
+
+    /// jj-server-lib wraps any other status of a commit or operation read or
+    /// write in the stores' `Other`, which is `#[error(transparent)]`: its
+    /// `source()` is the status's own source, so walking `source()` from the
+    /// store error skips the status. A read-only token (commit-scoped, or
+    /// worker-for-actor) passes the load, then jj-server refuses the first
+    /// write with `PERMISSION_DENIED`, which arrives this way.
+    #[test]
+    fn test_auth_refused_inside_a_store_other() {
+        use tonic_jj_server::Status;
+        let denied = || {
+            Box::new(Status::permission_denied(
+                "commit-scoped tokens are restricted to read-only RPCs",
+            ))
+        };
+        let commit = jj_lib::backend::BackendError::Other(denied());
+        let err = DaemonError::auth_refused(&commit).expect("a refusal of a commit write");
+        assert_eq!(err.code, tonic::Code::PermissionDenied);
+        assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
+        let operation = jj_lib::op_store::OpStoreError::Other(denied());
+        assert!(
+            DaemonError::auth_refused(&operation).is_some(),
+            "a refusal of an operation write"
+        );
+        // The transparent wrapper isn't a cause of its own: the CLI would
+        // print the status twice.
+        assert_eq!(err.sources, [denied().to_string()]);
+    }
+
+    /// A load error is a transparent wrapper around the store's, so both
+    /// hide the status: `jj --at-operation` reads the operation store, not
+    /// the heads.
+    #[test]
+    fn test_auth_refused_inside_a_load_error() {
+        use tonic_jj_server::Status;
+        let status = || Box::new(Status::unauthenticated("invalid bearer token"));
+        let refused = || jj_lib::op_store::OpStoreError::Other(status());
+        for load in [
+            jj_lib::repo::RepoLoaderError::OpStore(refused()),
+            jj_lib::repo::RepoLoaderError::Backend(jj_lib::backend::BackendError::Other(status())),
+        ] {
+            let err = DaemonError::from_store_error(&load);
+            assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
+            assert_eq!(err.sources, [status().to_string()]);
+        }
+        let at_operation = jj_lib::op_walk::OpsetEvaluationError::OpStore(refused());
+        let err = DaemonError::auth_refused(&at_operation).unwrap();
+        assert_eq!(err.sources, [status().to_string()]);
+    }
+
+    /// jj-server's own storage may be what denies the permission: the error
+    /// doesn't blame the token, and the hint is conditional.
+    #[test]
+    fn test_permission_denied_does_not_blame_the_token() {
+        use tonic_jj_server::Status;
+        let status = Status::permission_denied("storage backend permission denied");
+        let err = DaemonError::auth_refused(&status).unwrap();
+        assert_eq!(
+            err.message,
+            "jj-server refused the request: permission denied"
+        );
+        assert!(err.sources[0].contains("storage backend"), "{err:?}");
+        assert!(err.hints[0].starts_with("If the token is the cause"));
+    }
+
+    /// Any other store error stays internal, now with its cause chain.
+    #[test]
+    fn test_from_store_error_keeps_the_causes() {
+        let err = DaemonError::from_store_error(&jj_lib::op_heads_store::OpHeadsStoreError::Read(
+            "disk on fire".into(),
+        ));
+        assert_eq!(err.code, tonic::Code::Internal);
+        assert_eq!(err.message, "Failed to read operation heads");
+        assert_eq!(err.sources, ["disk on fire"]);
     }
 }
