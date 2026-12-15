@@ -854,9 +854,9 @@ pub(super) async fn upload_with<T: Send + 'static>(
 /// Writes the data of an upload, after its header, to the store, as it
 /// arrives. Returns the file's id and size.
 ///
-/// The pinned jjfsd-proto's `WriteFileHeader` has no length yet, so the
-/// upload's length is unknown: an upload cut short by a client that goes
-/// away is caught only when the stream ends in an error.
+/// The `length` of `WriteFileHeader` isn't checked yet, so the upload's
+/// length is unknown: an upload cut short by a client that goes away is
+/// caught only when the stream ends in an error.
 pub(super) async fn write_upload(
     store: Arc<Store>,
     path: RepoPathBuf,

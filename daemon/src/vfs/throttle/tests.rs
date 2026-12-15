@@ -37,6 +37,16 @@ async fn dirty(jjfsd: &ScriptedJjfsd) {
         .await;
 }
 
+/// jjfsd's report that it is stopping.
+async fn dirty_stopping(jjfsd: &ScriptedJjfsd) {
+    jjfsd
+        .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
+            workspace: Some(jjfsd.workspace.clone()),
+            stopping: true,
+        }))
+        .await;
+}
+
 /// Answers a snapshot request with `entries`, and the checkout that follows
 /// if there are any.
 async fn answer(jjfsd: &mut ScriptedJjfsd, entries: Vec<v1alpha::ChangedEntry>) {
@@ -480,4 +490,196 @@ fn test_failure_log_dedups() {
     assert!(log.succeeded());
     assert!(!log.succeeded());
     assert!(log.failed(&error("disk full")));
+}
+
+/// When jj-daemon stops, the final snapshot records jjfsd's writes at once,
+/// though a report is waiting for the interval.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_snapshot_skips_the_interval() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_millis(500));
+    dirty(&jjfsd).await;
+    jjfsd.expect_no_request().await;
+
+    let stop = {
+        let daemon = harness.daemon().clone();
+        tokio::spawn(async move {
+            super::final_snapshots(&daemon, Duration::from_secs(20)).await;
+        })
+    };
+    answer(
+        &mut jjfsd,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), stop)
+        .await
+        .expect("the final snapshots didn't end")
+        .unwrap();
+    assert_eq!(
+        harness.repo().operation().metadata().description,
+        "snapshot working copy"
+    );
+    assert_eq!(harness.wc_files(), Vec::<String>::new());
+    // The report waiting for the interval doesn't snapshot again.
+    jjfsd.expect_no_request().await;
+}
+
+/// A jjfsd that attaches again while jj-daemon stops, which fails the
+/// snapshot of its first session, gets a final snapshot too.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_snapshots_cover_a_jjfsd_that_attaches_again() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut first = ScriptedJjfsd::attach(&harness).await;
+    let stop = {
+        let daemon = harness.daemon().clone();
+        tokio::spawn(async move {
+            super::final_snapshots(&daemon, Duration::from_secs(20)).await;
+        })
+    };
+    let ToJjfsd::SnapshotRequest(_) = first.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    let mut second = ScriptedJjfsd::attach(&harness).await;
+    answer(
+        &mut second,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), stop)
+        .await
+        .expect("the final snapshots didn't end")
+        .unwrap();
+    assert_eq!(harness.wc_files(), Vec::<String>::new());
+}
+
+/// The final snapshots end without any workspace attached.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_snapshots_without_jjfsd() {
+    let harness = Harness::new().await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        super::final_snapshots(harness.daemon(), Duration::from_secs(20)),
+    )
+    .await
+    .expect("the final snapshots didn't end");
+}
+
+/// A jjfsd that doesn't answer holds jj-daemon's stop only until the
+/// timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_snapshots_give_up_after_the_timeout() {
+    let harness = Harness::new().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let stop = {
+        let daemon = harness.daemon().clone();
+        tokio::spawn(async move {
+            super::final_snapshots(&daemon, Duration::from_millis(300)).await;
+        })
+    };
+    let ToJjfsd::SnapshotRequest(_) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    tokio::time::timeout(Duration::from_secs(5), stop)
+        .await
+        .expect("the final snapshots didn't give up")
+        .unwrap();
+    // Detaching fails the abandoned snapshot, which frees its thread.
+    drop(jjfsd);
+}
+
+/// A report that jjfsd is stopping snapshots at once, though the last
+/// snapshot started less than 2 s ago.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stopping_skips_the_interval() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_millis(500));
+    dirty(&jjfsd).await;
+    jjfsd.expect_no_request().await;
+    dirty_stopping(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+    // That snapshot covered the report waiting for the interval.
+    clock.advance(Duration::from_secs(5));
+    jjfsd.expect_no_request().await;
+}
+
+/// A report that jjfsd is stopping snapshots at once also while a failed
+/// snapshot's retry is pending: jjfsd's wait is shorter than the backoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stopping_skips_the_backoff() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    fail_snapshot(&mut jjfsd).await;
+    clock.advance(Duration::from_secs(2));
+    fail_snapshot(&mut jjfsd).await;
+    clock.advance(Duration::from_secs(2));
+    fail_snapshot(&mut jjfsd).await;
+    // The next retry is due in 4 s.
+    clock.advance(Duration::from_millis(500));
+    dirty_stopping(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_secs(60));
+    jjfsd.expect_no_request().await;
+}
+
+/// While jjfsd is stopping, failed snapshots are tried again every second:
+/// its reports don't make that faster, and no backoff makes it slower.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failures_while_stopping_retry_every_second() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty_stopping(&jjfsd).await;
+    fail_snapshot(&mut jjfsd).await;
+    for report_again in [true, false, true, false] {
+        if report_again {
+            dirty_stopping(&jjfsd).await;
+        }
+        clock.advance(Duration::from_millis(900));
+        jjfsd.expect_no_request().await;
+        clock.advance(Duration::from_millis(100));
+        fail_snapshot(&mut jjfsd).await;
+    }
+    clock.advance(Duration::from_secs(1));
+    answer(&mut jjfsd, vec![]).await;
+    clock.advance(Duration::from_secs(60));
+    jjfsd.expect_no_request().await;
+}
+
+/// A jjfsd that attaches after the one that was stopping gets the usual
+/// backoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_new_jjfsd_after_a_stopping_one_gets_the_backoff() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut old = ScriptedJjfsd::attach(&harness).await;
+    dirty_stopping(&old).await;
+    fail_snapshot(&mut old).await;
+    let mut new = ScriptedJjfsd::attach(&harness).await;
+    // The retry waits for the interval again, then the backoff grows.
+    clock.advance(Duration::from_secs(1));
+    new.expect_no_request().await;
+    clock.advance(Duration::from_secs(1));
+    fail_snapshot(&mut new).await;
+    clock.advance(Duration::from_secs(1));
+    new.expect_no_request().await;
+    clock.advance(Duration::from_secs(1));
+    answer(&mut new, vec![]).await;
 }

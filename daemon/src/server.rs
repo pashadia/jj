@@ -98,6 +98,9 @@ pub(crate) fn server_error(
     err: &(dyn std::error::Error + 'static),
     timed_out: bool,
 ) -> DaemonError {
+    if let Some(refused) = DaemonError::auth_refused(err) {
+        return refused;
+    }
     if !unreachable(err).unwrap_or(timed_out) {
         return DaemonError::internal(err);
     }
@@ -541,7 +544,8 @@ impl Claim {
 /// `WRITES_NOT_ON_SERVER` if the objects couldn't all be sent, or the
 /// commit, the operation or a root isn't on jj-server after the flush. The client
 /// library keeps what it couldn't send, to send again, unless jj-server
-/// refused it for good.
+/// refused it for good. `SERVER_AUTH_FAILED` if jj-server refused the token,
+/// as for a read-only one.
 pub fn flush_staged_writes(
     config: &JjServerConfig,
     commit: &CommitId,
@@ -549,13 +553,6 @@ pub fn flush_staged_writes(
     roots: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<(), DaemonError> {
-    let not_sent = |err: &dyn std::fmt::Display| {
-        DaemonError::new(
-            tonic::Code::Unavailable,
-            WRITES_NOT_ON_SERVER,
-            format!("Cannot send the written objects to jj-server: {err}"),
-        )
-    };
     #[cfg(test)]
     let fault = FLUSH_FAULTS
         .lock()
@@ -565,7 +562,9 @@ pub fn flush_staged_writes(
         .map(|(_, fault)| *fault);
     #[cfg(test)]
     if fault == Some(FlushFault::Fail) {
-        return Err(not_sent(&"refused by the test"));
+        return Err(flush_error(
+            &*Box::<dyn std::error::Error + Send + Sync>::from("refused by the test"),
+        ));
     }
     let batcher = jj_server_lib::write_batcher::get_shared_write_batcher(
         &config.server_url,
@@ -592,7 +591,31 @@ pub fn flush_staged_writes(
             .await
             .map_err(|_| format!("jj-server didn't take them within {timeout:?}"))?
     })
-    .map_err(|err| not_sent(&err))
+    .map_err(|err| flush_error(&*err))
+}
+
+/// The error of [`flush_staged_writes`].
+fn flush_error(err: &(dyn std::error::Error + 'static)) -> DaemonError {
+    DaemonError::auth_refused(err).unwrap_or_else(|| {
+        DaemonError::new(
+            tonic::Code::Unavailable,
+            WRITES_NOT_ON_SERVER,
+            format!("Cannot send the written objects to jj-server: {err}"),
+        )
+    })
+}
+
+/// The error of a read by [`confirm_on_server`] that failed with `status`:
+/// `object` isn't on jj-server, unless jj-server refused the read, which
+/// says nothing about the object.
+fn not_confirmed(
+    object: &str,
+    status: tonic_jj_server::Status,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    if DaemonError::auth_refused(&status).is_some() {
+        return status.into();
+    }
+    format!("{object} isn't on jj-server: {status}").into()
 }
 
 /// Checks that jj-server has `commit`, `operation` and the root trees
@@ -612,7 +635,7 @@ async fn confirm_on_server(
             commit_id: commit.as_bytes().to_vec(),
         })
         .await
-        .map_err(|status| format!("commit {} isn't on jj-server: {status}", commit.hex()))?;
+        .map_err(|status| not_confirmed(&format!("commit {}", commit.hex()), status))?;
     for root in roots {
         backend
             .read_tree(jj_server_common::backend::ReadTreeRequest {
@@ -622,10 +645,8 @@ async fn confirm_on_server(
             })
             .await
             .map_err(|status| {
-                format!(
-                    "tree {} isn't on jj-server: {status}",
-                    jj_lib::hex_util::encode_hex(root)
-                )
+                let root = jj_lib::hex_util::encode_hex(root);
+                not_confirmed(&format!("tree {root}"), status)
             })?;
     }
     if let Some(operation) = operation {
@@ -637,9 +658,7 @@ async fn confirm_on_server(
                 operation_id: operation.as_bytes().to_vec(),
             })
             .await
-            .map_err(|status| {
-                format!("operation {} isn't on jj-server: {status}", operation.hex())
-            })?;
+            .map_err(|status| not_confirmed(&format!("operation {}", operation.hex()), status))?;
     }
     Ok(())
 }
@@ -871,8 +890,33 @@ mod tests {
         // as the client library's publish deadline, which it reports as text.
         assert_server_unavailable(&server_error(&*boxed("no answer".into()), true));
         // jj-server's definite answer wins over the elapsed time.
-        let err = server_error(&Status::permission_denied("token"), true);
+        let err = server_error(&Status::failed_precondition("outdated"), true);
         assert_eq!(err.code, tonic::Code::Internal);
+        // A refused token says so, whatever the elapsed time.
+        let err = server_error(&Status::permission_denied("token"), true);
+        assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
+    }
+
+    /// A flush jj-server refuses for the token says so, whether the writes or
+    /// the check after them was refused; any other failure says that the
+    /// writes aren't there.
+    #[test]
+    fn test_a_refused_flush_is_an_auth_failure() {
+        use tonic_jj_server::Status;
+        let refused = || Status::permission_denied("read-only token");
+        let write: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(jj_lib::backend::BackendError::Other(Box::new(refused())));
+        for err in [write, not_confirmed("commit 12", refused())] {
+            let err = flush_error(&*err);
+            assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
+            assert_eq!(err.sources, [refused().to_string()]);
+        }
+        let err = flush_error(&*not_confirmed("commit 12", Status::not_found("no commit")));
+        assert_eq!(err.reason, WRITES_NOT_ON_SERVER);
+        assert!(
+            err.message.contains("commit 12 isn't on jj-server"),
+            "{err:?}"
+        );
     }
 
     /// jj-daemon moves a jj-server workspace's record itself, with

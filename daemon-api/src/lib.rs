@@ -96,6 +96,13 @@ pub mod reason {
     /// `UNAVAILABLE`: jj-daemon can't reach the server. The CLI retries with
     /// back-off while it has printed nothing.
     pub const SERVER_UNAVAILABLE: &str = "SERVER_UNAVAILABLE";
+    /// `UNAUTHENTICATED` or `PERMISSION_DENIED`: jj-server refused
+    /// jj-daemon's request. `UNAUTHENTICATED`: its token
+    /// (`JJ_SERVER_CLIENT_AUTH_TOKEN` in jj-daemon's environment) is missing
+    /// or invalid. `PERMISSION_DENIED`: the token doesn't allow the request,
+    /// or jj-server's own storage denied it. The cause chain keeps
+    /// jj-server's status. The CLI reports a user error and doesn't retry.
+    pub const SERVER_AUTH_FAILED: &str = "SERVER_AUTH_FAILED";
     /// `ABORTED`, on ExecuteTransaction: a transaction with this
     /// `transaction_id` is running. The CLI waits for it (GetTransaction),
     /// then sends the same begin again to get its result.

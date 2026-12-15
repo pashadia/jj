@@ -194,8 +194,26 @@ async fn serve(
             ledger_dir.display()
         );
     }
-    let stop = async {
-        tokio::signal::ctrl_c().await.ok();
+    // `kill`, `systemctl stop` and logging out send SIGTERM: stop as on
+    // Ctrl-C, so that requests in flight finish and jjfsd's writes are
+    // snapshotted before it unmounts.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        eprintln!("jj-daemon: stopping; send the signal again to stop at once");
+        // Tokio keeps catching both signals, so without this only SIGKILL
+        // would end a stop that hangs on a request in flight.
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            eprintln!("jj-daemon: stopping at once, without finishing the requests in flight");
+            std::process::exit(1);
+        });
     };
     jj_daemon::serve_with_options(socket_path, registry_path, Some(ledger_dir), options, stop)
         .await?;

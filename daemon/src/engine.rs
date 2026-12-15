@@ -296,11 +296,14 @@ fn load_with(
         Some(op_str) => {
             let op = jj_lib::op_walk::resolve_op_for_load(&loader, op_str)
                 .block_on()
-                .map_err(|err| DaemonError::invalid("OPERATION_RESOLUTION", err))?;
+                .map_err(|err| {
+                    DaemonError::auth_refused(&err)
+                        .unwrap_or_else(|| DaemonError::invalid("OPERATION_RESOLUTION", err))
+                })?;
             loader
                 .load_at(&op)
                 .block_on()
-                .map_err(DaemonError::internal)
+                .map_err(|err| DaemonError::from_store_error(&err))
         }
         None => {
             let name = workspace.workspace_name();
@@ -332,11 +335,11 @@ fn load_with(
                 },
             )
             .block_on()
-            .map_err(DaemonError::internal)?;
+            .map_err(|err| DaemonError::from_store_error(&err))?;
             loader
                 .load_at(&op)
                 .block_on()
-                .map_err(DaemonError::internal)
+                .map_err(|err| DaemonError::from_store_error(&err))
         }
     }
 }
@@ -827,6 +830,103 @@ mod tests {
     use jj_lib::revset::RevsetEvaluationError;
 
     use super::*;
+
+    /// An operation-heads store that jj-server refuses: every call fails as
+    /// jj-server-lib's store fails on a status `UNAUTHENTICATED`.
+    #[derive(Debug)]
+    struct RefusedOpHeads;
+
+    fn refused() -> jj_lib::op_heads_store::OpHeadsStoreError {
+        jj_lib::op_heads_store::OpHeadsStoreError::Read(Box::new(
+            tonic_jj_server::Status::unauthenticated("missing bearer token"),
+        ))
+    }
+
+    #[async_trait::async_trait]
+    impl jj_lib::op_heads_store::OpHeadsStore for RefusedOpHeads {
+        fn name(&self) -> &'static str {
+            "refused"
+        }
+
+        async fn update_op_heads(
+            &self,
+            _old_ids: &[OperationId],
+            _new_id: &OperationId,
+        ) -> Result<(), jj_lib::op_heads_store::OpHeadsStoreError> {
+            Err(refused())
+        }
+
+        async fn get_op_heads(
+            &self,
+        ) -> Result<Vec<OperationId>, jj_lib::op_heads_store::OpHeadsStoreError> {
+            Err(refused())
+        }
+
+        async fn lock(
+            &self,
+        ) -> Result<
+            Box<dyn jj_lib::op_heads_store::OpHeadsStoreLock + '_>,
+            jj_lib::op_heads_store::OpHeadsStoreError,
+        > {
+            Err(refused())
+        }
+    }
+
+    /// A repository whose operation heads jj-server refuses to read fails to
+    /// load with `SERVER_AUTH_FAILED`, which says what to fix, not with an
+    /// internal "Failed to read operation heads"; jj-server's message stays
+    /// in the cause chain.
+    #[test]
+    fn test_a_refused_token_fails_the_load_as_such() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let settings = crate::vfs::testutil::settings();
+        let (workspace, _) = Workspace::init_simple(
+            &settings,
+            temp_dir.path(),
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+        )
+        .block_on()
+        .unwrap();
+        let repo_loader = workspace.repo_loader();
+        let loader = RepoLoader::new(
+            settings.clone(),
+            repo_loader.store().clone(),
+            repo_loader.workspace_store().clone(),
+            repo_loader.op_store().clone(),
+            Arc::new(RefusedOpHeads),
+            repo_loader.index_store().clone(),
+            repo_loader.submodule_store().clone(),
+        );
+        let invocation = Invocation {
+            workspace: jj_daemon_api::v1alpha::WorkspaceRef::default(),
+            cwd: temp_dir.path().to_owned(),
+            workspace_root: temp_dir.path().to_owned(),
+            config: settings.config().clone(),
+            settings,
+            at_operation: None,
+            attributes: vec![],
+            created: std::time::Instant::now(),
+            vfs: false,
+        };
+        let err = load_with(&loader, &workspace, &invocation, &mut vec![]).unwrap_err();
+        assert_eq!(err.code, tonic::Code::Unauthenticated, "{err:?}");
+        assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
+        assert_eq!(
+            err.message,
+            "jj-server refused the request: missing or invalid token"
+        );
+        assert_eq!(err.sources[0], "Failed to read operation heads", "{err:?}");
+        assert!(
+            err.sources
+                .iter()
+                .any(|source| source.contains("missing bearer token")),
+            "{err:?}"
+        );
+        assert!(
+            err.hints[0].contains("JJ_SERVER_CLIENT_AUTH_TOKEN"),
+            "{err:?}"
+        );
+    }
 
     /// Makes `root` look like a backing workspace in jj-server: its stores
     /// and the server's address.

@@ -45,7 +45,8 @@ impl Serve {
         }
         let mut serve = Self(command.spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !socket.exists() {
+        // The socket file appears before jj-daemon listens on it.
+        while std::os::unix::net::UnixStream::connect(socket).is_err() {
             if let Some(status) = serve.0.try_wait().unwrap() {
                 let mut stderr = String::new();
                 serve
@@ -77,6 +78,38 @@ impl Serve {
             .read_to_string(&mut stderr)
             .unwrap();
         stderr
+    }
+}
+
+impl Serve {
+    /// Sends SIGTERM, as `kill` and `systemctl stop` do, and waits for the
+    /// process to exit: returns its status and what it wrote to stderr.
+    fn terminate(mut self) -> (std::process::ExitStatus, String) {
+        let killed = Command::new("kill")
+            .arg("-TERM")
+            .arg(self.0.id().to_string())
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "jj-daemon didn't stop on SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        self.0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        (status, stderr)
     }
 }
 
@@ -333,4 +366,87 @@ fn test_debug_stats() {
     let after = debug_stats(&socket);
     assert_eq!(after["vfs_requests"]["list_workspaces"], 1);
     assert_eq!(after["vfs_requests"]["read_file"], 0);
+}
+
+/// SIGTERM stops jj-daemon as Ctrl-C does: it exits with 0 and removes its
+/// socket.
+#[test]
+fn test_sigterm_stops_cleanly() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let socket = root.join("run/daemon.sock");
+    let registry = root.join("registry.toml");
+    let serve = Serve::start(
+        &root.join("state"),
+        &socket,
+        &[Path::new("--registry"), &registry],
+    );
+    let (status, stderr) = serve.terminate();
+    assert!(status.success(), "jj-daemon exited with {status}: {stderr}");
+    assert!(stderr.contains("jj-daemon: stopped"), "{stderr}");
+    assert!(!socket.exists(), "jj-daemon left its socket behind");
+}
+
+/// A second SIGTERM stops jj-daemon at once, while the first one's stop
+/// still waits for a request in flight: here a `RunQuery` stream that
+/// never sends, which the graceful drain would wait for forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_second_sigterm_stops_at_once() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let socket = root.join("run/daemon.sock");
+    let registry = root.join("registry.toml");
+    let mut serve = Serve::start(
+        &root.join("state"),
+        &socket,
+        &[Path::new("--registry"), &registry],
+    );
+    let path = socket.clone();
+    let channel = tonic::transport::Endpoint::from_static("http://jj-daemon.invalid")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let path = path.clone();
+            async move {
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                    tokio::net::UnixStream::connect(path).await?,
+                ))
+            }
+        }))
+        .await
+        .unwrap();
+    let (_open, rx) = tokio::sync::mpsc::channel(1);
+    let _in_flight = tokio::spawn(async move {
+        jj_daemon_api::v1alpha::query_service_client::QueryServiceClient::new(channel)
+            .run_query(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let exited = |serve: &mut Serve, within: Duration| {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if serve.0.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+    let term = |serve: &Serve| {
+        let killed = Command::new("kill")
+            .arg("-TERM")
+            .arg(serve.0.id().to_string())
+            .status()
+            .unwrap();
+        assert!(killed.success());
+    };
+
+    term(&serve);
+    assert!(
+        !exited(&mut serve, Duration::from_secs(2)),
+        "jj-daemon stopped without waiting for the request in flight"
+    );
+    term(&serve);
+    assert!(
+        exited(&mut serve, Duration::from_secs(5)),
+        "a second SIGTERM didn't stop jj-daemon"
+    );
 }
