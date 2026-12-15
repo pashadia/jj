@@ -734,20 +734,23 @@ async fn server_file_exists(
 /// panics on an id of another length when it writes a tree, and an id of a
 /// missing object would leave a tree that names it. On the Git backend a
 /// file is looked up by its header, and in jj-server by its first byte, so
-/// its content isn't read again.
-async fn check_entries<'a>(
+/// its content isn't read again. Looking up a file already sent to jj-server
+/// is a round trip, so as many lookups run at once as the store allows.
+pub(super) async fn check_entries<'a>(
     store: &Arc<Store>,
     stats: &Stats,
     entries: &'a [v1alpha::ChangedEntry],
 ) -> Result<Vec<(RepoPathBuf, &'a Kind)>, ApplyError> {
+    use futures::StreamExt as _;
+    use futures::TryStreamExt as _;
     // All ids of a store have the length of its empty tree's.
     let id_len = store.empty_tree_id().as_bytes().len();
     let git_repo = store
         .backend_impl::<jj_lib::git_backend::GitBackend>()
         .map(|backend| backend.git_repo());
     let server = store.backend_impl::<jj_server_lib::backend::JjServerBackend>();
-    let mut checked = Vec::with_capacity(entries.len());
-    for entry in entries {
+    let git_repo = git_repo.as_ref();
+    let check = async |entry: &'a v1alpha::ChangedEntry| {
         let invalid = |message: String| ApplyError::Invalid {
             path: entry.repo_path.clone(),
             message,
@@ -783,7 +786,7 @@ async fn check_entries<'a>(
             Kind::File(file) => {
                 check_len("file_id", &file.file_id)?;
                 let id = FileId::new(file.file_id.clone());
-                let exists = match (&git_repo, server) {
+                let exists = match (git_repo, server) {
                     // From the object's header, without reading the file.
                     (Some(repo), _) => {
                         super::objects::git_object_size(repo, &id, gix::object::Kind::Blob)
@@ -834,9 +837,14 @@ async fn check_entries<'a>(
                 found("tree_id", exists)?;
             }
         }
-        checked.push((path, kind));
-    }
-    Ok(checked)
+        Ok((path, kind))
+    };
+    // `buffered` keeps the order, so the first bad entry is the one reported.
+    futures::stream::iter(entries)
+        .map(check)
+        .buffered(store.concurrency().max(1))
+        .try_collect()
+        .await
 }
 
 /// The value a file jjfsd saved at `path` gets, given the value `prior` it
