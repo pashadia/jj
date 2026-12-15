@@ -119,8 +119,8 @@ pub(crate) fn control_error(err: ControlFailure) -> DaemonError {
 }
 
 /// An internal error: a store or the working copy failed.
-pub(super) fn backend(err: impl std::fmt::Display) -> DaemonError {
-    DaemonError::internal(err)
+pub(super) fn backend(err: impl std::error::Error + 'static) -> DaemonError {
+    DaemonError::from_store_error(&err)
 }
 
 /// The VFS working copy of a locked VFS workspace.

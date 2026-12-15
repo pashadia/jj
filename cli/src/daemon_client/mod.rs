@@ -141,9 +141,9 @@ fn client_error(err: ClientError) -> CommandError {
 
 /// Maps jj-daemon's error to jj's categories: what jj reports as a user error
 /// (exit code 1) comes as INVALID_ARGUMENT, FAILED_PRECONDITION, NOT_FOUND
-/// or UNIMPLEMENTED, or with a jjfsd reason (`VFS_CONTROL_FAILED`,
-/// `VFS_CHECKOUT_UNCERTAIN`, `VFS_FILES_CHANGED`); anything else is internal
-/// (exit code 255).
+/// or UNIMPLEMENTED, or with `SERVER_AUTH_FAILED` or a jjfsd reason
+/// (`VFS_CONTROL_FAILED`, `VFS_CHECKOUT_UNCERTAIN`, `VFS_FILES_CHANGED`);
+/// anything else is internal (exit code 255).
 /// The error's cause chain (`ErrorSources`) and hints (`google.rpc.Help`)
 /// come back as stock jj prints them ("Caused by:", "Hint:").
 pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
@@ -173,6 +173,13 @@ pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
         | tonic::Code::NotFound
         | tonic::Code::AlreadyExists
         | tonic::Code::Unimplemented => user_error(error),
+        // jj-server refused jj-daemon's request: mostly a token to fix, with
+        // jj-daemon's hint, never retried.
+        tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+            if reason.as_deref() == Some(jj_daemon_api::reason::SERVER_AUTH_FAILED) =>
+        {
+            user_error(error)
+        }
         _ => internal_error(error),
     };
     err.extend_hints(jj_cli_lib::error_hints(status));
@@ -279,5 +286,17 @@ mod tests {
         assert_eq!(hints(&err), ["retry"]);
         let err = status_error(&status(tonic::Code::Unavailable, "OTHER", "hint"));
         assert!(matches!(err.kind, CommandErrorKind::Internal));
+    }
+
+    /// A token jj-server refuses is the user's to fix (exit code 1, with
+    /// jj-daemon's hint), whether it is missing or doesn't allow the request.
+    #[test]
+    fn test_a_refused_token_is_a_user_error() {
+        let reason = jj_daemon_api::reason::SERVER_AUTH_FAILED;
+        for code in [tonic::Code::Unauthenticated, tonic::Code::PermissionDenied] {
+            let err = status_error(&status(code, reason, "set the token"));
+            assert!(matches!(err.kind, CommandErrorKind::User), "{code:?}");
+            assert_eq!(hints(&err), ["set the token"], "{code:?}");
+        }
     }
 }
