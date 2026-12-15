@@ -122,6 +122,49 @@ async fn test_answer_before_close_counts() {
     );
 }
 
+/// The message a request sends to jjfsd carries the trace context of the
+/// span the request is made in, and none outside a trace.
+#[tokio::test]
+async fn test_request_carries_the_current_spans_context() {
+    use opentelemetry::trace::TraceContextExt as _;
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing::Instrument as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    /// The trace context of the message that a request sends.
+    async fn sent_context() -> std::collections::HashMap<String, String> {
+        let (session, mut rx) = session();
+        let request = session.request(1, snapshot_request(1), REQUEST_TIMEOUT);
+        let answer = async {
+            let message = rx.recv().await.expect("the request went out").unwrap();
+            session.answer(1, super::Answer::CheckoutDone);
+            message.trace_context
+        };
+        let (result, context) = tokio::time::timeout(FAST, async { tokio::join!(request, answer) })
+            .await
+            .expect("the request waited");
+        result.unwrap();
+        context
+    }
+
+    let _serial = crate::telemetry::tests::one_async_subscriber_at_a_time().await;
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test"))),
+    );
+    assert!(sent_context().await.is_empty());
+
+    let span = tracing::info_span!("jjfsd snapshot");
+    let expected = span.context().span().span_context().clone();
+    let context = sent_context().instrument(span).await;
+    assert_eq!(
+        context.get("traceparent").map(String::as_str),
+        Some(format!("00-{}-{}-01", expected.trace_id(), expected.span_id()).as_str())
+    );
+}
+
 /// Fills the outbound queue, as requests that jjfsd never read do.
 async fn fill_queue(session: &Session) {
     while session.outbound.capacity() > 0 {

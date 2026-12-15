@@ -32,6 +32,7 @@ async fn dirty(jjfsd: &ScriptedJjfsd) {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            stopping: false,
         }))
         .await;
 }
