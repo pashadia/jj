@@ -90,7 +90,7 @@ itertools = "0.15.0"
 jiff = { version = "1.0.3", features = ["serde"] }
 # The jjfsd.v1alpha protocol between jjfsd (jj-vfs) and jj-daemon, pinned to a
 # revision and moved deliberately when the protocol changes.
-jjfsd-proto = { git = "https://github.com/jj-vcs/jj-vfs", rev = "736830b72eb61604241e9c3324d7700ff753a885" }
+jjfsd-proto = { git = "https://github.com/jj-vcs/jj-vfs", rev = "f76d36b2551c095f224ac8d676e018aa04fab560" }
 jsonschema = { version = "0.61.0", default-features = false }
 # jj-server's client library (jj-lib stores that talk to jj-server) and its
 # protocol types, pinned to a revision on jj-lib 0.48.

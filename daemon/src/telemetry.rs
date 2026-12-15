@@ -48,6 +48,7 @@
 //! context at all; keep the OpenTelemetry layer the only one, or give every
 //! layer the same filter.
 
+use std::collections::HashMap;
 use std::task::Context;
 use std::task::Poll;
 
@@ -132,6 +133,24 @@ fn exported(metadata: &tracing::Metadata<'_>) -> bool {
         return true;
     }
     crate_name.starts_with("jj_") && metadata.is_span() && metadata.fields().iter().next().is_none()
+}
+
+/// The trace context of the current span, as a W3C Trace Context carrier
+/// (`traceparent`, and `tracestate` if any), for a message that carries no
+/// headers of its own, such as a request to jjfsd on its `Control` stream.
+/// Empty outside a trace.
+pub(crate) fn current_trace_context() -> HashMap<String, String> {
+    use opentelemetry::propagation::TextMapPropagator as _;
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+    let mut carrier = HashMap::new();
+    let context = tracing::Span::current().context();
+    if context.span().span_context().is_valid() {
+        opentelemetry_sdk::propagation::TraceContextPropagator::new()
+            .inject_context(&context, &mut carrier);
+    }
+    carrier
 }
 
 /// `work`, made to run in the span that is current now, and with the
@@ -267,6 +286,29 @@ pub(crate) mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["no_fields", "rpc"]);
+    }
+
+    /// A message to jjfsd carries the trace context of the span it is sent
+    /// in, and nothing outside a trace.
+    #[test]
+    fn messages_carry_the_current_spans_context() {
+        let _serial = one_subscriber_at_a_time();
+        assert!(current_trace_context().is_empty());
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+        tracing::subscriber::with_default(subscriber, || {
+            use opentelemetry::trace::TraceContextExt as _;
+            use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+            let span = tracing::info_span!("jjfsd snapshot");
+            let context = span.context().span().span_context().clone();
+            let carrier = span.in_scope(current_trace_context);
+            assert_eq!(
+                carrier.get("traceparent").map(String::as_str),
+                Some(format!("00-{}-{}-01", context.trace_id(), context.span_id()).as_str())
+            );
+        });
     }
 
     /// A request with a `traceparent` is served in an `rpc` span of the
