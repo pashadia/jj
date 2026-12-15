@@ -846,7 +846,8 @@ async fn test_working_copy_state_survives_reload() {
     assert_eq!(workspace.workspace_name().as_str(), "default");
 }
 
-/// jj-daemon stops while a jjfsd is attached.
+/// jj-daemon stops while a jjfsd is attached: it snapshots the workspace,
+/// then ends the `Control` stream.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_serve_stops_with_jjfsd_attached() {
     let harness = Harness::new().await;
@@ -880,17 +881,42 @@ async fn test_serve_stops_with_jjfsd_attached() {
         })
         .await
         .unwrap();
-    let _inbound = client
+    let root = ScriptedJjfsd::listed_root(&harness).await;
+    let mut inbound = client
         .control(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .unwrap()
         .into_inner();
     stop.send(()).unwrap();
+    // Before the stream ends, a final snapshot records jjfsd's writes.
+    let request = tokio::time::timeout(std::time::Duration::from_secs(20), inbound.message())
+        .await
+        .expect("no final snapshot request")
+        .unwrap()
+        .expect("the stream ended without a final snapshot");
+    let Some(ToJjfsd::SnapshotRequest(request)) = request.msg else {
+        panic!("expected a snapshot request, got {request:?}");
+    };
+    outbound
+        .send(v1alpha::ControlFromJjfsd {
+            msg: Some(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+                request_id: request.request_id,
+                snapshot_gen: 1,
+                entries: vec![],
+                base_root_tree_id: root,
+            })),
+        })
+        .await
+        .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(20), server)
         .await
         .expect("jj-daemon waited for jjfsd's stream")
         .unwrap()
         .unwrap();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), inbound.message())
+        .await
+        .expect("the stream didn't end");
+    assert!(matches!(ended, Ok(None) | Err(_)), "{ended:?}");
     drop(outbound);
 }
 

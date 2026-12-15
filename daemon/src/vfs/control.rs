@@ -203,6 +203,9 @@ pub(crate) struct Sessions {
     next_session: AtomicU64,
     next_request: AtomicU64,
     checkout_timeout: Mutex<Duration>,
+    /// How many jjfsds are attaching: their old session is closed, and the
+    /// new one isn't in `sessions` yet.
+    attaching: tokio::sync::watch::Sender<usize>,
 }
 
 impl Default for Sessions {
@@ -212,7 +215,17 @@ impl Default for Sessions {
             next_session: AtomicU64::default(),
             next_request: AtomicU64::default(),
             checkout_timeout: Mutex::new(CHECKOUT_TIMEOUT),
+            attaching: tokio::sync::watch::Sender::default(),
         }
+    }
+}
+
+/// See [`Sessions::attaching`].
+struct AttachingGuard<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for AttachingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
@@ -269,6 +282,28 @@ impl Sessions {
         }
         drop(sessions);
         Self::close_session(session);
+    }
+
+    /// Counts a jjfsd as attaching until the guard is dropped.
+    fn attaching(&self) -> AttachingGuard<'_> {
+        self.attaching.send_modify(|count| *count += 1);
+        AttachingGuard(&self.attaching)
+    }
+
+    /// The number of jjfsds that are attaching, to wait for.
+    pub(crate) fn subscribe_attaching(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.attaching.subscribe()
+    }
+
+    /// The workspaces a jjfsd is attached to, each with the id of its
+    /// session: a jjfsd that attaches again gets a new one.
+    pub(crate) fn attached(&self) -> Vec<(WorkspaceKey, u64)> {
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .iter()
+            .map(|(key, session)| (key.clone(), session.id))
+            .collect()
     }
 
     /// The root tree the workspace's jjfsd serves, if one is attached.
@@ -437,6 +472,9 @@ impl VfsControl for Services {
             blocking(move || registry_entry(&daemon, &workspace).map(drop)).await?;
         }
         let key = key_of(&workspace);
+        // Before the old session closes, so that a stop always sees one of
+        // the two sessions or this.
+        let attaching = daemon.vfs.sessions.attaching();
         // The old stream's requests are void from now on, and no request
         // goes out until jjfsd's tree is reconciled with the working copy.
         daemon.vfs.sessions.close(&key);
@@ -461,6 +499,7 @@ impl VfsControl for Services {
             attach.root_tree_id,
             attach.instance_id,
         );
+        drop(attaching);
         let mut reader_closed = session.closed.subscribe();
         let session_closed = session.closed.subscribe();
         let mut reader_stopping = daemon.vfs.stopping.subscribe();

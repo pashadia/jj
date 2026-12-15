@@ -43,6 +43,10 @@
 //! reason, until it changes or a snapshot succeeds. A task that panics is
 //! logged and replaced by one that snapshots 2 s later.
 //!
+//! When jj-daemon stops, [`final_snapshots`] snapshots every workspace a
+//! jjfsd is attached to, without waiting for the interval or a backoff,
+//! before the `Control` streams end.
+//!
 //! When the head watcher sees another machine's operation, the same task
 //! snapshots (and so follows `@`) at once, without waiting for the
 //! interval: the interval batches a burst of local writes, and a follow
@@ -59,6 +63,7 @@
 //! mount's writes, which wakes the other mount's watcher.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -349,6 +354,84 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         #[cfg(test)]
         throttle.failures.send_modify(|failures| *failures += 1);
     }
+}
+
+/// How long jj-daemon, when it stops, waits for the final snapshots of the
+/// workspaces jjfsd serves before it ends the `Control` streams.
+pub(crate) const FINAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// When jj-daemon stops, before the `Control` streams end (after which
+/// jjfsd unmounts): snapshots every workspace a jjfsd is attached to, all
+/// at once, without waiting for the interval or a retry's backoff, so that
+/// stopping jj-daemon loses no write jjfsd has acknowledged. Then does the
+/// same for each jjfsd that attached (again) meanwhile, and waits for one
+/// that is attaching. Each snapshot waits for the workspace's command lock,
+/// so for a command or snapshot in flight. `timeout` covers that wait too,
+/// since the lock's holder may itself wait for a jjfsd that never answers.
+/// Gives up on the snapshots still running after it; a failed or abandoned
+/// one is logged. Called on jj-daemon's runtime.
+pub(crate) async fn final_snapshots(daemon: &Arc<Daemon>, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut seen = HashSet::new();
+    let mut attaching = daemon.vfs.sessions.subscribe_attaching();
+    loop {
+        // Read before the sessions: one that is done attaching is in them.
+        let some_attaching = *attaching.borrow_and_update() > 0;
+        let mut sessions = daemon.vfs.sessions.attached();
+        sessions.retain(|session| seen.insert(session.clone()));
+        if sessions.is_empty() {
+            if !some_attaching {
+                return;
+            }
+            let attached = attaching.wait_for(|count| *count == 0);
+            if tokio::time::timeout_at(deadline, attached).await.is_err() {
+                eprintln!(
+                    "jj-daemon: stopping while a jjfsd is still attaching; writes it holds are \
+                     not recorded"
+                );
+                return;
+            }
+            continue;
+        }
+        let snapshots = sessions
+            .into_iter()
+            .map(|(key, _)| final_snapshot(daemon, key, deadline, timeout));
+        futures::future::join_all(snapshots).await;
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
+/// One workspace's snapshot for [`final_snapshots`], until `deadline`,
+/// which is `timeout` after the stop began.
+async fn final_snapshot(
+    daemon: &Arc<Daemon>,
+    key: WorkspaceKey,
+    deadline: tokio::time::Instant,
+    timeout: Duration,
+) {
+    let snapshot = {
+        let daemon = daemon.clone();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || {
+            super::flow::background_snapshot(&daemon, &key, super::flow::Cause::Dirty)
+        })
+    };
+    let failure = match tokio::time::timeout_at(deadline, snapshot).await {
+        Ok(Ok(Ok(()))) => return,
+        Ok(Ok(Err(err))) => format!("{} ({})", err.message, err.reason),
+        Ok(Err(err)) => format!("the snapshot panicked: {err}"),
+        Err(_) => format!(
+            "no snapshot within {timeout:?}, because jjfsd didn't answer or a command in the \
+             workspace ran longer"
+        ),
+    };
+    eprintln!(
+        "jj-daemon: stopping without a final snapshot of workspace {} of repository {}: \
+         {failure}; writes since its last snapshot are not recorded",
+        key.1, key.0
+    );
 }
 
 /// Whether to retry a snapshot that failed with `err` rather than wait for
