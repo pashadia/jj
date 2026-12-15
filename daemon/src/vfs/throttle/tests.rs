@@ -560,6 +560,81 @@ async fn test_final_snapshots_cover_a_jjfsd_that_attaches_again() {
     assert_eq!(harness.wc_files(), Vec::<String>::new());
 }
 
+/// jjfsd stops with jj-daemon and reports a write after its final
+/// snapshot's walk: the stream stays open until jjfsd detaches, and a
+/// snapshot records that write.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_snapshots_record_a_stopping_jjfsds_later_write() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    // As jj-daemon stops: the streams end after the final snapshots.
+    let stop = {
+        let daemon = harness.daemon().clone();
+        tokio::spawn(async move {
+            super::final_snapshots(&daemon, Duration::from_secs(20)).await;
+            daemon.vfs.stopping.send_replace(true);
+        })
+    };
+    let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: request.request_id,
+            snapshot_gen: 1,
+            entries: vec![changed("a", Kind::Deleted(Default::default()))],
+            base_root_tree_id: jjfsd.root.clone(),
+        }))
+        .await;
+    // The write after the walk, reported before the final snapshot ends.
+    dirty_stopping(&jjfsd).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    jjfsd.root = request.root_tree_id.clone();
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: request.request_id,
+        }))
+        .await;
+    answer(
+        &mut jjfsd,
+        vec![changed("b", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    // jj-daemon waits for jjfsd to unmount.
+    jjfsd.expect_no_request().await;
+    assert!(!stop.is_finished());
+    drop(jjfsd);
+    tokio::time::timeout(Duration::from_secs(20), stop)
+        .await
+        .expect("the final snapshots didn't end")
+        .unwrap();
+    assert_eq!(harness.wc_files(), Vec::<String>::new());
+}
+
+/// A stopping jjfsd that doesn't detach holds jj-daemon's stop only until
+/// the timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_snapshots_wait_for_a_stopping_jjfsd_until_the_timeout() {
+    let harness = Harness::new().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty_stopping(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+    let stop = {
+        let daemon = harness.daemon().clone();
+        tokio::spawn(async move {
+            super::final_snapshots(&daemon, Duration::from_millis(500)).await;
+        })
+    };
+    answer(&mut jjfsd, vec![]).await;
+    tokio::time::timeout(Duration::from_secs(5), stop)
+        .await
+        .expect("the final snapshots didn't give up")
+        .unwrap();
+}
+
 /// The final snapshots end without any workspace attached.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_final_snapshots_without_jjfsd() {

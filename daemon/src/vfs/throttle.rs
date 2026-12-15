@@ -52,7 +52,8 @@
 //!
 //! When jj-daemon stops, [`final_snapshots`] snapshots every workspace a
 //! jjfsd is attached to, without waiting for the interval or a backoff,
-//! before the `Control` streams end.
+//! before the `Control` streams end. A jjfsd that said it is stopping keeps
+//! its stream, and its reports keep snapshotting, until it detaches.
 //!
 //! When the head watcher sees another machine's operation, the same task
 //! snapshots (and so follows `@`) at once, without waiting for the
@@ -447,11 +448,14 @@ pub(crate) const FINAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 /// at once, without waiting for the interval or a retry's backoff, so that
 /// stopping jj-daemon loses no write jjfsd has acknowledged. Then does the
 /// same for each jjfsd that attached (again) meanwhile, and waits for one
-/// that is attaching. Each snapshot waits for the workspace's command lock,
-/// so for a command or snapshot in flight. `timeout` covers that wait too,
-/// since the lock's holder may itself wait for a jjfsd that never answers.
-/// Gives up on the snapshots still running after it; a failed or abandoned
-/// one is logged. Called on jj-daemon's runtime.
+/// that is attaching. Then waits for each jjfsd that said it is stopping
+/// to detach: it may report a write after its final snapshot's walk, and
+/// the snapshot task snapshots that while the stream lasts. Each snapshot
+/// waits for the workspace's command lock, so for a command or snapshot in
+/// flight. `timeout` covers that wait too, since the lock's holder may
+/// itself wait for a jjfsd that never answers, and the waits for jjfsds to
+/// attach or detach. Gives up on the snapshots still running after it; a
+/// failed or abandoned one is logged. Called on jj-daemon's runtime.
 pub(crate) async fn final_snapshots(daemon: &Arc<Daemon>, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut seen = HashSet::new();
@@ -463,7 +467,29 @@ pub(crate) async fn final_snapshots(daemon: &Arc<Daemon>, timeout: Duration) {
         sessions.retain(|session| seen.insert(session.clone()));
         if sessions.is_empty() {
             if !some_attaching {
-                return;
+                let stopping = daemon.vfs.sessions.stopping();
+                if stopping.is_empty() {
+                    return;
+                }
+                // Until one detaches or another jjfsd starts to attach.
+                let detached =
+                    futures::future::select_all(stopping.into_iter().map(|mut closed| {
+                        Box::pin(async move {
+                            closed.wait_for(|closed| *closed).await.ok();
+                        })
+                    }));
+                tokio::select! {
+                    _ = detached => {}
+                    _ = attaching.changed() => {}
+                    () = tokio::time::sleep_until(deadline) => {
+                        eprintln!(
+                            "jj-daemon: stopping while a stopping jjfsd is still attached; writes \
+                             it reports from now on are not recorded"
+                        );
+                        return;
+                    }
+                }
+                continue;
             }
             let attached = attaching.wait_for(|count| *count == 0);
             if tokio::time::timeout_at(deadline, attached).await.is_err() {

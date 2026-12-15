@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -120,6 +121,9 @@ pub(crate) struct Session {
     /// The jjfsd process's instance id, from its attach: empty if it sent
     /// none (a jjfsd older than the field).
     instance_id: String,
+    /// Whether jjfsd sent a `WorkspaceDirty` with `stopping` on this
+    /// session: it unmounts, and so detaches, after a short wait.
+    stopping: AtomicBool,
 }
 
 impl Session {
@@ -249,6 +253,7 @@ impl Sessions {
             closed: tokio::sync::watch::Sender::new(false),
             root: Mutex::new(root),
             instance_id,
+            stopping: AtomicBool::new(false),
         });
         // A new attach replaces the old stream.
         let old = self
@@ -313,6 +318,18 @@ impl Sessions {
             .expect("sessions lock")
             .iter()
             .map(|(key, session)| (key.clone(), session.id))
+            .collect()
+    }
+
+    /// The end of each attached jjfsd's session that said it is stopping:
+    /// true once it detached or was dropped.
+    pub(crate) fn stopping(&self) -> Vec<tokio::sync::watch::Receiver<bool>> {
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .values()
+            .filter(|session| session.stopping.load(Ordering::SeqCst))
+            .map(|session| session.closed.subscribe())
             .collect()
     }
 
@@ -534,6 +551,9 @@ impl VfsControl for Services {
                 };
                 match message.msg {
                     Some(FromJjfsd::WorkspaceDirty(dirty)) if dirty.stopping => {
+                        // A stop waits for this jjfsd to detach: see
+                        // `final_snapshots`.
+                        session.stopping.store(true, Ordering::SeqCst);
                         daemon
                             .vfs
                             .throttle
