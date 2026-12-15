@@ -208,6 +208,7 @@ async fn test_fetch_checks_out_a_head_moved_elsewhere() {
             workspace: Some(harness.workspace.clone()),
             root_tree_id: root_of(&new_wc),
             keep_entries_after_gen: None,
+            keep_paths: vec![],
         }
     );
     let fetched = fetching.await.unwrap();
@@ -1245,6 +1246,7 @@ async fn test_fetch_shows_the_warning_of_a_background_snapshot() {
     jjfsd
         .send(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
             workspace: Some(jjfsd.workspace.clone()),
+            ..Default::default()
         }))
         .await;
     answer_snapshot(

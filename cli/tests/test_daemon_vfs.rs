@@ -54,6 +54,19 @@ struct JjfsdState {
     snapshots: usize,
     /// A change made right after the next snapshot, during the command.
     during_command: Option<v1alpha::ChangedEntry>,
+    /// The `Settings` jj-daemon sent after the attach and the snapshot
+    /// requests, in the order they arrived: `Some` for settings, `None` for
+    /// a snapshot request.
+    resends: Vec<Option<v1alpha::Settings>>,
+    /// The settings last received, the attach's first.
+    last_settings: Option<v1alpha::Settings>,
+    /// Settings received and not yet followed by a snapshot request.
+    settings_pending: bool,
+    /// What jj-daemon did that the protocol's rules forbid: a `Settings`
+    /// equal to the last, two without a snapshot request between, or one
+    /// followed by a request other than a snapshot's. Checked when the test
+    /// ends.
+    violations: Vec<String>,
 }
 
 /// A jjfsd played by the test: it answers every snapshot with its pending
@@ -70,6 +83,13 @@ pub(crate) struct ScriptedJjfsd {
 
 impl ScriptedJjfsd {
     pub(crate) fn start(socket: &Path, workspace: v1alpha::WorkspaceRef) -> Self {
+        Self::start_with(socket, workspace, true)
+    }
+
+    /// [`Self::start`]; `keeps` says whether it attaches with the capability
+    /// to keep files at a checkout, as a current jjfsd does (an older one has
+    /// none).
+    pub(crate) fn start_with(socket: &Path, workspace: v1alpha::WorkspaceRef, keeps: bool) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -113,6 +133,11 @@ impl ScriptedJjfsd {
                         workspace: Some(workspace.clone()),
                         root_tree_id: root,
                         instance_id: String::new(),
+                        capabilities: if keeps {
+                            vec!["checkout.keep_paths".to_owned()]
+                        } else {
+                            vec![]
+                        },
                     })),
                 })
                 .await
@@ -123,11 +148,36 @@ impl ScriptedJjfsd {
                 .unwrap()
                 .into_inner()
         });
+        // The reply to the attach comes first, before any request.
+        let settings = runtime.block_on(inbound.message()).unwrap().unwrap().msg;
+        let Some(ToJjfsd::Settings(settings)) = settings else {
+            panic!("the first message must be Settings, got {settings:?}");
+        };
+        state.lock().unwrap().last_settings = Some(settings);
         let answer_state = state.clone();
         let own_outbound = outbound.clone();
         runtime.spawn(async move {
             while let Ok(Some(message)) = inbound.message().await {
-                let reply = answer(&answer_state, message.msg.unwrap());
+                let message = message.msg.unwrap();
+                if let ToJjfsd::Settings(settings) = message {
+                    // Settings change what jjfsd does; nothing answers them.
+                    let mut state = answer_state.lock().unwrap();
+                    if state.settings_pending {
+                        state
+                            .violations
+                            .push("two Settings without a snapshot request between".to_owned());
+                    }
+                    if state.last_settings.as_ref() == Some(&settings) {
+                        state
+                            .violations
+                            .push(format!("Settings equal to the last: {settings:?}"));
+                    }
+                    state.settings_pending = true;
+                    state.last_settings = Some(settings.clone());
+                    state.resends.push(Some(settings));
+                    continue;
+                }
+                let reply = answer(&answer_state, message);
                 outbound
                     .send(v1alpha::ControlFromJjfsd { msg: Some(reply) })
                     .await
@@ -148,6 +198,7 @@ impl ScriptedJjfsd {
         let message = v1alpha::ControlFromJjfsd {
             msg: Some(FromJjfsd::WorkspaceDirty(v1alpha::WorkspaceDirty {
                 workspace: Some(self.workspace.clone()),
+                ..Default::default()
             })),
         };
         self.runtime.block_on(self.outbound.send(message)).unwrap();
@@ -203,6 +254,22 @@ impl ScriptedJjfsd {
 
     pub(crate) fn checkouts(&self) -> Vec<v1alpha::CheckoutRequest> {
         self.state.lock().unwrap().checkouts.clone()
+    }
+
+    /// The settings jj-daemon sent after the attach, and where each came
+    /// among the snapshot requests (`None`).
+    fn resends(&self) -> Vec<Option<v1alpha::Settings>> {
+        self.state.lock().unwrap().resends.clone()
+    }
+
+    /// What jj-daemon sent that the protocol forbids (see `JjfsdState`).
+    fn violations(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let mut violations = state.violations.clone();
+        if state.settings_pending {
+            violations.push("Settings never followed by a request".to_owned());
+        }
+        violations
     }
 
     fn snapshots(&self) -> usize {
@@ -276,9 +343,18 @@ impl ScriptedJjfsd {
 /// jjfsd's answer to a request.
 fn answer(state: &Mutex<JjfsdState>, request: ToJjfsd) -> FromJjfsd {
     let mut state = state.lock().unwrap();
+    if std::mem::take(&mut state.settings_pending)
+        && !matches!(request, ToJjfsd::SnapshotRequest(_))
+    {
+        state
+            .violations
+            .push(format!("Settings followed by {request:?}"));
+    }
     match request {
+        ToJjfsd::Settings(_) => unreachable!("Settings are recorded, not answered"),
         ToJjfsd::SnapshotRequest(request) => {
             state.snapshots += 1;
+            state.resends.push(None);
             let result = v1alpha::SnapshotResult {
                 request_id: request.request_id,
                 snapshot_gen: state.generation,
@@ -354,6 +430,16 @@ impl VfsTest {
     /// [`Self::new`], with jj-daemon polling the operation heads every
     /// `head_poll`.
     fn with_head_poll(files: &[(&str, &str)], head_poll: Option<Duration>) -> Self {
+        Self::with_options(files, head_poll, true)
+    }
+
+    /// [`Self::new`] with a jjfsd that attaches without the capability to keep
+    /// files at a checkout (one older than the field).
+    fn without_keep(files: &[(&str, &str)]) -> Self {
+        Self::with_options(files, None, false)
+    }
+
+    fn with_options(files: &[(&str, &str)], head_poll: Option<Duration>, keeps: bool) -> Self {
         let env = TestEnvironment::default();
         env.run_jj_in(".", ["git", "init", "backing"]).success();
         let backing = env.work_dir("backing");
@@ -406,12 +492,13 @@ impl VfsTest {
             assert!(Instant::now() < deadline, "jj-daemon didn't start");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let jjfsd = ScriptedJjfsd::start(
+        let jjfsd = ScriptedJjfsd::start_with(
             &socket,
             v1alpha::WorkspaceRef {
                 repository_id: "repo-1".to_owned(),
                 workspace_name: "default".to_owned(),
             },
+            keeps,
         );
         Self {
             env,
@@ -453,6 +540,10 @@ impl Drop for VfsTest {
         }
         if let Some(thread) = self.thread.take() {
             thread.join().ok();
+        }
+        if !std::thread::panicking() {
+            let violations = self.jjfsd.violations();
+            assert!(violations.is_empty(), "{violations:?}");
         }
     }
 }
@@ -507,6 +598,105 @@ fn test_daemon_vfs_status_shows_pending_changes() {
     let ops = test.op_descriptions();
     test.jj(&["status"]).success();
     assert_eq!(test.op_descriptions(), ops);
+}
+
+/// An edit of the global excludes file between two commands reaches jjfsd as
+/// a `Settings` before the second command's snapshot request, and a command
+/// with no edit sends none.
+#[test]
+fn test_daemon_vfs_global_excludes_edit_is_sent_before_the_snapshot() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let global = test.env.home_dir().join(".config/git/ignore");
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(&global, b"*.o\n").unwrap();
+    test.jj(&["status"]).success();
+    test.jj(&["status"]).success();
+    let settled = test.jjfsd.resends().len();
+    // The fake jjfsd fails the test on any Settings that repeats the last or
+    // is not followed by a snapshot request. The first command may have sent
+    // settings (its environment came after the attach's); the second sent
+    // none.
+    let resends = test.jjfsd.resends();
+    assert_eq!(resends.last(), Some(&None), "{resends:?}");
+    assert_eq!(
+        resends.iter().filter(|r| r.is_none()).count(),
+        2,
+        "{resends:?}"
+    );
+
+    std::fs::write(&global, b"*.o\n.idea/\n").unwrap();
+    test.jj(&["status"]).success();
+    let resends = test.jjfsd.resends();
+    assert_eq!(resends.len(), settled + 2, "{resends:?}");
+    let sent = resends[resends.len() - 2].as_ref().expect("Settings first");
+    assert!(
+        sent.excludes
+            .iter()
+            .any(|file| file.content == b"*.o\n.idea/\n"),
+        "{sent:?}"
+    );
+    assert_eq!(resends.last(), Some(&None), "then the snapshot request");
+}
+
+/// The repository's own git config of the backing repository.
+fn backing_git_config(test: &VfsTest) -> PathBuf {
+    test.env
+        .env_root()
+        .join("backing/.jj/repo/store/git/config")
+}
+
+/// Changing `core.excludesFile` in the repository's own config between two
+/// commands reaches jjfsd as a `Settings` with the new file's bytes before the
+/// second command's snapshot request: the daemon reads the configuration
+/// again, not the copy its backend loaded.
+#[test]
+fn test_daemon_vfs_core_excludes_file_change_is_sent_before_the_snapshot() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    let first = test.env.env_root().join("first-excludes");
+    let second = test.env.env_root().join("second-excludes");
+    std::fs::write(&first, b"first\n").unwrap();
+    std::fs::write(&second, b"second\n").unwrap();
+    let config = backing_git_config(&test);
+    let original = std::fs::read(&config).unwrap();
+    let set = |path: &Path| {
+        let mut content = original.clone();
+        content.extend(format!("[core]\n\texcludesFile = {}\n", path.display()).bytes());
+        std::fs::write(&config, content).unwrap();
+    };
+    set(&first);
+    test.jj(&["status"]).success();
+    let before = test.jjfsd.resends().len();
+    set(&second);
+    test.jj(&["status"]).success();
+    let resends = test.jjfsd.resends();
+    assert_eq!(resends.len(), before + 2, "{resends:?}");
+    let sent = resends[resends.len() - 2].as_ref().expect("Settings first");
+    assert_eq!(sent.excludes[0].origin, second.display().to_string());
+    assert_eq!(sent.excludes[0].content, b"second\n");
+    assert_eq!(resends.last(), Some(&None), "then the snapshot request");
+}
+
+/// A repository config that no longer parses fails the command, as in stock
+/// jj, and no snapshot request goes out with the old excludes.
+#[test]
+fn test_daemon_vfs_broken_git_config_fails_the_command_without_a_snapshot() {
+    let test = VfsTest::new(&[("a.txt", "a\n")]);
+    test.jj(&["status"]).success();
+    let snapshots = test.jjfsd.snapshots();
+    let config = backing_git_config(&test);
+    let mut content = std::fs::read(&config).unwrap();
+    content.extend(b"[broken\n");
+    std::fs::write(&config, content).unwrap();
+    let output = test.jj(&["status"]);
+    assert!(!output.status.success(), "{output}");
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Cannot open the git repository"),
+        "{output}"
+    );
+    assert_eq!(test.jjfsd.snapshots(), snapshots, "no snapshot request");
 }
 
 /// `jj describe` describes a commit that includes the pending changes.
@@ -1682,4 +1872,219 @@ fn test_daemon_vfs_two_watching_mounts_follow_each_other() {
         assert!(output.stdout.raw().starts_with("hello from"), "{output}");
     }
     assert_eq!(test.jjfsd.root(), other.jjfsd.root());
+}
+
+/// A mount whose `@` tracks `local.env`, an ignored file, next to the
+/// `.gitignore` that ignores it, and `a.txt`, which nothing ignores. The
+/// `.gitignore` is a write in the mount, recorded by the next command's
+/// snapshot.
+fn tracked_ignored_file() -> VfsTest {
+    let test = VfsTest::new(&[("a.txt", "a\n"), ("local.env", "SECRET=1\n")]);
+    test.jjfsd.write(".gitignore", b"*.env\n");
+    test.jj(&["status"]).success();
+    test
+}
+
+/// `jj file untrack` of an ignored tracked file: the command's checkout of
+/// the tree without the file carries the path, which tells jjfsd to keep the
+/// file on disk as an overlay entry; nothing is printed, as in stock jj.
+#[test]
+fn test_daemon_vfs_file_untrack_keeps_an_ignored_file() {
+    let test = tracked_ignored_file();
+    let before = test.jjfsd.checkouts().len();
+
+    let output = test.jj(&["file", "untrack", "local.env"]);
+    assert!(output.status.success(), "{output}");
+    assert_eq!(output.stdout.raw(), "", "{output}");
+    assert_eq!(output.stderr.raw(), "", "{output}");
+
+    let checkouts = test.jjfsd.checkouts();
+    assert_eq!(checkouts.len(), before + 1, "{checkouts:?}");
+    let checkout = checkouts.last().unwrap();
+    assert_eq!(checkout.keep_paths, ["local.env"], "{checkout:?}");
+    assert_eq!(checkout.keep_entries_after_gen, None);
+    assert_eq!(checkout.root_tree_id, test.jjfsd.daemon_root());
+    assert_eq!(test.op_descriptions()[0], "untrack paths");
+    // The tree of `@` no longer has the file (a deletion against the parent),
+    // and the next snapshot reports nothing new.
+    let output = test.jj(&["status"]).success();
+    let stdout = output.stdout.into_raw();
+    assert!(stdout.contains("D local.env"), "{stdout}");
+    assert!(!stdout.contains("a.txt"), "{stdout}");
+    let output = test.jj(&["file", "show", "a.txt"]).success();
+    assert_eq!(output.stdout.raw(), "a\n");
+    let output = test.jj(&["file", "show", "local.env"]);
+    assert!(!output.status.success(), "{output}");
+}
+
+/// Only untrack marks a checkout: the snapshot's checkout and every other
+/// command's carry no paths, so jjfsd deletes what they remove, as before.
+#[test]
+fn test_daemon_vfs_other_checkouts_keep_nothing() {
+    let test = tracked_ignored_file();
+    test.jjfsd.write("new.txt", b"new\n");
+    test.jj(&["new", "root()"]).success();
+    test.jj(&["new"]).success();
+    test.jj(&["describe", "-m", "x"]).success();
+    test.jj(&["edit", "@-"]).success();
+    test.jj(&["commit", "-m", "y"]).success();
+    let checkouts = test.jjfsd.checkouts();
+    assert!(checkouts.len() >= 3, "{checkouts:?}");
+    for checkout in &checkouts {
+        assert!(checkout.keep_paths.is_empty(), "{checkout:?}");
+    }
+}
+
+/// A path no rule ignores fails as in stock jj, before anything changes: no
+/// operation, and no checkout.
+#[test]
+fn test_daemon_vfs_file_untrack_refuses_a_path_that_is_not_ignored() {
+    let test = tracked_ignored_file();
+    let checkouts = test.jjfsd.checkouts().len();
+    let ops = test.op_descriptions();
+
+    let output = test.jj(&["file", "untrack", "a.txt"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: 'a.txt' is not ignored.
+    Hint: Files that are not ignored will be added back by the next command.
+    Make sure they're ignored, then try again.
+    [EOF]
+    [exit status: 1]
+    ");
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
+
+    // One path that is, and one that is not: the same, and nothing goes.
+    let output = test.jj(&["file", "untrack", "a.txt", "local.env"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Error: 'a.txt' is not ignored."),
+        "{output}"
+    );
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
+    test.jj(&["file", "show", "local.env"]).success();
+}
+
+/// A file in a directory that a rule ignores, and a rule in a nested
+/// `.gitignore`, count as ignored; a `.gitignore` inside an ignored directory
+/// does not un-ignore anything.
+#[test]
+fn test_daemon_vfs_file_untrack_follows_the_nested_rules() {
+    let test = VfsTest::new(&[
+        ("target/out.o", "o\n"),
+        ("sub/keep.txt", "k\n"),
+        ("sub/x.log", "l\n"),
+        ("sub/y.log", "l\n"),
+    ]);
+    test.jjfsd.write(".gitignore", b"target/\n");
+    test.jjfsd.write("sub/.gitignore", b"*.log\n!y.log\n");
+    test.jj(&["status"]).success();
+
+    // `sub/y.log` is un-ignored by its negation, `sub/keep.txt` never was.
+    let output = test.jj(&["file", "untrack", "sub/y.log"]);
+    assert!(
+        output.stderr.raw().contains("'sub/y.log' is not ignored."),
+        "{output}"
+    );
+    let output = test.jj(&["file", "untrack", "sub/keep.txt", "sub/y.log"]);
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("'sub/keep.txt' and 1 other files are not ignored."),
+        "{output}"
+    );
+
+    test.jj(&["file", "untrack", "target", "sub/x.log"])
+        .success();
+    let checkout = test.jjfsd.checkouts().pop().unwrap();
+    let mut keep = checkout.keep_paths.clone();
+    keep.sort();
+    assert_eq!(keep, ["sub/x.log", "target/out.o"]);
+}
+
+/// A fileset that matches nothing tracked changes nothing, with the warning
+/// stock jj prints.
+#[test]
+fn test_daemon_vfs_file_untrack_with_no_match_changes_nothing() {
+    let test = tracked_ignored_file();
+    let checkouts = test.jjfsd.checkouts().len();
+    let ops = test.op_descriptions();
+    let output = test.jj(&["file", "untrack", "nothing.env"]);
+    assert!(output.status.success(), "{output}");
+    assert!(
+        output
+            .stderr
+            .raw()
+            .contains("Warning: No matching entries for paths: nothing.env"),
+        "{output}"
+    );
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
+}
+
+/// A jjfsd that does not say it keeps files would ignore `keep_paths` and
+/// delete the file: jj refuses the command before anything changes.
+#[test]
+fn test_daemon_vfs_file_untrack_refuses_a_jjfsd_that_cannot_keep() {
+    let test = VfsTest::without_keep(&[("a.txt", "a\n"), ("local.env", "SECRET=1\n")]);
+    test.jjfsd.write(".gitignore", b"*.env\n");
+    test.jj(&["status"]).success();
+    let checkouts = test.jjfsd.checkouts().len();
+    let ops = test.op_descriptions();
+
+    let output = test.jj(&["file", "untrack", "local.env"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    assert!(
+        output.stderr.raw().contains("jjfsd is too old to keep"),
+        "{output}"
+    );
+    assert!(output.stderr.raw().contains("Hint: "), "{output}");
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
+    // The file is still tracked.
+    test.jj(&["file", "show", "local.env"]).success();
+    // Other commands are unaffected.
+    test.jj(&["new", "root()"]).success();
+}
+
+/// A path in a conflict cannot be kept (jjfsd serves its materialized
+/// text), so untrack refuses it before anything changes.
+#[test]
+fn test_daemon_vfs_file_untrack_refuses_a_conflicted_path() {
+    let test = tracked_ignored_file();
+    // Two sides of `local.env`, merged into a conflict.
+    test.jj(&["new", "-m", "left", "@-"]).success();
+    test.jjfsd.write("local.env", b"left\n");
+    test.jj(&["status"]).success();
+    let left = test
+        .jj(&["log", "--no-graph", "-r", "@", "-T", "change_id.short(12)"])
+        .success()
+        .stdout
+        .into_raw();
+    test.jj(&["new", "-m", "right", "@-"]).success();
+    test.jjfsd.write("local.env", b"right\n");
+    test.jj(&["status"]).success();
+    test.jj(&["new", &left, "@"]).success();
+    test.jjfsd.write(".gitignore", b"*.env\n");
+    test.jj(&["status"]).success();
+    let output = test.jj(&["file", "show", "local.env"]).success();
+    assert!(output.stdout.raw().contains("<<<<<<<"), "{output}");
+    let checkouts = test.jjfsd.checkouts().len();
+    let ops = test.op_descriptions();
+
+    let output = test.jj(&["file", "untrack", "local.env"]);
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    assert!(
+        output.stderr.raw().contains("'local.env' is in a conflict"),
+        "{output}"
+    );
+    assert_eq!(test.jjfsd.checkouts().len(), checkouts);
+    assert_eq!(test.op_descriptions(), ops);
 }

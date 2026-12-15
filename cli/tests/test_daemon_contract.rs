@@ -2020,6 +2020,7 @@ fn test_capabilities() {
         capability::WORKSPACE_FETCH,
         capability::TRANSACTION_COMMIT,
         capability::DESCRIPTION_TRAILERS,
+        capability::FILE_UNTRACK,
     ] {
         assert!(
             advertised.iter().any(|c| c == expected),
@@ -2837,4 +2838,29 @@ fn test_log_wraps_at_client_width() {
     zzzzzzzz root() 00000000
     [EOF]
     ");
+}
+
+/// An older jj-daemon would not keep the files `jj file untrack` removes
+/// from the tree: jj refuses before sending anything.
+#[test]
+fn test_older_jj_daemon_refuses_file_untrack() {
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    let socket = contract.daemon.socket.clone();
+    let client = contract.daemon_env.work_dir("client");
+    let transactions = std::sync::Arc::default();
+    let old = || OtherVersion {
+        protocol_version: jj_daemon_api::PROTOCOL_VERSION,
+        capabilities: &[jj_daemon_api::capability::EDIT_TEXT],
+        transactions: std::sync::Arc::clone(&transactions),
+    };
+    let output = with_stub(&socket, old(), || client.run_jj(["file", "untrack", "x"]));
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: jj-daemon is older than jj: it lacks `file.untrack`
+    Hint: Restart jj-daemon (stop `jj-daemon serve` and start it again), then run the command again.
+    [EOF]
+    [exit status: 1]
+    ");
+    assert!(transactions.lock().unwrap().is_empty(), "nothing was sent");
 }

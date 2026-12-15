@@ -16,7 +16,13 @@
 //! workspace, over which jj-daemon asks it to snapshot and to check out.
 //!
 //! jj-daemon tracks the attached jjfsd of each workspace (a later attach
-//! replaces an earlier one) and sends it one request at a time.
+//! replaces an earlier one) and sends it one request at a time. The first
+//! message it sends on a stream is `Settings` (`super::settings`), the reply
+//! to the attach, before any request. Before each snapshot request it checks
+//! whether the settings changed since the last ones it sent on the stream, and
+//! if so sends them again first: in the same queue, under the same lock as the
+//! request, so that nothing can overtake them, and a snapshot never goes out
+//! with stale excludes. If the check fails, the request is not sent.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -94,6 +100,10 @@ pub(crate) enum ControlFailure {
     /// jjfsd answered with the wrong message.
     #[error("jjfsd answered a {0} request with another message")]
     Unexpected(&'static str),
+    /// The settings to send before a snapshot could not be read (an excludes
+    /// file that cannot be read). Nothing was sent.
+    #[error("{0}")]
+    Settings(String),
 }
 
 impl ControlFailure {
@@ -120,7 +130,20 @@ pub(crate) struct Session {
     /// The jjfsd process's instance id, from its attach: empty if it sent
     /// none (a jjfsd older than the field).
     instance_id: String,
+    /// What jjfsd said it can do, from its attach (`ControlAttach.capabilities`):
+    /// empty from a jjfsd older than the field.
+    capabilities: Vec<String>,
+    /// The settings last sent on this stream, with what is needed to tell
+    /// whether the next ones differ. Changed only under `one_at_a_time`.
+    sent: Mutex<super::settings::Sent>,
 }
+
+/// The `ControlAttach.capabilities` name of a jjfsd that keeps the files of
+/// `CheckoutRequest.keep_paths`.
+pub(crate) const KEEP_PATHS: &str = "checkout.keep_paths";
+
+/// Where the settings sent before a request come from.
+type SettingsSource<'a> = (&'a Daemon, &'a v1alpha::WorkspaceRef);
 
 impl Session {
     async fn request(
@@ -128,6 +151,48 @@ impl Session {
         request_id: u64,
         message: ToJjfsd,
         timeout: Duration,
+    ) -> Result<Answer, ControlFailure> {
+        self.request_after_settings(request_id, message, timeout, None)
+            .await
+    }
+
+    /// Waits for room in the queue to jjfsd, but not past `deadline` or a
+    /// close (a re-attach closes the session and waits for the request in
+    /// flight). Nothing went out when it fails, and the pending request is
+    /// cleared.
+    async fn reserve(
+        &self,
+        request_id: u64,
+        closed: &mut tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<mpsc::Permit<'_, Result<v1alpha::ControlFromDaemon, Status>>, ControlFailure> {
+        let permit = tokio::select! {
+            permit = self.outbound.reserve() => permit,
+            _ = closed.wait_for(|closed| *closed) => {
+                self.take_pending(request_id);
+                return Err(ControlFailure::NotAttached);
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                self.take_pending(request_id);
+                return Err(ControlFailure::Busy(timeout));
+            }
+        };
+        permit.map_err(|_| {
+            self.take_pending(request_id);
+            ControlFailure::Broken
+        })
+    }
+
+    /// [`Self::request`], first sending `Settings` if the ones from
+    /// `settings` differ from the last sent. They go in the same queue and
+    /// under the same lock, so no request can come between them and this one.
+    async fn request_after_settings(
+        &self,
+        request_id: u64,
+        message: ToJjfsd,
+        timeout: Duration,
+        settings: Option<SettingsSource<'_>>,
     ) -> Result<Answer, ControlFailure> {
         let _one = self.one_at_a_time.lock().await;
         let (tx, rx) = oneshot::channel();
@@ -142,24 +207,36 @@ impl Session {
             return Err(ControlFailure::NotAttached);
         }
         let deadline = tokio::time::Instant::now() + timeout;
-        // Unanswered requests may fill the queue to jjfsd: wait for room,
-        // but not past the deadline or a close (a re-attach closes the
-        // session and waits for this request). Nothing went out yet.
-        let permit = tokio::select! {
-            permit = self.outbound.reserve() => permit,
-            _ = closed.wait_for(|closed| *closed) => {
-                self.take_pending(request_id);
-                return Err(ControlFailure::NotAttached);
+        if let Some((daemon, workspace)) = settings {
+            // Reads the disk (stats, files, the git configuration) on this
+            // thread. `snapshot` runs on a blocking thread and drives this
+            // future there (`block_on`), so no runtime worker waits on the
+            // disk; moving it to another thread would add a hop under the
+            // lock for nothing.
+            let last = self.sent.lock().expect("sent lock").clone();
+            let (resend, new) = match super::settings::check(daemon, workspace, &last) {
+                Ok(checked) => checked,
+                Err(status) => {
+                    self.take_pending(request_id);
+                    return Err(ControlFailure::Settings(status.message().to_owned()));
+                }
+            };
+            if let Some(resend) = resend {
+                let permit = self
+                    .reserve(request_id, &mut closed, deadline, timeout)
+                    .await?;
+                permit.send(Ok(v1alpha::ControlFromDaemon {
+                    msg: Some(ToJjfsd::Settings(resend)),
+                    ..Default::default()
+                }));
             }
-            () = tokio::time::sleep_until(deadline) => {
-                self.take_pending(request_id);
-                return Err(ControlFailure::Busy(timeout));
-            }
-        };
-        let Ok(permit) = permit else {
-            self.take_pending(request_id);
-            return Err(ControlFailure::Broken);
-        };
+            *self.sent.lock().expect("sent lock") = new;
+        }
+        // Unanswered requests may fill the queue to jjfsd: wait for room.
+        // Nothing went out yet.
+        let permit = self
+            .reserve(request_id, &mut closed, deadline, timeout)
+            .await?;
         permit.send(Ok(v1alpha::ControlFromDaemon {
             msg: Some(message),
             // jjfsd's work for the request joins the caller's trace.
@@ -227,6 +304,8 @@ impl Sessions {
         outbound: mpsc::Sender<Result<v1alpha::ControlFromDaemon, Status>>,
         root: Vec<u8>,
         instance_id: String,
+        capabilities: Vec<String>,
+        sent: super::settings::Sent,
     ) -> Arc<Session> {
         let session = Arc::new(Session {
             id: self.next_session.fetch_add(1, Ordering::SeqCst),
@@ -236,6 +315,8 @@ impl Sessions {
             closed: tokio::sync::watch::Sender::new(false),
             root: Mutex::new(root),
             instance_id,
+            capabilities,
+            sent: Mutex::new(sent),
         });
         // A new attach replaces the old stream.
         let old = self
@@ -279,6 +360,17 @@ impl Sessions {
     pub(crate) fn served_root(&self, key: &WorkspaceKey) -> Option<Vec<u8>> {
         let session = self.session(key).ok()?;
         Some(session.root.lock().expect("root lock").clone())
+    }
+
+    /// Whether the workspace's attached jjfsd keeps the files of
+    /// `CheckoutRequest.keep_paths` ([`KEEP_PATHS`]); an older one would ignore
+    /// the field and delete them.
+    pub(crate) fn keeps_paths(&self, key: &WorkspaceKey) -> Result<bool, ControlFailure> {
+        Ok(self
+            .session(key)?
+            .capabilities
+            .iter()
+            .any(|name| name == KEEP_PATHS))
     }
 
     fn session(&self, key: &WorkspaceKey) -> Result<Arc<Session>, ControlFailure> {
@@ -332,7 +424,13 @@ pub(crate) fn snapshot(
         request_id,
         workspace: Some(workspace_ref(key)),
     });
-    let result = match block_on(session.request(request_id, message, SNAPSHOT_TIMEOUT)) {
+    let workspace = workspace_ref(key);
+    let result = match block_on(session.request_after_settings(
+        request_id,
+        message,
+        SNAPSHOT_TIMEOUT,
+        Some((daemon, &workspace)),
+    )) {
         Ok(Answer::Snapshot(result)) => Ok((
             result,
             (!session.instance_id.is_empty()).then(|| session.instance_id.clone()),
@@ -355,15 +453,36 @@ pub(crate) fn checkout(
     root_tree_id: Vec<u8>,
     keep_entries_after_gen: Option<u64>,
 ) -> Result<(), ControlFailure> {
+    checkout_keeping(daemon, key, root_tree_id, keep_entries_after_gen, &[])
+}
+
+/// [`checkout`] that also asks jjfsd to keep the files at `keep_paths` on
+/// disk as overlay entries, although the new tree no longer has them (set only
+/// by `jj file untrack`; see `CheckoutRequest.keep_paths`). Every other
+/// checkout passes none, so jjfsd deletes such files as before.
+pub(crate) fn checkout_keeping(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    root_tree_id: Vec<u8>,
+    keep_entries_after_gen: Option<u64>,
+    keep_paths: &[String],
+) -> Result<(), ControlFailure> {
     let _span = tracing::info_span!("jjfsd checkout").entered();
     let sessions = &daemon.vfs.sessions;
     let session = sessions.session(key)?;
+    // Never to a jjfsd that would ignore the field and delete the files.
+    if !keep_paths.is_empty() && !session.capabilities.iter().any(|name| name == KEEP_PATHS) {
+        return Err(ControlFailure::Failed(
+            "jjfsd cannot keep files across a checkout".to_owned(),
+        ));
+    }
     let request_id = sessions.next_request_id();
     let message = ToJjfsd::CheckoutRequest(v1alpha::CheckoutRequest {
         request_id,
         workspace: Some(workspace_ref(key)),
         root_tree_id: root_tree_id.clone(),
         keep_entries_after_gen,
+        keep_paths: keep_paths.to_vec(),
     });
     let timeout = sessions.checkout_timeout();
     let result = match block_on(session.request(request_id, message, timeout)) {
@@ -442,6 +561,13 @@ impl VfsControl for Services {
             let workspace = workspace.clone();
             blocking(move || registry_entry(&daemon, &workspace).map(drop)).await?;
         }
+        // Read before the old session is touched: a jj-daemon that cannot read
+        // the ignore files refuses the attach and leaves everything as it was.
+        let sent = {
+            let daemon = daemon.clone();
+            let workspace = workspace.clone();
+            blocking(move || super::settings::read(&daemon, &workspace)).await?
+        };
         let key = key_of(&workspace);
         // The old stream's requests are void from now on, and no request
         // goes out until jjfsd's tree is reconciled with the working copy.
@@ -461,11 +587,21 @@ impl VfsControl for Services {
             .await?
         };
         let (outbound, rx) = mpsc::channel(16);
+        // The reply to the attach goes first, in a channel that nothing else
+        // can write to yet, so that no request can overtake it.
+        outbound
+            .try_send(Ok(v1alpha::ControlFromDaemon {
+                msg: Some(ToJjfsd::Settings(sent.settings().clone())),
+                ..Default::default()
+            }))
+            .expect("a new channel has room");
         let session = daemon.vfs.sessions.attach(
             key.clone(),
             outbound,
             attach.root_tree_id,
             attach.instance_id,
+            attach.capabilities,
+            sent,
         );
         let mut reader_closed = session.closed.subscribe();
         let session_closed = session.closed.subscribe();

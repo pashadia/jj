@@ -71,6 +71,11 @@ pub mod capability {
     /// description (`jj describe`, `jj new -m`). An older jj-daemon accepts
     /// the field and leaves the trailers out.
     pub const DESCRIPTION_TRAILERS: &str = "description.trailers";
+    /// `Action.set_tracking` with `track = false` (`jj file untrack`), which
+    /// jj-daemon runs in a VFS workspace only. An older jj-daemon answers
+    /// the action with UNIMPLEMENTED, or, if it ran it as another action,
+    /// would not keep the files on disk.
+    pub const FILE_UNTRACK: &str = "file.untrack";
 }
 
 /// `google.rpc.ErrorInfo.domain` of every error jj-daemon returns.
