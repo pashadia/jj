@@ -75,6 +75,38 @@ fn union(revisions: &[String]) -> String {
     }
 }
 
+/// The union of path arguments as one fileset. Stock jj parses each argument
+/// on its own, as a fileset expression and, when that fails and it has no
+/// operator-like character, as a bare path. A single argument goes as is, and
+/// jj-daemon does the same with it. Several are joined, so one that only a
+/// bare path can be (it has a space, which no expression has between two
+/// words) is quoted: `(a b)|(c)` would not parse.
+fn fileset_union(paths: &[String]) -> String {
+    // The characters of the grammar's `bare_string`: a name that has only
+    // these and a space is no expression, and a name that has only these and
+    // no space is one with the same meaning as the quoted path.
+    let bare = |path: &str| {
+        path.contains(' ')
+            && path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || !c.is_ascii() || " +-.@_*?[]/\\".contains(c))
+    };
+    match paths {
+        [path] => path.clone(),
+        paths => paths
+            .iter()
+            .map(|path| {
+                if bare(path) {
+                    format!("'{path}'")
+                } else {
+                    format!("({path})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("|"),
+    }
+}
+
 /// Revisions given as arguments, evaluated one by one in their order, as
 /// jj-cli's `resolve_revsets_ordered` does: for new parents, whose order
 /// matters. A single revision goes as a plain revset, which jj-daemon
@@ -209,6 +241,21 @@ pub fn commit(context: &Context, paragraphs: Option<&[String]>) -> v1alpha::Tran
         ),
     ];
     spec(context, v1alpha::CommandKind::Commit, steps)
+}
+
+/// `jj file untrack PATHS`: one `SetTracking` step with `track = false`.
+/// jj parses each path as a fileset and takes their union.
+#[must_use]
+pub fn file_untrack(context: &Context, paths: &[String]) -> v1alpha::TransactionSpec {
+    let steps = vec![step(
+        "untrack",
+        A::SetTracking(v1alpha::SetTrackingAction {
+            fileset: fileset_union(paths),
+            track: false,
+            include_ignored: false,
+        }),
+    )];
+    spec(context, v1alpha::CommandKind::File, steps)
 }
 
 /// `jj describe [REVS] [-m ...]`.
@@ -427,10 +474,7 @@ pub fn file_show(context: &Context, revision: &str, paths: &[String]) -> v1alpha
         kind: Some(v1alpha::query::Kind::File(v1alpha::FileQuery {
             revision: Some(commit_revset(revision)),
             // jj parses each path as a fileset and takes their union.
-            fileset: match paths {
-                [path] => path.clone(),
-                paths => union(paths),
-            },
+            fileset: fileset_union(paths),
             operation: Some(v1alpha::file_query::Operation::Show(v1alpha::Selected {})),
         })),
     }
@@ -628,6 +672,35 @@ mod tests {
                 add_trailers: false,
             })
         );
+    }
+
+    /// `jj file untrack` is one standalone untracking step: one path as it is,
+    /// several as a union, never `track`.
+    #[test]
+    fn test_file_untrack() {
+        let fileset = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+            let spec = file_untrack(&context(), &paths);
+            assert_eq!(spec.command(), v1alpha::CommandKind::File);
+            let [step] = spec.steps.as_slice() else {
+                panic!("one step expected: {spec:?}");
+            };
+            let Some(A::SetTracking(tracking)) = step.action.as_ref().unwrap().action.clone()
+            else {
+                panic!("not a set_tracking step: {step:?}");
+            };
+            assert!(!tracking.track && !tracking.include_ignored);
+            tracking.fileset
+        };
+        assert_eq!(fileset(&["a b.env"]), "a b.env");
+        assert_eq!(fileset(&["a", "b"]), "(a)|(b)");
+        // A path with a space is no expression: quoted, it parses, as it
+        // does for stock jj, which parses each argument on its own.
+        assert_eq!(fileset(&["a b.env", "c"]), "'a b.env'|(c)");
+        assert_eq!(fileset(&["c", "my dir/a b.env"]), "(c)|'my dir/a b.env'");
+        // Expressions stay expressions, spaces and all.
+        assert_eq!(fileset(&["a | b", "c"]), "(a | b)|(c)");
+        assert_eq!(fileset(&["glob:*.env", "c"]), "(glob:*.env)|(c)");
     }
 
     /// `jj new` without `-m` leaves the description to jj-daemon, which
