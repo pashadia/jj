@@ -18,7 +18,11 @@
 //! jj-daemon tracks the attached jjfsd of each workspace (a later attach
 //! replaces an earlier one) and sends it one request at a time. The first
 //! message it sends on a stream is `Settings` (`super::settings`), the reply
-//! to the attach, before any request.
+//! to the attach, before any request. Before each snapshot request it checks
+//! whether the settings changed since the last ones it sent on the stream, and
+//! if so sends them again first: in the same queue, under the same lock as the
+//! request, so that nothing can overtake them, and a snapshot never goes out
+//! with stale excludes. If the check fails, the request is not sent.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -96,6 +100,10 @@ pub(crate) enum ControlFailure {
     /// jjfsd answered with the wrong message.
     #[error("jjfsd answered a {0} request with another message")]
     Unexpected(&'static str),
+    /// The settings to send before a snapshot could not be read (an excludes
+    /// file that cannot be read). Nothing was sent.
+    #[error("{0}")]
+    Settings(String),
 }
 
 impl ControlFailure {
@@ -122,6 +130,9 @@ pub(crate) struct Session {
     /// The jjfsd process's instance id, from its attach: empty if it sent
     /// none (a jjfsd older than the field).
     instance_id: String,
+    /// The settings last sent on this stream, with what is needed to tell
+    /// whether the next ones differ. Changed only under `one_at_a_time`.
+    sent: Mutex<super::settings::Sent>,
     /// jjfsd's reports that it is stopping, and how many of them a snapshot
     /// covered.
     stopping_reports: tokio::sync::watch::Sender<StoppingReports>,
@@ -133,6 +144,9 @@ struct StoppingReports {
     received: u64,
     covered: u64,
 }
+
+/// Where the settings sent before a request come from.
+type SettingsSource<'a> = (&'a Daemon, &'a v1alpha::WorkspaceRef);
 
 impl Session {
     /// Counts a `WorkspaceDirty` with `stopping`.
@@ -175,6 +189,48 @@ impl Session {
         message: ToJjfsd,
         timeout: Duration,
     ) -> Result<Answer, ControlFailure> {
+        self.request_after_settings(request_id, message, timeout, None)
+            .await
+    }
+
+    /// Waits for room in the queue to jjfsd, but not past `deadline` or a
+    /// close (a re-attach closes the session and waits for the request in
+    /// flight). Nothing went out when it fails, and the pending request is
+    /// cleared.
+    async fn reserve(
+        &self,
+        request_id: u64,
+        closed: &mut tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<mpsc::Permit<'_, Result<v1alpha::ControlFromDaemon, Status>>, ControlFailure> {
+        let permit = tokio::select! {
+            permit = self.outbound.reserve() => permit,
+            _ = closed.wait_for(|closed| *closed) => {
+                self.take_pending(request_id);
+                return Err(ControlFailure::NotAttached);
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                self.take_pending(request_id);
+                return Err(ControlFailure::Busy(timeout));
+            }
+        };
+        permit.map_err(|_| {
+            self.take_pending(request_id);
+            ControlFailure::Broken
+        })
+    }
+
+    /// [`Self::request`], first sending `Settings` if the ones from
+    /// `settings` differ from the last sent. They go in the same queue and
+    /// under the same lock, so no request can come between them and this one.
+    async fn request_after_settings(
+        &self,
+        request_id: u64,
+        message: ToJjfsd,
+        timeout: Duration,
+        settings: Option<SettingsSource<'_>>,
+    ) -> Result<Answer, ControlFailure> {
         let _one = self.one_at_a_time.lock().await;
         let (tx, rx) = oneshot::channel();
         let mut closed = self.closed.subscribe();
@@ -188,24 +244,36 @@ impl Session {
             return Err(ControlFailure::NotAttached);
         }
         let deadline = tokio::time::Instant::now() + timeout;
-        // Unanswered requests may fill the queue to jjfsd: wait for room,
-        // but not past the deadline or a close (a re-attach closes the
-        // session and waits for this request). Nothing went out yet.
-        let permit = tokio::select! {
-            permit = self.outbound.reserve() => permit,
-            _ = closed.wait_for(|closed| *closed) => {
-                self.take_pending(request_id);
-                return Err(ControlFailure::NotAttached);
+        if let Some((daemon, workspace)) = settings {
+            // Reads the disk (stats, files, the git configuration) on this
+            // thread. `snapshot` runs on a blocking thread and drives this
+            // future there (`block_on`), so no runtime worker waits on the
+            // disk; moving it to another thread would add a hop under the
+            // lock for nothing.
+            let last = self.sent.lock().expect("sent lock").clone();
+            let (resend, new) = match super::settings::check(daemon, workspace, &last) {
+                Ok(checked) => checked,
+                Err(status) => {
+                    self.take_pending(request_id);
+                    return Err(ControlFailure::Settings(status.message().to_owned()));
+                }
+            };
+            if let Some(resend) = resend {
+                let permit = self
+                    .reserve(request_id, &mut closed, deadline, timeout)
+                    .await?;
+                permit.send(Ok(v1alpha::ControlFromDaemon {
+                    msg: Some(ToJjfsd::Settings(resend)),
+                    ..Default::default()
+                }));
             }
-            () = tokio::time::sleep_until(deadline) => {
-                self.take_pending(request_id);
-                return Err(ControlFailure::Busy(timeout));
-            }
-        };
-        let Ok(permit) = permit else {
-            self.take_pending(request_id);
-            return Err(ControlFailure::Broken);
-        };
+            *self.sent.lock().expect("sent lock") = new;
+        }
+        // Unanswered requests may fill the queue to jjfsd: wait for room.
+        // Nothing went out yet.
+        let permit = self
+            .reserve(request_id, &mut closed, deadline, timeout)
+            .await?;
         permit.send(Ok(v1alpha::ControlFromDaemon {
             msg: Some(message),
             // jjfsd's work for the request joins the caller's trace.
@@ -286,6 +354,7 @@ impl Sessions {
         outbound: mpsc::Sender<Result<v1alpha::ControlFromDaemon, Status>>,
         root: Vec<u8>,
         instance_id: String,
+        sent: super::settings::Sent,
     ) -> Arc<Session> {
         let session = Arc::new(Session {
             id: self.next_session.fetch_add(1, Ordering::SeqCst),
@@ -295,6 +364,7 @@ impl Sessions {
             closed: tokio::sync::watch::Sender::new(false),
             root: Mutex::new(root),
             instance_id,
+            sent: Mutex::new(sent),
             stopping_reports: tokio::sync::watch::Sender::default(),
         });
         // A new attach replaces the old stream.
@@ -437,7 +507,13 @@ pub(crate) fn snapshot(
         request_id,
         workspace: Some(workspace_ref(key)),
     });
-    let result = match block_on(session.request(request_id, message, SNAPSHOT_TIMEOUT)) {
+    let workspace = workspace_ref(key);
+    let result = match block_on(session.request_after_settings(
+        request_id,
+        message,
+        SNAPSHOT_TIMEOUT,
+        Some((daemon, &workspace)),
+    )) {
         Ok(Answer::Snapshot(result)) => Ok((
             result,
             (!session.instance_id.is_empty()).then(|| session.instance_id.clone()),
@@ -549,11 +625,12 @@ impl VfsControl for Services {
         }
         // Read before the old session is touched: a failure here refuses the
         // attach and leaves everything as it was. An ignore file that cannot
-        // be read is not one: it is left out of the settings with a warning.
-        let settings = {
+        // be read, or a git configuration that does not parse, is not one: the
+        // settings leave that out, with a warning.
+        let sent = {
             let daemon = daemon.clone();
             let workspace = workspace.clone();
-            blocking(move || super::settings::build(&daemon, &workspace)).await?
+            blocking(move || super::settings::read(&daemon, &workspace)).await?
         };
         let key = key_of(&workspace);
         // Before the old session closes, so that a stop always sees one of
@@ -581,7 +658,7 @@ impl VfsControl for Services {
         // can write to yet, so that no request can overtake it.
         outbound
             .try_send(Ok(v1alpha::ControlFromDaemon {
-                msg: Some(ToJjfsd::Settings(settings)),
+                msg: Some(ToJjfsd::Settings(sent.settings().clone())),
                 ..Default::default()
             }))
             .expect("a new channel has room");
@@ -590,6 +667,7 @@ impl VfsControl for Services {
             outbound,
             attach.root_tree_id,
             attach.instance_id,
+            sent,
         );
         drop(attaching);
         let mut reader_closed = session.closed.subscribe();
