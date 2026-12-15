@@ -23,7 +23,9 @@
 //!
 //! Spans leave the process only when `OTEL_EXPORTER_OTLP_ENDPOINT` names an
 //! OTLP/HTTP collector ([`install`]); otherwise they cost a few allocations
-//! and nothing is sent. The exporter speaks plain `http://` only (no TLS is
+//! and nothing is sent. Without it, jj-daemon doesn't pass the caller's
+//! `traceparent` on to jj-server either: a jj that exports its span gets a
+//! trace of that span alone. The exporter speaks plain `http://` only (no TLS is
 //! built in): it is meant for a collector on the same machine, and an
 //! `https://` endpoint is refused with a warning rather than failing quietly.
 //! `OTEL_RESOURCE_ATTRIBUTES` is added to the exported resource.
@@ -196,7 +198,7 @@ fn request_span<B>(request: &http::Request<B>) -> tracing::Span {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use opentelemetry::trace::SpanId;
     use opentelemetry::trace::TraceId;
     use opentelemetry::trace::TracerProvider as _;
@@ -216,7 +218,7 @@ mod tests {
     }
 
     /// [`one_subscriber_at_a_time`], for a test on a runtime.
-    async fn one_async_subscriber_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
+    pub(crate) async fn one_async_subscriber_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
         let guard = SUBSCRIBER_LOCK.lock().await;
         tracing::callsite::rebuild_interest_cache();
         guard
