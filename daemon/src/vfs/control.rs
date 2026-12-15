@@ -120,9 +120,53 @@ pub(crate) struct Session {
     /// The jjfsd process's instance id, from its attach: empty if it sent
     /// none (a jjfsd older than the field).
     instance_id: String,
+    /// jjfsd's reports that it is stopping, and how many of them a snapshot
+    /// covered.
+    stopping_reports: tokio::sync::watch::Sender<StoppingReports>,
+}
+
+/// See [`Session::stopping_reports`].
+#[derive(Clone, Copy, Default)]
+struct StoppingReports {
+    received: u64,
+    covered: u64,
 }
 
 impl Session {
+    /// Counts a `WorkspaceDirty` with `stopping`.
+    fn stopping_reported(&self) {
+        self.stopping_reports
+            .send_modify(|reports| reports.received += 1);
+    }
+
+    /// How many `WorkspaceDirty` with `stopping` arrived so far: read it
+    /// before a snapshot, for [`Self::stopping_covered`] after it.
+    pub(crate) fn stopping_received(&self) -> u64 {
+        self.stopping_reports.borrow().received
+    }
+
+    /// A snapshot that started after the first `received` reports succeeded.
+    pub(crate) fn stopping_covered(&self, received: u64) {
+        self.stopping_reports
+            .send_modify(|reports| reports.covered = reports.covered.max(received));
+    }
+
+    fn owes_stopping_snapshot(&self) -> bool {
+        let reports = *self.stopping_reports.borrow();
+        reports.covered < reports.received
+    }
+
+    /// Waits until a snapshot covered every report that jjfsd is stopping,
+    /// or the session ended.
+    pub(crate) async fn stopping_settled(&self) {
+        let mut closed = self.closed.subscribe();
+        let mut reports = self.stopping_reports.subscribe();
+        tokio::select! {
+            _ = reports.wait_for(|reports| reports.covered >= reports.received) => {}
+            _ = closed.wait_for(|closed| *closed) => {}
+        }
+    }
+
     async fn request(
         &self,
         request_id: u64,
@@ -249,6 +293,7 @@ impl Sessions {
             closed: tokio::sync::watch::Sender::new(false),
             root: Mutex::new(root),
             instance_id,
+            stopping_reports: tokio::sync::watch::Sender::default(),
         });
         // A new attach replaces the old stream.
         let old = self
@@ -313,6 +358,23 @@ impl Sessions {
             .expect("sessions lock")
             .iter()
             .map(|(key, session)| (key.clone(), session.id))
+            .collect()
+    }
+
+    /// The session of the jjfsd attached to the workspace.
+    pub(crate) fn current(&self, key: &WorkspaceKey) -> Option<Arc<Session>> {
+        self.session(key).ok()
+    }
+
+    /// The attached sessions whose jjfsd reported that it is stopping, with
+    /// no snapshot since.
+    pub(crate) fn owed_stopping_snapshots(&self) -> Vec<(WorkspaceKey, Arc<Session>)> {
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .iter()
+            .filter(|(_, session)| session.owes_stopping_snapshot())
+            .map(|(key, session)| (key.clone(), session.clone()))
             .collect()
     }
 
@@ -534,6 +596,7 @@ impl VfsControl for Services {
                 };
                 match message.msg {
                     Some(FromJjfsd::WorkspaceDirty(dirty)) if dirty.stopping => {
+                        session.stopping_reported();
                         daemon
                             .vfs
                             .throttle

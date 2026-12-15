@@ -196,7 +196,7 @@ async fn serve(
     }
     // `kill`, `systemctl stop` and logging out send SIGTERM: stop as on
     // Ctrl-C, so that requests in flight finish and jjfsd's writes are
-    // snapshotted before it unmounts.
+    // snapshotted: jjfsd may be stopping too.
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stop = async move {
         tokio::select! {

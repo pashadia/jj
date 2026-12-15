@@ -52,7 +52,8 @@
 //!
 //! When jj-daemon stops, [`final_snapshots`] snapshots every workspace a
 //! jjfsd is attached to, without waiting for the interval or a backoff,
-//! before the `Control` streams end.
+//! before the `Control` streams end. If jjfsd is stopping too, jj-daemon
+//! first waits for the snapshot its last report asks for.
 //!
 //! When the head watcher sees another machine's operation, the same task
 //! snapshots (and so follows `@`) at once, without waiting for the
@@ -381,6 +382,7 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         let attempt_start = throttle.clock().now();
         throttle.snapshot_started(&key);
         let session = daemon.vfs.sessions.session_id(&key);
+        let reported = stopping_reported(&daemon, &key, cause);
         let snapshot = {
             let daemon = daemon.clone();
             let key = key.clone();
@@ -403,6 +405,9 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
                         "jj-daemon: snapshotted workspace {} of repository {} again",
                         key.1, key.0
                     );
+                }
+                if let Some((session, received)) = reported {
+                    session.stopping_covered(received);
                 }
                 retry = None;
                 failed_stopping = None;
@@ -442,16 +447,50 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
 /// workspaces jjfsd serves before it ends the `Control` streams.
 pub(crate) const FINAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// When jj-daemon stops, before the `Control` streams end (after which
-/// jjfsd unmounts): snapshots every workspace a jjfsd is attached to, all
-/// at once, without waiting for the interval or a retry's backoff, so that
-/// stopping jj-daemon loses no write jjfsd has acknowledged. Then does the
-/// same for each jjfsd that attached (again) meanwhile, and waits for one
-/// that is attaching. Each snapshot waits for the workspace's command lock,
-/// so for a command or snapshot in flight. `timeout` covers that wait too,
-/// since the lock's holder may itself wait for a jjfsd that never answers.
-/// Gives up on the snapshots still running after it; a failed or abandoned
-/// one is logged. Called on jj-daemon's runtime.
+/// What becomes of the writes a stop leaves without a snapshot: jjfsd keeps
+/// the mount when its `Control` stream ends, and reports the workspace dirty
+/// again once it attaches to the next jj-daemon.
+const WRITES_KEPT: &str = "writes since its last snapshot are not recorded yet: jjfsd keeps them, \
+                           and the next jj-daemon records them, unless jjfsd stops first";
+
+/// The workspace's session, with the number of its jjfsd's reports so far
+/// that it is stopping: a snapshot for `cause` that starts now covers them.
+/// `None` for a follow, which may succeed without asking jjfsd for its
+/// writes: a report that came too late to be its cause wakes the task again.
+fn stopping_reported(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    cause: super::flow::Cause,
+) -> Option<(Arc<super::control::Session>, u64)> {
+    if cause == super::flow::Cause::Follow {
+        return None;
+    }
+    let session = daemon.vfs.sessions.current(key)?;
+    let received = session.stopping_received();
+    Some((session, received))
+}
+
+/// When jj-daemon stops, before the `Control` streams end: snapshots every
+/// workspace a jjfsd is attached to, all at once, without waiting for the
+/// interval or a retry's backoff. A write without a snapshot isn't lost when
+/// jj-daemon stops alone: jjfsd keeps the mount and its writes, and the next
+/// jj-daemon records them. But if jjfsd stops before that (logging out stops
+/// both), they go to its `lost-*` directory. Then does the same for each
+/// jjfsd that attached (again) meanwhile, and waits for one that is
+/// attaching.
+///
+/// A jjfsd that is stopping too (`WorkspaceDirty` with `stopping`) waits for
+/// one more snapshot, which the workspace's snapshot task makes: this waits
+/// until a snapshot that started after its last report succeeds, or it
+/// detaches. It doesn't wait for the detach itself, as a process that still
+/// uses the mount can delay that for long. Reports without `stopping` aren't
+/// waited for: continuous writes would hold up every stop.
+///
+/// Each snapshot waits for the workspace's command lock, so for a command or
+/// snapshot in flight. `timeout` covers that wait too, since the lock's
+/// holder may itself wait for a jjfsd that never answers. Gives up on the
+/// snapshots still running after it; a failed or abandoned one is logged.
+/// Called on jj-daemon's runtime.
 pub(crate) async fn final_snapshots(daemon: &Arc<Daemon>, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut seen = HashSet::new();
@@ -463,13 +502,33 @@ pub(crate) async fn final_snapshots(daemon: &Arc<Daemon>, timeout: Duration) {
         sessions.retain(|session| seen.insert(session.clone()));
         if sessions.is_empty() {
             if !some_attaching {
-                return;
+                let owed = daemon.vfs.sessions.owed_stopping_snapshots();
+                if owed.is_empty() {
+                    return;
+                }
+                let settled = futures::future::join_all(
+                    owed.iter().map(|(_, session)| session.stopping_settled()),
+                );
+                if tokio::time::timeout_at(deadline, settled).await.is_err() {
+                    for (key, _) in daemon.vfs.sessions.owed_stopping_snapshots() {
+                        eprintln!(
+                            "jj-daemon: stopping without the last snapshot of workspace {} of \
+                             repository {}, whose jjfsd is stopping too: writes since its last \
+                             snapshot are not recorded, and the next jjfsd start moves them to \
+                             its lost-* directory",
+                            key.1, key.0
+                        );
+                    }
+                    return;
+                }
+                continue;
             }
             let attached = attaching.wait_for(|count| *count == 0);
             if tokio::time::timeout_at(deadline, attached).await.is_err() {
                 eprintln!(
                     "jj-daemon: stopping while a jjfsd is still attaching; writes it holds are \
-                     not recorded"
+                     not recorded yet: it keeps them, and the next jj-daemon records them, unless \
+                     jjfsd stops first"
                 );
                 return;
             }
@@ -493,6 +552,7 @@ async fn final_snapshot(
     deadline: tokio::time::Instant,
     timeout: Duration,
 ) {
+    let reported = stopping_reported(daemon, &key, super::flow::Cause::Dirty);
     let snapshot = {
         let daemon = daemon.clone();
         let key = key.clone();
@@ -501,7 +561,12 @@ async fn final_snapshot(
         })
     };
     let failure = match tokio::time::timeout_at(deadline, snapshot).await {
-        Ok(Ok(Ok(()))) => return,
+        Ok(Ok(Ok(()))) => {
+            if let Some((session, received)) = reported {
+                session.stopping_covered(received);
+            }
+            return;
+        }
         Ok(Ok(Err(err))) => format!("{} ({})", err.message, err.reason),
         Ok(Err(err)) => format!("the snapshot panicked: {err}"),
         Err(_) => format!(
@@ -511,7 +576,7 @@ async fn final_snapshot(
     };
     eprintln!(
         "jj-daemon: stopping without a final snapshot of workspace {} of repository {}: \
-         {failure}; writes since its last snapshot are not recorded",
+         {failure}; {WRITES_KEPT}",
         key.1, key.0
     );
 }
