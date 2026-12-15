@@ -50,14 +50,16 @@ tokio-stream = { workspace = true }
 toml_edit = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+# The tonic of jj-server's client library: its errors are this version's
+# types, which tell an unreachable jj-server apart; and its generated
+# services, for a fake jj-server in tests.
+tonic-jj-server = { package = "tonic", version = "0.12.3" }
 tower = { workspace = true }
 
 [dev-dependencies]
 jj-cli-lib = { workspace = true }
 libc = { workspace = true }
 tempfile = { workspace = true }
-# The tonic of jj-server's generated services, for a fake jj-server in tests.
-tonic-jj-server = { package = "tonic", version = "0.12.3" }
 
 [lints]
 workspace = true

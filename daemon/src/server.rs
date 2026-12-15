@@ -87,6 +87,67 @@ pub const WORKSPACE_MOVED_ON_SERVER: &str = jj_daemon_api::reason::WORKSPACE_MOV
 /// library couldn't be sent to jj-server.
 pub const WRITES_NOT_ON_SERVER: &str = "WRITES_NOT_ON_SERVER";
 
+/// The error of a call to jj-server: `SERVER_UNAVAILABLE` (code
+/// `UNAVAILABLE`) when jj-server couldn't be reached (see [`unreachable`]),
+/// or when nothing in the error says why and the call ran out of its
+/// deadline (`timed_out`), so that a client may run the request again once
+/// it is back; an internal error otherwise. In a transaction that was
+/// publishing, the transaction's own state wins: it is `UNRESOLVED` whatever
+/// this error says, as the operation may be published.
+pub(crate) fn server_error(
+    err: &(dyn std::error::Error + 'static),
+    timed_out: bool,
+) -> DaemonError {
+    if !unreachable(err).unwrap_or(timed_out) {
+        return DaemonError::internal(err);
+    }
+    let mut daemon_err = DaemonError::new(
+        tonic::Code::Unavailable,
+        jj_daemon_api::reason::SERVER_UNAVAILABLE,
+        format!("Cannot reach jj-server: {err}"),
+    );
+    daemon_err.hints.push(
+        "Check that jj-server is running and that this machine can reach it, then run the command \
+         again."
+            .to_owned(),
+    );
+    daemon_err
+}
+
+/// Whether the first cause of `err` (itself included) that says anything
+/// says that jj-server couldn't be reached, the connection broke, or a
+/// deadline passed. `None` if no cause says: plain text, such as the
+/// client library's own deadline.
+///
+/// * A status `UNAVAILABLE` or `DEADLINE_EXCEEDED` says yes; any other
+///   status is jj-server's definite answer, and says no.
+/// * An I/O error (refused or reset connection, connect timeout, failed
+///   name lookup) says yes, except `InvalidData` and `InvalidInput`: a TLS
+///   handshake that failed on the certificate, or a bad address, which no
+///   retry fixes.
+/// * A deadline (`Elapsed`) says yes.
+/// * A transport error by itself says nothing: an invalid `server_url` is
+///   one too. Its I/O cause, if any, decides.
+///
+/// jj-server's client library uses its own tonic, whose types these are.
+fn unreachable(err: &(dyn std::error::Error + 'static)) -> Option<bool> {
+    std::iter::successors(Some(err), |&err| err.source()).find_map(|err| {
+        if let Some(status) = err.downcast_ref::<tonic_jj_server::Status>() {
+            return Some(matches!(
+                status.code(),
+                tonic_jj_server::Code::Unavailable | tonic_jj_server::Code::DeadlineExceeded
+            ));
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return Some(!matches!(
+                io.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+            ));
+        }
+        err.is::<tokio::time::error::Elapsed>().then_some(true)
+    })
+}
+
 /// The name of jj-server's stores (backend, operation store, operation heads
 /// store, index) and working copy.
 const JJ_SERVER: &str = "jj_server";
@@ -290,6 +351,7 @@ impl Claim {
             .from
             .as_ref()
             .map_or_else(Vec::new, |id| id.as_bytes().to_vec());
+        let started = std::time::Instant::now();
         let published = jj_server_lib::workspace_publish::publish_operation_with_workspace(
             &self.config,
             operation,
@@ -298,7 +360,18 @@ impl Claim {
             self.timeout,
         )
         .block_on()
-        .map_err(DaemonError::internal)?;
+        // The client library reports its own deadline as plain text, which
+        // `server_error` can't tell from its other plain-text errors (such
+        // as an outdated jj-server ignoring the workspace). An error that
+        // took the whole deadline and says that is the deadline. The
+        // library reads the operation's view before it starts its own
+        // deadline, so the elapsed time alone could mistake a slow read
+        // followed by another error for it.
+        .map_err(|err| {
+            let timed_out = started.elapsed() >= self.timeout
+                && err.to_string().contains("didn't finish within");
+            server_error(&*err, timed_out)
+        })?;
         match published {
             WorkspacePublish::Published { .. } => Ok(()),
             // An earlier attempt whose answer was lost published it, and another client has
@@ -426,12 +499,13 @@ impl Claim {
         F: Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
     {
         let timeout = self.timeout;
+        let started = std::time::Instant::now();
         jj_server_lib::util::run_async(move || async move {
             tokio::time::timeout(timeout, call)
                 .await
                 .map_err(|_| format!("jj-server didn't answer within {timeout:?}"))?
         })
-        .map_err(DaemonError::internal)
+        .map_err(|err| server_error(&*err, started.elapsed() >= timeout))
     }
 }
 
@@ -631,7 +705,14 @@ fn publish_locally(
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(false)
     }
     .block_on()
-    .map_err(DaemonError::internal)?;
+    .map_err(|err| {
+        // A local store's I/O errors are the disk's, not jj-server's.
+        if repo_loader.op_heads_store().name() == JJ_SERVER {
+            server_error(&*err, false)
+        } else {
+            DaemonError::internal(err)
+        }
+    })?;
     if moved {
         return Err(DaemonError::precondition(
             HEAD_MOVED,
@@ -647,11 +728,8 @@ mod tests {
     use crate::vfs::testutil::USER_CONFIG;
     use crate::vfs::testutil::settings;
 
-    /// A jj-server that accepts connections and never answers: the claim
-    /// fails within its deadline instead of holding the workspace's lock
-    /// for good.
-    #[test]
-    fn test_claim_has_a_deadline() {
+    /// A jj-server address that accepts connections and never answers.
+    fn hung_server() -> std::net::SocketAddr {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -660,11 +738,21 @@ mod tests {
                 held.push(stream);
             }
         });
-        let temp_dir = tempfile::tempdir().unwrap();
-        let (workspace, repo) =
-            Workspace::init_simple(&settings(), temp_dir.path(), WorkspaceName::DEFAULT)
-                .block_on()
-                .unwrap();
+        address
+    }
+
+    /// A jj-server address where nothing listens.
+    fn closed_port() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    /// A claim on jj-server `address` for a new local repository's default
+    /// workspace, with a 1 s deadline, and the repository's operation.
+    fn claim_at(address: std::net::SocketAddr, dir: &std::path::Path) -> (Claim, Operation) {
+        let (workspace, repo) = Workspace::init_simple(&settings(), dir, WorkspaceName::DEFAULT)
+            .block_on()
+            .unwrap();
         let claim = Claim {
             config: JjServerConfig {
                 server_url: format!("http://{address}"),
@@ -676,18 +764,115 @@ mod tests {
             user: String::new(),
             timeout: Duration::from_secs(1),
         };
-        let operation = repo.operation().clone();
+        (claim, repo.operation().clone())
+    }
+
+    /// Runs `call` on a thread, and returns its result within 10 s.
+    fn within_10s<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
         let (sender, outcome) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            sender
-                .send(claim.check(&operation).map_err(|err| err.message))
-                .ok();
-        });
-        let outcome = outcome
+        std::thread::spawn(move || sender.send(call()).ok());
+        outcome
             .recv_timeout(Duration::from_secs(10))
-            .expect("the claim is still waiting for jj-server");
-        let err = outcome.unwrap_err();
-        assert!(err.contains("didn't answer within"), "{err}");
+            .expect("still waiting for jj-server")
+    }
+
+    fn assert_server_unavailable(err: &DaemonError) {
+        assert_eq!(err.code, tonic::Code::Unavailable, "{err:?}");
+        assert_eq!(
+            err.reason,
+            jj_daemon_api::reason::SERVER_UNAVAILABLE,
+            "{err:?}"
+        );
+        assert!(!err.hints.is_empty(), "{err:?}");
+    }
+
+    /// A jj-server that accepts connections and never answers: the claim
+    /// fails within its deadline instead of holding the workspace's lock
+    /// for good, with `SERVER_UNAVAILABLE`, which a client may retry.
+    #[test]
+    fn test_claim_has_a_deadline() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (claim, operation) = claim_at(hung_server(), temp_dir.path());
+        let err = within_10s(move || claim.check(&operation)).unwrap_err();
+        assert!(err.message.contains("didn't answer within"), "{err:?}");
+        assert_server_unavailable(&err);
+    }
+
+    /// A jj-server that refuses connections: `SERVER_UNAVAILABLE`, not an
+    /// internal error.
+    #[test]
+    fn test_claim_without_a_server_is_unavailable() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (claim, operation) = claim_at(closed_port(), temp_dir.path());
+        let err = within_10s(move || claim.check(&operation)).unwrap_err();
+        assert_server_unavailable(&err);
+    }
+
+    /// An invalid `server_url` is a setting to fix, not an outage: an
+    /// internal error, never retried. A name that doesn't resolve is
+    /// reported as unreachable, as a lookup can fail for a while.
+    #[test]
+    fn test_claim_with_a_bad_address() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (mut claim, operation) = claim_at(closed_port(), temp_dir.path());
+        claim.config.server_url = "not a url".to_owned();
+        let err = within_10s(move || claim.check(&operation)).unwrap_err();
+        assert_eq!(err.code, tonic::Code::Internal, "{err:?}");
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (mut claim, operation) = claim_at(closed_port(), temp_dir.path());
+        claim.config.server_url = "http://jj-server.invalid:1".to_owned();
+        let err = within_10s(move || claim.check(&operation)).unwrap_err();
+        assert_server_unavailable(&err);
+    }
+
+    /// Which errors mean that jj-server is unreachable: only those that say
+    /// so, through their causes too.
+    #[test]
+    fn test_unreachable() {
+        use tonic_jj_server::Status;
+        let boxed = |err: Box<dyn std::error::Error + Send + Sync>| err;
+        let io = std::io::Error::from;
+        assert_eq!(unreachable(&Status::unavailable("down")), Some(true));
+        assert_eq!(unreachable(&Status::deadline_exceeded("slow")), Some(true));
+        assert_eq!(unreachable(&Status::internal("bug")), Some(false));
+        assert_eq!(
+            unreachable(&Status::permission_denied("token")),
+            Some(false)
+        );
+        assert_eq!(
+            unreachable(&io(std::io::ErrorKind::ConnectionRefused)),
+            Some(true)
+        );
+        assert_eq!(unreachable(&io(std::io::ErrorKind::TimedOut)), Some(true));
+        // A certificate the TLS handshake refused, or a bad address.
+        assert_eq!(
+            unreachable(&io(std::io::ErrorKind::InvalidData)),
+            Some(false)
+        );
+        assert_eq!(
+            unreachable(&io(std::io::ErrorKind::InvalidInput)),
+            Some(false)
+        );
+        assert_eq!(
+            unreachable(&*boxed(
+                "PublishOperation returned another operation".into()
+            )),
+            None
+        );
+        // A cause deeper in the chain counts.
+        let op_heads = jj_lib::op_heads_store::OpHeadsStoreError::Read(boxed(Box::new(
+            Status::unavailable("down"),
+        )));
+        assert_eq!(unreachable(&op_heads), Some(true));
+        let err = server_error(&Status::internal("bug"), false);
+        assert_eq!(err.code, tonic::Code::Internal);
+        // An error that took the whole deadline and says nothing else, such
+        // as the client library's publish deadline, which it reports as text.
+        assert_server_unavailable(&server_error(&*boxed("no answer".into()), true));
+        // jj-server's definite answer wins over the elapsed time.
+        let err = server_error(&Status::permission_denied("token"), true);
+        assert_eq!(err.code, tonic::Code::Internal);
     }
 
     /// jj-daemon moves a jj-server workspace's record itself, with
