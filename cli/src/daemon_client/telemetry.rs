@@ -83,9 +83,9 @@ pub(super) fn install() -> Option<Guard> {
     if !configured {
         return None;
     }
-    if let Some(endpoint) = https_endpoint(|name| std::env::var(name).ok()) {
+    if let Some(variable) = https_endpoint(|name| std::env::var(name).ok()) {
         eprintln!(
-            "jj: not exporting spans: {endpoint} is an https:// endpoint, and only http:// is \
+            "jj: not exporting spans: {variable} is an https:// endpoint, and only http:// is \
              supported; run a collector on this machine and point OTEL_EXPORTER_OTLP_ENDPOINT at \
              it"
         );
@@ -124,22 +124,23 @@ fn sampler() -> opentelemetry_sdk::trace::Sampler {
     Sampler::ParentBased(Box::new(Sampler::AlwaysOn))
 }
 
-/// The OTLP endpoint, if it is configured with `https://`, which the exporter
-/// cannot reach (it is built without TLS). `var` reads the environment.
-fn https_endpoint(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    [
+/// The variable that sets the OTLP endpoint, if it is an `https://` one, which
+/// the exporter cannot reach (it is built without TLS). The name and not the
+/// value, which may hold a credential, for the warning. `var` reads the
+/// environment.
+fn https_endpoint(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    let (name, value) = [
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
     ]
-    .iter()
-    .filter_map(|name| var(name))
-    .find(|value| !value.is_empty())
-    .filter(|value| {
-        value
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("https://")
-    })
+    .into_iter()
+    .filter_map(|name| Some((name, var(name)?)))
+    .find(|(_, value)| !value.is_empty())?;
+    value
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+        .then_some(name)
 }
 
 /// Makes the trace that `TRACEPARENT` (and `TRACESTATE`) names the parent of
@@ -383,7 +384,7 @@ mod tests {
         );
         assert_eq!(
             https_endpoint(env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector")])),
-            Some("https://collector".to_owned())
+            Some("OTEL_EXPORTER_OTLP_ENDPOINT")
         );
         assert_eq!(
             https_endpoint(env(&[
