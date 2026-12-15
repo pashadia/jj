@@ -889,8 +889,8 @@ fn merge_after_move(
             crate::server::HEAD_MOVED
         },
         format!(
-            "Another jj process or mount kept publishing changes to workspace {}; the mount keeps \
-             the writes, and jj-daemon records them at the next snapshot",
+            "Another jj process, mount or machine kept publishing changes to workspace {}; the \
+             mount keeps the writes, and jj-daemon records them at the next snapshot",
             name.as_symbol()
         ),
     );
@@ -2193,12 +2193,13 @@ const CLAIM_ATTEMPTS: usize = 5;
 fn kept_moving(name: &WorkspaceName, err: DaemonError) -> DaemonError {
     DaemonError {
         message: format!(
-            "Another jj process or mount kept publishing changes to workspace {} during this \
-             snapshot. The mount keeps the writes, and jj-daemon records them at the next snapshot",
+            "Another jj process, mount or machine kept publishing changes to workspace {} during \
+             this snapshot. The mount keeps the writes, and jj-daemon records them at the next \
+             snapshot",
             name.as_symbol()
         ),
-        // The refusal's own hint says nothing was changed: here the mount
-        // kept the writes.
+        // The refusal's own hint says to run the command again: here the
+        // mount kept the writes, and the next snapshot records them.
         hints: vec![KEPT_WRITES_HINT.to_owned()],
         ..err
     }
@@ -2206,8 +2207,9 @@ fn kept_moving(name: &WorkspaceName, err: DaemonError) -> DaemonError {
 
 /// The hint of a snapshot that gave up publishing while the mount keeps its
 /// writes: they aren't lost, and the next snapshot records them.
-const KEPT_WRITES_HINT: &str = "Nothing is lost: run `jj status` once the other jj process or \
-                                mount has stopped publishing, and it records the mount's writes.";
+const KEPT_WRITES_HINT: &str = "Nothing is lost: run `jj status` once the other jj process, mount \
+                                or machine has stopped publishing, and it records the mount's \
+                                writes.";
 
 /// Whether `err` refused a snapshot's publish because another machine or
 /// mount published first: in jj-server, a move of the workspace's record;
@@ -2889,9 +2891,9 @@ fn record_writes(
                 // already, so the next attempt checks nothing out; once it
                 // is published, the mount follows `@` (see above).
                 eprintln!(
-                    "jj-daemon: workspace {} of repository {}: another jj process or mount \
-                     published during this snapshot ({}); recording the mount's writes again on \
-                     its new @",
+                    "jj-daemon: workspace {} of repository {}: another jj process, mount or \
+                     machine published during this snapshot ({}); recording the mount's writes \
+                     again on its new @",
                     key.1, key.0, err.reason
                 );
                 attempt += 1;

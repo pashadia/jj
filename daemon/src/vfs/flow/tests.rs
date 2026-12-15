@@ -7612,6 +7612,8 @@ async fn test_server_record_moving_after_the_checkout_keeps_the_pending_checkout
         "{err:?}"
     );
     assert!(err.message.contains("kept publishing"), "{err:?}");
+    // Not the refusal's own hint: the mount kept the writes.
+    assert_eq!(err.hints, [super::KEPT_WRITES_HINT], "{err:?}");
     jjfsd.expect_no_request().await;
     assert_eq!(pending_root(&harness), Some(retire.root_tree_id.clone()));
     assert_eq!(harness.wc_files(), ["o", "x1", "x2", "x3", "x4"]);
@@ -7628,6 +7630,11 @@ async fn test_server_record_moving_after_the_checkout_keeps_the_pending_checkout
     assert_eq!(
         harness.record_operation(),
         harness.repo().op_id().as_bytes()
+    );
+    assert_eq!(
+        jjfsd.root,
+        root_of(&harness.wc_commit().tree()),
+        "the mount shows @"
     );
     until_recorded_at_head(&harness).await;
 }
