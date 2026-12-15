@@ -22,6 +22,7 @@ use jjfsd_proto::v1alpha::changed_entry::Kind;
 use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
 use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
 
+use crate::vfs::flow::Cause;
 use crate::vfs::testutil::Content;
 use crate::vfs::testutil::Harness;
 use crate::vfs::testutil::ManualClock;
@@ -558,6 +559,109 @@ async fn test_final_snapshots_cover_a_jjfsd_that_attaches_again() {
         .expect("the final snapshots didn't end")
         .unwrap();
     assert_eq!(harness.wc_files(), Vec::<String>::new());
+}
+
+/// Runs the stop of jj-daemon as `serve` does: the final snapshots, then
+/// the end of the `Control` streams.
+fn stop_daemon(harness: &Harness) -> tokio::task::JoinHandle<()> {
+    let daemon = harness.daemon().clone();
+    tokio::spawn(async move {
+        super::final_snapshots(&daemon, Duration::from_secs(20)).await;
+        daemon.vfs.stopping.send_replace(true);
+    })
+}
+
+async fn stopped(stop: tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("the stop didn't end")
+        .unwrap();
+}
+
+/// jjfsd and jj-daemon stop at the same time, and a write lands after the
+/// final snapshot's walk: jjfsd reports it with `stopping` and waits. The
+/// streams stay open until a snapshot records it, also when the first one
+/// for the report fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_snapshots_wait_for_a_stopping_jjfsd() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let stop = stop_daemon(&harness);
+    let ToJjfsd::SnapshotRequest(walked) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    dirty_stopping(&jjfsd).await;
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: walked.request_id,
+            snapshot_gen: 1,
+            entries: vec![],
+            base_root_tree_id: jjfsd.root.clone(),
+        }))
+        .await;
+    fail_snapshot(&mut jjfsd).await;
+    harness.daemon().vfs.throttle.failures_handled(1).await;
+    assert!(!stop.is_finished(), "jjfsd still waits for a snapshot");
+    clock.advance(Duration::from_secs(1));
+    answer(
+        &mut jjfsd,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    // jjfsd stays attached, as while a process still uses the mount.
+    stopped(stop).await;
+    assert_eq!(harness.wc_files(), Vec::<String>::new());
+}
+
+/// A stopping jjfsd that gives up and detaches doesn't hold jj-daemon's
+/// stop any longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_snapshots_end_when_a_stopping_jjfsd_detaches() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let stop = stop_daemon(&harness);
+    let ToJjfsd::SnapshotRequest(walked) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    dirty_stopping(&jjfsd).await;
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: walked.request_id,
+            snapshot_gen: 1,
+            entries: vec![],
+            base_root_tree_id: jjfsd.root.clone(),
+        }))
+        .await;
+    fail_snapshot(&mut jjfsd).await;
+    harness.daemon().vfs.throttle.failures_handled(1).await;
+    assert!(!stop.is_finished(), "jjfsd still waits for a snapshot");
+    drop(jjfsd);
+    stopped(stop).await;
+}
+
+/// A follow may succeed without asking jjfsd for its writes, so it never
+/// covers a report that jjfsd is stopping: one can arrive after the task
+/// chose to follow and before it counts the reports.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_follow_covers_no_stopping_report() {
+    let harness = Harness::new().await;
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty_stopping(&jjfsd).await;
+    // The task's snapshot for the report: the report has arrived.
+    let ToJjfsd::SnapshotRequest(_) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    let key = crate::vfs::key_of(&harness.workspace);
+    let reported = |cause| {
+        super::stopping_reported(harness.daemon(), &key, cause).map(|(_, received)| received)
+    };
+    assert_eq!(reported(Cause::Follow), None);
+    assert_eq!(reported(Cause::Dirty), Some(1));
 }
 
 /// The final snapshots end without any workspace attached.

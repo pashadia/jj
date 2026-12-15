@@ -714,9 +714,23 @@ pub(crate) async fn connect(socket: &Path) -> Channel {
         .connect_with_connector(tower::service_fn(move |_| {
             let socket = socket.clone();
             async move {
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
-                    tokio::net::UnixStream::connect(socket).await?,
-                ))
+                // The socket's file exists from `bind`, but connections are
+                // refused until `listen`: a test that waited for the file may
+                // be in between.
+                let mut tries = 0;
+                let stream = loop {
+                    match tokio::net::UnixStream::connect(&socket).await {
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::ConnectionRefused
+                                && tries < 500 =>
+                        {
+                            tries += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        result => break result?,
+                    }
+                };
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
             }
         }))
         .await

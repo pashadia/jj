@@ -181,8 +181,10 @@ pub async fn serve_with_options(
             () = shutdown.notified() => {},
             () = stop => {},
         }
-        // jjfsd unmounts once its `Control` stream ends: first record what
-        // it holds, while the server still serves its uploads.
+        // First record what each jjfsd holds, while the server still serves
+        // its uploads. jjfsd keeps its mount after its `Control` stream ends,
+        // and the next jj-daemon records the rest, but only if jjfsd doesn't
+        // stop before that.
         vfs::throttle::final_snapshots(&stopping, vfs::throttle::FINAL_SNAPSHOT_TIMEOUT).await;
         // End jjfsd's long-lived `Control` streams, which a graceful
         // shutdown would otherwise wait for.
