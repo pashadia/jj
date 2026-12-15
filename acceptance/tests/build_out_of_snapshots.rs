@@ -17,8 +17,12 @@
 //! writes what `cargo build` writes, without needing a Rust toolchain:
 //!
 //! * `target/` the way cargo creates it: a directory made under a temporary
-//!   name (`.tmpXXXXXX`), `CACHEDIR.TAG` written in it, then renamed to
-//!   `target`. Never `mkdir target`.
+//!   name (`targetXXXXXX`, as cargo's `TempFileBuilder` names it: not
+//!   matched by `target/`), `CACHEDIR.TAG` written in it, then renamed to
+//!   `target`. Never `mkdir target`. A `jj status` right before it makes
+//!   jj-daemon's throttle hold the next snapshot for 2 s, and the rename
+//!   must end within [`RENAME_BY`] of its start, so no snapshot can see
+//!   the temporary directory (a harness error if it does).
 //! * Nested directories under `target/debug/` with many small files, an
 //!   executable, and a file at mode 600 with a set mtime.
 //! * Then an incremental build: a file deleted and written again, a file
@@ -46,7 +50,8 @@
 //! * `rm -rf target` (`cargo clean`): `jj status` is clean; an edit of a
 //!   tracked file is then listed, and clean again once undone; after a
 //!   further restart of jjfsd its state directory holds no `lost-*` entry
-//!   and the overlay's data directory no file.
+//!   and the overlay's data directory no file. The first restart, too,
+//!   must leave no `lost-*` entry.
 //!
 //! Known red until jjfsd keeps ignored files in an overlay of its own: at
 //! the pin, jjfsd reports every new path to jj-daemon, which applies no
@@ -59,6 +64,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::Duration;
+use std::time::Instant;
 
 use jj_acceptance::Backend;
 use jj_acceptance::Stack;
@@ -72,8 +79,10 @@ use jj_acceptance::status;
 
 const TEST: &str = "build_out_of_snapshots";
 const IGNORE_RULES: &str = "target/\n";
-/// The prefix of the temporary directory cargo renames to `target`.
-const TMP_PREFIX: &str = ".tmp";
+/// How soon after the start of a `jj status` the rename of the temporary
+/// directory to `target` must end. jj-daemon's throttle holds the snapshot
+/// after that `jj status` for 2 s.
+const RENAME_BY: Duration = Duration::from_secs(1);
 /// The crates whose files the build writes, five each; half of them before
 /// the check during the build.
 const CRATES_BUILT: u32 = 20;
@@ -99,7 +108,7 @@ const NO_OVERLAY_REASON: &str = "jjfsd has no ignored-files overlay (pending in 
 /// cargo's `target/` is 755.
 const TARGET: &str = r#"set -e
 umask 022
-tmp=$(mktemp -d .tmpXXXXXX)
+tmp=$(mktemp -d targetXXXXXX)
 chmod 755 "$tmp"
 printf 'target/CACHEDIR.TAG\n' > "$tmp/CACHEDIR.TAG"
 mv -T "$tmp" target
@@ -180,7 +189,16 @@ fn build_stays_out(stack: &mut Stack) {
     );
 
     let half = CRATES_BUILT / 2;
-    stack.sh_ok(&format!("{TARGET}first=1 last={half}\n{CRATES}"));
+    let status_started = Instant::now();
+    run_jj(stack, &["status"]);
+    stack.sh_ok(TARGET);
+    assert!(
+        status_started.elapsed() < RENAME_BY,
+        "too slow to rule out a snapshot of cargo's temporary directory: the rename to target/ \
+         ended {:?} after the start of jj status",
+        status_started.elapsed()
+    );
+    stack.sh_ok(&format!("first=1 last={half}\n{CRATES}"));
     check_clean(stack, &start, "during the build");
     stack.sh_ok(&format!(
         "first={} last={CRATES_BUILT}\n{CRATES}{FINISH}",
@@ -212,6 +230,11 @@ fn build_stays_out(stack: &mut Stack) {
     stack.restart(Process::Jjfsd);
     check_unchanged(stack, &built, "after jjfsd's restart");
     check_clean(stack, &start, "after jjfsd's restart");
+    let lost = lost_entries(stack);
+    check!(
+        lost.is_empty(),
+        "the first restart of jjfsd left in its state directory:\n{lost}"
+    );
 
     stack.sh_ok("rm -rf target");
     check_clean(stack, &start, "after `rm -rf target`");
@@ -230,13 +253,20 @@ fn build_stays_out(stack: &mut Stack) {
     // as jjfsd lays it out; `find` fails, and so the check, without it).
     stack.restart(Process::Jjfsd);
     let state = stack.jjfsd_state().display().to_string();
-    let left = stack.sh_ok(&format!(
-        "cd '{state}' && find . -maxdepth 1 -name 'lost-*' && find overlay/data -type f"
-    ));
+    let left = stack.sh_ok(&format!("cd '{state}' && find overlay/data -type f"));
+    let left = lost_entries(stack) + &left;
     check!(
         left.is_empty(),
         "after `rm -rf target` and a restart of jjfsd, its state directory holds:\n{left}"
     );
+}
+
+/// The `lost-*` entries in jjfsd's state directory, one per line.
+fn lost_entries(stack: &Stack) -> String {
+    let state = stack.jjfsd_state().display().to_string();
+    stack.sh_ok(&format!(
+        "cd '{state}' && find . -maxdepth 1 -name 'lost-*'"
+    ))
 }
 
 /// Edits [`EDITED`] in the mount; `jj status` must list it, so a snapshot
@@ -289,7 +319,10 @@ fn check_clean(stack: &Stack, start: &str, when: &str) {
         .collect();
     for (op, commit, entries) in &entries {
         assert!(
-            !entries.iter().any(|line| line.starts_with(TMP_PREFIX)),
+            !entries.iter().any(|line| {
+                let first = line.split(['/', '|']).next().unwrap_or_default();
+                first != "target" && first.starts_with("target")
+            }),
             "operation {op} {when} snapshotted cargo's temporary directory before its rename to \
              target/; the test cannot tell a red from this race:\n{}",
             stack.changes_in(commit)
