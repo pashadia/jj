@@ -1210,6 +1210,50 @@ async fn upload_all(
         .unwrap()
 }
 
+/// The backend writes an upload on a thread of its own, still in the
+/// request's span, so its jj-server calls carry the request's trace context.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_upload_is_written_in_the_requests_span() {
+    use opentelemetry::trace::TraceContextExt as _;
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing::Instrument as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let _serial = crate::telemetry::tests::one_async_subscriber_at_a_time().await;
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test"))),
+    );
+    let span = tracing::info_span!("rpc");
+    let expected = span.context().span().span_context().clone();
+    assert!(expected.is_valid());
+
+    let uploads = std::sync::Arc::new(super::Uploads::new(super::UploadLimits::default()));
+    let mut inbound = tokio_stream::iter([Ok(upload_data(b"one"))]);
+    let (written_in, size) = super::upload_with(
+        &uploads,
+        None,
+        &mut inbound,
+        Duration::from_secs(60),
+        |reader| {
+            let mut content = vec![];
+            futures::AsyncReadExt::read_to_end(reader, &mut content)
+                .block_on()
+                .map_err(|err| tonic::Status::internal(err.to_string()))?;
+            let context = tracing::Span::current().context();
+            Ok(context.span().span_context().clone())
+        },
+    )
+    .instrument(span)
+    .await
+    .unwrap();
+    assert_eq!(size, 3);
+    assert_eq!(written_in.trace_id(), expected.trace_id());
+    assert_eq!(written_in.span_id(), expected.span_id());
+}
+
 /// Waits until `held` says the uploads' state is what the test waits for,
 /// instead of sleeping a fixed time that a loaded machine may outlast.
 async fn until(what: &str, mut held: impl FnMut() -> bool) {

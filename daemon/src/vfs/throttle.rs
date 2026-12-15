@@ -305,8 +305,10 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         let snapshot = {
             let daemon = daemon.clone();
             let key = key.clone();
+            // A trace of its own: no request asked for it.
             tokio::task::spawn_blocking(move || {
-                super::flow::background_snapshot(&daemon, &key, cause)
+                tracing::info_span!("background snapshot")
+                    .in_scope(|| super::flow::background_snapshot(&daemon, &key, cause))
             })
         };
         let result = match snapshot.await {

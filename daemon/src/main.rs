@@ -206,6 +206,9 @@ async fn serve(
 fn main() -> ExitCode {
     let result = match Command::parse() {
         Command::Serve(args) => args.options().map_err(Into::into).and_then(|options| {
+            // Spans go to an OTLP collector only if
+            // `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+            let spans = jj_daemon::telemetry::install();
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .max_blocking_threads(BLOCKING_THREADS)
                 .enable_all()
@@ -218,6 +221,10 @@ fn main() -> ExitCode {
             // Dropping the runtime would wait for every blocking task,
             // such as a read of the operation heads that never returns.
             runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            // Sends the spans that are left, those of the requests that
+            // finished during the shutdown included. Outside the runtime: the
+            // exporter blocks.
+            drop(spans);
             served
         }),
         Command::SocketPath => {

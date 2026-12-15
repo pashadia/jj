@@ -80,6 +80,7 @@ gix-ignore = { version = "0.24.0" }
 globset = "0.4.18"
 hashbrown = { version = "0.17.1", default-features = false, features = ["inline-more"] }
 hegeltest = "0.54.1"
+http = "1.5.0"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 indexmap = { version = "2.14.0", features = ["serde"] }
 indoc = "2.0.7"
@@ -93,8 +94,8 @@ jjfsd-proto = { git = "https://github.com/jj-vcs/jj-vfs", rev = "93fde4173edb79c
 jsonschema = { version = "0.61.0", default-features = false }
 # jj-server's client library (jj-lib stores that talk to jj-server) and its
 # protocol types, pinned to a revision on jj-lib 0.48.
-jj-server-common = { git = "https://github.com/jj-vcs/jj-server", rev = "cdc3bef41ea9d8885eae61107c84bf8bebc5b903" }
-jj-server-lib = { git = "https://github.com/jj-vcs/jj-server", rev = "cdc3bef41ea9d8885eae61107c84bf8bebc5b903" }
+jj-server-common = { git = "https://github.com/jj-vcs/jj-server", rev = "d8a18711c93a7d695faf88a780e6206c8346915d" }
+jj-server-lib = { git = "https://github.com/jj-vcs/jj-server", rev = "d8a18711c93a7d695faf88a780e6206c8346915d" }
 libc = { version = "0.2.186" }
 maplit = "1.0.2"
 memchr = "2.8.2"
@@ -103,6 +104,8 @@ mimalloc = { version = "0.1.52", features = ["no_thp"] }
 nix = "0.32.0"
 num_cpus = "1.17.0"
 once_cell = "1.21.4"
+opentelemetry = "0.33.1"
+opentelemetry_sdk = { version = "0.33.1", features = ["trace"] }
 percent-encoding = "2.3.2"
 pest = "2.8.6"
 pest_derive = "2.8.6"
@@ -158,6 +161,7 @@ tonic-prost-build = "0.14.6"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 tracing-chrome = "0.7.2"
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = [
     "std",
     "ansi",
