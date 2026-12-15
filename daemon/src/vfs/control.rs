@@ -16,7 +16,9 @@
 //! workspace, over which jj-daemon asks it to snapshot and to check out.
 //!
 //! jj-daemon tracks the attached jjfsd of each workspace (a later attach
-//! replaces an earlier one) and sends it one request at a time.
+//! replaces an earlier one) and sends it one request at a time. The first
+//! message it sends on a stream is `Settings` (`super::settings`), the reply
+//! to the attach, before any request.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -545,6 +547,14 @@ impl VfsControl for Services {
             let workspace = workspace.clone();
             blocking(move || registry_entry(&daemon, &workspace).map(drop)).await?;
         }
+        // Read before the old session is touched: a failure here refuses the
+        // attach and leaves everything as it was. An ignore file that cannot
+        // be read is not one: it is left out of the settings with a warning.
+        let settings = {
+            let daemon = daemon.clone();
+            let workspace = workspace.clone();
+            blocking(move || super::settings::build(&daemon, &workspace)).await?
+        };
         let key = key_of(&workspace);
         // Before the old session closes, so that a stop always sees one of
         // the two sessions or this.
@@ -567,6 +577,14 @@ impl VfsControl for Services {
             .await?
         };
         let (outbound, rx) = mpsc::channel(16);
+        // The reply to the attach goes first, in a channel that nothing else
+        // can write to yet, so that no request can overtake it.
+        outbound
+            .try_send(Ok(v1alpha::ControlFromDaemon {
+                msg: Some(ToJjfsd::Settings(settings)),
+                ..Default::default()
+            }))
+            .expect("a new channel has room");
         let session = daemon.vfs.sessions.attach(
             key.clone(),
             outbound,
