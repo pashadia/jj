@@ -33,6 +33,8 @@ pub use client::ANSWER_TIMEOUT;
 pub use client::Client;
 #[cfg(unix)]
 pub use client::FETCH_TIMEOUT;
+#[cfg(unix)]
+pub use client::set_request_hook;
 use jj_daemon_api::v1alpha;
 use thiserror::Error;
 

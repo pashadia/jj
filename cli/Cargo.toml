@@ -93,6 +93,9 @@ jj-lib = { workspace = true }
 maplit = { workspace = true }
 mimalloc = { workspace = true }
 once_cell = { workspace = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
 pest = { workspace = true }
 pollster = { workspace = true }
 rand = { workspace = true }
@@ -117,6 +120,7 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true }
 tracing-chrome = { workspace = true }
+tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
 unicode-width = { workspace = true }
 whoami = { workspace = true }
@@ -139,6 +143,7 @@ jj-server-common = { workspace = true }
 jj-server-lib = { workspace = true }
 jjfsd-proto = { workspace = true }
 jsonschema = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 prost = { workspace = true }
 prost-types = { workspace = true }
 test-case = { workspace = true }
@@ -151,11 +156,20 @@ tower = { workspace = true }
 jj-cli = { path = ".", features = ["test-fakes"], default-features = false }
 
 [features]
-default = ["watchman", "git", "jj-daemon"]
+default = ["watchman", "git", "jj-daemon", "otel"]
 bench = ["dep:criterion"]
 git = ["jj-lib/git", "jj-frontend/git", "dep:gix"]
 # The jj-daemon path: in a jj-daemon workspace, jj sends commands to jj-daemon.
 jj-daemon = ["dep:jj-cli-lib", "dep:jj-daemon-api", "dep:tonic"]
+# In a jj-daemon workspace, jj sends its trace context to jj-daemon and
+# exports its span over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+otel = [
+    "jj-daemon",
+    "dep:opentelemetry",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+    "dep:tracing-opentelemetry",
+]
 test-fakes = ["jj-lib/testing"]
 watchman = ["jj-lib/watchman"]
 

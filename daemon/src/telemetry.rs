@@ -65,9 +65,9 @@ pub fn install() -> Option<jj_server_common::telemetry::TracerGuard> {
     use tracing_subscriber::filter::FilterExt as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    if let Some(endpoint) = https_endpoint(|name| std::env::var(name).ok()) {
+    if let Some(variable) = https_endpoint(|name| std::env::var(name).ok()) {
         eprintln!(
-            "jj-daemon: not exporting spans: {endpoint} is an https:// endpoint, and only http:// \
+            "jj-daemon: not exporting spans: {variable} is an https:// endpoint, and only http:// \
              is supported; run a collector on this machine and point OTEL_EXPORTER_OTLP_ENDPOINT \
              at it"
         );
@@ -76,8 +76,13 @@ pub fn install() -> Option<jj_server_common::telemetry::TracerGuard> {
     let (layer, guard) = match jj_server_common::telemetry::otlp_layer("jj-daemon") {
         Ok(Some(found)) => found,
         Ok(None) => return None,
-        Err(err) => {
-            eprintln!("jj-daemon: not exporting spans: {err}");
+        Err(_) => {
+            // Without the error's text: it quotes an endpoint it can't parse,
+            // which may hold a credential.
+            eprintln!(
+                "jj-daemon: not exporting spans: can't set up the exporter; check the \
+                 OTEL_EXPORTER_OTLP_* variables"
+            );
             return None;
         }
     };
@@ -94,22 +99,23 @@ pub fn install() -> Option<jj_server_common::telemetry::TracerGuard> {
     Some(guard)
 }
 
-/// The OTLP endpoint, if it is configured with `https://`, which the exporter
-/// cannot reach (it is built without TLS). `var` reads the environment.
-fn https_endpoint(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    [
+/// The variable that sets the OTLP endpoint, if it is an `https://` one, which
+/// the exporter cannot reach (it is built without TLS). The name and not the
+/// value, which may hold a credential, for the warning. `var` reads the
+/// environment.
+fn https_endpoint(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    let (name, value) = [
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
     ]
-    .iter()
-    .filter_map(|name| var(name))
-    .find(|value| !value.is_empty())
-    .filter(|value| {
-        value
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("https://")
-    })
+    .into_iter()
+    .filter_map(|name| Some((name, var(name)?)))
+    .find(|(_, value)| !value.is_empty())?;
+    value
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+        .then_some(name)
 }
 
 /// Whether spans and events of this kind may leave the process. jj-daemon's
@@ -462,7 +468,7 @@ pub(crate) mod tests {
                 "OTEL_EXPORTER_OTLP_ENDPOINT",
                 "HTTPS://collector:4318"
             )])),
-            Some("HTTPS://collector:4318".to_owned())
+            Some("OTEL_EXPORTER_OTLP_ENDPOINT")
         );
         assert_eq!(
             https_endpoint(env(&[

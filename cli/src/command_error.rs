@@ -1189,7 +1189,7 @@ fn template_parse_error_hint(err: &TemplateParseError) -> Option<String> {
     }
 }
 
-const BROKEN_PIPE_EXIT_CODE: u8 = 3;
+pub(crate) const BROKEN_PIPE_EXIT_CODE: u8 = 3;
 
 pub(crate) fn handle_command_result(ui: &mut Ui, result: Result<(), CommandError>) -> u8 {
     try_handle_command_result(ui, result).unwrap_or(BROKEN_PIPE_EXIT_CODE)
