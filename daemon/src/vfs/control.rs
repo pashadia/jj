@@ -295,6 +295,12 @@ impl Sessions {
         self.attaching.subscribe()
     }
 
+    /// The id of the session of the jjfsd attached to the workspace.
+    pub(crate) fn session_id(&self, key: &WorkspaceKey) -> Option<u64> {
+        let sessions = self.sessions.lock().expect("sessions lock");
+        sessions.get(key).map(|session| session.id)
+    }
+
     /// The workspaces a jjfsd is attached to, each with the id of its
     /// session: a jjfsd that attaches again gets a new one.
     pub(crate) fn attached(&self) -> Vec<(WorkspaceKey, u64)> {
@@ -521,6 +527,9 @@ impl VfsControl for Services {
                     break;
                 };
                 match message.msg {
+                    Some(FromJjfsd::WorkspaceDirty(dirty)) if dirty.stopping => {
+                        daemon.vfs.throttle.workspace_stopping(&daemon, &key);
+                    }
                     Some(FromJjfsd::WorkspaceDirty(_)) => daemon.vfs.workspace_dirty(&daemon, &key),
                     Some(FromJjfsd::SnapshotResult(result)) => {
                         session.answer(result.request_id, Answer::Snapshot(result));
