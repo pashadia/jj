@@ -31,6 +31,8 @@
 //! TLS, so an `https://` endpoint is refused with a warning: the collector is
 //! meant to run on the same machine or on a private network.
 
+use std::time::Duration;
+
 use opentelemetry::propagation::Extractor;
 use opentelemetry::propagation::Injector;
 use opentelemetry::propagation::TextMapPropagator as _;
@@ -42,14 +44,19 @@ use tonic::metadata::MetadataMap;
 use tonic::metadata::MetadataValue;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
+/// How long jj waits at exit for the collector to take the command's span.
+/// Losing a span is cheaper than a slow prompt: the SDK's default, 5 s, would
+/// hold up every command while the collector is down or stalls.
+const EXPORT_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Exports the spans that are left when dropped, at exit.
 pub(super) struct Guard(opentelemetry_sdk::trace::SdkTracerProvider);
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        // As jj exits: a collector that is down must not hold it up longer
-        // than the exporter's timeout, and isn't worth an error.
-        self.0.shutdown().ok();
+        // As jj exits: a collector that is down must not hold it up, and
+        // isn't worth an error.
+        self.0.shutdown_with_timeout(EXPORT_TIMEOUT).ok();
     }
 }
 
@@ -60,8 +67,9 @@ impl Drop for Guard {
 /// the exporter blocks.
 ///
 /// The exporter speaks OTLP over HTTP (port 4318), whatever
-/// `OTEL_EXPORTER_OTLP_PROTOCOL` says. At exit, a collector that doesn't
-/// answer can hold jj up for the SDK's shutdown timeout, 5 s.
+/// `OTEL_EXPORTER_OTLP_PROTOCOL` says. At exit, a collector that
+/// doesn't answer can hold jj up for [`EXPORT_TIMEOUT`]; the span is then
+/// lost.
 pub(super) fn install() -> Option<Guard> {
     use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt as _;

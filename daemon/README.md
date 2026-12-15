@@ -165,6 +165,19 @@ jjfsd sends one whole-file `ReadFile` when a file is opened and serves the reads
 
 The counters are atomic and always on. The request is `GetStats` of `jj.daemon.debug.v1alpha.DebugService` (`daemon-api/src/protos/jj/daemon/debug/v1alpha/debug.proto`), served on jj-daemon's socket. It is a diagnostic outside the `jj.daemon.v1alpha` contract and may change without notice. In jj-daemon's unit tests, `daemon.stats.snapshot()` gives the same counters.
 
+## Tracing
+
+`jj`, jj-daemon and jjfsd (jj-vfs) export OpenTelemetry spans, and jj-server does too, so that a command is one trace through all of them. It is off unless an endpoint is set. The variables, read by each process from its own environment:
+
+| Variable | Effect |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The OTLP/HTTP collector, such as `http://localhost:4318`. Unset or empty: no spans, and no trace context is passed on. `https://` is refused with a warning, as no TLS is built in. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` works too, with the full URL (`http://localhost:4318/v1/traces`) |
+| `OTEL_TRACES_SAMPLER` | Set `parentbased_always_off` for jj-daemon and jjfsd: they then trace what they do for a jj command, not their own background work (polling, background snapshots, reads through the mount). `jj` ignores it and starts a trace for each command, so all of them can share one environment |
+| `TRACEPARENT`, `TRACESTATE` | `jj` only: the trace to continue, so that a script's commands are in one trace. An unsampled one (`-00`) turns the command's export off |
+| `OTEL_RESOURCE_ATTRIBUTES` | Added to the exported resource |
+
+At exit, `jj` waits up to 0.5 s for the collector to take its span, and drops the span after that. The span ends before jj waits for the pager to quit, but output that fills the pipe to the pager (64 KiB) still counts the time until the user scrolls.
+
 ## Code map
 
 | File | Contents |
