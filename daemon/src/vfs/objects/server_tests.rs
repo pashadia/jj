@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use futures::StreamExt as _;
 use gix::objs::WriteTo as _;
@@ -54,7 +55,11 @@ use tonic_jj_server::Streaming;
 use super::Sizes;
 use super::send_server_range;
 use super::tree_entries;
+use crate::stats::Stats;
 use crate::vfs::testutil::Harness;
+use crate::vfs::testutil::changed;
+use crate::vfs::working_copy::ApplyError;
+use crate::vfs::working_copy::check_entries;
 
 fn git_blob_id(content: &[u8]) -> Vec<u8> {
     gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content)
@@ -120,7 +125,14 @@ struct FakeServer {
     read_file_calls: Mutex<Vec<(u64, u64)>>,
     bytes_sent: AtomicUsize,
     /// How long each `ReadTree` takes.
-    read_tree_delay: std::time::Duration,
+    read_tree_delay: Duration,
+    /// Holds each `ReadFile` until this many are running.
+    read_file_barrier: Option<tokio::sync::Barrier>,
+    /// How many `ReadFile` calls are running, and the most that ever were.
+    reading: AtomicUsize,
+    most_reading: AtomicUsize,
+    /// The file whose `ReadFile` is answered late.
+    slow_file: Option<Vec<u8>>,
     /// Sends the first chunk of a file, then nothing, without ending.
     stall_after_first_chunk: bool,
 }
@@ -214,6 +226,15 @@ impl BackendService for FakeServer {
             .lock()
             .unwrap()
             .push((req.offset, req.max_bytes));
+        let reading = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_reading.fetch_max(reading, Ordering::SeqCst);
+        if let Some(barrier) = &self.read_file_barrier {
+            barrier.wait().await;
+        }
+        if self.slow_file.as_ref() == Some(&req.file_id) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        self.reading.fetch_sub(1, Ordering::SeqCst);
         let content = self
             .files
             .get(&req.file_id)
@@ -663,4 +684,89 @@ async fn test_an_error_comes_after_the_chunks_before_it() {
     assert_eq!(merged.len(), 2);
     assert_eq!(merged[0].as_ref().unwrap().len(), 10);
     assert!(merged[1].is_err());
+}
+
+/// The entries of new files with `contents`, named `f0`, `f1` and so on.
+fn new_files(contents: &[Vec<u8>]) -> Vec<v1alpha::ChangedEntry> {
+    contents
+        .iter()
+        .enumerate()
+        .map(|(i, content)| {
+            changed(
+                &format!("f{i}"),
+                v1alpha::changed_entry::Kind::File(v1alpha::changed_entry::File {
+                    file_id: git_blob_id(content),
+                    executable: false,
+                }),
+            )
+        })
+        .collect()
+}
+
+/// A snapshot's files are looked up in jj-server as many at once as the store
+/// allows, and no more: one at a time, a snapshot of many files would take a
+/// round trip for each.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_snapshots_files_are_looked_up_in_parallel() {
+    let limit = jj_server_lib::backend::CLIENT_BACKEND_CONCURRENCY;
+    let contents: Vec<Vec<u8>> = (0..2 * limit).map(|i| content_of(1 + i)).collect();
+    let (store, fake) = store_on(FakeServer {
+        files: contents
+            .iter()
+            .map(|content| (git_blob_id(content), content.clone()))
+            .collect(),
+        read_file_barrier: Some(tokio::sync::Barrier::new(limit)),
+        ..FakeServer::default()
+    })
+    .await;
+    let entries = new_files(&contents);
+
+    let stats = Stats::default();
+    let checked = tokio::time::timeout(
+        Duration::from_secs(30),
+        check_entries(&store, &stats, &entries),
+    )
+    .await
+    .expect("fewer lookups than the limit ran at once")
+    .unwrap();
+
+    let paths: Vec<&str> = checked
+        .iter()
+        .map(|(path, _)| path.as_internal_file_string())
+        .collect();
+    let expected: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.repo_path.as_str())
+        .collect();
+    assert_eq!(paths, expected);
+    assert_eq!(fake.most_reading.load(Ordering::SeqCst), limit);
+    assert_eq!(
+        *fake.read_file_calls.lock().unwrap(),
+        vec![(0, 1); 2 * limit],
+        "one byte of each file, once"
+    );
+}
+
+/// Of several files that jj-server doesn't have, the first entry's is
+/// reported, even if the answer about a later one comes first.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_first_missing_file_of_a_snapshot_is_reported() {
+    let contents: Vec<Vec<u8>> = (1..4).map(content_of).collect();
+    let (store, _fake) = store_on(FakeServer {
+        files: HashMap::from([(git_blob_id(&contents[0]), contents[0].clone())]),
+        slow_file: Some(git_blob_id(&contents[1])),
+        ..FakeServer::default()
+    })
+    .await;
+
+    let entries = new_files(&contents);
+    let result = check_entries(&store, &Stats::default(), &entries).await;
+
+    match result {
+        Err(ApplyError::Invalid { path, message, .. }) => {
+            assert_eq!(path, "f1");
+            assert!(message.contains("names no object"), "{message}");
+        }
+        other => panic!("not refused: {other:?}"),
+    }
 }
