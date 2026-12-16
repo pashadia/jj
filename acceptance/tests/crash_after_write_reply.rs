@@ -106,11 +106,9 @@
 //! directory, one of them with the saved bytes, and logged
 //! [`LEFT_WRITES`] (quoted in the red, without colour escapes). A fixed
 //! jjfsd need not leave either. Also known red: `promoted`, for
-//! [`TRACKS_IGNORED`] ([`NO_OVERLAY_REASON`]), and behind it for
-//! [`PROMOTED_LOST`] (no write-ahead log); `untracked`, for
-//! [`UNTRACK_UNSUPPORTED`] ([`UNTRACK_REASON`]), and behind it for
-//! [`UNTRACKED_LOST`] (no write-ahead log). Behind both, only a missing
-//! file is the known loss; any other failure there fails the test.
+//! [`PROMOTED_LOST`] (no write-ahead log): only a missing `src/out.txt` is
+//! the known loss; any other failure there, such as [`TRACKS_IGNORED`],
+//! fails the test.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -195,9 +193,6 @@ const IGNORED: &str = "build/out.txt";
 const PROMOTED: &str = "src/out.txt";
 const PROMOTED_BYTES: &str = "built, then moved to a tracked path\n";
 const TRACKS_IGNORED: &str = "jj-daemon's snapshot tracks a file that .gitignore ignores";
-const NO_OVERLAY_REASON: &str = "no ignored-files overlay: jjfsd reports every path to jj-daemon \
-                                 (its v1alpha protocol filters nothing) and jj-daemon applies no \
-                                 ignore rules, so an ignored file is snapshotted like any other";
 const PROMOTED_LOST: &str =
     "the restarted mount lost a file moved to a tracked path before jjfsd's SIGKILL";
 const PROMOTED_LOST_REASON: &str =
@@ -206,17 +201,9 @@ const PROMOTED_LOST_REASON: &str =
 /// `untracked`: the file `jj file untrack` keeps on disk as ignored.
 const UNTRACKED: &str = "notes.txt";
 const UNTRACKED_BYTES: &str = "kept on disk by jj file untrack\n";
-const UNTRACK_UNSUPPORTED: &str = "`jj file untrack` is not supported in jj-daemon workspaces";
-const UNTRACK_REASON: &str = "jj-daemon does not support `jj file untrack` (the fork's jj refuses \
-                              it in a jj-daemon workspace; jj-daemon runs only new, edit, commit, \
-                              describe, log, status, file show, op log, workspace fetch and \
-                              version), and jjfsd has no ignored-files overlay to keep an \
-                              untracked file";
 
 const UNTRACKED_LOST: &str =
     "the restarted mount lost a file untracked with jj file untrack before jjfsd's SIGKILL";
-const UNTRACKED_LOST_REASON: &str =
-    "jjfsd has no write-ahead log: a file only jjfsd holds is not in the restarted mount";
 
 /// `disk_full`: the file written once jjfsd's state directory is full.
 const AFTER_FULL: &str = "after-full.bin";
@@ -819,10 +806,8 @@ fn jjfsd_sigterm_case(backend: Backend) {
 
 fn promoted_case(backend: Backend) {
     let mut stack = Stack::start(backend);
-    expect_red(NO_OVERLAY_REASON, TRACKS_IGNORED, || {
-        expect_red(PROMOTED_LOST_REASON, PROMOTED_LOST, || {
-            promoted_not_lost(&mut stack);
-        });
+    expect_red(PROMOTED_LOST_REASON, PROMOTED_LOST, || {
+        promoted_not_lost(&mut stack);
     });
 }
 
@@ -894,11 +879,7 @@ fn check_not_gone(stack: &Stack, path: &str, text: &str, lost: &str) {
 
 fn untracked_case(backend: Backend) {
     let mut stack = Stack::start(backend);
-    expect_red(UNTRACK_REASON, UNTRACK_UNSUPPORTED, || {
-        expect_red(UNTRACKED_LOST_REASON, UNTRACKED_LOST, || {
-            untracked_not_lost(&mut stack);
-        });
-    });
+    untracked_not_lost(&mut stack);
 }
 
 /// A tracked file that `jj file untrack` turns into an ignored one stays on

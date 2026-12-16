@@ -54,11 +54,10 @@
 //!   `target`, and `jj status` is clean. The first restart, too, must leave
 //!   no `lost-*` entry.
 //!
-//! Known red until jjfsd keeps ignored files in an overlay of its own: at
-//! the pin, jjfsd reports every new path to jj-daemon, which applies no
-//! ignore rules, so the first `jj status` lists the build's files. The
-//! red is the first check that sees a path under `target/` in `jj status`
-//! or in a snapshot. If a snapshot holds the temporary directory, it ran
+//! jjfsd keeps ignored files in an overlay of its own and does not report
+//! them to jj-daemon. A path under `target/` in `jj status` or in a
+//! snapshot fails the test with [`SNAPSHOTTED`]. If a snapshot holds the
+//! temporary directory, it ran
 //! between its creation and the rename, which the test cannot rule out: a
 //! harness error.
 //!
@@ -84,9 +83,6 @@
 //!   commit of `.gitignore` holds a path under `target/` (as above);
 //! * `target/` in the mount holds exactly the files the build left, with
 //!   their bytes (SHA-256), and the directories that hold them.
-//!
-//! Known red for the same reason as the case above; the red shows first at
-//! the first `jj status` of the build, which snapshots `target/`.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -98,7 +94,6 @@ use std::time::Instant;
 use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::red;
 use jj_acceptance::red::measure;
@@ -129,9 +124,6 @@ const REBUILT: [&str; 3] = [
 const EDITED: &str = jj_acceptance::fixture::paths::README;
 /// What every red that sees the build's output in a snapshot contains.
 const SNAPSHOTTED: &str = "the build's output under target/ is snapshotted";
-const NO_OVERLAY_REASON: &str = "jjfsd has no ignored-files overlay (pending in jj-vfs): it \
-                                 reports every path to jj-daemon, which applies no ignore rules, \
-                                 so ignored files are snapshotted like any other";
 
 /// `target/` as cargo creates it. `mktemp -d` makes the directory 700;
 /// cargo's `target/` is 755.
@@ -239,16 +231,12 @@ mod keeps_writing {
 
 fn body(backend: Backend) {
     let mut stack = Stack::start(backend);
-    expect_red(NO_OVERLAY_REASON, SNAPSHOTTED, || {
-        build_stays_out(&mut stack);
-    });
+    build_stays_out(&mut stack);
 }
 
 fn keeps_writing(backend: Backend) {
     let stack = Stack::start(backend);
-    expect_red(NO_OVERLAY_REASON, SNAPSHOTTED, || {
-        build_keeps_writing(&stack);
-    });
+    build_keeps_writing(&stack);
 }
 
 /// Writes and commits `.gitignore` (`jj new`); returns the head operation
