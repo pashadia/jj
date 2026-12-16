@@ -57,9 +57,8 @@
 //! jjfsd keeps ignored files in an overlay of its own and does not report
 //! them to jj-daemon. A path under `target/` in `jj status` or in a
 //! snapshot fails the test with [`SNAPSHOTTED`]. If a snapshot holds the
-//! temporary directory, it ran
-//! between its creation and the rename, which the test cannot rule out: a
-//! harness error.
+//! temporary directory, it ran between its creation and the rename, which
+//! the test cannot rule out: a harness error.
 //!
 //! `keeps_writing` covers a build that writes across many snapshots, as a
 //! real `cargo build` does. After the same `.gitignore` commit and the
@@ -71,7 +70,8 @@
 //! appending a line in two halves, the second one step later, so a
 //! snapshot finds it open with a line half written. `jj status` runs in the
 //! mount at the first step and then at least [`STATUS_EVERY`] apart, at
-//! least [`STATUSES_AT_LEAST`] times (else a harness error). Each gap is
+//! least [`STATUSES_AT_LEAST`] times: the build writes until both
+//! [`WRITING_FOR`] has passed and that many have run. Each gap is
 //! longer than jj-daemon's [`SNAPSHOT_INTERVAL`], so a background
 //! snapshot falls due in it if jjfsd reports a write. Checks:
 //!
@@ -177,16 +177,17 @@ mv "$f.tmp" "$f"
 
 /// jj-daemon's snapshot interval: a background snapshot runs at most this
 /// long after the start of the workspace's last snapshot, a command's
-/// included.
+/// included. A copy of the interval in `daemon/src/vfs/throttle.rs`.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
-/// How long the build in `keeps_writing` writes.
+/// How long the build in `keeps_writing` writes at least.
 const WRITING_FOR: Duration = Duration::from_secs(10);
 /// The pause after each of its steps.
 const STEP_PAUSE: Duration = Duration::from_millis(200);
 /// The least time between two of its `jj status` runs: a snapshot interval
 /// and 1 s, so that a background snapshot falls due between them.
 const STATUS_EVERY: Duration = SNAPSHOT_INTERVAL.saturating_add(Duration::from_secs(1));
-/// The fewest `jj status` runs while it writes (a harness error if fewer).
+/// The fewest `jj status` runs while it writes: it keeps writing until
+/// they have run, however slow they are.
 const STATUSES_AT_LEAST: u32 = 3;
 /// The file it keeps open, appending each line in two halves, the second
 /// one step later.
@@ -372,7 +373,7 @@ fn build_keeps_writing(stack: &Stack) {
     let mut statuses = 0;
     let mut last_status: Option<Instant> = None;
     let mut step = 0_u32;
-    while started.elapsed() < WRITING_FOR {
+    while started.elapsed() < WRITING_FOR || statuses < STATUSES_AT_LEAST {
         step += 1;
         append(stack, &mut log, &mut log_text, &pending);
         build_step(stack, step, &mut written);
@@ -391,10 +392,6 @@ fn build_keeps_writing(stack: &Stack) {
     append(stack, &mut log, &mut log_text, &pending);
     drop(log);
     written.insert(OPEN_LOG.to_owned(), log_text.into_bytes());
-    assert!(
-        statuses >= STATUSES_AT_LEAST,
-        "only {statuses} jj status runs in {WRITING_FOR:?} of writes, not {STATUSES_AT_LEAST}"
-    );
 
     // Room for a background snapshot of the last writes.
     std::thread::sleep(STATUS_EVERY);

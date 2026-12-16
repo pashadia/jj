@@ -42,8 +42,8 @@ const TEST: &str = "unsupported_commands_in_mount";
 /// The commands jj-daemon runs at `FORK_DAEMON_REV` (some flags of them
 /// are refused too), from `translate` and `run` in
 /// `cli/src/daemon_client/thin.rs`.
-const SUPPORTED: &str =
-    "new, edit, commit, describe, log, status, file show, op log, workspace fetch, version";
+const SUPPORTED: &str = "new, edit, commit, describe, log, status, file show, file untrack, op \
+                         log, workspace fetch, version";
 /// Commands a demo audience is likely to type that jj-daemon does not run.
 const UNSUPPORTED: &[&[&str]] = &[
     &["diff"],
