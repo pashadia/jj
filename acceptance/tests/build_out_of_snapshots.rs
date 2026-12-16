@@ -61,9 +61,36 @@
 //! or in a snapshot. If a snapshot holds the temporary directory, it ran
 //! between its creation and the rename, which the test cannot rule out: a
 //! harness error.
+//!
+//! `keeps_writing` covers a build that writes across many snapshots, as a
+//! real `cargo build` does. After the same `.gitignore` commit and the
+//! same creation of `target/`, it writes for [`WRITING_FOR`] in steps
+//! [`STEP_PAUSE`] apart: each step creates a file, every third step
+//! deletes the previous step's file, one file is renamed over
+//! `libapp.rmeta` (an existing file from the second step on) and one into
+//! a new directory, and [`OPEN_LOG`] stays open the whole time, each step
+//! appending a line in two halves, the second one step later, so a
+//! snapshot finds it open with a line half written. `jj status` runs in the
+//! mount at the first step and then at least [`STATUS_EVERY`] apart, at
+//! least [`STATUSES_AT_LEAST`] times (else a harness error). Each gap is
+//! longer than jj-daemon's [`SNAPSHOT_INTERVAL`], so a background
+//! snapshot falls due in it if jjfsd reports a write. Checks:
+//!
+//! * right before and right after each `jj status`, and after the build
+//!   and a further [`STATUS_EVERY`], the head operation is the one from
+//!   just before the build (an operation before a `jj status` is a
+//!   background snapshot), and `jj status` lists no change;
+//! * after the build, `jj status` is clean and no snapshot since the
+//!   commit of `.gitignore` holds a path under `target/` (as above);
+//! * `target/` in the mount holds exactly the files the build left, with
+//!   their bytes (SHA-256), and the directories that hold them.
+//!
+//! Known red for the same reason as the case above; the red shows first at
+//! the first `jj status` of the build, which snapshots `target/`.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
@@ -156,6 +183,23 @@ printf '%s rebuilt\n' "$f" > "$f.tmp"
 mv "$f.tmp" "$f"
 "#;
 
+/// jj-daemon's snapshot interval: a background snapshot runs at most this
+/// long after the start of the workspace's last snapshot, a command's
+/// included.
+const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
+/// How long the build in `keeps_writing` writes.
+const WRITING_FOR: Duration = Duration::from_secs(10);
+/// The pause after each of its steps.
+const STEP_PAUSE: Duration = Duration::from_millis(200);
+/// The least time between two of its `jj status` runs: a snapshot interval
+/// and 1 s, so that a background snapshot falls due between them.
+const STATUS_EVERY: Duration = SNAPSHOT_INTERVAL.saturating_add(Duration::from_secs(1));
+/// The fewest `jj status` runs while it writes (a harness error if fewer).
+const STATUSES_AT_LEAST: u32 = 3;
+/// The file it keeps open, appending each line in two halves, the second
+/// one step later.
+const OPEN_LOG: &str = "target/debug/build.log";
+
 #[test]
 fn local() {
     run_test(TEST, "local", Backend::Local.needs(), || {
@@ -170,6 +214,29 @@ fn server() {
     });
 }
 
+mod keeps_writing {
+    use jj_acceptance::Backend;
+    use jj_acceptance::run_test;
+
+    use super::TEST;
+
+    #[test]
+    fn local() {
+        let test = format!("{TEST}::keeps_writing");
+        run_test(&test, "local", Backend::Local.needs(), || {
+            super::keeps_writing(Backend::Local);
+        });
+    }
+
+    #[test]
+    fn server() {
+        let test = format!("{TEST}::keeps_writing");
+        run_test(&test, "server", Backend::Server.needs(), || {
+            super::keeps_writing(Backend::Server);
+        });
+    }
+}
+
 fn body(backend: Backend) {
     let mut stack = Stack::start(backend);
     expect_red(NO_OVERLAY_REASON, SNAPSHOTTED, || {
@@ -177,7 +244,16 @@ fn body(backend: Backend) {
     });
 }
 
-fn build_stays_out(stack: &mut Stack) {
+fn keeps_writing(backend: Backend) {
+    let stack = Stack::start(backend);
+    expect_red(NO_OVERLAY_REASON, SNAPSHOTTED, || {
+        build_keeps_writing(&stack);
+    });
+}
+
+/// Writes and commits `.gitignore` (`jj new`); returns the head operation
+/// after it.
+fn commit_ignore_rules(stack: &Stack) -> String {
     stack.sh_ok(&format!("printf '%s' '{IGNORE_RULES}' > .gitignore"));
     run_jj(stack, &["new"]);
     let start = stack.head_operation();
@@ -189,8 +265,12 @@ fn build_stays_out(stack: &mut Stack) {
             .any(|line| line.starts_with(".gitignore|")),
         "`jj new` after writing .gitignore did not commit it"
     );
+    start
+}
 
-    let half = CRATES_BUILT / 2;
+/// Creates `target/` with [`TARGET`], within [`RENAME_BY`] of the start of
+/// a `jj status`.
+fn create_target(stack: &Stack) {
     let status_started = Instant::now();
     run_jj(stack, &["status"]);
     stack.sh_ok(TARGET);
@@ -205,6 +285,12 @@ fn build_stays_out(stack: &mut Stack) {
         "too slow to rule out a snapshot of cargo's temporary directory: the rename to target/ \
          ended {renamed:?} after the start of jj status, not within {RENAME_BY:?}"
     );
+}
+
+fn build_stays_out(stack: &mut Stack) {
+    let start = commit_ignore_rules(stack);
+    let half = CRATES_BUILT / 2;
+    create_target(stack);
     stack.sh_ok(&format!("first=1 last={half}\n{CRATES}"));
     check_clean(stack, &start, "during the build");
     stack.sh_ok(&format!(
@@ -276,6 +362,189 @@ fn build_stays_out(stack: &mut Stack) {
     check_clean(stack, &start, "after the last restart of jjfsd");
 }
 
+fn build_keeps_writing(stack: &Stack) {
+    let start = commit_ignore_rules(stack);
+    create_target(stack);
+    let mut written = BTreeMap::from([(
+        "target/CACHEDIR.TAG".to_owned(),
+        b"target/CACHEDIR.TAG\n".to_vec(),
+    )]);
+    let mut log_text = String::new();
+    let mut pending = String::new();
+
+    let before = stack.head_operation();
+    let started = Instant::now();
+    let mut log = in_mount(stack, "create", OPEN_LOG, |path| {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(path)
+    });
+    let mut statuses = 0;
+    let mut last_status: Option<Instant> = None;
+    let mut step = 0_u32;
+    while started.elapsed() < WRITING_FOR {
+        step += 1;
+        append(stack, &mut log, &mut log_text, &pending);
+        build_step(stack, step, &mut written);
+        let line = format!("step {step} of the build\n");
+        let (first, second) = line.split_at(line.len() / 2);
+        append(stack, &mut log, &mut log_text, first);
+        pending = second.to_owned();
+        if last_status.is_none_or(|at| at.elapsed() >= STATUS_EVERY) {
+            let when = format!("while the build keeps writing (step {step})");
+            status_writes_nothing(stack, &start, &before, &when);
+            statuses += 1;
+            last_status = Some(Instant::now());
+        }
+        std::thread::sleep(STEP_PAUSE);
+    }
+    append(stack, &mut log, &mut log_text, &pending);
+    drop(log);
+    written.insert(OPEN_LOG.to_owned(), log_text.into_bytes());
+    assert!(
+        statuses >= STATUSES_AT_LEAST,
+        "only {statuses} jj status runs in {WRITING_FOR:?} of writes, not {STATUSES_AT_LEAST}"
+    );
+
+    // Room for a background snapshot of the last writes.
+    std::thread::sleep(STATUS_EVERY);
+    status_writes_nothing(stack, &start, &before, "after the build kept writing");
+    check_clean(stack, &start, "after the build kept writing");
+    check_written(stack, &written);
+}
+
+/// Runs `op` on `path` in the mount; an error is red.
+#[track_caller]
+fn in_mount<T>(
+    stack: &Stack,
+    what: &str,
+    path: &str,
+    op: impl FnOnce(&Path) -> std::io::Result<T>,
+) -> T {
+    op(&stack.mount.join(path))
+        .unwrap_or_else(|err| red(format!("{what} {path} in the mount: {err}")))
+}
+
+/// Appends `text` to the open [`OPEN_LOG`] and to `log_text`.
+fn append(stack: &Stack, log: &mut std::fs::File, log_text: &mut String, text: &str) {
+    in_mount(stack, "append to", OPEN_LOG, |_| {
+        log.write_all(text.as_bytes())
+    });
+    log_text.push_str(text);
+}
+
+/// One step of the build in `keeps_writing`, recorded in `written`: a new
+/// file, every third step the previous step's file deleted, a file renamed
+/// over `libapp.rmeta` (existing from the second step on), and a file
+/// renamed into a new directory.
+fn build_step(stack: &Stack, n: u32, written: &mut BTreeMap<String, Vec<u8>>) {
+    let deps = "target/debug/deps";
+    let write = |path: String, bytes: Vec<u8>| {
+        in_mount(stack, "write", &path, |path| {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, &bytes)
+        });
+        bytes
+    };
+    let new = format!("{deps}/libgen{n}-{n:016x}.rlib");
+    let bytes = write(new.clone(), format!("{new}\n").into_bytes());
+    written.insert(new, bytes);
+    if n.is_multiple_of(3) {
+        let old = format!("{deps}/libgen{}-{:016x}.rlib", n - 1, n - 1);
+        in_mount(stack, "remove", &old, |path| std::fs::remove_file(path));
+        written.remove(&old);
+    }
+    for (temporary, path) in [
+        (
+            format!("{deps}/libapp.rmeta.tmp"),
+            format!("{deps}/libapp.rmeta"),
+        ),
+        (
+            format!("target/debug/build/gen{n}.tmp"),
+            format!("target/debug/build/gen{n}-{n:016x}/out/generated.rs"),
+        ),
+    ] {
+        let bytes = write(temporary.clone(), format!("{path} {n}\n").into_bytes());
+        in_mount(stack, "rename into", &path, |to| {
+            std::fs::create_dir_all(to.parent().unwrap())?;
+            std::fs::rename(stack.mount.join(&temporary), to)
+        });
+        written.insert(path, bytes);
+    }
+}
+
+/// The head must still be `before`, and then `jj status` in the mount must
+/// succeed, list no change and leave the head at `before`. A path under
+/// `target/` in a snapshot since `start` or in `jj status` is the
+/// [`SNAPSHOTTED`] red; any other operation or change is red too.
+fn status_writes_nothing(stack: &Stack, start: &str, before: &str, when: &str) {
+    let head = stack.head_operation();
+    if head != before {
+        check_snapshots(stack, start, &head, when);
+        red(format!(
+            "operation {head} ({}) was written {when} before jj status ran, by a background \
+             snapshot, with no path under target/; the head before the build was {before}",
+            stack.operation_description(&head)
+        ));
+    }
+    let output = stack.jj(&["status"]).no_timeout();
+    check!(
+        output.success(),
+        "jj status in the mount {when}: {}",
+        output.describe()
+    );
+    let head = stack.head_operation();
+    let stdout = output.stdout_str();
+    if head != before || !stdout.starts_with("The working copy has no changes.\n") {
+        check_clean(stack, start, when);
+        red(format!(
+            "jj status in the mount {when} wrote an operation or listed a change, none under \
+             target/: head {head}, before {before}:\n{stdout}"
+        ));
+    }
+}
+
+/// Every path under `target/` in the mount is a file of `written` with its
+/// bytes (by SHA-256), or a directory that holds one.
+fn check_written(stack: &Stack, written: &BTreeMap<String, Vec<u8>>) {
+    let mut want = BTreeMap::new();
+    for (path, bytes) in written {
+        for dir in Path::new(path).ancestors().skip(1) {
+            if let Some(dir) = dir.to_str().filter(|dir| !dir.is_empty()) {
+                want.insert(dir.to_owned(), "d".to_owned());
+            }
+        }
+        want.insert(path.clone(), format!("f {}", fixture::sha256_hex(bytes)));
+    }
+    let seen: BTreeMap<String, String> = target_manifest(stack)
+        .into_iter()
+        .map(|(path, value)| {
+            let mut fields = value.split(' ');
+            let kind = fields.next().unwrap_or_default();
+            let value = match fields.next_back() {
+                Some(sum) if kind == "f" => format!("f {sum}"),
+                _ => kind.to_owned(),
+            };
+            (path, value)
+        })
+        .collect();
+    let differ: Vec<String> = want
+        .keys()
+        .chain(seen.keys().filter(|path| !want.contains_key(*path)))
+        .filter(|path| want.get(*path) != seen.get(*path))
+        .map(|path| format!("{path}: {:?} -> {:?}", want.get(path), seen.get(path)))
+        .collect();
+    check!(
+        differ.is_empty(),
+        "{} of {} paths under target/ are not what the build wrote (type, SHA-256):\n{}",
+        differ.len(),
+        want.len(),
+        differ[..differ.len().min(10)].join("\n")
+    );
+}
+
 /// The `lost-*` entries in jjfsd's state directory, one per line.
 fn lost_entries(stack: &Stack) -> String {
     let state = stack.jjfsd_state().display().to_string();
@@ -320,11 +589,27 @@ fn check_clean(stack: &Stack, start: &str, when: &str) {
         output.describe()
     );
     let stdout = output.stdout_str();
-    let head = stack.head_operation();
+    check_snapshots(stack, start, &stack.head_operation(), when);
+    let changes = status::changes(&stdout);
+    if changes.iter().any(|line| line.contains(" target/")) {
+        red(format!(
+            "{SNAPSHOTTED}: jj status in the mount {when} lists it:\n{stdout}"
+        ));
+    }
+    check!(
+        stdout.starts_with("The working copy has no changes.\n"),
+        "jj status in the mount {when} is not clean:\n{stdout}"
+    );
+}
+
+/// No snapshot from `start` to `head` holds a path under `target/` (the
+/// [`SNAPSHOTTED`] red) or cargo's temporary directory (a harness error:
+/// the snapshot ran between its creation and its rename).
+fn check_snapshots(stack: &Stack, start: &str, head: &str, when: &str) {
     // Every snapshot first: a later one with paths under target/ must not
     // hide an earlier one of the temporary directory.
     let entries: Vec<(String, String, Vec<String>)> = stack
-        .operations_since(start, &head)
+        .operations_since(start, head)
         .into_iter()
         .map(|op| {
             let commit = stack.working_copy_commit(&op);
@@ -356,16 +641,6 @@ fn check_clean(stack: &Stack, start: &str, when: &str) {
             tracked.first()
         );
     }
-    let changes = status::changes(&stdout);
-    if changes.iter().any(|line| line.contains(" target/")) {
-        red(format!(
-            "{SNAPSHOTTED}: jj status in the mount {when} lists it:\n{stdout}"
-        ));
-    }
-    check!(
-        stdout.starts_with("The working copy has no changes.\n"),
-        "jj status in the mount {when} is not clean:\n{stdout}"
-    );
 }
 
 /// `built` ([`target_manifest`]) has exactly the build's paths and file
