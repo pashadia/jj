@@ -529,6 +529,7 @@ fn settle_applied_with(
                 applied,
                 id,
                 recorded,
+                WritesGo::IntoAt,
                 notices,
             )?;
             return Ok(Some((merged, Some(wc_id))));
@@ -600,6 +601,7 @@ fn settle_applied_with(
                 applied,
                 id,
                 recorded,
+                WritesGo::IntoAt,
                 notices,
             )?;
             Ok(Some((merged, Some(wc_id))))
@@ -655,14 +657,43 @@ struct WcRecord<'a> {
 /// brings the mount to `@`.
 ///
 /// If the writes went into `@` (`base_tree`, without `writes_elsewhere`),
-/// they go where
+/// `goes` says where. [`WritesGo::IntoAt`] (jjfsd applied the snapshot's
+/// checkout, so the mount was showing those writes): where
 /// [`record_writes`] puts writes made on that commit (see [`choose_target`]):
 /// into `@` if `@` is still that change or descends from it, else into that
 /// change, with the same notice (`@` moved elsewhere, as with `jj edit`).
-/// They are merged three ways: the target's tree, the tree they were made
-/// on, and the snapshot's tree. If that gives the very commit the snapshot
-/// wrote (the target is the commit it rewrote, unchanged), writing it again
-/// would fail: the operation is merged with the head instead, as below.
+/// [`WritesGo::IntoTheirChange`] (jjfsd didn't apply it, and restarted
+/// without the writes): into that change even if `@` descends from it,
+/// since the snapshot had recorded them there already, and `@` is a child
+/// that [`rebase_descendants`](jj_lib::repo::MutableRepo::rebase_descendants)
+/// moves onto the rewritten change. If that change is immutable (and not
+/// `@`), they go into `@` instead, as with [`WritesGo::IntoAt`] (see
+/// [`choose_target`]). If the change doesn't have exactly one visible
+/// commit (abandoned, or divergent), the operation is merged with the head
+/// (below): for an abandoned change the writes land in `@`; for a
+/// divergent one the merge adds another divergent commit of the change that
+/// holds the writes, which stays visible. They are merged three ways: the target's tree, the tree
+/// they were made on, and the snapshot's tree.
+///
+/// The usual case, a plain `jj new` in another mount on a change the
+/// snapshot rewrote and nothing has touched since, goes through the merge
+/// with the head too: the target is then the very commit the snapshot wrote
+/// (`same_rewrite`), and writing it again would fail. jj-lib's operation
+/// merge then rebases `@` (D) onto the snapshot's commit, which has the
+/// writes, and keeps the head's `@` (`keep_head_at`), so the writes end up
+/// in their change and `@` is its child.
+///
+/// With [`WritesGo::IntoTheirChange`] the writes are in `@` only by
+/// inheritance; if `@` newly has a conflict after that (the writes conflict
+/// in their change, or `@`'s own changes conflict with them in the rebase),
+/// the warning about conflicts in `@` is given, naming the change they went
+/// into. This holds for the explicit rewrite and for the operation merge.
+///
+/// This is for a restarted jjfsd. After a lost answer with the same jjfsd
+/// instance id (the process is still running), the mount still shows the
+/// writes, and the supersede path records them again into the current `@`
+/// instead (see [`WritesGo::IntoAt`]); after a restart they go back into
+/// their change.
 ///
 /// Otherwise (the writes went into another commit, or the snapshot was a
 /// merge with the head), the operation is merged with the head. On a
@@ -688,6 +719,7 @@ fn merge_after_move(
     applied: &Pending,
     id: &OperationId,
     recorded: &WcRecord<'_>,
+    goes: WritesGo,
     notices: &mut Vec<String>,
 ) -> Result<(OperationId, CommitId), DaemonError> {
     let operation = repo_loader.load_operation(id).block_on().map_err(backend)?;
@@ -740,7 +772,7 @@ fn merge_after_move(
                     commit: target,
                     at,
                     on_top,
-                } = choose_target(&head, immutability, successor, &head_wc)?;
+                } = choose_target(&head, immutability, successor, &head_wc, goes)?;
                 let new_tree = MergedTree::merge(Merge::from_vec(vec![
                     (target.tree(), target.conflict_label()),
                     (base_tree.clone(), "the mount's base".to_owned()),
@@ -799,7 +831,22 @@ fn merge_after_move(
                         written_paths(&as_strs(&changed())),
                     ));
                 }
-                if !at {
+                // The rewrite rebased `@` onto the change (`jj new` in another
+                // mount, [`WritesGo::IntoTheirChange`]), and `@` newly has a
+                // conflict: the writes conflict in the change, or `@`'s own
+                // changes conflict with them in the rebase.
+                let inherited = !at
+                    && !on_top
+                    && !head_wc.has_conflict()
+                    && wc_commit_of(tx.repo().view(), name)
+                        .and_then(|id| tx.repo().store().get_commit(&id).map_err(backend))?
+                        .has_conflict();
+                if inherited {
+                    notice = Some(writes_conflict_in_their_change(
+                        &as_strs(&changed()),
+                        &written_to,
+                    ));
+                } else if !at {
                     let place = if on_top {
                         "a new commit on top of the immutable commit of the change they were made \
                          on"
@@ -859,12 +906,27 @@ fn merge_after_move(
                 });
                 if let Some((written, place)) = writes_in {
                     let written_to = one_visible(&merged, written.change_id())?.unwrap_or(written);
-                    if *written_to.id() != wc_commit_of(merged.view(), name)? {
-                        notice = Some(went_elsewhere(
-                            &as_strs(&changed()),
-                            &written_to,
-                            place.place(),
-                        ));
+                    let merged_wc_id = wc_commit_of(merged.view(), name)?;
+                    if *written_to.id() != merged_wc_id {
+                        // The writes went into their change, and jj-lib
+                        // rebased `@` onto it: if `@` newly has a conflict,
+                        // the same warning as for the explicit rewrite.
+                        let at_conflicts = matches!(place, WritesIn::At | WritesIn::Change)
+                            && !head_wc.has_conflict()
+                            && store
+                                .get_commit(&merged_wc_id)
+                                .map_err(backend)?
+                                .has_conflict()
+                            && merged
+                                .index()
+                                .is_ancestor(written_to.id(), &merged_wc_id)
+                                .block_on()
+                                .map_err(backend)?;
+                        notice = Some(if at_conflicts {
+                            writes_conflict_in_their_change(&as_strs(&changed()), &written_to)
+                        } else {
+                            went_elsewhere(&as_strs(&changed()), &written_to, place.place())
+                        });
                     }
                 }
                 merged
@@ -1464,9 +1526,21 @@ fn settle_on_snapshot_base(
 /// meanwhile, or the working copy's tree).
 ///
 /// A snapshot's operation that isn't published may hold writes that jjfsd
-/// retired before it restarted: they are merged into the current `@` (see
-/// [`merge_after_move`]), so that they are never left only in an
-/// unpublished operation; the next snapshot brings the mount to `@`. If
+/// retired before it restarted: they are merged (see [`merge_after_move`]),
+/// so that they are never left only in an unpublished operation. Writes
+/// the snapshot recorded into `@` (the record has the tree they were made
+/// on, and the commit they went into) go back into that change, if it has
+/// one visible commit at head, even though `@` has moved to a descendant
+/// of it since (`jj new` in another mount, [`WritesGo::IntoTheirChange`]):
+/// the change is rewritten with them, and its descendants, `@` included,
+/// are rebased onto it. They didn't go into the new `@`, which the mount
+/// never showed them in; a write made after that `jj new` is another case,
+/// and goes into the new `@`. If the change is abandoned, or the record
+/// has no base tree or commit (one written by an older jj-daemon), they are merged into the current `@` instead; so are they if
+/// the change is immutable (and not `@`). If the change is abandoned, they
+/// land in `@`. If it is divergent, the operation merge adds another
+/// divergent commit of it that holds the writes, and they stay visible
+/// there, not in `@`. The next snapshot brings the mount to `@`. If
 /// jjfsd serves the tree of `@` before that merge (`served`, as a restarted
 /// jjfsd does), or any other tree in the store (`@` moved again after
 /// jjfsd restarted), the working copy then records that tree with the new
@@ -1575,6 +1649,7 @@ fn drop_unsettled_record(
                 &pending,
                 id,
                 &recorded,
+                WritesGo::IntoTheirChange,
                 notices,
             )?;
             if let Some(served_tree) = served_tree {
@@ -1624,11 +1699,12 @@ fn stored_tree(store: &Arc<jj_lib::store::Store>, root: &[u8]) -> Option<MergedT
 }
 
 /// Logs that [`drop_unsettled`] merged the writes of pending operation `id`
-/// into `@`, in operation `merged`.
+/// (into the change they were recorded in, or into `@`, see
+/// [`merge_after_move`]), in operation `merged`.
 fn log_merged_unsettled(key: &WorkspaceKey, id: &OperationId, merged: &OperationId) {
     eprintln!(
         "jj-daemon: workspace {} of repository {}: jjfsd serves another tree than the pending \
-         snapshot's (operation {}); its writes are merged into @ (operation {})",
+         snapshot's (operation {}); its writes are merged (operation {})",
         key.1,
         key.0,
         id.hex(),
@@ -2449,7 +2525,13 @@ fn record_writes(
         let target = match &visible[..] {
             [successor] => {
                 let successor = store.get_commit(successor).map_err(backend)?;
-                Some(choose_target(&head, immutability, successor, head_wc)?)
+                Some(choose_target(
+                    &head,
+                    immutability,
+                    successor,
+                    head_wc,
+                    WritesGo::IntoAt,
+                )?)
             }
             _ => None,
         };
@@ -2981,12 +3063,28 @@ impl Immutability<'_> {
     }
 }
 
+/// Where a snapshot's writes that went into `@` go when `@` moved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritesGo {
+    /// The mount applied the snapshot's checkout and showed the writes, or
+    /// they are made now: they follow `@`.
+    IntoAt,
+    /// The mount never showed them (jjfsd restarted, and the snapshot's
+    /// checkout was never applied): they were recorded into the change
+    /// `@` was then, and stay there.
+    IntoTheirChange,
+}
+
 /// Where to merge writes made on a commit whose change has one visible
 /// commit, `successor`, at head:
 ///
-/// * `@` if it is `successor` or descends from it (`jj commit` or `jj new`
-///   in another mount): the writes belong to `@`, and `successor` (which
-///   may be bookmarked or pushed by now) stays as it is;
+/// * `@` if it is `successor`, or, with [`WritesGo::IntoAt`], descends from
+///   it (`jj commit` or `jj new` in another mount): the writes belong to
+///   `@`, and `successor` (which may be bookmarked or pushed by now) stays
+///   as it is. With [`WritesGo::IntoTheirChange`] a descendant `@` doesn't
+///   take them: `successor` does, and `@` is rebased onto its rewrite;
+///   unless `successor` is immutable: they then fall back to `@`, as with
+///   [`WritesGo::IntoAt`];
 /// * else `successor`: `@` moved to an unrelated commit (`jj edit`), and as
 ///   in stock jj, the writes go into the change they were made on;
 /// * a target that is not the workspace's `@` is never rewritten when it
@@ -2998,12 +3096,25 @@ fn choose_target(
     immutability: &Immutability<'_>,
     successor: Commit,
     wc: &Commit,
+    goes: WritesGo,
 ) -> Result<Target, DaemonError> {
+    // The owner's rule: writes that go back into their change fall back to
+    // `@` when that change can't take them (it is immutable and not `@`),
+    // exactly as [`WritesGo::IntoAt`] does.
+    let goes = if goes == WritesGo::IntoTheirChange
+        && successor.id() != wc.id()
+        && immutability.is_immutable(head, &successor)
+    {
+        WritesGo::IntoAt
+    } else {
+        goes
+    };
     let wc_descends = head
         .index()
         .is_ancestor(successor.id(), wc.id())
         .block_on()
-        .map_err(backend)?;
+        .map_err(backend)?
+        && (goes == WritesGo::IntoAt || successor.id() == wc.id());
     let (commit, at) = if wc_descends {
         (wc.clone(), true)
     } else {
@@ -3090,6 +3201,20 @@ fn kept(
             text,
         })
         .collect()
+}
+
+/// The warning that the writes went into the change `@` is built on, and
+/// `@` now has conflicts, whether the writes conflict in that change or `@`'s
+/// own changes conflict with them in the rebase.
+fn writes_conflict_in_their_change(paths: &[&str], written_to: &Commit) -> String {
+    format!(
+        "{WARNING}The mount's writes ({}) went into commit {} (change {}), which @ is built on, \
+         and conflict with changes made in another mount or workspace, there or in @, so \
+         {CONFLICTS}, which the mount shows with markers",
+        written_paths(paths),
+        short_hex(&written_to.id().hex()),
+        short_hex(&written_to.change_id().reverse_hex()),
+    )
 }
 
 /// The notice for writes that went into `written_to`, at `place`, instead

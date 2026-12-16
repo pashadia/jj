@@ -1728,6 +1728,151 @@ async fn test_lost_writes_survive_a_jj_daemon_restart_before_the_attach() {
     until_recorded_at_head(&harness).await;
 }
 
+/// The review's case on the old code: a snapshot on C records `f`, its
+/// checkout answer is lost and jjfsd crashes. Meanwhile another mount
+/// writes `x` into C and runs `jj new`, so `@` is D, a child of C, with a
+/// third tree (neither the one `f` was written on nor the snapshot's). A
+/// fresh jjfsd (another instance id) attaches on D's tree and reports
+/// nothing: `f` must be at head, in C's change, recorded once (D stays
+/// empty).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restart_on_a_third_tree_after_jj_new_elsewhere_keeps_the_writes() {
+    let harness = Harness::new().await;
+    let c = harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let old_root = ScriptedJjfsd::listed_root(&harness).await;
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, old_root.clone(), ONE)
+        .await
+        .unwrap();
+    let entry = written(&mut jjfsd, "f", b"f\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    let stranded = pending_operation(&harness).expect("the snapshot's operation is pending");
+
+    // Another mount: a snapshot writes `x` into C, then `jj new`.
+    let store = harness.repo().store().clone();
+    let c2 = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("o", Content::File(b"o\n")), ("x", Content::File(b"x\n"))],
+    ));
+    assert_eq!(c2.change_id(), c.change_id());
+    let repo = harness.repo();
+    let mut tx = repo.start_transaction();
+    let d = tx
+        .repo_mut()
+        .new_commit(vec![c2.id().clone()], c2.tree())
+        .write()
+        .block_on()
+        .unwrap();
+    tx.repo_mut()
+        .set_wc_commit(
+            jj_lib::ref_name::WorkspaceName::DEFAULT.to_owned(),
+            d.id().clone(),
+        )
+        .unwrap();
+    tx.commit("test: jj new elsewhere").block_on().unwrap();
+    let third = root_of(&d.tree());
+    assert_ne!(third, old_root);
+    assert_ne!(third, request.root_tree_id);
+
+    // jjfsd restarts on `@`'s tree at head, holding nothing.
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, third, TWO)
+        .await
+        .expect("the attach was refused");
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(
+        pending_operation(&harness),
+        None,
+        "{stranded:?} still pending"
+    );
+
+    let repo = harness.repo();
+    let [c_now] = &visible_of_change(&harness, &c)[..] else {
+        panic!(
+            "C is divergent or gone: {:?}",
+            visible_of_change(&harness, &c)
+        );
+    };
+    let c_now = repo.store().get_commit(c_now).unwrap();
+    let c_tree = c_now.tree();
+    assert!(!c_tree.has_conflict());
+    assert_eq!(served_text(&c_tree, "f"), "f\n", "f is not in C's change");
+    assert_eq!(
+        served_text(&c_tree, "x"),
+        "x\n",
+        "the other mount's x is lost"
+    );
+    let wc = harness.wc_commit();
+    assert_eq!(wc.change_id(), d.change_id(), "@ is still D");
+    assert_eq!(wc.parent_ids(), [c_now.id().clone()], "D is on C");
+    assert_eq!(
+        wc.tree().tree_ids_and_labels(),
+        c_tree.tree_ids_and_labels(),
+        "D isn't empty: f recorded twice?"
+    );
+    until_recorded_at_head(&harness).await;
+    assert_eq!(jjfsd.root, root_of(&wc.tree()), "the mount shows @");
+}
+
+/// As above, but another mount abandons C instead of running `jj new`, so
+/// the change the writes were made in is gone when the fresh jjfsd attaches:
+/// they are merged into the current `@`, and nothing is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restart_after_the_change_was_abandoned_elsewhere_merges_into_at() {
+    let harness = Harness::new().await;
+    let c = harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let old_root = ScriptedJjfsd::listed_root(&harness).await;
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, old_root.clone(), ONE)
+        .await
+        .unwrap();
+    let entry = written(&mut jjfsd, "f", b"f\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    let ToJjfsd::CheckoutRequest(_) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    let stranded = pending_operation(&harness).expect("the snapshot's operation is pending");
+
+    // Another mount abandons C, which was `@`: jj makes a new `@`.
+    let repo = harness.repo();
+    let mut tx = repo.start_transaction();
+    tx.repo_mut().record_abandoned_commit(&c);
+    tx.repo_mut().rebase_descendants().block_on().unwrap();
+    tx.commit("test: abandon elsewhere").block_on().unwrap();
+    assert!(
+        visible_of_change(&harness, &c).is_empty(),
+        "C is still visible"
+    );
+    let at = harness.wc_commit();
+    assert_ne!(at.change_id(), c.change_id());
+    assert_ne!(at.id(), c.id());
+
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, root_of(&at.tree()), TWO)
+        .await
+        .expect("the attach was refused");
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(
+        pending_operation(&harness),
+        None,
+        "{stranded:?} still pending"
+    );
+    let wc = harness.wc_commit();
+    assert_eq!(served_text(&wc.tree(), "f"), "f\n", "the writes are lost");
+    assert_eq!(served_text(&wc.tree(), "o"), "o\n", "the writes are lost");
+    until_recorded_at_head(&harness).await;
+    assert_eq!(jjfsd.root, root_of(&wc.tree()), "the mount shows @");
+}
+
 /// O deletes `a` and writes `b.txt` = v1, from the jjfsd process ONE, and
 /// its retiring checkout fails without being uncertain: `fail` makes it
 /// fail once the snapshot is answered. Returns jjfsd if it is still
@@ -9717,4 +9862,355 @@ async fn test_second_edit_after_two_publish_failures_keeps_the_first() {
     );
     until_recorded_at_head(&harness).await;
     jjfsd.expect_no_request().await;
+}
+
+// ---- the stranded snapshot's writes, after `jj new` in another mount ----
+
+/// Strands a snapshot on C that records `f`. Returns C.
+async fn strand_writing_f(harness: &Harness) -> jj_lib::commit::Commit {
+    let c = harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let old_root = ScriptedJjfsd::listed_root(harness).await;
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(harness, old_root, ONE)
+        .await
+        .unwrap();
+    let entry = written(&mut jjfsd, "f", b"f\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    let ToJjfsd::CheckoutRequest(_) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    assert!(pending_operation(harness).is_some());
+    c
+}
+
+fn tree_has(tree: &jj_lib::merged_tree::MergedTree, path: &str) -> bool {
+    tree.path_value(RepoPath::from_internal_string(path).unwrap())
+        .block_on()
+        .unwrap()
+        .is_present()
+}
+
+/// `jj new` on `parent` elsewhere; returns D.
+fn jj_new_on(harness: &Harness, parent: &jj_lib::commit::Commit) -> jj_lib::commit::Commit {
+    let repo = harness.repo();
+    let mut tx = repo.start_transaction();
+    let d = tx
+        .repo_mut()
+        .new_commit(vec![parent.id().clone()], parent.tree())
+        .write()
+        .block_on()
+        .unwrap();
+    tx.repo_mut()
+        .set_wc_commit(
+            jj_lib::ref_name::WorkspaceName::DEFAULT.to_owned(),
+            d.id().clone(),
+        )
+        .unwrap();
+    tx.commit("test: jj new elsewhere").block_on().unwrap();
+    d
+}
+
+/// Commits at head (visible heads and ancestors, short walk) that have `f`.
+fn visible_with(harness: &Harness, path: &str) -> Vec<jj_lib::commit::Commit> {
+    let repo = harness.repo();
+    let mut out = vec![];
+    let mut todo: Vec<_> = repo.view().heads().iter().cloned().collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id.clone()) || id == *repo.store().root_commit_id() {
+            continue;
+        }
+        let commit = repo.store().get_commit(&id).unwrap();
+        if tree_has(&commit.tree(), path) {
+            out.push(commit.clone());
+        }
+        todo.extend(commit.parent_ids().iter().cloned());
+    }
+    out
+}
+
+/// The usual case: `jj new` elsewhere on C, which nothing has touched since
+/// the snapshot. C is the very commit the snapshot rewrote, so the writes go
+/// through the operation merge: `f` is in C, and `@` (D) is rebased onto it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restart_after_plain_jj_new_elsewhere_puts_the_writes_in_their_change() {
+    let harness = Harness::new().await;
+    let c = strand_writing_f(&harness).await;
+    let d = jj_new_on(&harness, &c);
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, root_of(&d.tree()), TWO)
+        .await
+        .unwrap();
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(pending_operation(&harness), None);
+    let wc = harness.wc_commit();
+    let cs = visible_of_change(&harness, &c);
+    let [c_now] = &cs[..] else {
+        panic!("C divergent or gone: {cs:?}")
+    };
+    let c_now = harness.repo().store().get_commit(c_now).unwrap();
+    assert!(tree_has(&c_now.tree(), "f"), "f not in C");
+    assert_eq!(wc.change_id(), d.change_id(), "@ is not D");
+    assert_eq!(
+        wc.parent_ids(),
+        [c_now.id().clone()],
+        "D not rebased onto C"
+    );
+    assert_eq!(
+        wc.tree().tree_ids_and_labels(),
+        c_now.tree().tree_ids_and_labels()
+    );
+    until_recorded_at_head(&harness).await;
+    assert_eq!(jjfsd.root, root_of(&wc.tree()));
+}
+
+/// C is immutable by the time the fresh jjfsd attaches, and was written to
+/// since the snapshot: the writes can't go into C, so they fall back to `@`,
+/// as before: `f` is in `@` and in the mount, and in no other commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restart_after_jj_new_elsewhere_writes_go_into_at_if_their_change_is_immutable() {
+    let harness = Harness::new().await;
+    let _c = strand_writing_f(&harness).await;
+    let store = harness.repo().store().clone();
+    let c2 = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("o", Content::File(b"o\n")), ("x", Content::File(b"x\n"))],
+    ));
+    let d = jj_new_on(&harness, &c2);
+    tag(&harness, &c2);
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, root_of(&d.tree()), TWO)
+        .await
+        .unwrap();
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(pending_operation(&harness), None);
+    let wc = harness.wc_commit();
+    assert_eq!(wc.change_id(), d.change_id(), "@ is not D");
+    assert_eq!(wc.parent_ids(), [c2.id().clone()]);
+    assert!(tree_has(&wc.tree(), "f"), "f not in @");
+    assert!(!tree_has(&c2.tree(), "f"));
+    // Compare commit ids, not changes: the seeded change-id RNG can give a
+    // new commit C's change id.
+    let with_f: Vec<_> = visible_with(&harness, "f")
+        .iter()
+        .map(|c| c.id().clone())
+        .collect();
+    assert_eq!(with_f, [wc.id().clone()], "f in a commit besides @");
+    until_recorded_at_head(&harness).await;
+    assert_eq!(jjfsd.root, root_of(&wc.tree()));
+}
+
+/// The same, with C unchanged since the snapshot (so the operation merge
+/// would otherwise take it): the writes go into `@`, not into C.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restart_after_jj_new_elsewhere_writes_go_into_at_if_unchanged_change_is_immutable() {
+    let harness = Harness::new().await;
+    let c = strand_writing_f(&harness).await;
+    let d = jj_new_on(&harness, &c);
+    tag(&harness, &c);
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, root_of(&d.tree()), TWO)
+        .await
+        .unwrap();
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(pending_operation(&harness), None);
+    let wc = harness.wc_commit();
+    assert_eq!(wc.change_id(), d.change_id(), "@ is not D");
+    assert!(tree_has(&wc.tree(), "f"), "f not in @");
+    assert!(!tree_has(&c.tree(), "f"));
+    let with_f: Vec<_> = visible_with(&harness, "f")
+        .iter()
+        .map(|c| c.id().clone())
+        .collect();
+    assert_eq!(with_f, [wc.id().clone()], "f in a commit besides @");
+    until_recorded_at_head(&harness).await;
+    assert_eq!(jjfsd.root, root_of(&wc.tree()));
+}
+
+/// C is divergent at head and `@` a child of one side: the operation merge
+/// adds another divergent commit of C holding the writes. They stay visible.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restart_after_jj_new_elsewhere_keeps_the_writes_visible_if_their_change_is_divergent()
+{
+    let harness = Harness::new().await;
+    let c = strand_writing_f(&harness).await;
+    let store = harness.repo().store().clone();
+    let repo = harness.repo();
+    let mut sides = vec![];
+    for name in ["x", "y"] {
+        let mut tx = repo.start_transaction();
+        let tree = crate::vfs::testutil::write_tree(
+            &store,
+            &[("o", Content::File(b"o\n")), (name, Content::File(b"1\n"))],
+        );
+        let side = async {
+            tx.repo_mut()
+                .rewrite_commit(&c)
+                .await
+                .set_tree(tree)
+                .write()
+                .await
+        }
+        .block_on()
+        .unwrap();
+        tx.repo_mut().rebase_descendants().block_on().unwrap();
+        tx.commit("test: rewrite C").block_on().unwrap();
+        sides.push(side);
+    }
+    assert_eq!(visible_of_change(&harness, &c).len(), 2, "not divergent");
+    let d = jj_new_on(&harness, &sides[0]);
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, root_of(&d.tree()), TWO)
+        .await
+        .unwrap();
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_eq!(pending_operation(&harness), None);
+    assert!(!visible_with(&harness, "f").is_empty(), "f lost");
+    until_recorded_at_head(&harness).await;
+}
+
+/// Another mount writes `f` differently into C, then `jj new`: the stranded
+/// `f` conflicts in C, and D (`@`) inherits the conflict by the rebase. The
+/// warning about conflicts in `@` is given, and says the writes went into C.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restart_after_jj_new_elsewhere_warns_if_the_writes_conflict_in_their_change() {
+    let harness = Harness::new().await;
+    let c = strand_writing_f(&harness).await;
+    let store = harness.repo().store().clone();
+    let c2 = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[
+            ("o", Content::File(b"o\n")),
+            ("f", Content::File(b"other\n")),
+        ],
+    ));
+    let d = jj_new_on(&harness, &c2);
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, root_of(&d.tree()), TWO)
+        .await
+        .unwrap();
+    // The attach merges the writes and queues the notice for the next command.
+    let notices = harness.queued_notices();
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    let wc = harness.wc_commit();
+    assert_eq!(wc.change_id(), d.change_id(), "@ is not D");
+    assert!(wc.tree().has_conflict(), "@ didn't inherit the conflict");
+    let cs = visible_of_change(&harness, &c);
+    assert_eq!(cs.len(), 1, "{cs:?}");
+    let c_now = harness.repo().store().get_commit(&cs[0]).unwrap();
+    assert!(c_now.tree().has_conflict(), "C has no conflict");
+    let [notice] = &notices[..] else {
+        panic!("{notices:?}")
+    };
+    assert!(notice.starts_with("Warning: "), "{notice}");
+    assert!(notice.contains("@ now has conflicts"), "{notice}");
+    assert!(notice.contains("which @ is built on"), "{notice}");
+    assert!(
+        notice.contains(&c_now.id().hex()[..12]) || notice.contains(&c_now.id().hex()[..8]),
+        "{notice}"
+    );
+}
+
+/// Plain `jj new` on C (untouched since the snapshot), then the other mount
+/// writes `f` differently into D (`@`). The stranded `f` goes into C through
+/// the operation merge, and D's rebase onto it conflicts on `f`. `@` newly has
+/// conflicts, so the warning is given, and no write is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restart_after_plain_jj_new_elsewhere_warns_if_the_writes_conflict_in_the_rebase() {
+    let harness = Harness::new().await;
+    let c = strand_writing_f(&harness).await;
+    let _d = jj_new_on(&harness, &c);
+    let store = harness.repo().store().clone();
+    let d2 = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[
+            ("o", Content::File(b"o\n")),
+            ("f", Content::File(b"other\n")),
+        ],
+    ));
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, root_of(&d2.tree()), TWO)
+        .await
+        .unwrap();
+    let notices = harness.queued_notices();
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_conflicted_f_with_both_sides(&harness);
+    assert_one_rebase_conflict_notice(&notices);
+}
+
+/// As above, but C was also written to (`x`) before `jj new`, so the explicit
+/// rewrite path runs: C takes `f` cleanly, and D's rebase conflicts.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restart_after_rewritten_jj_new_elsewhere_warns_if_the_writes_conflict_in_the_rebase()
+{
+    let harness = Harness::new().await;
+    let _c = strand_writing_f(&harness).await;
+    let store = harness.repo().store().clone();
+    let c2 = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("o", Content::File(b"o\n")), ("x", Content::File(b"x\n"))],
+    ));
+    let _d = jj_new_on(&harness, &c2);
+    let d2 = harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[
+            ("o", Content::File(b"o\n")),
+            ("x", Content::File(b"x\n")),
+            ("f", Content::File(b"other\n")),
+        ],
+    ));
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, root_of(&d2.tree()), TWO)
+        .await
+        .unwrap();
+    let notices = harness.queued_notices();
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, vec![]).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert_conflicted_f_with_both_sides(&harness);
+    assert_one_rebase_conflict_notice(&notices);
+}
+
+/// `@` has `f` conflicted, with the stranded write and the other mount's
+/// write as its two sides: nothing was lost.
+fn assert_conflicted_f_with_both_sides(harness: &Harness) {
+    use futures::AsyncReadExt as _;
+    let wc = harness.wc_commit();
+    assert!(wc.tree().has_conflict(), "@ has no conflict");
+    let value = wc
+        .tree()
+        .path_value(RepoPath::from_internal_string("f").unwrap())
+        .block_on()
+        .unwrap();
+    assert!(!value.is_resolved(), "f is not conflicted in @");
+    let mut contents = vec![];
+    for id in value.iter().flatten() {
+        if let TreeValue::File { id, .. } = id {
+            let mut bytes = vec![];
+            harness
+                .repo()
+                .store()
+                .read_file(RepoPath::from_internal_string("f").unwrap(), id)
+                .block_on()
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .block_on()
+                .unwrap();
+            contents.push(bytes);
+        }
+    }
+    assert!(contents.contains(&b"f\n".to_vec()), "{contents:?}");
+    assert!(contents.contains(&b"other\n".to_vec()), "{contents:?}");
+}
+
+/// Exactly one notice: the warning that the writes went into the change `@`
+/// is built on, and `@` now has conflicts.
+fn assert_one_rebase_conflict_notice(notices: &[String]) {
+    let [notice] = notices else {
+        panic!("{notices:#?}")
+    };
+    assert!(notice.starts_with("Warning: "), "{notice}");
+    assert!(notice.contains(super::CONFLICTS), "{notice}");
+    assert!(notice.contains("which @ is built on"), "{notice}");
 }
