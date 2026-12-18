@@ -97,6 +97,11 @@ struct ServeArgs {
     /// another to end fails, and jjfsd retries it later. 1 GiB by default.
     #[arg(long, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
     max_upload_bytes_in_flight: Option<u64>,
+    /// Keep no file content across reads: download each file that jjfsd
+    /// reads from jj-server for that read, and delete it after (except the
+    /// latest one).
+    #[arg(long)]
+    no_content_cache: bool,
 }
 
 impl ServeArgs {
@@ -123,9 +128,12 @@ impl ServeArgs {
             Some(size) => size,
             None => defaults.max_bytes.min(largest),
         };
+        let mut content_cache = jj_daemon::ContentCacheOptions::default();
+        content_cache.persistent = !self.no_content_cache;
         Ok(jj_daemon::ServeOptions::default()
             .with_head_poll(self.head_poll_interval.unwrap_or_default())
-            .with_uploads(uploads))
+            .with_uploads(uploads)
+            .with_content_cache(content_cache))
     }
 }
 

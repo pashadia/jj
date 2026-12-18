@@ -17,6 +17,7 @@
 //!
 //! No call takes the workspace lock: the stores come from [`super::loaded`].
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -42,6 +43,7 @@ use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjects;
 use jjfsd_proto::v1alpha::vfs_objects_server::VfsObjectsServer;
 use pollster::FutureExt as _;
+use tokio::io::AsyncWriteExt as _;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Request;
@@ -51,6 +53,9 @@ use tonic::Streaming;
 use tracing::Instrument as _;
 
 use super::blocking;
+use super::content_cache;
+use super::content_cache::ContentCache;
+use super::content_cache::Download;
 use super::loaded;
 use super::required_workspace;
 use crate::registry;
@@ -391,132 +396,524 @@ fn cache_server_sizes(
     }
 }
 
-/// [`send_server_range_counted`], without counting the read.
-#[cfg(test)]
-async fn send_server_range(
-    server: &JjServerBackend,
-    path: &RepoPath,
-    id: &FileId,
-    offset: u64,
-    length: Option<u64>,
-    tx: tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
-) -> Result<(), Status> {
-    send_server_range_counted(server, path, id, offset, length, None, tx, None).await
+/// A file to read, in a workspace's store.
+#[derive(Clone)]
+pub(super) struct Source {
+    pub daemon: Arc<Daemon>,
+    pub store: Arc<Store>,
+    pub path: RepoPathBuf,
+    pub id: FileId,
 }
 
-/// Sends `length` bytes of file `id` from byte `offset`, or to the end of the
-/// file if `length` is `None`, as jj-server streams them: only that range is
-/// fetched, and the first chunk goes out before the last arrives. Chunks that
-/// are ready together go out in one message of up to `MAX_CHUNK_BYTES`. Stops
-/// as soon as the receiver goes away, even while jj-server sends nothing.
-/// The read counts as one fetch of the file in `stats`, if given, with the
-/// bytes jj-server sent. `size` is the file's size, if known: with it, jj-server
-/// checks a whole-file read as it streams, however large the file is. Without
-/// it, jj-server buffers a read from 0 with no `length` to check it, and ends
-/// the read of a file over 512 MiB with an error.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a read's range, size, channel and stats"
-)]
-async fn send_server_range_counted(
-    server: &JjServerBackend,
-    path: &RepoPath,
-    id: &FileId,
-    offset: u64,
-    length: Option<u64>,
-    size: Option<u64>,
-    tx: tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
-    stats: Option<&crate::stats::Stats>,
-) -> Result<(), Status> {
-    let chunks = server
-        .read_file_range(path, id, offset, length, size)
-        .await
-        .map_err(backend_status)?;
-    // Counted once per call, with the bytes jj-server sends.
-    let fetched = stats.map(|stats| stats.fetch(path.as_internal_file_string()));
-    let mut chunks = std::pin::pin!(coalesce(chunks));
+/// The name of the content cache's namespace for `store`'s backing
+/// repository: the jj-server repository, or the Git repository. `None` for
+/// other backends, whose files are never cached. File ids are content
+/// hashes, checked on every download, so a namespace only keeps
+/// repositories apart.
+fn namespace_of(store: &Store) -> Option<String> {
+    let name = if let Some(server) = store.backend_impl::<JjServerBackend>() {
+        format!("jj-server\0{}\0{}", server.project_id(), server.repo_id())
+    } else {
+        let git = store.backend_impl::<GitBackend>()?;
+        format!("git\0{}", git.git_repo_path().display())
+    };
+    Some(content_cache::namespace(&name))
+}
+
+/// A file read through the content cache.
+pub(super) struct Route {
+    cache: Arc<ContentCache>,
+    key: content_cache::Key,
+    /// The file's size, if known: the cache's entry first, as `SizeCache`
+    /// may have dropped the size.
+    known_size: Option<u64>,
+}
+
+/// Whether a read of `source` goes through the content cache: a jj-server
+/// file always, a Git one from the cache's `min_local_bytes` up. A
+/// jj-server file can't be read without the cache.
+fn cache_route(source: &Source) -> Result<Option<Route>, Status> {
+    let is_server = source.store.backend_impl::<JjServerBackend>().is_some();
+    let Some(namespace) = namespace_of(&source.store) else {
+        return Ok(None);
+    };
+    let cache = match source.daemon.vfs.content_cache() {
+        Ok(cache) => cache,
+        Err(status) if is_server => return Err(status),
+        Err(_) => return Ok(None),
+    };
+    let key = (namespace, source.id.clone());
+    let known_size = cache.size_of(&key).or_else(|| {
+        Sizes::new(&source.daemon, &source.store)
+            .known(&source.id)
+            .ok()
+            .flatten()
+    });
+    if !is_server && !known_size.is_some_and(|size| cache.caches_local(size)) {
+        return Ok(None);
+    }
+    Ok(Some(Route {
+        cache,
+        key,
+        known_size,
+    }))
+}
+
+/// What starts the download of `source` into the content cache.
+fn start_download(source: &Source) -> impl Fn(Download) + use<> {
+    let source = source.clone();
+    move |mut download| {
+        let source = source.clone();
+        if source.store.backend_impl::<JjServerBackend>().is_some() {
+            // The file work runs on the blocking pool; `download` keeps the
+            // entry until `finish` returns.
+            tokio::spawn(
+                async move {
+                    let Ok((mut download, file)) = tokio::task::spawn_blocking(move || {
+                        let file = download.create_file();
+                        (download, file)
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+                    let result = match file {
+                        Ok(file) => server_download(&mut download, file, &source).await,
+                        Err(status) => Err(status),
+                    };
+                    tokio::task::spawn_blocking(move || download.finish(result))
+                        .await
+                        .ok();
+                }
+                .instrument(tracing::Span::current()),
+            );
+        } else {
+            tokio::task::spawn_blocking(crate::telemetry::in_current_span(move || {
+                let result = store_download(&mut download, &source);
+                download.finish(result);
+            }));
+        }
+    }
+}
+
+/// Waits at most `stall` for the download to have to stop; returns why.
+async fn stopped_or_stalled(download: &Download, stall: Duration) -> Status {
+    tokio::select! {
+        status = download.stopped() => status,
+        () = tokio::time::sleep(stall) => Status::unavailable(format!(
+            "jj-server sent nothing for {} s",
+            stall.as_secs_f64()
+        )),
+    }
+}
+
+/// Downloads the jj-server file `source` into `file`, `download`'s file: the
+/// whole file, which jj-server-lib checks against its id at the end (with the
+/// size known as it streams; without it, up to 512 MiB). The only place that
+/// reads file content from jj-server. Counts one fetch, with the bytes
+/// written. Returns the file's size.
+async fn server_download(
+    download: &mut Download,
+    file: std::fs::File,
+    source: &Source,
+) -> Result<u64, Status> {
+    let server = source
+        .store
+        .backend_impl::<JjServerBackend>()
+        .expect("a jj-server store");
+    let mut file = tokio::fs::File::from_std(file);
+    let stall = download.stall_timeout();
+    let mut setup =
+        std::pin::pin!(server.read_file_range(&source.path, &source.id, 0, None, download.size()));
+    let mut chunks = tokio::select! {
+        chunks = &mut setup => chunks.map_err(backend_status)?,
+        status = stopped_or_stalled(download, stall) => {
+            // Dropping the setup wouldn't end the call it started. The entry
+            // stays, leaving, until the call returns, so that no second call
+            // for the file starts while it runs, or for one more stall
+            // timeout at most.
+            download.leave(status.clone());
+            tokio::time::timeout(stall, setup).await.ok();
+            return Err(status);
+        }
+    };
+    let fetched = source
+        .daemon
+        .stats
+        .fetch(source.path.as_internal_file_string());
+    let mut written = 0u64;
     loop {
         let chunk = tokio::select! {
-            // jjfsd gave up: dropping `chunks` ends the read from jj-server.
-            () = tx.closed() => return Ok(()),
             chunk = chunks.next() => chunk,
+            // Dropping `chunks` ends the call.
+            status = stopped_or_stalled(download, stall) => return Err(status),
         };
         let Some(chunk) = chunk else {
-            return Ok(());
+            break;
         };
         let chunk = chunk.map_err(backend_status)?;
-        if let Some(fetched) = &fetched {
-            fetched.add_bytes(chunk.len() as u64);
+        written += chunk.len() as u64;
+        if let Some(size) = download.size()
+            && written > size
+        {
+            return Err(Status::internal(format!(
+                "jj-server sent more than the file's {size} bytes"
+            )));
         }
-        for data in chunk.chunks(jjfsd_proto::MAX_CHUNK_BYTES) {
-            let response = v1alpha::ReadFileResponse {
-                data: data.to_vec(),
+        file.write_all(&chunk)
+            .await
+            .map_err(|err| download.write_error(&err))?;
+        fetched.add_bytes(chunk.len() as u64);
+    }
+    file.flush()
+        .await
+        .map_err(|err| download.write_error(&err))?;
+    check_size(download, written)
+}
+
+/// Downloads the file `source` from the store (the Git backend) into
+/// `download`'s file. Counts one fetch, with the bytes written. Returns the
+/// file's size.
+fn store_download(download: &mut Download, source: &Source) -> Result<u64, Status> {
+    use std::io::Write as _;
+
+    let mut file = download.create_file()?;
+    let download = &*download;
+    let written = async {
+        let mut reader = source
+            .store
+            .read_file(&source.path, &source.id)
+            .await
+            .map_err(backend_status)?;
+        let fetched = source
+            .daemon
+            .stats
+            .fetch(source.path.as_internal_file_string());
+        let mut buffer = vec![0; jjfsd_proto::MAX_CHUNK_BYTES];
+        let mut written = 0u64;
+        loop {
+            if let Some(status) = download.stopping() {
+                return Err(status);
+            }
+            let read = reader.read(&mut buffer).await.map_err(|err| {
+                backend_status(BackendError::ReadFile {
+                    path: source.path.clone(),
+                    id: source.id.clone(),
+                    source: err.into(),
+                })
+            })?;
+            if read == 0 {
+                return Ok(written);
+            }
+            file.write_all(&buffer[..read])
+                .map_err(|err| download.write_error(&err))?;
+            fetched.add_bytes(read as u64);
+            written += read as u64;
+        }
+    }
+    .block_on()?;
+    check_size(download, written)
+}
+
+/// `written`, if it is the size the download expects.
+fn check_size(download: &Download, written: u64) -> Result<u64, Status> {
+    match download.size() {
+        Some(size) if size != written => Err(Status::internal(format!(
+            "the backend sent {written} bytes of a file of {size} bytes"
+        ))),
+        _ => Ok(written),
+    }
+}
+
+/// Sends `length` bytes (all if `None`) of the file `source` from `offset`
+/// on, read from the store: skips to the offset. Blocks.
+fn serve_store(
+    source: Source,
+    offset: u64,
+    length: Option<u64>,
+    tx: &tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
+) {
+    let Source {
+        daemon,
+        store,
+        path,
+        id,
+    } = source;
+    let mut remaining = length.unwrap_or(u64::MAX);
+    let result = async {
+        let mut reader = store.read_file(&path, &id).await.map_err(backend_status)?;
+        // Counted once per call, with every byte read from the
+        // store, the skipped ones included.
+        let fetched = daemon.stats.fetch(path.as_internal_file_string());
+        let read_error = |err: std::io::Error| {
+            backend_status(BackendError::ReadFile {
+                path: path.clone(),
+                id: id.clone(),
+                source: err.into(),
+            })
+        };
+        // Skip to the offset.
+        let mut skip = offset;
+        let mut buffer = vec![0; jjfsd_proto::MAX_CHUNK_BYTES];
+        while skip > 0 {
+            let want = usize::try_from(skip)
+                .unwrap_or(usize::MAX)
+                .min(buffer.len());
+            let read = reader.read(&mut buffer[..want]).await.map_err(read_error)?;
+            if read == 0 {
+                return Ok(());
+            }
+            fetched.add_bytes(read as u64);
+            skip -= read as u64;
+        }
+        while remaining > 0 {
+            // Fill a whole chunk, so that chunks are as large as allowed.
+            let want = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(buffer.len());
+            let mut filled = 0;
+            while filled < want {
+                let read = reader
+                    .read(&mut buffer[filled..want])
+                    .await
+                    .map_err(read_error)?;
+                if read == 0 {
+                    break;
+                }
+                fetched.add_bytes(read as u64);
+                filled += read;
+            }
+            if filled == 0 {
+                break;
+            }
+            remaining -= filled as u64;
+            let chunk = v1alpha::ReadFileResponse {
+                data: buffer[..filled].to_vec(),
             };
-            if tx.send(Ok(response)).await.is_err() {
+            if tx.blocking_send(Ok(chunk)).is_err() {
                 // The client went away.
                 return Ok(());
             }
+            if filled < want {
+                break;
+            }
+        }
+        Ok::<_, Status>(())
+    }
+    .block_on();
+    if let Err(status) = result {
+        tx.blocking_send(Err(status)).ok();
+    }
+}
+
+/// Answers a `ReadFile` of `source` from the content cache: waits for the
+/// file (sending an empty chunk every [`ContentCache::tick`], so that jjfsd
+/// doesn't give up), then sends the range. A file that can't be opened is
+/// removed and asked for once more.
+pub(super) async fn serve_cached(
+    route: Route,
+    source: Source,
+    offset: u64,
+    length: Option<u64>,
+    tx: tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
+) {
+    let Route {
+        cache,
+        key,
+        known_size,
+    } = route;
+    if length == Some(0) || known_size.is_some_and(|size| offset >= size) {
+        return;
+    }
+    let mut retried = false;
+    loop {
+        let ready = {
+            let ensure = cache.ensure(&key, known_size, start_download(&source));
+            let mut ensure = std::pin::pin!(ensure);
+            let mut tick =
+                tokio::time::interval_at(tokio::time::Instant::now() + cache.tick(), cache.tick());
+            loop {
+                tokio::select! {
+                    ready = &mut ensure => break ready,
+                    // jjfsd went away: dropping `ensure` unpins.
+                    () = tx.closed() => return,
+                    _ = tick.tick() => {
+                        let empty = v1alpha::ReadFileResponse { data: vec![] };
+                        if tx.send(Ok(empty)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        let ready = match ready {
+            Ok(ready) => ready,
+            // A local Git file is read from Git when the cache cannot give
+            // it, for example on a full disk.
+            Err(status) if source.store.backend_impl::<JjServerBackend>().is_none() => {
+                eprintln!(
+                    "jj-daemon: cannot cache {} ({status}); reading it from Git",
+                    source.path.as_internal_file_string()
+                );
+                tokio::task::spawn_blocking(crate::telemetry::in_current_span(move || {
+                    serve_store(source, offset, length, &tx);
+                }))
+                .await
+                .ok();
+                return;
+            }
+            Err(status) => {
+                tx.send(Err(status)).await.ok();
+                return;
+            }
+        };
+        let size = ready.size;
+        if offset >= size {
+            return;
+        }
+        let end = length.map_or(size, |length| offset.saturating_add(length).min(size));
+        let served = tokio::task::spawn_blocking({
+            let path = ready.path.clone();
+            let tx = tx.clone();
+            move || serve_file(&path, size, offset, end, &tx)
+        })
+        .await
+        .unwrap_or_else(|err| Err(Status::internal(format!("request panicked: {err}"))));
+        match served {
+            Ok(Ok(sent)) => {
+                if ready.hit {
+                    source
+                        .daemon
+                        .stats
+                        .cache_hit(source.path.as_internal_file_string())
+                        .add_bytes(sent);
+                }
+                return;
+            }
+            Ok(Err(err)) if !retried => {
+                eprintln!(
+                    "jj-daemon: cannot read {} of the content cache ({err}); downloading it again",
+                    ready.path.display()
+                );
+                cache.invalidate(&ready);
+                retried = true;
+            }
+            Ok(Err(err)) => {
+                cache.invalidate(&ready);
+                let status = Status::unavailable(format!(
+                    "cannot read {} of the content cache: {err}",
+                    ready.path.display()
+                ));
+                tx.send(Err(status)).await.ok();
+                return;
+            }
+            Err(status) => {
+                cache.invalidate(&ready);
+                tx.send(Err(status)).await.ok();
+                return;
+            }
         }
     }
 }
 
-/// Merges the chunks of `chunks` that are ready together into chunks of up to
-/// `MAX_CHUNK_BYTES` (jj-server sends 64 KiB ones), so that a large read
-/// takes fewer messages. A chunk goes out as soon as no more is ready, so
-/// nothing waits for a full message. An error comes after the chunks before
-/// it.
-fn coalesce(
-    chunks: impl futures::Stream<Item = Result<Vec<u8>, BackendError>> + Unpin + Send,
-) -> impl futures::Stream<Item = Result<Vec<u8>, BackendError>> + Send {
-    use futures::FutureExt as _;
+/// Sends the bytes `offset..end` of the file at `path`, which must be a
+/// regular file of `size` bytes, in chunks of up to `MAX_CHUNK_BYTES`.
+/// Returns the bytes sent (fewer if the receiver went away), `Ok(Err)` if
+/// the file can't be opened or read before anything was sent, and `Err` if
+/// it fails after that.
+fn serve_file(
+    path: &Path,
+    size: u64,
+    offset: u64,
+    end: u64,
+    tx: &tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
+) -> Result<Result<u64, std::io::Error>, Status> {
+    use std::os::unix::fs::FileExt as _;
 
-    struct State<S> {
-        chunks: S,
-        /// A ready chunk that didn't fit in the last message.
-        carried: Option<Vec<u8>>,
-        /// What came after the last message: an error, or the end.
-        after: Option<Option<BackendError>>,
-    }
-    let state = State {
-        chunks,
-        carried: None,
-        after: None,
-    };
-    futures::stream::unfold(state, |mut state| async move {
-        let mut buffer = match state.carried.take() {
-            Some(chunk) => chunk,
-            None => match state.after.take() {
-                Some(Some(err)) => return Some((Err(err), state)),
-                Some(None) => return None,
-                None => match state.chunks.next().await? {
-                    Ok(chunk) => chunk,
-                    Err(err) => return Some((Err(err), state)),
-                },
-            },
-        };
-        while buffer.len() < jjfsd_proto::MAX_CHUNK_BYTES {
-            match state.chunks.next().now_or_never() {
-                // Nothing more is ready.
-                None => break,
-                Some(None) => {
-                    state.after = Some(None);
-                    break;
-                }
-                Some(Some(Err(err))) => {
-                    state.after = Some(Some(err));
-                    break;
-                }
-                Some(Some(Ok(chunk))) => {
-                    if buffer.len() + chunk.len() > jjfsd_proto::MAX_CHUNK_BYTES {
-                        state.carried = Some(chunk);
-                        break;
-                    }
-                    buffer.extend_from_slice(&chunk);
-                }
-            }
+    let file = match std::fs::File::open(path).and_then(|file| {
+        let metadata = file.metadata()?;
+        if metadata.is_file() && metadata.len() == size {
+            Ok(file)
+        } else {
+            Err(std::io::Error::other(format!("not a file of {size} bytes")))
         }
-        Some((Ok(buffer), state))
-    })
+    }) {
+        Ok(file) => file,
+        Err(err) => return Ok(Err(err)),
+    };
+    let mut buffer = vec![
+        0;
+        usize::try_from(end - offset)
+            .map_or(jjfsd_proto::MAX_CHUNK_BYTES, |len| {
+                len.min(jjfsd_proto::MAX_CHUNK_BYTES)
+            })
+    ];
+    let mut position = offset;
+    while position < end {
+        let want =
+            usize::try_from(end - position).map_or(buffer.len(), |len| len.min(buffer.len()));
+        if let Err(err) = file.read_exact_at(&mut buffer[..want], position) {
+            if position == offset {
+                return Ok(Err(err));
+            }
+            return Err(Status::unavailable(format!(
+                "cannot read {} of the content cache: {err}",
+                path.display()
+            )));
+        }
+        let chunk = v1alpha::ReadFileResponse {
+            data: buffer[..want].to_vec(),
+        };
+        if tx.blocking_send(Ok(chunk)).is_err() {
+            // The client went away.
+            break;
+        }
+        position += want as u64;
+    }
+    Ok(Ok(position - offset))
+}
+
+/// How `StatFile` finds a file's size.
+pub(super) enum StatLookup {
+    Known(u64),
+    /// The size of a jj-server file that isn't known: from its download.
+    Download(Arc<ContentCache>, content_cache::Key),
+}
+
+/// Looks up the size of `source` for `StatFile`, on a blocking thread: the
+/// content cache's entry or a known size, else on jj-server a download, and
+/// on another backend a read of the file ([`Sizes::get`]).
+pub(super) fn stat_lookup(source: &Source) -> Result<StatLookup, Status> {
+    if source.store.backend_impl::<JjServerBackend>().is_none() {
+        return Sizes::new(&source.daemon, &source.store)
+            .get(&source.path, &source.id)
+            .map(StatLookup::Known)
+            .map_err(backend_status);
+    }
+    match cache_route(source)? {
+        Some(Route {
+            known_size: Some(size),
+            ..
+        }) => Ok(StatLookup::Known(size)),
+        Some(Route { cache, key, .. }) => Ok(StatLookup::Download(cache, key)),
+        None => Err(Status::internal(
+            "a jj-server file outside the content cache",
+        )),
+    }
+}
+
+/// The size `lookup` found, or the size of the file its download gives.
+/// Waits for the download on the request's own task. A download without a
+/// known size runs to its end even if this request goes away.
+pub(super) async fn stat_size(source: &Source, lookup: StatLookup) -> Result<u64, Status> {
+    match lookup {
+        StatLookup::Known(size) => Ok(size),
+        StatLookup::Download(cache, key) => {
+            let size = cache.ensure(&key, None, start_download(source)).await?.size;
+            source.daemon.vfs.cache_size(source.id.clone(), size);
+            Ok(size)
+        }
+    }
 }
 
 /// How long an upload may send nothing before `WriteFile` gives up on it.
@@ -999,15 +1396,21 @@ impl VfsObjects for Services {
         self.0.stats.vfs_request(VfsRequest::StatFile);
         let request = request.into_inner();
         let daemon = self.0.clone();
-        let size = blocking(move || {
+        let (source, lookup) = blocking(move || {
             let path = parse_repo_path(&request.repo_path)?;
             let id = FileId::new(required_id(request.file_id, "file_id")?);
             let store = store_of(&daemon, request.workspace.as_ref())?;
-            Sizes::new(&daemon, &store)
-                .get(&path, &id)
-                .map_err(backend_status)
+            let source = Source {
+                daemon,
+                store,
+                path,
+                id,
+            };
+            let lookup = stat_lookup(&source)?;
+            Ok((source, lookup))
         })
         .await?;
+        let size = stat_size(&source, lookup).await?;
         Ok(Response::new(v1alpha::StatFileResponse { size }))
     }
 
@@ -1018,112 +1421,32 @@ impl VfsObjects for Services {
         self.0.stats.vfs_request(VfsRequest::ReadFile);
         let request = request.into_inner();
         let daemon = self.0.clone();
-        let (path, id, store) = blocking(move || {
+        let (offset, length) = (request.offset, request.length);
+        let (source, route) = blocking(move || {
             let path = parse_repo_path(&request.repo_path)?;
             let id = FileId::new(required_id(request.file_id, "file_id")?);
             let store = store_of(&daemon, request.workspace.as_ref())?;
-            Ok((path, id, store))
+            let source = Source {
+                daemon,
+                store,
+                path,
+                id,
+            };
+            let route = cache_route(&source)?;
+            Ok((source, route))
         })
         .await?;
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        let offset = request.offset;
-        if store.backend_impl::<JjServerBackend>().is_some() {
-            // jj-lib's `read_file` reads from the start of the file: ask
-            // jj-server for the range instead.
-            let daemon = self.0.clone();
+        if let Some(route) = route {
             tokio::spawn(
-                async move {
-                    let server = store
-                        .backend_impl::<JjServerBackend>()
-                        .expect("checked above");
-                    let sent = send_server_range_counted(
-                        server,
-                        &path,
-                        &id,
-                        offset,
-                        request.length,
-                        // Known if the tree of the file was listed or the file
-                        // was stat'ed, as jjfsd does before it reads.
-                        daemon.vfs.cached_size(&id),
-                        tx.clone(),
-                        Some(&daemon.stats),
-                    )
-                    .await;
-                    if let Err(status) = sent {
-                        tx.send(Err(status)).await.ok();
-                    }
-                }
-                .instrument(tracing::Span::current()),
+                serve_cached(route, source, offset, length, tx)
+                    .instrument(tracing::Span::current()),
             );
             return Ok(Response::new(ReceiverStream::new(rx)));
         }
-        let mut remaining = request.length.unwrap_or(u64::MAX);
-        let daemon = self.0.clone();
+        // A small Git file, or another backend: read from the store.
         tokio::task::spawn_blocking(crate::telemetry::in_current_span(move || {
-            let result = async {
-                let mut reader = store.read_file(&path, &id).await.map_err(backend_status)?;
-                // Counted once per call, with every byte read from the
-                // store, the skipped ones included.
-                let fetched = daemon.stats.fetch(path.as_internal_file_string());
-                let read_error = |err: std::io::Error| {
-                    backend_status(BackendError::ReadFile {
-                        path: path.clone(),
-                        id: id.clone(),
-                        source: err.into(),
-                    })
-                };
-                // Skip to the offset.
-                let mut skip = offset;
-                let mut buffer = vec![0; jjfsd_proto::MAX_CHUNK_BYTES];
-                while skip > 0 {
-                    let want = usize::try_from(skip)
-                        .unwrap_or(usize::MAX)
-                        .min(buffer.len());
-                    let read = reader.read(&mut buffer[..want]).await.map_err(read_error)?;
-                    if read == 0 {
-                        return Ok(());
-                    }
-                    fetched.add_bytes(read as u64);
-                    skip -= read as u64;
-                }
-                while remaining > 0 {
-                    // Fill a whole chunk, so that chunks are as large as allowed.
-                    let want = usize::try_from(remaining)
-                        .unwrap_or(usize::MAX)
-                        .min(buffer.len());
-                    let mut filled = 0;
-                    while filled < want {
-                        let read = reader
-                            .read(&mut buffer[filled..want])
-                            .await
-                            .map_err(read_error)?;
-                        if read == 0 {
-                            break;
-                        }
-                        fetched.add_bytes(read as u64);
-                        filled += read;
-                    }
-                    if filled == 0 {
-                        break;
-                    }
-                    remaining -= filled as u64;
-                    let chunk = v1alpha::ReadFileResponse {
-                        data: buffer[..filled].to_vec(),
-                    };
-                    if tx.blocking_send(Ok(chunk)).is_err() {
-                        // The client went away.
-                        return Ok(());
-                    }
-                    if filled < want {
-                        break;
-                    }
-                }
-                Ok::<_, Status>(())
-            }
-            .block_on();
-            if let Err(status) = result {
-                tx.blocking_send(Err(status)).ok();
-            }
+            serve_store(source, offset, length, &tx);
         }));
         Ok(Response::new(ReceiverStream::new(rx)))
     }

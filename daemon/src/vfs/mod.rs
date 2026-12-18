@@ -30,12 +30,14 @@
 //! * `VfsObjects` ([`objects`]) reads and writes trees, files and symlinks
 //!   through the workspace's jj-lib `Store`. It never takes the workspace
 //!   lock, so jjfsd can call it while jj-daemon waits for jjfsd to answer a
-//!   snapshot or a checkout.
+//!   snapshot or a checkout. It reads jj-server files, and large Git ones,
+//!   through the [`content_cache`].
 //!
 //! jjfsd never sees a conflict: the root tree jj-daemon hands out is the
 //! working-copy commit's tree with every conflict materialised as a file with
 //! conflict markers ([`flatten`]).
 
+pub(crate) mod content_cache;
 pub(crate) mod control;
 pub(crate) mod fetch;
 pub(crate) mod flatten;
@@ -131,6 +133,8 @@ pub(crate) struct VfsState {
     follow_skipped: Mutex<std::collections::HashSet<WorkspaceKey>>,
     /// The limits on `WriteFile` uploads, and their turns.
     uploads: Mutex<Arc<objects::Uploads>>,
+    /// The content cache, or why it can't be used. Set at start.
+    content_cache: Mutex<Option<Result<Arc<content_cache::ContentCache>, String>>>,
 }
 
 /// See [`VfsState::before_claim`].
@@ -281,6 +285,23 @@ impl VfsState {
     /// The limits on uploads, and their turns.
     pub(crate) fn uploads(&self) -> Arc<objects::Uploads> {
         self.uploads.lock().expect("uploads lock").clone()
+    }
+
+    /// Sets the content cache, or why it can't be used.
+    pub(crate) fn set_content_cache(
+        &self,
+        cache: Result<Arc<content_cache::ContentCache>, String>,
+    ) {
+        *self.content_cache.lock().expect("content cache lock") = Some(cache);
+    }
+
+    /// The content cache, or `UNAVAILABLE` with why there is none.
+    pub(crate) fn content_cache(&self) -> Result<Arc<content_cache::ContentCache>, Status> {
+        match &*self.content_cache.lock().expect("content cache lock") {
+            Some(Ok(cache)) => Ok(cache.clone()),
+            Some(Err(why)) => Err(Status::unavailable(why.clone())),
+            None => Err(Status::unavailable("jj-daemon has no content cache")),
+        }
     }
 
     /// The cached size of `id`.

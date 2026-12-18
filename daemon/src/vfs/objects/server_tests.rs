@@ -14,7 +14,8 @@
 
 //! Sizes and file reads of a repository stored in jj-server, against a fake
 //! jj-server that counts what it is asked: `ReadTree` and `StatFile` must
-//! read no file, and a ranged read must fetch only its range.
+//! read no file, and a file is downloaded once into the content cache, from
+//! which every range is read.
 
 #![allow(
     clippy::result_large_err,
@@ -36,7 +37,6 @@ use jj_lib::backend::TreeId;
 use jj_lib::files::FileMergeHunkLevel;
 use jj_lib::files::MergeOptions;
 use jj_lib::merge::SameChange;
-use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::signing::Signer;
 use jj_lib::store::Store;
@@ -53,9 +53,12 @@ use tonic_jj_server::Status as ServerStatus;
 use tonic_jj_server::Streaming;
 
 use super::Sizes;
-use super::send_server_range;
+use super::Source;
 use super::tree_entries;
 use crate::stats::Stats;
+use crate::vfs::content_cache::ContentCache;
+use crate::vfs::content_cache::ContentCacheOptions;
+use crate::vfs::content_cache::State;
 use crate::vfs::testutil::Harness;
 use crate::vfs::testutil::changed;
 use crate::vfs::working_copy::ApplyError;
@@ -135,6 +138,19 @@ struct FakeServer {
     slow_file: Option<Vec<u8>>,
     /// Sends the first chunk of a file, then nothing, without ending.
     stall_after_first_chunk: bool,
+    /// Holds each `ReadFile` until it takes a permit.
+    held: Option<Arc<tokio::sync::Semaphore>>,
+    /// How many `ReadFile` streams were dropped.
+    streams_dropped: Arc<AtomicUsize>,
+}
+
+/// Counts its drop.
+struct DropCounter(Arc<AtomicUsize>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 fn unused<T>() -> Result<Response<T>, ServerStatus> {
@@ -234,6 +250,9 @@ impl BackendService for FakeServer {
         if self.slow_file.as_ref() == Some(&req.file_id) {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+        if let Some(held) = &self.held {
+            held.acquire().await.unwrap().forget();
+        }
         self.reading.fetch_sub(1, Ordering::SeqCst);
         let content = self
             .files
@@ -261,14 +280,20 @@ impl BackendService for FakeServer {
                 })
             })
             .collect();
+        let dropped = DropCounter(self.streams_dropped.clone());
+        let counted = move |chunk| {
+            let _ = &dropped;
+            chunk
+        };
         if self.stall_after_first_chunk {
-            use futures::StreamExt as _;
             let first = futures::stream::iter(chunks.into_iter().take(1));
             return Ok(Response::new(Box::pin(
-                first.chain(futures::stream::pending()),
+                first.chain(futures::stream::pending()).map(counted),
             )));
         }
-        Ok(Response::new(Box::pin(futures::stream::iter(chunks))))
+        Ok(Response::new(Box::pin(
+            futures::stream::iter(chunks).map(counted),
+        )))
     }
     async fn write_file(
         &self,
@@ -423,113 +448,731 @@ async fn test_stat_file_after_read_tree_reads_no_file() {
     assert!(fake.read_file_calls.lock().unwrap().is_empty());
 }
 
-/// Reads all a `ReadFile` request sends.
+/// A content cache in `dir`, which `harness`'s jj-daemon uses from now on,
+/// with a stall timeout of `stall` and empty chunks every `tick`.
+fn use_cache(
+    harness: &Harness,
+    dir: &std::path::Path,
+    options: ContentCacheOptions,
+    stall: Duration,
+    tick: Duration,
+) -> Arc<ContentCache> {
+    let cache = Arc::new(
+        ContentCache::open(dir.to_owned(), options)
+            .unwrap()
+            .with_timeouts(stall, tick),
+    );
+    harness.daemon().vfs.set_content_cache(Ok(cache.clone()));
+    cache
+}
+
+/// A jj-daemon whose content cache is in a temporary directory, with a store
+/// on `fake`.
+struct Fixture {
+    harness: Harness,
+    dir: tempfile::TempDir,
+    cache: Arc<ContentCache>,
+    store: Arc<Store>,
+    fake: Arc<FakeServer>,
+}
+
+const STALL: Duration = Duration::from_secs(60);
+const TICK: Duration = Duration::from_secs(3);
+
+impl Fixture {
+    async fn new(fake: FakeServer) -> Self {
+        Self::with(fake, ContentCacheOptions::default(), STALL, TICK).await
+    }
+
+    async fn with(
+        fake: FakeServer,
+        options: ContentCacheOptions,
+        stall: Duration,
+        tick: Duration,
+    ) -> Self {
+        let harness = Harness::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = use_cache(&harness, &dir.path().join("cache"), options, stall, tick);
+        let (store, fake) = store_on(fake).await;
+        Self {
+            harness,
+            dir,
+            cache,
+            store,
+            fake,
+        }
+    }
+
+    /// Opens the cache again, as the next jj-daemon does.
+    fn reopen(&mut self) {
+        let scratch = use_cache(
+            &self.harness,
+            &self.dir.path().join("scratch"),
+            ContentCacheOptions::default(),
+            STALL,
+            TICK,
+        );
+        let old = std::mem::replace(&mut self.cache, scratch);
+        assert_eq!(Arc::strong_count(&old), 1, "the cache is still in use");
+        drop(old);
+        self.cache = use_cache(
+            &self.harness,
+            &self.dir.path().join("cache"),
+            ContentCacheOptions::default(),
+            STALL,
+            TICK,
+        );
+    }
+
+    fn source(&self, id: &FileId) -> Source {
+        Source {
+            daemon: self.harness.daemon().clone(),
+            store: self.store.clone(),
+            path: RepoPathBuf::from_internal_string("file").unwrap(),
+            id: id.clone(),
+        }
+    }
+
+    fn key(&self, id: &FileId) -> crate::vfs::content_cache::Key {
+        (super::namespace_of(&self.store).unwrap(), id.clone())
+    }
+
+    fn calls(&self) -> usize {
+        self.fake.read_file_calls.lock().unwrap().len()
+    }
+
+    /// The names in the cache's `tmp/`, and how many files are under its
+    /// `files/`.
+    fn files_on_disk(&self) -> (Vec<String>, usize) {
+        let tmp = std::fs::read_dir(self.cache.root().join("tmp"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        (tmp, count_files(&self.cache.root().join("files")))
+    }
+
+    /// The fetches and cache hits of the path `file`, as (count, bytes).
+    fn fetches_and_hits(&self) -> ((u64, u64), (u64, u64)) {
+        let stats = self.harness.daemon().stats.snapshot();
+        let counts = |map: &HashMap<String, jj_daemon_api::debug_v1alpha::FetchCounts>| {
+            map.get("file")
+                .map_or((0, 0), |counts| (counts.count, counts.bytes))
+        };
+        (counts(&stats.fetches), counts(&stats.cache_hits))
+    }
+}
+
+fn count_files(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .map(|entry| {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    count_files(&entry.path())
+                } else {
+                    1
+                }
+            })
+            .sum()
+    })
+}
+
+/// Starts a `ReadFile` of `source` as the handler does, and returns its
+/// messages as they come.
+async fn start_read(
+    source: &Source,
+    offset: u64,
+    length: Option<u64>,
+) -> tokio::sync::mpsc::Receiver<Result<v1alpha::ReadFileResponse, tonic::Status>> {
+    let route = tokio::task::spawn_blocking({
+        let source = source.clone();
+        move || super::cache_route(&source)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let route = route.expect("a jj-server file goes through the cache");
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(super::serve_cached(
+        route,
+        source.clone(),
+        offset,
+        length,
+        tx,
+    ));
+    rx
+}
+
+/// Reads all a `ReadFile` request sends, without the empty chunks.
 async fn read_through_daemon(
-    store: &Store,
-    id: &FileId,
+    source: &Source,
     offset: u64,
     length: Option<u64>,
 ) -> Result<Vec<u8>, tonic::Status> {
-    let server = store.backend_impl::<JjServerBackend>().unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let sending = send_server_range(server, RepoPath::root(), id, offset, length, tx);
-    let receiving = async {
-        let mut content = vec![];
-        while let Some(chunk) = rx.recv().await {
-            let chunk: v1alpha::ReadFileResponse = chunk?;
-            assert!(chunk.data.len() <= jjfsd_proto::MAX_CHUNK_BYTES);
-            content.extend_from_slice(&chunk.data);
-        }
-        Ok::<_, tonic::Status>(content)
-    };
-    let (sent, received) = tokio::join!(sending, receiving);
-    sent?;
-    received
+    let mut rx = start_read(source, offset, length).await;
+    let mut content = vec![];
+    while let Some(chunk) = rx.recv().await {
+        let chunk: v1alpha::ReadFileResponse = chunk?;
+        assert!(chunk.data.len() <= jjfsd_proto::MAX_CHUNK_BYTES);
+        content.extend_from_slice(&chunk.data);
+    }
+    Ok(content)
 }
 
-/// A 10 MiB file read in 128 KiB requests costs about 10 MiB from jj-server,
-/// not a download from the start of the file for each request.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_ranged_reads_fetch_only_their_ranges() {
-    let content = content_of(10 << 20);
-    let id = git_blob_id(&content);
-    let (store, fake) = store_on(FakeServer {
-        files: HashMap::from([(id.clone(), content.clone())]),
+/// [`read_through_daemon`] on a task of its own.
+fn spawn_read(
+    source: &Source,
+    offset: u64,
+    length: Option<u64>,
+) -> tokio::task::JoinHandle<Result<Vec<u8>, tonic::Status>> {
+    let source = source.clone();
+    tokio::spawn(async move { read_through_daemon(&source, offset, length).await })
+}
+
+/// Waits up to 10 s for `done`.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A fake jj-server with the one file `content`, and its id.
+fn serving(content: &[u8]) -> (FakeServer, FileId) {
+    let id = git_blob_id(content);
+    let fake = FakeServer {
+        files: HashMap::from([(id.clone(), content.to_vec())]),
         ..FakeServer::default()
-    })
-    .await;
-    let id = FileId::new(id);
+    };
+    (fake, FileId::new(id))
+}
+
+/// A semaphore with no permits, for [`FakeServer::held`].
+fn held() -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(0))
+}
+
+/// A 10 MiB file read in 128 KiB requests is downloaded from jj-server
+/// once, whole; every later range is read from the cached file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ranged_reads_download_the_file_once() {
+    let content = content_of(10 << 20);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let source = fixture.source(&id);
 
     let mut read = vec![];
     for offset in (0..content.len() as u64).step_by(128 << 10) {
         read.extend(
-            read_through_daemon(&store, &id, offset, Some(128 << 10))
+            read_through_daemon(&source, offset, Some(128 << 10))
                 .await
                 .unwrap(),
         );
     }
 
     assert_eq!(read, content);
-    assert_eq!(fake.read_file_calls.lock().unwrap().len(), 80);
-    assert!(fake.bytes_sent.load(Ordering::SeqCst) <= 11 << 20);
+    assert_eq!(*fixture.fake.read_file_calls.lock().unwrap(), [(0, 0)]);
+    assert!(fixture.fake.bytes_sent.load(Ordering::SeqCst) <= 11 << 20);
+    let len = content.len() as u64;
+    assert_eq!(
+        fixture.fetches_and_hits(),
+        ((1, len), (79, len - (128 << 10)))
+    );
+    assert_eq!(fixture.files_on_disk(), (vec![], 1));
 }
 
+/// With the file's size known, the download is checked as it streams, and
+/// a range starts the download as a whole read does.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_a_whole_read_fetches_the_file_once() {
+async fn test_a_read_with_a_known_size_downloads_the_file() {
     let content = content_of(3 << 20);
-    let id = git_blob_id(&content);
-    let (store, fake) = store_on(FakeServer {
-        files: HashMap::from([(id.clone(), content.clone())]),
-        ..FakeServer::default()
-    })
-    .await;
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    fixture
+        .harness
+        .daemon()
+        .vfs
+        .cache_size(id.clone(), content.len() as u64);
 
-    let read = read_through_daemon(&store, &FileId::new(id), 0, None)
+    let read = read_through_daemon(&fixture.source(&id), 5, Some(10))
         .await
         .unwrap();
 
-    assert_eq!(read, content);
-    assert_eq!(*fake.read_file_calls.lock().unwrap(), [(0, 0)]);
+    assert_eq!(read, &content[5..15]);
+    assert_eq!(*fixture.fake.read_file_calls.lock().unwrap(), [(0, 0)]);
 }
 
-/// A whole read with the file's size known is checked as it streams, and
-/// sends all of the file.
+/// Ranges at the start, in the middle and at the end; past the end (also
+/// before the size is known) and of length 0, which send nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_a_whole_read_with_a_known_size_sends_the_file() {
+async fn test_ranges_of_a_cached_file() {
     let content = content_of(3 << 20);
-    let id = git_blob_id(&content);
-    let (store, fake) = store_on(FakeServer {
-        files: HashMap::from([(id.clone(), content.clone())]),
-        ..FakeServer::default()
-    })
-    .await;
-    let server = store.backend_impl::<JjServerBackend>().unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let id = FileId::new(id);
-    let size = Some(content.len() as u64);
-    let sending =
-        super::send_server_range_counted(server, RepoPath::root(), &id, 0, None, size, tx, None);
-    let receiving = async {
-        let mut read = vec![];
-        while let Some(chunk) = rx.recv().await {
-            read.extend_from_slice(&chunk.unwrap().data);
-        }
-        read
-    };
-    let (sent, read) = tokio::join!(sending, receiving);
-    sent.unwrap();
+    let len = content.len() as u64;
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let source = fixture.source(&id);
+    let read = |offset, length| read_through_daemon(&source, offset, length);
+    let tail = &content[content.len() - 3..];
 
-    assert_eq!(read, content);
-    assert_eq!(*fake.read_file_calls.lock().unwrap(), [(0, 0)]);
+    // Past the end, with the size known only from the download.
+    assert_eq!(read(len + 5, Some(1)).await.unwrap(), b"");
+    assert_eq!(read(0, None).await.unwrap(), content);
+    assert_eq!(read(0, Some(10)).await.unwrap(), &content[..10]);
+    assert_eq!(
+        read(1 << 20, Some(3)).await.unwrap(),
+        &content[1 << 20..(1 << 20) + 3]
+    );
+    assert_eq!(read(len - 3, Some(100)).await.unwrap(), tail);
+    assert_eq!(read(len - 3, None).await.unwrap(), tail);
+    assert_eq!(read(len, None).await.unwrap(), b"");
+    assert_eq!(read(len + 5, Some(1)).await.unwrap(), b"");
+    assert_eq!(read(7, Some(0)).await.unwrap(), b"");
+    assert_eq!(fixture.calls(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_read_of_a_missing_file_is_not_found() {
-    let (store, _fake) = store_on(FakeServer::default()).await;
-    let err = read_through_daemon(&store, &FileId::new(git_blob_id(b"missing")), 0, None)
+    let fixture = Fixture::new(FakeServer::default()).await;
+    let id = FileId::new(git_blob_id(b"missing"));
+    let err = read_through_daemon(&fixture.source(&id), 0, None)
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::NotFound, "{err}");
+    // The entry goes after the reply.
+    until("the entry is gone", || {
+        fixture.cache.entry(&fixture.key(&id)).is_none()
+    })
+    .await;
+    assert_eq!(fixture.files_on_disk(), (vec![], 0));
+}
+
+/// Content that doesn't hash to its id is never cached, with or without
+/// the size known: the reader gets the error, and nothing is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_wrong_digest_caches_nothing() {
+    for known_size in [false, true] {
+        let content = content_of(200 << 10);
+        let id = git_blob_id(b"other content");
+        let fixture = Fixture::new(FakeServer {
+            files: HashMap::from([(id.clone(), content.clone())]),
+            ..FakeServer::default()
+        })
+        .await;
+        let id = FileId::new(id);
+        if known_size {
+            fixture
+                .harness
+                .daemon()
+                .vfs
+                .cache_size(id.clone(), content.len() as u64);
+        }
+        let source = fixture.source(&id);
+
+        let err = read_through_daemon(&source, 0, Some(10)).await.unwrap_err();
+
+        assert!(err.message().contains("ReadFile"), "{known_size}: {err}");
+        until("the entry is gone", || {
+            fixture.cache.entry(&fixture.key(&id)).is_none()
+        })
+        .await;
+        assert_eq!(fixture.files_on_disk(), (vec![], 0));
+        // Not remembered as broken: the next read asks again.
+        read_through_daemon(&source, 0, Some(10)).await.unwrap_err();
+        assert_eq!(fixture.calls(), 2);
+    }
+}
+
+/// Two reads of a file at once share one download.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_concurrent_reads_share_one_download() {
+    let content = content_of(1 << 20);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let fixture = Fixture::new(FakeServer {
+        held: Some(held.clone()),
+        ..fake
+    })
+    .await;
+    let source = fixture.source(&id);
+    let key = fixture.key(&id);
+
+    let first = spawn_read(&source, 0, None);
+    let second = spawn_read(&source, 10, Some(5));
+    until("both reads wait", || {
+        fixture.cache.entry(&key) == Some((State::Downloading, 2, false))
+    })
+    .await;
+    held.add_permits(1);
+
+    assert_eq!(first.await.unwrap().unwrap(), content);
+    assert_eq!(second.await.unwrap().unwrap(), &content[10..15]);
+    assert_eq!(fixture.calls(), 1);
+    // Neither found the file ready: no hits.
+    assert_eq!(fixture.fetches_and_hits().1, (0, 0));
+}
+
+/// A read that waits for a download sends empty chunks, so that jjfsd
+/// doesn't give up on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_waiting_read_sends_empty_chunks() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let fixture = Fixture::with(
+        FakeServer {
+            held: Some(held.clone()),
+            ..fake
+        },
+        ContentCacheOptions::default(),
+        STALL,
+        Duration::from_millis(50),
+    )
+    .await;
+    let mut rx = start_read(&fixture.source(&id), 0, None).await;
+
+    for _ in 0..2 {
+        assert_eq!(rx.recv().await.unwrap().unwrap().data, b"");
+    }
+    held.add_permits(1);
+    let mut read = vec![];
+    while let Some(chunk) = rx.recv().await {
+        read.extend(chunk.unwrap().data);
+    }
+    assert_eq!(read, content);
+}
+
+/// jjfsd gives up on a read while jj-server stalls: the download stops, its
+/// file and entry go, and the call to jj-server ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_dropped_read_ends_while_jj_server_stalls() {
+    let content = content_of(1 << 20);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(FakeServer {
+        stall_after_first_chunk: true,
+        ..fake
+    })
+    .await;
+    // With the size known, a download stops when no reader is left.
+    fixture
+        .harness
+        .daemon()
+        .vfs
+        .cache_size(id.clone(), content.len() as u64);
+    let rx = start_read(&fixture.source(&id), 0, None).await;
+    until("jj-server sent a chunk", || {
+        fixture.fake.bytes_sent.load(Ordering::SeqCst) > 0
+    })
+    .await;
+
+    drop(rx);
+
+    let key = fixture.key(&id);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while fixture.cache.entry(&key).is_some()
+            || !fixture.files_on_disk().0.is_empty()
+            || fixture.fake.streams_dropped.load(Ordering::SeqCst) == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the download still runs 3 s after jjfsd went away");
+}
+
+/// jj-server holds its answer past the stall timeout: the readers get the
+/// error then, but no second call for the file starts until the first one
+/// returns, or for one more stall timeout at most; a reader that comes
+/// meanwhile waits, then downloads afresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_stalled_setup_keeps_the_entry_one_more_stall_timeout() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let stall = Duration::from_millis(400);
+    let fixture = Fixture::with(
+        FakeServer {
+            held: Some(held.clone()),
+            ..fake
+        },
+        ContentCacheOptions::default(),
+        stall,
+        TICK,
+    )
+    .await;
+    let source = fixture.source(&id);
+    let key = fixture.key(&id);
+
+    let err = read_through_daemon(&source, 0, None).await.unwrap_err();
+    let left = tokio::time::Instant::now();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    assert!(err.message().contains("sent nothing"), "{err}");
+    assert_eq!(fixture.cache.entry(&key), Some((State::Leaving, 0, false)));
+
+    let next = spawn_read(&source, 0, None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!next.is_finished());
+    assert_eq!(fixture.calls(), 1, "a second call started");
+
+    until("the second call started", || fixture.calls() == 2).await;
+    assert!(left.elapsed() >= stall - Duration::from_millis(100));
+    held.add_permits(2);
+    assert_eq!(next.await.unwrap().unwrap(), content);
+    assert_eq!(fixture.calls(), 2);
+    assert_eq!(fixture.files_on_disk(), (vec![], 1));
+}
+
+/// `StatFile` of a file whose size is unknown downloads it. The download
+/// runs to its end after the caller went away, and the next read is a hit.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stat_file_downloads_once_and_the_read_is_a_hit() {
+    let content = content_of(300 << 10);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let fixture = Fixture::new(FakeServer {
+        held: Some(held.clone()),
+        ..fake
+    })
+    .await;
+    let source = fixture.source(&id);
+
+    let stat = tokio::spawn({
+        let source = source.clone();
+        async move {
+            let lookup = tokio::task::spawn_blocking({
+                let source = source.clone();
+                move || super::stat_lookup(&source)
+            })
+            .await
+            .unwrap()?;
+            super::stat_size(&source, lookup).await
+        }
+    });
+    until("the download started", || fixture.calls() == 1).await;
+    stat.abort();
+    assert!(stat.await.unwrap_err().is_cancelled());
+    held.add_permits(1);
+    let key = fixture.key(&id);
+    until("the download ended", || {
+        fixture.cache.entry(&key) == Some((State::Ready, 0, false))
+    })
+    .await;
+
+    assert_eq!(
+        read_through_daemon(&source, 0, None).await.unwrap(),
+        content
+    );
+    assert_eq!(fixture.calls(), 1);
+    let len = content.len() as u64;
+    assert_eq!(fixture.fetches_and_hits(), ((1, len), (1, len)));
+}
+
+/// A file that can't be written to disk fails the read with `UNAVAILABLE`,
+/// leaves nothing, and the next read tries again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_write_error_fails_the_read_and_leaves_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let source = fixture.source(&id);
+    let tmp = fixture.cache.root().join("tmp");
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let err = read_through_daemon(&source, 0, None).await.unwrap_err();
+
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    assert!(err.message().contains("tmp"), "{err}");
+    assert_eq!(fixture.cache.entry(&fixture.key(&id)), None);
+    assert_eq!(fixture.files_on_disk(), (vec![], 0));
+    assert_eq!(
+        read_through_daemon(&source, 0, None).await.unwrap(),
+        content
+    );
+}
+
+/// A file that can't be renamed into the cache is served from its
+/// temporary file to every reader that waited, after one download; it
+/// stays, as the newest transient file, after they are done.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_rename_failure_serves_the_transient_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let fixture = Fixture::new(FakeServer {
+        held: Some(held.clone()),
+        ..fake
+    })
+    .await;
+    let source = fixture.source(&id);
+    let key = fixture.key(&id);
+    let files = fixture.cache.root().join("files");
+    std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let first = spawn_read(&source, 0, None);
+    let second = spawn_read(&source, 3, Some(4));
+    until("both reads wait", || {
+        fixture.cache.entry(&key) == Some((State::Downloading, 2, false))
+    })
+    .await;
+    held.add_permits(1);
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+
+    std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(first.unwrap(), content);
+    assert_eq!(second.unwrap(), &content[3..7]);
+    assert_eq!(fixture.calls(), 1);
+    assert_eq!(fixture.cache.entry(&key), Some((State::Ready, 0, true)));
+    let (tmp, cached) = fixture.files_on_disk();
+    assert_eq!((tmp.len(), cached), (1, 0));
+}
+
+/// With `--no-content-cache`, a file read in many ranges is still
+/// downloaded once: the newest transient file stays between the reads. A
+/// newer one replaces it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_without_the_cache_ranges_of_a_file_make_one_download() {
+    let content = content_of(10 << 20);
+    let other = content_of(1000);
+    let (fake, id) = serving(&content);
+    let other_id = git_blob_id(&other);
+    let mut files = fake.files.clone();
+    files.insert(other_id.clone(), other.clone());
+    let fixture = Fixture::with(
+        FakeServer { files, ..fake },
+        ContentCacheOptions {
+            persistent: false,
+            ..ContentCacheOptions::default()
+        },
+        STALL,
+        TICK,
+    )
+    .await;
+    let source = fixture.source(&id);
+
+    let mut read = vec![];
+    for offset in (0..content.len() as u64).step_by(128 << 10) {
+        read.extend(
+            read_through_daemon(&source, offset, Some(128 << 10))
+                .await
+                .unwrap(),
+        );
+    }
+
+    assert_eq!(read, content);
+    assert_eq!(fixture.calls(), 1);
+    assert_eq!(
+        fixture.cache.entry(&fixture.key(&id)),
+        Some((State::Ready, 0, true))
+    );
+    assert_eq!(fixture.files_on_disk().1, 0);
+
+    let other_id = FileId::new(other_id);
+    assert_eq!(
+        read_through_daemon(&fixture.source(&other_id), 0, None)
+            .await
+            .unwrap(),
+        other
+    );
+    until("the older transient file is gone", || {
+        fixture.cache.entry(&fixture.key(&id)).is_none()
+    })
+    .await;
+    assert_eq!(fixture.files_on_disk().0.len(), 1);
+}
+
+/// A jj-daemon that stopped cleanly leaves its cache to the next one: a
+/// file it read is read again without jj-server, and `StatFile` finds its
+/// size, with no size known otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_clean_stop_keeps_the_cache() {
+    let content = content_of(1 << 20);
+    let (fake, id) = serving(&content);
+    let mut fixture = Fixture::new(fake).await;
+    read_through_daemon(&fixture.source(&id), 0, None)
+        .await
+        .unwrap();
+    fixture.cache.close();
+    fixture.cache.finish(Duration::from_secs(5)).await;
+    assert!(fixture.cache.root().join("clean").exists());
+
+    // The next jj-daemon, with a jj-server that has no files.
+    fixture.reopen();
+    (fixture.store, fixture.fake) = store_on(FakeServer::default()).await;
+    assert!(!fixture.cache.root().join("clean").exists());
+    assert_eq!(fixture.harness.daemon().vfs.cached_size(&id), None);
+    let source = fixture.source(&id);
+
+    assert_eq!(
+        read_through_daemon(&source, 0, None).await.unwrap(),
+        content
+    );
+    let size = tokio::task::spawn_blocking({
+        let source = source.clone();
+        move || match super::stat_lookup(&source).unwrap() {
+            super::StatLookup::Known(size) => size,
+            super::StatLookup::Download(..) => panic!("no size"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(size, content.len() as u64);
+    assert_eq!(fixture.calls(), 0);
+}
+
+/// Without a clean stop, the next jj-daemon drops the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_without_a_clean_stop_the_cache_is_dropped() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let mut fixture = Fixture::new(fake).await;
+    read_through_daemon(&fixture.source(&id), 0, None)
+        .await
+        .unwrap();
+    assert_eq!(fixture.files_on_disk(), (vec![], 1));
+
+    fixture.reopen();
+
+    assert_eq!(fixture.files_on_disk(), (vec![], 0));
+    read_through_daemon(&fixture.source(&id), 0, None)
+        .await
+        .unwrap();
+    assert_eq!(fixture.calls(), 2);
+}
+
+/// Stopping fails a running download: its file is not published, and the
+/// cache is marked clean only once the download is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stop_fails_a_running_download() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let fixture = Fixture::new(FakeServer {
+        held: Some(held.clone()),
+        ..fake
+    })
+    .await;
+    let source = fixture.source(&id);
+    let read = spawn_read(&source, 0, None);
+    until("the download started", || fixture.calls() == 1).await;
+
+    fixture.cache.close();
+    let err = read.await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    // The call to jj-server is still held: no mark yet.
+    fixture.cache.finish(Duration::from_millis(200)).await;
+    assert!(!fixture.cache.root().join("clean").exists());
+
+    held.add_permits(1);
+    fixture.cache.finish(Duration::from_secs(5)).await;
+    assert!(fixture.cache.root().join("clean").exists());
+    assert_eq!(fixture.files_on_disk(), (vec![], 0));
+    let err = read_through_daemon(&source, 0, None).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
 }
 
 /// Sizes jj-server doesn't have (jj-server-daemon passes such entries on)
@@ -608,82 +1251,6 @@ async fn test_asking_for_sizes_stays_within_the_lookup_budget() {
         super::READ_TREE_LOOKUP_BUDGET
     );
     assert_eq!(entries.len(), 3);
-}
-
-/// jjfsd gives up on a read (its deadline) while jj-server sends nothing:
-/// the read ends, instead of waiting for jj-server indefinitely.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_a_dropped_read_ends_while_jj_server_stalls() {
-    let content = content_of(1 << 20);
-    let id = git_blob_id(&content);
-    let (store, _fake) = store_on(FakeServer {
-        files: HashMap::from([(id.clone(), content)]),
-        stall_after_first_chunk: true,
-        ..FakeServer::default()
-    })
-    .await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let task = tokio::spawn(async move {
-        let server = store.backend_impl::<JjServerBackend>().unwrap();
-        send_server_range(server, RepoPath::root(), &FileId::new(id), 0, None, tx).await
-    });
-    let first = rx.recv().await.unwrap().unwrap();
-    assert_eq!(first.data.len(), 64 << 10);
-    drop(rx);
-    tokio::time::timeout(std::time::Duration::from_secs(3), task)
-        .await
-        .expect("the read still runs 3 s after jjfsd went away")
-        .unwrap()
-        .unwrap();
-}
-
-fn chunk(n: usize) -> Result<Vec<u8>, jj_lib::backend::BackendError> {
-    Ok(vec![0; n])
-}
-
-/// jj-server's 64 KiB chunks that are ready go out together, in messages of
-/// up to `MAX_CHUNK_BYTES`.
-#[tokio::test]
-async fn test_ready_chunks_are_merged_up_to_the_message_limit() {
-    let chunks = futures::stream::iter((0..48).map(|_| chunk(64 << 10)));
-    let merged: Vec<usize> = super::coalesce(chunks)
-        .map(|chunk| chunk.unwrap().len())
-        .collect()
-        .await;
-    assert_eq!(merged, [1 << 20; 3]);
-}
-
-/// A chunk goes out as soon as no more is ready: jjfsd gets the first bytes
-/// without waiting for a full message.
-#[tokio::test]
-async fn test_a_chunk_goes_out_when_no_more_is_ready() {
-    let (tx, rx) = futures::channel::mpsc::unbounded();
-    let mut merged = Box::pin(super::coalesce(rx));
-    tx.unbounded_send(chunk(64 << 10)).unwrap();
-    tx.unbounded_send(chunk(64 << 10)).unwrap();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), merged.next())
-        .await
-        .expect("waited for more chunks")
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.len(), 128 << 10);
-    tx.unbounded_send(chunk(10)).unwrap();
-    drop(tx);
-    assert_eq!(merged.next().await.unwrap().unwrap().len(), 10);
-    assert!(merged.next().await.is_none());
-}
-
-/// An error after some chunks comes after them.
-#[tokio::test]
-async fn test_an_error_comes_after_the_chunks_before_it() {
-    let chunks = futures::stream::iter([
-        chunk(10),
-        Err(jj_lib::backend::BackendError::Other("lost".into())),
-    ]);
-    let merged: Vec<_> = super::coalesce(chunks).collect().await;
-    assert_eq!(merged.len(), 2);
-    assert_eq!(merged[0].as_ref().unwrap().len(), 10);
-    assert!(merged[1].is_err());
 }
 
 /// The entries of new files with `contents`, named `f0`, `f1` and so on.

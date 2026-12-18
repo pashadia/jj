@@ -1789,9 +1789,9 @@ fn assert_monotonic(
 }
 
 /// On the Git backend, listing and stat-ing a file fetch nothing from the
-/// backend; reading it fetches it once, with its size in bytes. A ranged
-/// read counts once more, with the bytes the store read up to the range's
-/// end. Every request is counted.
+/// backend; reading it fetches it once, with its size in bytes. The file is
+/// over the content cache's `min_local_bytes`, so a ranged read is a cache
+/// hit, with the range's bytes. Every request is counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_stats_count_fetches_and_requests_on_git() {
     let harness = Harness::new_git().await;
@@ -1845,7 +1845,14 @@ async fn test_stats_count_fetches_and_requests_on_git() {
     let range = read_file(&harness, &mut client, &file_id, 10, Some(20)).await;
     assert_eq!(range.concat(), &content[10..30]);
     let ranged = stats(&harness).await;
-    assert_eq!(fetches_of(&ranged, "file"), (2, content.len() as u64 + 30));
+    assert_eq!(fetches_of(&ranged, "file"), (1, content.len() as u64));
+    assert_eq!(
+        ranged.cache_hits["file"],
+        jj_daemon_api::debug_v1alpha::FetchCounts {
+            count: 1,
+            bytes: 20
+        }
+    );
     assert_eq!(ranged.vfs_requests["read_file"], 2);
     assert_monotonic(&read, &ranged);
 
@@ -1860,6 +1867,30 @@ async fn test_stats_count_fetches_and_requests_on_git() {
     let failed = stats(&harness).await;
     assert_eq!(failed.fetches, ranged.fetches);
     assert_eq!(failed.vfs_requests["stat_file"], 2);
+}
+
+/// A Git file over `min_local_bytes` that the content cache cannot store
+/// (here its temporary directory is a file) is read from Git.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_git_read_falls_back_when_the_cache_cannot_store() {
+    let harness = Harness::new_git().await;
+    let content = incompressible(3 * jjfsd_proto::MAX_CHUNK_BYTES + 5);
+    harness.set_wc_files(&[("file", Content::File(&content))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    let cache = harness.daemon().vfs.content_cache().unwrap();
+    let tmp = cache.root().join("tmp");
+    std::fs::remove_dir(&tmp).unwrap();
+    std::fs::write(&tmp, b"").unwrap();
+
+    let chunks = read_file(&harness, &mut client, &file_id, 0, None).await;
+    assert_eq!(chunks.concat(), content);
+    let range = read_file(&harness, &mut client, &file_id, 10, Some(20)).await;
+    assert_eq!(range.concat(), &content[10..30]);
+    let read = stats(&harness).await;
+    assert_eq!(read.cache_hits.get("file"), None);
 }
 
 /// On a backend without sizes, the first `StatFile` of a file reads it from
@@ -1921,10 +1952,9 @@ async fn test_stats_failed_read_file_fetches_nothing() {
     );
 }
 
-/// In jj-server: `ReadFile` reads the range asked for straight from
-/// jj-server. Each read counts as a fetch of its file, with the bytes
-/// jj-server sent: a whole read the file's size, a ranged one the range's
-/// length.
+/// In jj-server: the first `ReadFile` of a file downloads it whole into the
+/// content cache, one fetch of its size. A later ranged read is served from
+/// the cache: a hit with the range's bytes, and no fetch.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_JJ (see cli/tests/test_daemon_server.rs)"]
 async fn test_stats_count_fetches_on_server() {
@@ -1954,7 +1984,14 @@ async fn test_stats_count_fetches_on_server() {
     let range = read_file(&harness, &mut client, &file_id, 10, Some(20)).await;
     assert_eq!(range.concat(), &content[10..30]);
     let ranged = stats(&harness).await;
-    assert_eq!(fetches_of(&ranged, "file"), (2, content.len() as u64 + 20));
+    assert_eq!(fetches_of(&ranged, "file"), (1, content.len() as u64));
+    assert_eq!(
+        ranged.cache_hits["file"],
+        jj_daemon_api::debug_v1alpha::FetchCounts {
+            count: 1,
+            bytes: 20
+        }
+    );
     assert_eq!(fetches_of(&ranged, "other"), (0, 0));
     assert_eq!(ranged.vfs_requests["read_file"], 2);
     assert_monotonic(&read, &ranged);
