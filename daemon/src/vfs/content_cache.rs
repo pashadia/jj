@@ -1,0 +1,929 @@
+// Copyright 2026 The Jujutsu Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! jj-daemon's content cache: whole files, downloaded once and verified
+//! against their ids, kept on local disk. `ReadFile` serves any range of a
+//! file from here ([`super::objects`]).
+//!
+//! The cache directory holds:
+//!
+//! * `lock`: locked while a jj-daemon uses the directory.
+//! * `clean`: written at a clean stop, after every file published in that
+//!   session was synced. Files are renamed into place without a sync, so at
+//!   a start without the mark `files/` is dropped.
+//! * `files/<namespace>/<xx>/<file id in hex>-<size>`: cached files. `<xx>`
+//!   is the id's first byte.
+//! * `tmp/`: downloads in progress, and transient files. Emptied at every
+//!   start.
+//!
+//! An entry is `Downloading` (owned by its download; requests join it),
+//! `Ready` (a verified file exists; requests pin it while they read it) or
+//! `Leaving` (being removed: nobody joins it, and a request that finds it
+//! waits until it is gone, then starts over). Rules:
+//!
+//! * Every state change is under the one mutex. No file-system call is.
+//! * Exactly one owner moves an entry to `Leaving` and cleans it up: the
+//!   download for `Downloading`; whoever makes the `Ready -> Leaving` change
+//!   for `Ready`. Until its owner is done, a `Leaving` entry keeps its place
+//!   in the map.
+//! * A pin counts a request from its lookup to the end of its reply.
+//! * A download resolves its waiters exactly once: ready, or an error.
+//! * A request acts on an entry only if the map still holds that entry.
+//! * After [`ContentCache::close`], nothing is published and no download
+//!   starts.
+//!
+//! A verified file that is not cached (with `--no-content-cache`, or when
+//! the rename into `files/` fails) is *transient*: it stays in `tmp/`, is
+//! served like a cached file, and is deleted after its last reader, except
+//! the newest one, which stays until another replaces it or the cache
+//! closes. jjfsd reads a file in many requests with no pin between them:
+//! without it, each would download the whole file again.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use jj_lib::backend::FileId;
+use jj_lib::object_id::ObjectId as _;
+use tokio::sync::Notify;
+use tokio::sync::watch;
+use tonic::Status;
+
+/// How long a download may wait for each answer from the backend (the
+/// stream, then each chunk) before it fails.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often a request that waits for a download sends an empty chunk:
+/// jjfsd gives each chunk 10 s.
+const TICK: Duration = Duration::from_secs(3);
+
+/// How jj-daemon caches file content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ContentCacheOptions {
+    /// Whether downloaded files are kept for later reads and across
+    /// restarts. Without it every file is transient: downloaded for one
+    /// read, and kept only while it is the newest such file.
+    pub persistent: bool,
+    /// Files on the Git backend of at least this size go through the cache;
+    /// smaller ones are read from the store for each request. `None`: none
+    /// do. jj-server files always go through the cache.
+    pub min_local_bytes: Option<u64>,
+}
+
+impl ContentCacheOptions {
+    /// The default `min_local_bytes`: 128 KiB.
+    pub const DEFAULT_MIN_LOCAL_BYTES: u64 = 128 << 10;
+}
+
+impl Default for ContentCacheOptions {
+    fn default() -> Self {
+        Self {
+            persistent: true,
+            min_local_bytes: Some(Self::DEFAULT_MIN_LOCAL_BYTES),
+        }
+    }
+}
+
+/// A file in the cache: the backing repository's namespace (see
+/// [`namespace`]) and the file's id.
+pub(crate) type Key = (String, FileId);
+
+/// The namespace of a backing repository named `name`: a hex SHA-1, so that
+/// it can name a directory.
+pub(crate) fn namespace(name: &str) -> String {
+    gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Blob,
+        name.as_bytes(),
+    )
+    .expect("hashing a short string")
+    .to_hex()
+    .to_string()
+}
+
+/// The state of an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Downloading,
+    Ready,
+    Leaving,
+}
+
+/// How a download ended: the file and its size, or the error.
+type Outcome = Result<(PathBuf, u64), Status>;
+
+/// The part of an entry that lives outside the mutex: its identity, and how
+/// it signals.
+struct Shared {
+    /// Set once, when the download ends.
+    outcome: watch::Sender<Option<Outcome>>,
+    /// Set when the entry leaves the map.
+    gone: watch::Sender<bool>,
+    /// Wakes the download: its last pin dropped, or the cache closes.
+    wake: Notify,
+}
+
+impl Shared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            outcome: watch::Sender::new(None),
+            gone: watch::Sender::new(false),
+            wake: Notify::new(),
+        })
+    }
+
+    /// Waits for the download's outcome.
+    async fn outcome(&self) -> Outcome {
+        self.outcome
+            .subscribe()
+            .wait_for(Option::is_some)
+            .await
+            .expect("the sender lives in `self`")
+            .clone()
+            .expect("waited for an outcome")
+    }
+
+    /// Waits until the entry has left the map.
+    async fn gone(&self) {
+        self.gone
+            .subscribe()
+            .wait_for(|gone| *gone)
+            .await
+            .expect("the sender lives in `self`");
+    }
+}
+
+/// An entry, under the mutex.
+struct Slot {
+    shared: Arc<Shared>,
+    state: State,
+    size: Option<u64>,
+    pins: usize,
+    /// A `Ready` file that is not cached: see the module documentation.
+    transient: bool,
+    /// The file of a `Ready` entry.
+    path: PathBuf,
+    /// Whether the download stops when no pin is left. A download started
+    /// without a known size runs to its end: `StatFile` waits for it with
+    /// no empty chunks, so jjfsd may give up, and its retry then finds the
+    /// file.
+    stop_unpinned: bool,
+}
+
+struct Inner {
+    entries: HashMap<Key, Slot>,
+    closing: bool,
+    /// The newest transient entry, kept after its last reader.
+    newest_transient: Option<(Key, Arc<Shared>)>,
+    /// The files published in this session, which a clean stop syncs.
+    published: HashSet<PathBuf>,
+}
+
+impl Inner {
+    /// The entry of `key`, if it is still the one `shared` belongs to.
+    fn slot_mut(&mut self, key: &Key, shared: &Arc<Shared>) -> Option<&mut Slot> {
+        self.entries
+            .get_mut(key)
+            .filter(|slot| Arc::ptr_eq(&slot.shared, shared))
+    }
+
+    fn is_newest_transient(&self, shared: &Arc<Shared>) -> bool {
+        self.newest_transient
+            .as_ref()
+            .is_some_and(|(_, newest)| Arc::ptr_eq(newest, shared))
+    }
+}
+
+/// The content cache of one jj-daemon.
+pub(crate) struct ContentCache {
+    root: PathBuf,
+    persistent: bool,
+    min_local_bytes: Option<u64>,
+    stall_timeout: Duration,
+    tick: Duration,
+    next_tmp: AtomicU64,
+    inner: Mutex<Inner>,
+    /// Set by [`Self::close`]: wakes the requests that wait for a leaving
+    /// entry.
+    closed: watch::Sender<bool>,
+    /// Held while this jj-daemon uses `root`.
+    _lock: fs::File,
+}
+
+/// A file ready to be read, pinned until this is dropped.
+pub(crate) struct Ready {
+    pin: Pin,
+    pub path: PathBuf,
+    pub size: u64,
+    /// Whether the request found the file ready, rather than waiting for its
+    /// download.
+    pub hit: bool,
+}
+
+/// One request's pin on an entry. Dropping it unpins.
+struct Pin {
+    cache: Arc<ContentCache>,
+    key: Key,
+    shared: Arc<Shared>,
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let leaving = {
+            let mut inner = self.cache.lock();
+            let newest = inner.is_newest_transient(&self.shared);
+            let Some(slot) = inner.slot_mut(&self.key, &self.shared) else {
+                return;
+            };
+            slot.pins -= 1;
+            if slot.pins > 0 {
+                return;
+            }
+            match slot.state {
+                State::Downloading if slot.stop_unpinned => {
+                    self.shared.wake.notify_one();
+                    None
+                }
+                State::Ready if slot.transient && !newest => {
+                    slot.state = State::Leaving;
+                    Some(slot.path.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(path) = leaving {
+            fs::remove_file(path).ok();
+            self.cache.remove(&self.key, &self.shared);
+        }
+    }
+}
+
+impl ContentCache {
+    /// Opens the cache in `root`, creating it if needed: owner-only, and
+    /// locked against another jj-daemon. Drops the cached files unless the
+    /// last jj-daemon stopped cleanly and `options` keep files, empties
+    /// `tmp/`, and finds the cached files.
+    pub(crate) fn open(root: PathBuf, options: ContentCacheOptions) -> io::Result<Self> {
+        crate::ledger::create_dir(&root)?;
+        let metadata = fs::symlink_metadata(&root)?;
+        if !metadata.is_dir() || metadata.uid() != jj_daemon_api::endpoint::euid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{}: the content cache must be a directory (not a symlink) owned by this user",
+                    root.display()
+                ),
+            ));
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(root.join("lock"))?;
+        match jj_daemon_api::endpoint::try_lock_with_wait(&lock) {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!(
+                        "Another jj-daemon is using the content cache in {}",
+                        root.display()
+                    ),
+                ));
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+        }
+        let files = root.join("files");
+        let clean = root.join("clean");
+        // Without `persistent`, earlier files are not used either.
+        if !clean.try_exists()? || !options.persistent {
+            remove_dir_all(&files)?;
+        }
+        // From now on, a jj-daemon that doesn't stop cleanly leaves no mark.
+        match fs::remove_file(&clean) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => fs::File::open(&root)?.sync_all()?,
+        }
+        remove_dir_all(&root.join("tmp"))?;
+        real_dir(&root.join("tmp"))?;
+        real_dir(&files)?;
+        let entries = walk(&files)?;
+        Ok(Self {
+            root,
+            persistent: options.persistent,
+            min_local_bytes: options.min_local_bytes,
+            stall_timeout: STALL_TIMEOUT,
+            tick: TICK,
+            next_tmp: AtomicU64::new(0),
+            inner: Mutex::new(Inner {
+                entries,
+                closing: false,
+                newest_transient: None,
+                published: HashSet::new(),
+            }),
+            closed: watch::Sender::new(false),
+            _lock: lock,
+        })
+    }
+
+    /// With other timeouts than [`STALL_TIMEOUT`] and [`TICK`].
+    #[cfg(test)]
+    pub(crate) fn with_timeouts(mut self, stall_timeout: Duration, tick: Duration) -> Self {
+        self.stall_timeout = stall_timeout;
+        self.tick = tick;
+        self
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().expect("content cache lock")
+    }
+
+    /// How often a request that waits for a download sends an empty chunk.
+    pub(crate) fn tick(&self) -> Duration {
+        self.tick
+    }
+
+    /// Whether a file of `size` bytes on the Git backend goes through the
+    /// cache.
+    pub(crate) fn caches_local(&self, size: u64) -> bool {
+        self.min_local_bytes.is_some_and(|min| size >= min)
+    }
+
+    /// The size of `key`'s file, if the cache has or is downloading it with
+    /// a known size.
+    pub(crate) fn size_of(&self, key: &Key) -> Option<u64> {
+        self.lock()
+            .entries
+            .get(key)
+            .filter(|slot| slot.state != State::Leaving)
+            .and_then(|slot| slot.size)
+    }
+
+    /// The state, pins and transience of `key`'s entry.
+    #[cfg(test)]
+    pub(crate) fn entry(&self, key: &Key) -> Option<(State, usize, bool)> {
+        self.lock()
+            .entries
+            .get(key)
+            .map(|slot| (slot.state, slot.pins, slot.transient))
+    }
+
+    /// The cache's directory.
+    #[cfg(test)]
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Where `key`'s file of `size` bytes is cached.
+    fn file_path(&self, key: &Key, size: u64) -> PathBuf {
+        let (namespace, id) = key;
+        let hex = id.hex();
+        self.root
+            .join("files")
+            .join(namespace)
+            .join(&hex[..2])
+            .join(format!("{hex}-{size}"))
+    }
+
+    /// A verified local file of `key`, pinned. If the cache has none, a
+    /// download starts with `start`, which must call [`Download::finish`];
+    /// `known_size` is the file's size, if known. Waits for the download, if
+    /// one runs; dropping the future unpins.
+    pub(crate) async fn ensure(
+        self: &Arc<Self>,
+        key: &Key,
+        known_size: Option<u64>,
+        start: impl Fn(Download),
+    ) -> Result<Ready, Status> {
+        enum Step {
+            Hit(Pin, PathBuf, u64),
+            Join(Pin),
+            Start(Pin, Download),
+            /// The entry is leaving.
+            WaitGone(Arc<Shared>),
+        }
+        loop {
+            let step = {
+                let mut inner = self.lock();
+                let closing = inner.closing;
+                match inner.entries.get_mut(key) {
+                    Some(slot) if slot.state == State::Leaving => {
+                        if closing {
+                            return Err(Status::unavailable("jj-daemon is stopping"));
+                        }
+                        Step::WaitGone(slot.shared.clone())
+                    }
+                    Some(slot) => {
+                        slot.pins += 1;
+                        let pin = self.pin(key, &slot.shared);
+                        match (slot.state, slot.size) {
+                            (State::Ready, Some(size)) => Step::Hit(pin, slot.path.clone(), size),
+                            _ => Step::Join(pin),
+                        }
+                    }
+                    None if closing => {
+                        return Err(Status::unavailable("jj-daemon is stopping"));
+                    }
+                    None => {
+                        let shared = Shared::new();
+                        inner.entries.insert(
+                            key.clone(),
+                            Slot {
+                                shared: shared.clone(),
+                                state: State::Downloading,
+                                size: known_size,
+                                pins: 1,
+                                transient: false,
+                                path: PathBuf::new(),
+                                stop_unpinned: known_size.is_some(),
+                            },
+                        );
+                        let download = Download {
+                            cache: self.clone(),
+                            key: key.clone(),
+                            shared: shared.clone(),
+                            size: known_size,
+                            tmp: None,
+                            left: AtomicBool::new(false),
+                            finished: false,
+                        };
+                        Step::Start(self.pin(key, &shared), download)
+                    }
+                }
+            };
+            let pin = match step {
+                Step::Hit(pin, path, size) => {
+                    return Ok(Ready {
+                        pin,
+                        path,
+                        size,
+                        hit: true,
+                    });
+                }
+                Step::WaitGone(shared) => {
+                    let mut closed = self.closed.subscribe();
+                    tokio::select! {
+                        () = shared.gone() => {}
+                        _ = closed.wait_for(|closed| *closed) => {}
+                    }
+                    continue;
+                }
+                Step::Join(pin) => pin,
+                Step::Start(pin, download) => {
+                    start(download);
+                    pin
+                }
+            };
+            let (path, size) = pin.shared.outcome().await?;
+            return Ok(Ready {
+                pin,
+                path,
+                size,
+                hit: false,
+            });
+        }
+    }
+
+    fn pin(self: &Arc<Self>, key: &Key, shared: &Arc<Shared>) -> Pin {
+        Pin {
+            cache: self.clone(),
+            key: key.clone(),
+            shared: shared.clone(),
+        }
+    }
+
+    /// Removes the file of `ready`, which could not be read, if it is still
+    /// the entry's file. Of several requests that find the same file broken,
+    /// one removes it.
+    pub(crate) fn invalidate(&self, ready: &Ready) {
+        let Pin { key, shared, .. } = &ready.pin;
+        let path = {
+            let mut inner = self.lock();
+            match inner.slot_mut(key, shared) {
+                Some(slot) if slot.state == State::Ready => {
+                    slot.state = State::Leaving;
+                    slot.path.clone()
+                }
+                _ => return,
+            }
+        };
+        fs::remove_file(path).ok();
+        self.remove(key, shared);
+    }
+
+    /// Removes the leaving entry of `key`, if it is still `shared`'s, and
+    /// tells everyone who waits on it.
+    fn remove(&self, key: &Key, shared: &Arc<Shared>) {
+        {
+            let mut inner = self.lock();
+            if inner.slot_mut(key, shared).is_some() {
+                inner.entries.remove(key);
+            }
+            if inner.is_newest_transient(shared) {
+                inner.newest_transient = None;
+            }
+        }
+        shared.gone.send_replace(true);
+    }
+
+    /// Stops publishing, and stops every download: their waiters get an
+    /// error, as do the requests that wait for a leaving entry, so that
+    /// their requests end.
+    /// The newest transient file goes too, if no request reads it (else
+    /// with its last reader).
+    pub(crate) fn close(&self) {
+        let newest = {
+            let mut inner = self.lock();
+            inner.closing = true;
+            for slot in inner.entries.values() {
+                if slot.state == State::Downloading {
+                    slot.shared.wake.notify_one();
+                }
+            }
+            inner.newest_transient.take().and_then(|(key, shared)| {
+                let slot = inner.slot_mut(&key, &shared)?;
+                (slot.state == State::Ready && slot.pins == 0).then(|| {
+                    slot.state = State::Leaving;
+                    (key, shared, slot.path.clone())
+                })
+            })
+        };
+        self.closed.send_replace(true);
+        if let Some((key, shared, path)) = newest {
+            fs::remove_file(path).ok();
+            self.remove(&key, &shared);
+        }
+    }
+
+    /// After [`Self::close`]: waits at most `drain` for the downloads and
+    /// removals to end, then syncs the files published in this session and
+    /// writes the `clean` mark, so that the next start keeps the cache. If
+    /// the wait runs out or a sync fails, writes no mark.
+    pub(crate) async fn finish(&self, drain: Duration) {
+        let deadline = tokio::time::Instant::now() + drain;
+        loop {
+            let busy = self
+                .lock()
+                .entries
+                .values()
+                .any(|slot| slot.state != State::Ready);
+            if !busy {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                eprintln!(
+                    "jj-daemon: downloads into the content cache did not end within {} s; the \
+                     next start drops the cache",
+                    drain.as_secs_f64()
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let published: Vec<PathBuf> = {
+            let inner = self.lock();
+            inner
+                .entries
+                .values()
+                .filter(|slot| !slot.transient && inner.published.contains(&slot.path))
+                .map(|slot| slot.path.clone())
+                .collect()
+        };
+        let root = self.root.clone();
+        let marked = tokio::task::spawn_blocking(move || {
+            for path in published {
+                fs::File::open(path)?.sync_data()?;
+            }
+            let clean = root.join("clean");
+            let marked = fs::File::create(&clean)
+                .and_then(|mark| mark.sync_all())
+                .and_then(|()| fs::File::open(&root)?.sync_all());
+            if marked.is_err() {
+                fs::remove_file(&clean).ok();
+            }
+            marked
+        })
+        .await
+        .unwrap_or_else(|err| Err(io::Error::other(err)));
+        if let Err(err) = marked {
+            eprintln!(
+                "jj-daemon: cannot mark the content cache in {} clean ({err}); the next start \
+                 drops it",
+                self.root.display()
+            );
+        }
+    }
+}
+
+/// The download of one entry, which owns it until [`Self::finish`]. Dropped
+/// without it, it fails its waiters and removes the entry.
+pub(crate) struct Download {
+    cache: Arc<ContentCache>,
+    key: Key,
+    shared: Arc<Shared>,
+    size: Option<u64>,
+    /// The temporary file, once created, until the entry takes it.
+    tmp: Option<PathBuf>,
+    /// Whether the entry is `Leaving` and its waiters were told. Atomic, as
+    /// [`Self::stopping`] sets it through a shared reference.
+    left: AtomicBool,
+    finished: bool,
+}
+
+impl Download {
+    /// The file's size, if known before the download.
+    pub(crate) fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    /// How long the download may wait for each answer from the backend.
+    pub(crate) fn stall_timeout(&self) -> Duration {
+        self.cache.stall_timeout
+    }
+
+    /// Creates the temporary file to download into.
+    pub(crate) fn create_file(&mut self) -> Result<fs::File, Status> {
+        let n = self.cache.next_tmp.fetch_add(1, Ordering::Relaxed);
+        let path = self.cache.root.join("tmp").join(n.to_string());
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|err| write_error(&path, &err))?;
+        self.tmp = Some(path);
+        Ok(file)
+    }
+
+    /// The error for a failed write to the temporary file.
+    pub(crate) fn write_error(&self, err: &io::Error) -> Status {
+        write_error(self.tmp.as_deref().unwrap_or(Path::new("")), err)
+    }
+
+    /// Why the download must stop, if it must: the cache closes, or no
+    /// request waits for it any more (if it stops then). If so, the entry
+    /// is `Leaving` from the same critical section on, so that no request
+    /// joins a download that stops, and its waiters get the status.
+    pub(crate) fn stopping(&self) -> Option<Status> {
+        let status = {
+            let mut inner = self.cache.lock();
+            let closing = inner.closing;
+            let slot = inner.slot_mut(&self.key, &self.shared)?;
+            if slot.state != State::Downloading {
+                return None;
+            }
+            let status = if closing {
+                Status::unavailable("jj-daemon is stopping")
+            } else if slot.stop_unpinned && slot.pins == 0 {
+                Status::cancelled("no request waits for the file any more")
+            } else {
+                return None;
+            };
+            slot.state = State::Leaving;
+            self.left.store(true, Ordering::Release);
+            status
+        };
+        self.shared.outcome.send_replace(Some(Err(status.clone())));
+        Some(status)
+    }
+
+    /// Completes when the download must stop, with why.
+    pub(crate) async fn stopped(&self) -> Status {
+        loop {
+            self.shared.wake.notified().await;
+            if let Some(status) = self.stopping() {
+                return status;
+            }
+        }
+    }
+
+    /// Makes the entry `Leaving` and fails its waiters with `status`, before
+    /// the download cleans up: nobody joins it from now on, and nobody
+    /// starts another download of it until it is removed.
+    pub(crate) fn leave(&mut self, status: Status) {
+        if self.left.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(slot) = self.cache.lock().slot_mut(&self.key, &self.shared) {
+            slot.state = State::Leaving;
+        }
+        self.shared.outcome.send_replace(Some(Err(status)));
+    }
+
+    /// Ends the download: with the size of the verified file written, it
+    /// publishes the file (or keeps it as a transient file); with an error,
+    /// it fails the waiters, deletes the file and removes the entry.
+    pub(crate) fn finish(mut self, result: Result<u64, Status>) {
+        self.finished = true;
+        if let Err(status) = result.and_then(|size| self.publish(size)) {
+            self.fail(status);
+        }
+    }
+
+    fn fail(&mut self, status: Status) {
+        self.leave(status);
+        if let Some(tmp) = self.tmp.take() {
+            fs::remove_file(tmp).ok();
+        }
+        self.cache.remove(&self.key, &self.shared);
+    }
+
+    fn publish(&mut self, size: u64) -> Result<(), Status> {
+        let tmp = self.tmp.clone().expect("a finished download wrote a file");
+        if self.left.load(Ordering::Acquire) {
+            return Err(Status::aborted("the download was stopped"));
+        }
+        if self.cache.lock().closing {
+            return Err(Status::unavailable("jj-daemon is stopping"));
+        }
+        let cached = if self.cache.persistent {
+            let path = self.cache.file_path(&self.key, size);
+            let renamed = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().expect("a file in a directory"))
+                .and_then(|()| fs::rename(&tmp, &path));
+            match renamed {
+                Ok(()) => Some(path),
+                Err(err) => {
+                    eprintln!(
+                        "jj-daemon: cannot add {} to the content cache ({err}); it is served from \
+                         {} until it is no longer needed",
+                        path.display(),
+                        tmp.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // The entry owns the file from now on.
+        self.tmp = None;
+        let transient = cached.is_none();
+        let path = cached.unwrap_or(tmp);
+        let replaced = {
+            let mut inner = self.cache.lock();
+            if inner.closing {
+                // Closed since the check above: the file goes with the entry.
+                drop(inner);
+                self.tmp = Some(path);
+                return Err(Status::unavailable("jj-daemon is stopping"));
+            }
+            let slot = inner
+                .slot_mut(&self.key, &self.shared)
+                .expect("a download owns its entry");
+            slot.state = State::Ready;
+            slot.size = Some(size);
+            slot.path = path.clone();
+            slot.transient = transient;
+            if transient {
+                let older = inner
+                    .newest_transient
+                    .replace((self.key.clone(), self.shared.clone()));
+                older.and_then(|(key, shared)| {
+                    let slot = inner.slot_mut(&key, &shared)?;
+                    (slot.state == State::Ready && slot.pins == 0).then(|| {
+                        slot.state = State::Leaving;
+                        (key, shared, slot.path.clone())
+                    })
+                })
+            } else {
+                inner.published.insert(path.clone());
+                None
+            }
+        };
+        self.shared.outcome.send_replace(Some(Ok((path, size))));
+        if let Some((key, shared, path)) = replaced {
+            fs::remove_file(path).ok();
+            self.cache.remove(&key, &shared);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.fail(Status::internal(
+                "the download of the file ended unexpectedly",
+            ));
+        }
+    }
+}
+
+fn write_error(path: &Path, err: &io::Error) -> Status {
+    Status::unavailable(format!(
+        "cannot write the content cache's temporary file {}: {err}",
+        path.display()
+    ))
+}
+
+/// Makes `dir` a directory (mode 0700) if it isn't one. Anything else in its
+/// place, a symlink included, is removed, never followed.
+fn real_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => fs::remove_file(dir)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+/// Removes `dir` and what it holds, if it exists.
+fn remove_dir_all(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+/// The `Ready` entries of the files under `files`, without following
+/// symlinks. A file whose name doesn't parse, whose length differs from the
+/// size in its name, or whose id has a file already is deleted. Anything
+/// that is not a regular file or a directory is left alone.
+fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
+    let mut entries = HashMap::new();
+    for namespace in fs::read_dir(files)? {
+        let namespace = namespace?;
+        let Some(name) = namespace.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !namespace.file_type()?.is_dir() {
+            continue;
+        }
+        for shard in fs::read_dir(namespace.path())? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(shard.path())? {
+                let file = file?;
+                if !file.file_type()?.is_file() {
+                    continue;
+                }
+                let path = file.path();
+                let parsed = parse_file_name(&file.file_name()).filter(|(id, size)| {
+                    file.metadata()
+                        .is_ok_and(|metadata| metadata.len() == *size)
+                        && !entries.contains_key(&(name.clone(), id.clone()))
+                });
+                let Some((id, size)) = parsed else {
+                    fs::remove_file(&path)?;
+                    continue;
+                };
+                entries.insert(
+                    (name.clone(), id),
+                    Slot {
+                        shared: Shared::new(),
+                        state: State::Ready,
+                        size: Some(size),
+                        pins: 0,
+                        transient: false,
+                        path,
+                        stop_unpinned: false,
+                    },
+                );
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// The id and size in a cached file's name, `<id in hex>-<size>`.
+fn parse_file_name(name: &std::ffi::OsStr) -> Option<(FileId, u64)> {
+    let (hex, size) = name.to_str()?.rsplit_once('-')?;
+    Some((FileId::try_from_hex(hex)?, size.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests;

@@ -36,9 +36,17 @@ message GetStatsResponse {
   // failed ones included. Every method is present, with 0 if it was never
   // called.
   map<string, uint64> vfs_requests = 3;
-  // Whether `fetches` is full: reads of paths it doesn't list are then in
-  // fetches_other, so a path's absence no longer means it wasn't read.
+  // Whether `fetches` or `cache_hits` is full: reads of paths it doesn't
+  // list are then in its `_other` counter, so a path's absence no longer
+  // means it wasn't read.
   bool capped = 4;
+  // VfsObjects ReadFile requests served from jj-daemon's content cache, by
+  // repo path: requests that found the file already downloaded. `bytes` are
+  // the bytes sent. A request that waited for a download is not a hit; the
+  // download is a fetch. Up to the same number of paths as `fetches`.
+  map<string, FetchCounts> cache_hits = 5;
+  // Hits of paths that came after `cache_hits` was full.
+  FetchCounts cache_hits_other = 6;
 }
 
 // Reads of file content from the backend.

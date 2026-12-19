@@ -621,10 +621,11 @@ impl Stack {
     }
 
     /// Directories that may hold fixture content on local disk: the
-    /// mounts, jj-daemon's transaction ledgers ([`launch::ledger_dir`]),
-    /// jjfsd's state, and the local backend's backing repository. On the
-    /// server backend also jj-server's SQLite store, if it has one (it
-    /// stands in for the remote server).
+    /// mounts, jj-daemon's transaction ledgers ([`launch::ledger_dir`]) and
+    /// content caches ([`launch::content_cache_dir`]), jjfsd's state, and
+    /// the local backend's backing repository. On the server backend also
+    /// jj-server's SQLite store, if it has one (it stands in for the remote
+    /// server).
     ///
     /// Not on the list: the observer, the server backend's backing
     /// workspace `server-ws`, and the second backing directory `backing-b`.
@@ -636,6 +637,7 @@ impl Stack {
     pub fn content_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.mount.clone(), self.jjfsd_state.clone()];
         dirs.push(launch::ledger_dir(&self.registry));
+        dirs.push(launch::content_cache_dir(&self.registry));
         if self.backend == Backend::Local {
             dirs.extend(self.backing.clone());
         }
@@ -643,6 +645,7 @@ impl Stack {
         if let Some(second) = &self.second {
             dirs.extend([second.mount.clone(), second.jjfsd_state.clone()]);
             dirs.push(launch::ledger_dir(&second.registry));
+            dirs.push(launch::content_cache_dir(&second.registry));
         }
         dirs
     }

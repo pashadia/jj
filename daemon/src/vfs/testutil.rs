@@ -550,6 +550,13 @@ fn start_daemon(dir: &Path, socket: &Path) -> (Services, tokio::sync::oneshot::S
             dir.join("config.toml").to_str().unwrap().to_owned(),
         ),
     ]));
+    let registry = dir.join("workspaces.toml");
+    let cache = super::content_cache::ContentCache::open(
+        crate::ledger::content_cache_dir_for_registry(&registry),
+        super::content_cache::ContentCacheOptions::default(),
+    )
+    .unwrap();
+    daemon.vfs.set_content_cache(Ok(Arc::new(cache)));
     // No head watcher unless a test starts one: it would race with the
     // requests a test expects.
     daemon.vfs.heads.set(super::heads::HeadPoll::Off);

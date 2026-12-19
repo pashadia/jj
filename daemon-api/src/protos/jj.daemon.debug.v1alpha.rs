@@ -24,10 +24,23 @@ pub struct GetStatsResponse {
     /// called.
     #[prost(map = "string, uint64", tag = "3")]
     pub vfs_requests: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
-    /// Whether `fetches` is full: reads of paths it doesn't list are then in
-    /// fetches_other, so a path's absence no longer means it wasn't read.
+    /// Whether `fetches` or `cache_hits` is full: reads of paths it doesn't
+    /// list are then in its `_other` counter, so a path's absence no longer
+    /// means it wasn't read.
     #[prost(bool, tag = "4")]
     pub capped: bool,
+    /// VfsObjects ReadFile requests served from jj-daemon's content cache, by
+    /// repo path: requests that found the file already downloaded. `bytes` are
+    /// the bytes sent. A request that waited for a download is not a hit; the
+    /// download is a fetch. Up to the same number of paths as `fetches`.
+    #[prost(map = "string, message", tag = "5")]
+    pub cache_hits: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        FetchCounts,
+    >,
+    /// Hits of paths that came after `cache_hits` was full.
+    #[prost(message, optional, tag = "6")]
+    pub cache_hits_other: ::core::option::Option<FetchCounts>,
 }
 /// Reads of file content from the backend.
 #[allow(clippy::all)]

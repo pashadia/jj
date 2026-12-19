@@ -454,6 +454,15 @@ pub fn ledger_dir(registry: &Path) -> PathBuf {
     appended.into()
 }
 
+/// Where a jj-daemon serving `registry` keeps its content cache:
+/// `registry.toml.content-cache` for `registry.toml`
+/// (`content_cache_dir_for_registry` in the fork's `daemon/src/ledger.rs`).
+pub fn content_cache_dir(registry: &Path) -> PathBuf {
+    let mut appended = registry.as_os_str().to_owned();
+    appended.push(".content-cache");
+    appended.into()
+}
+
 /// `jj-daemon debug stats --socket <socket>` (fork PR #58): the counters
 /// of the jj-daemon listening on `socket`, as one JSON object. They only
 /// grow; a test takes the difference of two readings. The command has no

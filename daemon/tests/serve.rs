@@ -326,6 +326,11 @@ fn test_debug_stats() {
         before["fetches_other"],
         serde_json::json!({"count": 0, "bytes": 0})
     );
+    assert_eq!(before["cache_hits"], serde_json::json!({}));
+    assert_eq!(
+        before["cache_hits_other"],
+        serde_json::json!({"count": 0, "bytes": 0})
+    );
     assert_eq!(before["capped"], false);
     for method in [
         "hello",
