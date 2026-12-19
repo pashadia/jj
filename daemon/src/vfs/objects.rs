@@ -94,7 +94,7 @@ pub(crate) fn parse_repo_path(repo_path: &str) -> Result<RepoPathBuf, Status> {
 }
 
 /// Checks that an id is not empty.
-fn required_id(id: Vec<u8>, what: &str) -> Result<Vec<u8>, Status> {
+pub(super) fn required_id(id: Vec<u8>, what: &str) -> Result<Vec<u8>, Status> {
     if id.is_empty() {
         Err(Status::invalid_argument(format!("{what} is required")))
     } else {
@@ -103,7 +103,7 @@ fn required_id(id: Vec<u8>, what: &str) -> Result<Vec<u8>, Status> {
 }
 
 /// The store of `workspace`.
-fn store_of(
+pub(super) fn store_of(
     daemon: &Daemon,
     workspace: Option<&v1alpha::WorkspaceRef>,
 ) -> Result<Arc<Store>, Status> {
@@ -446,17 +446,17 @@ fn namespace_of(store: &Store) -> Option<String> {
 
 /// A file read through the content cache.
 pub(super) struct Route {
-    cache: Arc<ContentCache>,
-    key: content_cache::Key,
+    pub cache: Arc<ContentCache>,
+    pub key: content_cache::Key,
     /// The file's size, if known: the cache's entry first, as `SizeCache`
     /// may have dropped the size.
-    known_size: Option<u64>,
+    pub known_size: Option<u64>,
 }
 
 /// Whether a read of `source` goes through the content cache: a jj-server
 /// file always, a Git one from the cache's `min_local_bytes` up. A
 /// jj-server file can't be read without the cache.
-fn cache_route(source: &Source) -> Result<Option<Route>, Status> {
+pub(super) fn cache_route(source: &Source) -> Result<Option<Route>, Status> {
     let is_server = source.store.backend_impl::<JjServerBackend>().is_some();
     let Some(namespace) = namespace_of(&source.store) else {
         return Ok(None);
@@ -484,7 +484,7 @@ fn cache_route(source: &Source) -> Result<Option<Route>, Status> {
 }
 
 /// What starts the download of `source` into the content cache.
-fn start_download(source: &Source) -> impl Fn(Download) + use<> {
+pub(super) fn start_download(source: &Source) -> impl Fn(Download) + use<> {
     let source = source.clone();
     move |mut download| {
         let source = source.clone();
@@ -894,6 +894,59 @@ pub(super) async fn wait_with_keepalive<T>(
     }
 }
 
+/// Opens the cached file at `path` for reading, if it is a regular file of
+/// `size` bytes. Blocks: call it off the runtime's threads. The open does not
+/// wait if something else (a FIFO, say) took the file's place; the file it
+/// returns is blocking.
+pub(super) fn open_cached(path: &Path, size: u64) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(test)]
+    if let Some(errno) = test_hooks::open_error(path) {
+        return Err(std::io::Error::from_raw_os_error(errno));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_file() && metadata.len() == size {
+        let flags = rustix::fs::fcntl_getfl(&file)?;
+        rustix::fs::fcntl_setfl(&file, flags - rustix::fs::OFlags::NONBLOCK)?;
+        Ok(file)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("not a file of {size} bytes"),
+        ))
+    }
+}
+
+/// Errors that tests make [`open_cached`] return for one path.
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static OPEN_ERRORS: Mutex<Option<HashMap<PathBuf, i32>>> = Mutex::new(None);
+
+    /// Makes every open of `path` fail with `errno`, or succeed again with
+    /// `None`.
+    pub(crate) fn fail_open(path: &Path, errno: Option<i32>) {
+        let mut errors = OPEN_ERRORS.lock().unwrap();
+        let errors = errors.get_or_insert_default();
+        match errno {
+            Some(errno) => errors.insert(path.to_owned(), errno),
+            None => errors.remove(path),
+        };
+    }
+
+    pub(super) fn open_error(path: &Path) -> Option<i32> {
+        OPEN_ERRORS.lock().unwrap().as_ref()?.get(path).copied()
+    }
+}
+
 /// Sends the bytes `offset..end` of the file at `path`, which must be a
 /// regular file of `size` bytes, in chunks of up to `MAX_CHUNK_BYTES`.
 /// Returns the bytes sent (fewer if the receiver went away), `Ok(Err)` if
@@ -908,17 +961,7 @@ fn serve_file(
 ) -> Result<Result<u64, std::io::Error>, Status> {
     use std::os::unix::fs::FileExt as _;
 
-    let file = match std::fs::File::open(path).and_then(|file| {
-        let metadata = file.metadata()?;
-        if metadata.is_file() && metadata.len() == size {
-            Ok(file)
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("not a file of {size} bytes"),
-            ))
-        }
-    }) {
+    let file = match open_cached(path, size) {
         Ok(file) => file,
         Err(err) => return Ok(Err(err)),
     };
@@ -957,10 +1000,10 @@ fn serve_file(
     Ok(Ok(position - offset))
 }
 
-/// Whether `err`, an `Ok(Err)` of [`serve_file`], says the cached file is
-/// broken: missing, of another size, or unreadable. Any other error (out of
-/// descriptors, say) leaves the file.
-fn is_broken(err: &std::io::Error) -> bool {
+/// Whether `err`, from [`open_cached`] or an `Ok(Err)` of [`serve_file`],
+/// says the cached file is broken: missing, of another size, or unreadable.
+/// Any other error (out of descriptors, say) leaves the file.
+pub(super) fn is_broken(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData

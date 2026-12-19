@@ -1595,3 +1595,376 @@ async fn test_the_first_missing_file_of_a_snapshot_is_reported() {
         other => panic!("not refused: {other:?}"),
     }
 }
+
+/// What jjfsd receives on the content socket for `source`, served as
+/// jj-daemon serves one request: the `pending` frames, then the terminal
+/// reply with its descriptors.
+async fn hand_over(
+    source: &Source,
+) -> (
+    usize,
+    v1alpha::open_content_response::Reply,
+    Vec<std::os::fd::OwnedFd>,
+) {
+    let route = tokio::task::spawn_blocking({
+        let source = source.clone();
+        move || super::cache_route(&source)
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("a jj-server file goes through the cache");
+    let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let source = source.clone();
+    let server = tokio::spawn(async move {
+        let timeout = crate::vfs::content_socket::CALL_TIMEOUT;
+        let opened = crate::vfs::content_socket::open(route, &source, &daemon_end, timeout)
+            .await
+            .unwrap();
+        crate::vfs::content_socket::answer(&daemon_end, opened, &source.daemon, timeout)
+            .await
+            .unwrap();
+    });
+    let mut pending = 0;
+    loop {
+        let (reply, fds) = jjfsd_proto::content::read_frame::<v1alpha::OpenContentResponse>(
+            &jjfsd_end,
+            jjfsd_proto::content::MAX_RESPONSE_BYTES,
+            1,
+        )
+        .await
+        .unwrap();
+        match reply.reply.unwrap() {
+            v1alpha::open_content_response::Reply::Pending(_) => {
+                assert!(fds.is_empty());
+                pending += 1;
+            }
+            reply => {
+                server.await.unwrap();
+                return (pending, reply, fds);
+            }
+        }
+    }
+}
+
+/// The descriptor of a `file` reply; panics on any other.
+fn handed_file(
+    (_, reply, fds): (
+        usize,
+        v1alpha::open_content_response::Reply,
+        Vec<std::os::fd::OwnedFd>,
+    ),
+    size: usize,
+) -> std::fs::File {
+    assert_eq!(
+        reply,
+        v1alpha::open_content_response::Reply::File(v1alpha::OpenContentFile { size: size as u64 })
+    );
+    assert_eq!(fds.len(), 1);
+    std::fs::File::from(fds.into_iter().next().unwrap())
+}
+
+fn read_whole(file: &std::fs::File, size: usize) -> Vec<u8> {
+    use std::os::unix::fs::FileExt as _;
+    let mut buffer = vec![0; size];
+    file.read_exact_at(&mut buffer, 0).unwrap();
+    buffer
+}
+
+fn is_use_read_file(reply: &v1alpha::open_content_response::Reply) -> bool {
+    matches!(reply, v1alpha::open_content_response::Reply::UseReadFile(_))
+}
+
+/// A cached file is handed over read-only: its bytes are the file's, a
+/// write through the descriptor fails, and the handoff is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_hands_over_a_cached_file_read_only() {
+    use std::io::Write as _;
+
+    let content = content_of(5 << 20);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let source = fixture.source(&id);
+    read_through_daemon(&source, 0, Some(1)).await.unwrap();
+
+    let mut file = handed_file(hand_over(&source).await, content.len());
+
+    assert_eq!(read_whole(&file, content.len()), content);
+    assert!(file.write_all(b"x").is_err());
+    assert_eq!(fixture.calls(), 1);
+    let requests = fixture.harness.daemon().stats.snapshot().vfs_requests;
+    assert_eq!(requests["content_handoffs"], 1);
+}
+
+/// A file not cached yet is downloaded once, with `pending` frames while
+/// jjfsd waits, then handed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_sends_pending_while_it_downloads() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let fixture = Fixture::with(
+        FakeServer {
+            held: Some(held.clone()),
+            ..fake
+        },
+        ContentCacheOptions::default(),
+        STALL,
+        Duration::from_millis(50),
+    )
+    .await;
+    let source = fixture.source(&id);
+    let handoff = tokio::spawn(async move { hand_over(&source).await });
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    held.add_permits(1);
+    let handed = handoff.await.unwrap();
+    assert!(handed.0 >= 2, "{} pending frames", handed.0);
+    let file = handed_file(handed, content.len());
+    assert_eq!(read_whole(&file, content.len()), content);
+    assert_eq!(fixture.calls(), 1);
+}
+
+/// A file jj-server doesn't have, and any request while the cache closes,
+/// get `use_read_file`: `ReadFile` reports the error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_answers_use_read_file_on_errors() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+
+    let missing = fixture.source(&FileId::new(git_blob_id(b"missing")));
+    let (_, reply, fds) = hand_over(&missing).await;
+    assert!(is_use_read_file(&reply), "{reply:?}");
+    assert!(fds.is_empty());
+
+    fixture.cache.close();
+    let (_, reply, fds) = hand_over(&fixture.source(&id)).await;
+    assert!(is_use_read_file(&reply), "{reply:?}");
+    assert!(fds.is_empty());
+}
+
+/// A request for a workspace jj-daemon does not serve has no route:
+/// `use_read_file`, and the request is counted, not as a handoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_without_a_route_answers_use_read_file() {
+    let harness = Harness::new().await;
+    let daemon = harness.daemon().clone();
+    let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let request = v1alpha::OpenContentRequest {
+        workspace: Some(v1alpha::WorkspaceRef {
+            repository_id: "nowhere".to_owned(),
+            workspace_name: "none".to_owned(),
+        }),
+        repo_path: "file".to_owned(),
+        file_id: vec![1; 20],
+    };
+    jjfsd_proto::content::write_frame(&jjfsd_end, &request, None)
+        .await
+        .unwrap();
+    crate::vfs::content_socket::handle(&daemon_end, daemon.clone(), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let (reply, fds) = jjfsd_proto::content::read_frame::<v1alpha::OpenContentResponse>(
+        &jjfsd_end,
+        jjfsd_proto::content::MAX_RESPONSE_BYTES,
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(is_use_read_file(&reply.reply.unwrap()));
+    assert!(fds.is_empty());
+    let requests = daemon.stats.snapshot().vfs_requests;
+    assert_eq!(requests["open_content"], 1);
+    assert_eq!(requests["content_handoffs"], 0);
+}
+
+/// jjfsd closing the connection while the file downloads ends the wait, and
+/// the wait's pin on the file goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_unpins_when_jjfsd_goes_away() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let held = held();
+    // No `pending` frame in the test's time: only the close ends the wait.
+    let fixture = Fixture::with(
+        FakeServer {
+            held: Some(held.clone()),
+            ..fake
+        },
+        ContentCacheOptions::default(),
+        STALL,
+        Duration::from_secs(600),
+    )
+    .await;
+    let source = fixture.source(&id);
+    let key = fixture.key(&id);
+    let route = tokio::task::spawn_blocking({
+        let source = source.clone();
+        move || super::cache_route(&source)
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let wait = tokio::spawn(async move {
+        let timeout = crate::vfs::content_socket::CALL_TIMEOUT;
+        crate::vfs::content_socket::open(route, &source, &daemon_end, timeout)
+            .await
+            .map(|opened| opened.is_some())
+    });
+    let pins = || fixture.cache.entry(&key).map_or(0, |(_, pins, _)| pins);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pins() == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never pinned");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    drop(jjfsd_end);
+    let ended = tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("the wait ends when jjfsd goes away")
+        .unwrap();
+    assert!(ended.is_err(), "{ended:?}");
+    assert_eq!(pins(), 0);
+    held.add_permits(1);
+}
+
+/// A FIFO in place of a cached file doesn't hold the open: the entry is
+/// invalidated, and the file downloaded again and handed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_does_not_wait_on_a_fifo() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let source = fixture.source(&id);
+    read_through_daemon(&source, 0, None).await.unwrap();
+    let cached = walk_files(&fixture.cache.root().join("files"));
+    assert_eq!(cached.len(), 1);
+    std::fs::remove_file(&cached[0]).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&cached[0])
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let Ok(handed) = tokio::time::timeout(Duration::from_secs(10), hand_over(&source)).await else {
+        // Let a stuck open return, so that the test fails rather than hangs.
+        let fifo = cached[0].clone();
+        std::thread::spawn(move || std::fs::OpenOptions::new().write(true).open(fifo));
+        panic!("the open waited for a writer");
+    };
+    let file = handed_file(handed, content.len());
+    assert_eq!(read_whole(&file, content.len()), content);
+    assert_eq!(fixture.calls(), 2);
+}
+
+/// A client that sends nothing is closed at the deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_closes_a_silent_client_at_the_deadline() {
+    let harness = Harness::new().await;
+    let (daemon_end, _jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let started = tokio::time::Instant::now();
+    let err = crate::vfs::content_socket::handle(
+        &daemon_end,
+        harness.daemon().clone(),
+        Duration::from_millis(200),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// Out of descriptors, jj-daemon cannot open a cached file, which says
+/// nothing about the file: the content socket answers `use_read_file` and
+/// `ReadFile` fails with `UNAVAILABLE`, and both keep the entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_out_of_descriptors_keeps_the_entry() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let source = fixture.source(&id);
+    let key = fixture.key(&id);
+    read_through_daemon(&source, 0, None).await.unwrap();
+    let path = fixture.cache.root().join("files");
+    let cached = walk_files(&path);
+    assert_eq!(cached.len(), 1);
+    super::test_hooks::fail_open(&cached[0], Some(rustix::io::Errno::MFILE.raw_os_error()));
+
+    let (_, reply, _) = hand_over(&source).await;
+    assert!(is_use_read_file(&reply), "{reply:?}");
+    assert_eq!(fixture.cache.entry(&key), Some((State::Ready, 0, false)));
+    let err = read_through_daemon(&source, 0, None).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    assert_eq!(fixture.cache.entry(&key), Some((State::Ready, 0, false)));
+    assert_eq!(fixture.calls(), 1);
+
+    super::test_hooks::fail_open(&cached[0], None);
+}
+
+/// Every file under `dir`.
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = vec![];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            files.extend(walk_files(&entry.path()));
+        } else {
+            files.push(entry.path());
+        }
+    }
+    files
+}
+
+/// A cached file replaced by one of another length is not handed over: the
+/// entry goes, the file is downloaded once more, and that one is handed
+/// over.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_damaged_cached_file_is_downloaded_again() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let source = fixture.source(&id);
+    read_through_daemon(&source, 0, None).await.unwrap();
+    let cached = walk_files(&fixture.cache.root().join("files"));
+    // Cached files are read-only: replace it.
+    std::fs::remove_file(&cached[0]).unwrap();
+    std::fs::write(&cached[0], b"short").unwrap();
+
+    let file = handed_file(hand_over(&source).await, content.len());
+
+    assert_eq!(read_whole(&file, content.len()), content);
+    assert_eq!(fixture.calls(), 2);
+}
+
+/// A file evicted after the handoff stays readable through the descriptor,
+/// and leaves the cache's bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_evicted_file_stays_readable_through_its_descriptor() {
+    let first = content_of(3000);
+    let second: Vec<u8> = content_of(3000).into_iter().rev().collect();
+    let (first_id, second_id) = (git_blob_id(&first), git_blob_id(&second));
+    let fake = FakeServer {
+        files: HashMap::from([
+            (first_id.clone(), first.clone()),
+            (second_id.clone(), second.clone()),
+        ]),
+        ..FakeServer::default()
+    };
+    let options = ContentCacheOptions {
+        max_bytes: 4000,
+        ..ContentCacheOptions::default()
+    };
+    let fixture = Fixture::with(fake, options, STALL, TICK).await;
+    let first_id = FileId::new(first_id);
+    let file = handed_file(hand_over(&fixture.source(&first_id)).await, first.len());
+    assert_eq!(fixture.cache.used_bytes(), 3000);
+
+    let second_source = fixture.source(&FileId::new(second_id));
+    read_through_daemon(&second_source, 0, None).await.unwrap();
+
+    assert_eq!(fixture.cache.entry(&fixture.key(&first_id)), None);
+    assert_eq!(fixture.cache.used_bytes(), 3000);
+    assert_eq!(read_whole(&file, first.len()), first);
+}

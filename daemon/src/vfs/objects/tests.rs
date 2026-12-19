@@ -2216,6 +2216,54 @@ async fn test_stats_count_fetches_and_requests_on_git() {
     assert_eq!(failed.vfs_requests["stat_file"], 2);
 }
 
+/// On the Git backend, a file under the content cache's `min_local_bytes`
+/// is not cached: the content socket answers `use_read_file`, with no
+/// descriptor, and counts the request but no handoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_answers_use_read_file_for_a_small_git_file() {
+    let harness = Harness::new_git().await;
+    harness.set_wc_files(&[("file", Content::File(b"small\n"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let request = v1alpha::OpenContentRequest {
+        workspace: Some(harness.workspace.clone()),
+        repo_path: "file".to_owned(),
+        file_id,
+    };
+    jjfsd_proto::content::write_frame(&jjfsd_end, &request, None)
+        .await
+        .unwrap();
+    crate::vfs::content_socket::handle(
+        &daemon_end,
+        harness.daemon().clone(),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    let (reply, fds) = jjfsd_proto::content::read_frame::<v1alpha::OpenContentResponse>(
+        &jjfsd_end,
+        jjfsd_proto::content::MAX_RESPONSE_BYTES,
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            reply.reply,
+            Some(v1alpha::open_content_response::Reply::UseReadFile(_))
+        ),
+        "{reply:?}"
+    );
+    assert!(fds.is_empty());
+    let requests = stats(&harness).await.vfs_requests;
+    assert_eq!(requests["open_content"], 1);
+    assert_eq!(requests["content_handoffs"], 0);
+}
+
 /// A Git file over `min_local_bytes` that the content cache cannot store
 /// (here its temporary directory is a file) is read from Git.
 #[tokio::test(flavor = "multi_thread")]

@@ -638,6 +638,12 @@ impl ContentCache {
             .map(|slot| (slot.state, slot.pins, slot.transient))
     }
 
+    /// The bytes of the published files.
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.lock().used
+    }
+
     /// The cache's directory.
     #[cfg(test)]
     pub(crate) fn root(&self) -> &Path {

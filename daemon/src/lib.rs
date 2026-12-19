@@ -192,6 +192,17 @@ pub async fn serve_with_options(
     daemon.vfs.set_upload_limits(options.uploads);
     endpoint::prepare(&socket_path)?;
     let listener = UnixListener::bind(&socket_path)?;
+    // Optional: without it, jjfsd reads every file with `ReadFile`.
+    let content_socket = vfs::content_socket::bind(&socket_path)
+        .await
+        .inspect_err(|err| {
+            eprintln!(
+                "jj-daemon: no content socket next to {} ({err}); jjfsd reads files through \
+                 ReadFile only",
+                socket_path.display()
+            );
+        })
+        .ok();
     // Only now: a jj-daemon that refused to start never says it listens.
     eprintln!("{listening}");
     // Owner-only: drop connections from other users.
@@ -200,6 +211,17 @@ pub async fn serve_with_options(
         Err(_) => true,
     });
     let services = Services(Arc::new(daemon));
+    // Ends when jj-daemon starts to stop (`vfs.stopping`).
+    let (content_task, content_endpoint) = match content_socket {
+        Some((listener, endpoint)) => (
+            Some(tokio::spawn(vfs::content_socket::serve(
+                listener,
+                services.0.clone(),
+            ))),
+            Some(endpoint),
+        ),
+        None => (None, None),
+    };
     let stopping = services.0.clone();
     let stopped = services.0.clone();
     let stop = async move {
@@ -235,9 +257,14 @@ pub async fn serve_with_options(
         .add_service(vfs::control::server(services))
         .serve_with_incoming_shutdown(incoming, stop)
         .await?;
+    if let Some(task) = content_task {
+        task.abort();
+    }
     if let Ok(cache) = stopped.vfs.content_cache() {
         cache.finish(CONTENT_CACHE_DRAIN).await;
     }
+    // Removes the content socket, then lets its lock go.
+    drop(content_endpoint);
     std::fs::remove_file(&socket_path).ok();
     drop(socket_lock);
     Ok(())
