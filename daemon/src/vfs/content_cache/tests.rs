@@ -640,3 +640,289 @@ async fn test_a_symlink_in_place_of_files_is_replaced() {
     );
     assert!(shard.join(&name).exists());
 }
+
+fn open_within(dir: &Path, max_bytes: u64) -> Arc<ContentCache> {
+    let options = ContentCacheOptions {
+        max_bytes,
+        ..ContentCacheOptions::default()
+    };
+    Arc::new(ContentCache::open(dir.to_owned(), options).unwrap())
+}
+
+/// The cache's used and reserved bytes. The lock is released before an
+/// assertion can fail: a pin dropped while unwinding takes it.
+fn bytes(cache: &ContentCache) -> (u64, u64) {
+    let inner = cache.lock();
+    (inner.used, inner.reserved)
+}
+
+/// `key`'s file with `content`, downloaded if the cache doesn't have it.
+async fn fetch(cache: &Arc<ContentCache>, key: &Key, content: &[u8]) -> Ready {
+    let starts = AtomicUsize::new(0);
+    cache
+        .ensure(key, None, writes(content, &starts))
+        .await
+        .unwrap()
+}
+
+/// To make room, the least recently used file goes; a hit counts as a use.
+#[tokio::test]
+async fn test_the_least_recently_used_file_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 3);
+    let mut paths = Vec::new();
+    for n in 1..=3 {
+        paths.push(fetch(&cache, &key("a", n), b"x").await.path.clone());
+    }
+    assert!(fetch(&cache, &key("a", 1), b"x").await.hit);
+
+    drop(fetch(&cache, &key("a", 4), b"x").await);
+
+    assert_eq!(cache.entry(&key("a", 2)), None);
+    assert!(!paths[1].exists());
+    for n in [1, 3, 4] {
+        assert_eq!(cache.entry(&key("a", n)), Some((State::Ready, 0, false)));
+    }
+    assert_eq!(bytes(&cache).0, 3);
+    let published = cache.lock().published.contains(&paths[1]);
+    assert!(!published, "an evicted file is not synced at stop");
+}
+
+/// A file that a request reads stays; if only such files could make room,
+/// the new file is transient.
+#[tokio::test]
+async fn test_a_pinned_file_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 2);
+    let a = fetch(&cache, &key("a", 1), b"x").await;
+    drop(fetch(&cache, &key("a", 2), b"x").await);
+
+    let c = fetch(&cache, &key("a", 3), b"x").await;
+    assert_eq!(cache.entry(&key("a", 2)), None);
+    assert!(a.path.exists());
+
+    let d = fetch(&cache, &key("a", 4), b"x").await;
+    assert_eq!(cache.entry(&key("a", 4)), Some((State::Ready, 1, true)));
+    assert!(a.path.exists() && c.path.exists() && d.path.exists());
+    assert_eq!(bytes(&cache).0, 2);
+}
+
+/// A download in progress is never picked to make room.
+#[tokio::test]
+async fn test_a_download_is_not_picked() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 1);
+    let slot = Arc::new(Mutex::new(None));
+    let k = key("a", 1);
+    {
+        // No known size: the download goes on without a request.
+        let first = cache.ensure(&k, None, capture(&slot));
+        let mut first = std::pin::pin!(first);
+        assert!(futures::poll!(first.as_mut()).is_pending());
+    }
+    drop(fetch(&cache, &key("a", 2), b"x").await);
+    drop(fetch(&cache, &key("a", 3), b"x").await);
+
+    assert_eq!(
+        cache.entry(&key("a", 1)),
+        Some((State::Downloading, 0, false))
+    );
+    assert_eq!(cache.entry(&key("a", 2)), None);
+    assert_eq!(cache.entry(&key("a", 3)), Some((State::Ready, 0, false)));
+    drop(slot.lock().unwrap().take());
+}
+
+/// Two files that each fit alone, published at once: the second one's room
+/// counts the first one's reservation.
+#[tokio::test]
+async fn test_two_publishers_stay_within_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 3);
+    let old = fetch(&cache, &key("a", 1), b"xx").await.path.clone();
+
+    let first = cache.make_room(2).unwrap();
+    assert!(first.is_some());
+    assert!(!old.exists());
+    assert!(cache.make_room(2).unwrap().is_none());
+    drop(first);
+    assert!(cache.make_room(2).unwrap().is_some());
+}
+
+/// A rename that fails releases the file's reservation: the file is
+/// transient, and the next file has the whole budget.
+#[tokio::test]
+async fn test_a_failed_rename_releases_its_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 2);
+    // A file in place of the namespace's directory.
+    fs::write(dir.path().join("files").join("a"), b"").unwrap();
+
+    let ready = fetch(&cache, &key("a", 1), b"xx").await;
+    assert_eq!(cache.entry(&key("a", 1)), Some((State::Ready, 1, true)));
+    assert_eq!(fs::read(&ready.path).unwrap(), b"xx");
+    assert_eq!(bytes(&cache).1, 0);
+
+    drop(fetch(&cache, &key("b", 1), b"yy").await);
+    assert_eq!(cache.entry(&key("b", 1)), Some((State::Ready, 0, false)));
+}
+
+/// A file over the budget is transient and leaves the cached files alone;
+/// newer such files replace it as one of the kept transient files.
+#[tokio::test]
+async fn test_a_file_over_the_budget_is_transient() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 1);
+    drop(fetch(&cache, &key("a", 1), b"x").await);
+
+    let first = fetch(&cache, &key("a", 2), b"yy").await.path.clone();
+    assert_eq!(cache.entry(&key("a", 2)), Some((State::Ready, 0, true)));
+    assert!(first.exists(), "the newest transient files are kept");
+    assert_eq!(cache.entry(&key("a", 1)), Some((State::Ready, 0, false)));
+
+    let newest = 2 + KEPT_TRANSIENTS as u8;
+    for n in 3..=newest {
+        drop(fetch(&cache, &key("a", n), b"zz").await);
+    }
+    assert_eq!(cache.entry(&key("a", 2)), None);
+    assert!(!first.exists());
+    assert_eq!(
+        cache.entry(&key("a", newest)),
+        Some((State::Ready, 0, true))
+    );
+    assert_eq!(bytes(&cache).0, 1);
+}
+
+/// A start with a smaller budget than the cached files removes the least
+/// recently written files until the rest fit.
+#[tokio::test]
+async fn test_start_trims_to_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let cache = open(dir.path());
+        let epoch = std::time::SystemTime::UNIX_EPOCH;
+        // Written in the order 2, 3, 1.
+        for (n, secs) in [(1, 3), (2, 1), (3, 2)] {
+            let path = fetch(&cache, &key("a", n), b"x").await.path.clone();
+            // Cached files are read-only; their owner may still set times.
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(epoch + Duration::from_secs(secs))
+                .unwrap();
+        }
+        cache.close();
+        cache.finish(Duration::from_secs(5)).await;
+    }
+
+    let cache = open_within(dir.path(), 2);
+
+    assert_eq!(cache.entry(&key("a", 2)), None);
+    assert_eq!(cache.entry(&key("a", 1)), Some((State::Ready, 0, false)));
+    assert_eq!(cache.entry(&key("a", 3)), Some((State::Ready, 0, false)));
+    assert_eq!(bytes(&cache).0, 2);
+    let files: usize = fs::read_dir(dir.path().join("files").join("a"))
+        .unwrap()
+        .map(|shard| fs::read_dir(shard.unwrap().path()).unwrap().count())
+        .sum();
+    assert_eq!(files, 2);
+}
+
+/// A start whose trim cannot remove the cached files still opens, with
+/// their bytes counted.
+#[tokio::test]
+async fn test_start_opens_when_the_trim_cannot_remove_files() {
+    if jj_daemon_api::endpoint::euid() == 0 {
+        return; // root removes files from read-only directories.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = vec![];
+    {
+        let cache = open(dir.path());
+        for n in [1, 2] {
+            paths.push(fetch(&cache, &key("a", n), b"x").await.path.clone());
+        }
+        cache.close();
+        cache.finish(Duration::from_secs(5)).await;
+    }
+    let mode = |mode| {
+        for path in &paths {
+            let shard = path.parent().unwrap();
+            fs::set_permissions(shard, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    mode(0o500);
+
+    let opened = ContentCache::open(
+        dir.path().to_owned(),
+        ContentCacheOptions {
+            max_bytes: 1,
+            ..ContentCacheOptions::default()
+        },
+    );
+
+    mode(0o700);
+    let cache = opened.unwrap();
+    assert!(paths.iter().all(|path| path.exists()));
+    assert_eq!(bytes(&cache), (2, 0));
+}
+
+/// A cached file that cannot be removed stays counted: the new file is
+/// transient.
+#[tokio::test]
+async fn test_a_file_that_cannot_be_removed_stays_counted() {
+    if jj_daemon_api::endpoint::euid() == 0 {
+        return; // root removes files from read-only directories.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 1);
+    let old = fetch(&cache, &key("a", 1), b"x").await.path.clone();
+    let shard = old.parent().unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o500)).unwrap();
+
+    drop(fetch(&cache, &key("a", 2), b"y").await);
+
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(old.exists());
+    assert_eq!(cache.entry(&key("a", 1)), None);
+    assert_eq!(cache.entry(&key("a", 2)), Some((State::Ready, 0, true)));
+    assert_eq!(bytes(&cache), (1, 0));
+}
+
+/// An invalidated cached file that cannot be deleted stays counted.
+#[tokio::test]
+async fn test_an_invalidated_file_that_cannot_be_deleted_stays_counted() {
+    if jj_daemon_api::endpoint::euid() == 0 {
+        return; // root removes files from read-only directories.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 10);
+    let ready = fetch(&cache, &key("a", 1), b"x").await;
+    let path = ready.path.clone();
+    let shard = path.parent().unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o500)).unwrap();
+
+    cache.invalidate(&ready);
+    drop(ready);
+    until("the entry is gone", || cache.entry(&key("a", 1)).is_none()).await;
+
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(path.exists());
+    assert_eq!(bytes(&cache), (1, 0));
+}
+
+/// A published file's reservation becomes used bytes in one step: the next
+/// publisher, which fits beside it, removes nothing.
+#[tokio::test]
+async fn test_a_published_reservation_is_not_counted_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 10);
+    let old = fetch(&cache, &key("a", 1), b"xxxx").await.path.clone();
+
+    let first = cache.make_room(3).unwrap().unwrap();
+    first.into_used(&mut cache.lock());
+    assert_eq!(bytes(&cache), (7, 0));
+    let second = cache.make_room(3).unwrap();
+
+    assert!(second.is_some());
+    assert!(old.exists());
+    assert_eq!(cache.entry(&key("a", 1)), Some((State::Ready, 0, false)));
+}
