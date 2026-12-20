@@ -168,6 +168,8 @@ fn server_jj(binary: &Path, env: &TestEnvironment, dir: &Path, args: &[&str]) ->
         .current_dir(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        // jj-server-daemon would outlive the test.
+        .env("JJ_SERVER_USE_DAEMON", "0")
         .env("HOME", env.home_dir())
         .env("JJ_CONFIG", env.config_path())
         .env("JJ_USER", "Test User")
@@ -390,6 +392,7 @@ impl ServerRepo {
             .current_dir(self.root().join("elsewhere"))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("JJ_SERVER_USE_DAEMON", "0")
             .env("HOME", self.env.home_dir())
             .env("JJ_CONFIG", self.env.config_path())
             .env("JJ_USER", "Test User")
@@ -441,6 +444,7 @@ impl ServerRepo {
                 .update_workspace(jj_server_common::workspace::UpdateWorkspaceRequest {
                     workspace: Some(state),
                     expected_operation_id: None,
+                    request_id: vec![],
                 })
                 .await?;
             Ok(())

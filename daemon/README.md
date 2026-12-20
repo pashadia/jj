@@ -59,6 +59,8 @@ jj-daemon workspace add client --backing backing --repository-id "$(sed -n 's/^r
 (cd client && jj new && jj describe -m "stored in jj-server")
 ```
 
+jj-daemon sends its jj-server calls through jj-server-daemon, jj-server's local cache, when that binary sits next to `jj-daemon` (build it in the jj-server repository with `cargo build -p jj-server-daemon` and copy it to `target/debug/`), or at `JJ_SERVER_DAEMON_BIN`. jj-daemon starts it on demand; without it, jj-daemon connects to jj-server directly. `JJ_SERVER_USE_DAEMON=0` in jj-daemon's environment turns the cache off.
+
 `jj server init` prints the repository id; `jj server clone --server URL REPO_ID DIR` makes a backing workspace of an existing repository, with a new workspace name. jj-daemon recognises such a backing workspace by its stores (type `jj_server`) and loads it with jj-server's store factories (`src/server.rs`). It loads jj-server's working copy type as jj's local working copy, which jj-server's wraps: jj-server's own would write the workspace's record whenever a checkout finishes. `add-vfs` works on such a backing workspace too.
 
 jj-server also keeps a record per workspace: the operation its `@` was last set at, and its tree. Several machines may serve the same workspace; jj-daemon is the only writer of the record. A machine whose working copy is behind isn't refused: its commands load the latest operation from jj-server and build on it.

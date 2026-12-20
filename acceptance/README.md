@@ -61,7 +61,7 @@ tests that need it skip and print how to build it.
 |---|---|---|
 | `JJ_SERVER_BIN` | jj-server | `jj-vcs/jj-server` at `JJ_SERVER_REV`: `cargo build -p jj-server` → `target/debug/jj-server` |
 | `JJ_SERVER_CLI_BIN` | jj-server's CLI | same checkout: `cargo build -p cli` → `target/debug/jj`; copy it to `jj-server-cli`. It is **not** the fork's `jj`. |
-| `JJ_DAEMON_BIN` | jj-daemon | `pashadia/jj` at `FORK_DAEMON_REV`: `cargo build -p jj-daemon` → `target/debug/jj-daemon` |
+| `JJ_DAEMON_BIN` | jj-daemon | `pashadia/jj` at `FORK_DAEMON_REV`: `cargo build -p jj-daemon` → `target/debug/jj-daemon`. Put jj-server-daemon next to it (from the jj-server checkout: `cargo build -p jj-server-daemon`): jj-daemon starts it for server-backed workspaces, and connects to jj-server directly when it is missing. |
 | `JJ_BIN` | the fork's `jj` | same checkout: `cargo build -p jj-cli --bin jj` → `target/debug/jj` |
 | `JJFSD_BIN` | jjfsd | `jj-vcs/jj-vfs` at `JJ_VFS_REV`: `cargo build -p jjfsd` → `target/debug/jjfsd` |
 
