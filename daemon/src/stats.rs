@@ -172,6 +172,108 @@ impl TreeAnswer {
     }
 }
 
+/// How a claim that moves a workspace's record ended, as `publishes` names
+/// it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ClaimEnd {
+    Published,
+    /// An earlier attempt whose answer was lost had published it.
+    PublishedEarlier,
+    MovedAtCheck,
+    MovedAtPublish,
+}
+
+impl ClaimEnd {
+    const ALL: [Self; 4] = [
+        Self::Published,
+        Self::PublishedEarlier,
+        Self::MovedAtCheck,
+        Self::MovedAtPublish,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Published => "published",
+            Self::PublishedEarlier => "published_earlier",
+            Self::MovedAtCheck => "moved_at_check",
+            Self::MovedAtPublish => "moved_at_publish",
+        }
+    }
+}
+
+/// Why jj-daemon took a snapshot on its own, as `background_snapshots`
+/// names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BackgroundSnapshot {
+    Dirty,
+    Follow,
+    /// A follow that found the working copy at the head already.
+    FollowSettled,
+}
+
+impl BackgroundSnapshot {
+    const ALL: [Self; 3] = [Self::Dirty, Self::Follow, Self::FollowSettled];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Dirty => "dirty",
+            Self::Follow => "follow",
+            Self::FollowSettled => "follow_settled",
+        }
+    }
+}
+
+/// Counters of code that runs without a handle on its jj-daemon (claims and
+/// repository loads), for the whole process: [`PROCESS`].
+#[derive(Debug, Default)]
+pub(crate) struct ProcessCounters {
+    publishes: [AtomicU64; ClaimEnd::ALL.len()],
+    ancestry_checks: AtomicU64,
+    ancestry_operations_read: AtomicU64,
+    head_loads: AtomicU64,
+    head_merges: AtomicU64,
+}
+
+/// The process's [`ProcessCounters`]. Tests share it: they assert deltas
+/// (after minus before, at least the expected count), never absolute values.
+pub(crate) static PROCESS: ProcessCounters = ProcessCounters {
+    publishes: [const { AtomicU64::new(0) }; ClaimEnd::ALL.len()],
+    ancestry_checks: AtomicU64::new(0),
+    ancestry_operations_read: AtomicU64::new(0),
+    head_loads: AtomicU64::new(0),
+    head_merges: AtomicU64::new(0),
+};
+
+impl ProcessCounters {
+    /// Counts a claim that ended as `publish` says. A claim whose jj-server
+    /// call failed is not counted.
+    pub(crate) fn publish(&self, publish: ClaimEnd) {
+        self.publishes[publish as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts an ancestry walk of a claim's check that read `operations`.
+    pub(crate) fn ancestry_check(&self, operations: u64) {
+        self.ancestry_checks.fetch_add(1, Ordering::Relaxed);
+        self.ancestry_operations_read
+            .fetch_add(operations, Ordering::Relaxed);
+    }
+
+    /// Counts a repository load at the operation heads for a command, a
+    /// query or a snapshot. Reloads of the head during a command, the load
+    /// that records lost writes, and the load for a workspace's info don't
+    /// call this.
+    pub(crate) fn head_load(&self) {
+        self.head_loads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a merge of divergent operations: at a load counted by
+    /// [`Self::head_load`], a fetch, or a snapshot or command whose head
+    /// moved.
+    pub(crate) fn head_merge(&self) {
+        self.head_merges.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Reads of file content from the backend: how many, and how many bytes.
 #[derive(Debug, Default)]
 pub(crate) struct FetchCounter {
@@ -260,6 +362,17 @@ pub(crate) struct Stats {
     stalled_calls_abandoned: AtomicU64,
     /// By [`TreeAnswer`], in the order of [`TreeAnswer::ALL`].
     tree_answers: [AtomicU64; TreeAnswer::ALL.len()],
+    /// By [`BackgroundSnapshot`], in the order of [`BackgroundSnapshot::ALL`].
+    background_snapshots: [AtomicU64; BackgroundSnapshot::ALL.len()],
+    head_polls: AtomicU64,
+    command_lock_waits: AtomicU64,
+    command_lock_wait_micros: AtomicU64,
+    requests_in_flight: AtomicU64,
+    requests_in_flight_peak: AtomicU64,
+    /// Takes of a command lock that found it held and are about to wait for
+    /// it, so that a test can wait for a waiter instead of sleeping.
+    #[cfg(test)]
+    pub(crate) command_lock_waiters: AtomicU64,
 }
 
 impl Default for Stats {
@@ -284,12 +397,63 @@ impl Stats {
             stalled_calls_running: AtomicU64::default(),
             stalled_calls_abandoned: AtomicU64::default(),
             tree_answers: Default::default(),
+            background_snapshots: Default::default(),
+            head_polls: AtomicU64::default(),
+            command_lock_waits: AtomicU64::default(),
+            command_lock_wait_micros: AtomicU64::default(),
+            requests_in_flight: AtomicU64::default(),
+            requests_in_flight_peak: AtomicU64::default(),
+            #[cfg(test)]
+            command_lock_waiters: AtomicU64::default(),
         }
     }
 
     /// Counts a `VfsObjects` request.
     pub(crate) fn vfs_request(&self, request: VfsRequest) {
         self.vfs_requests[request as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a snapshot jj-daemon starts on its own, once it holds the
+    /// workspace's command lock and the lock of its loaded copy of the
+    /// workspace, whether or not it succeeds then.
+    pub(crate) fn background_snapshot(&self, snapshot: BackgroundSnapshot) {
+        self.background_snapshots[snapshot as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a head watcher's read of the operation heads.
+    pub(crate) fn head_poll(&self) {
+        self.head_polls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Takes `lock`, a command lock, counting the wait if another holder
+    /// made it wait. The wait is counted when it ends: a wait still in
+    /// progress doesn't show. A poisoned lock is taken.
+    pub(crate) fn lock_command<'a>(&self, lock: &'a Mutex<()>) -> std::sync::MutexGuard<'a, ()> {
+        match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let started = Instant::now();
+                #[cfg(test)]
+                self.command_lock_waiters.fetch_add(1, Ordering::SeqCst);
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.command_lock_waits.fetch_add(1, Ordering::Relaxed);
+                self.command_lock_wait_micros
+                    .fetch_add(micros, Ordering::Relaxed);
+                guard
+            }
+        }
+    }
+
+    /// Counts a request in flight until the returned guard is dropped.
+    pub(crate) fn request(&self) -> InFlight<'_> {
+        let now = self.requests_in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.requests_in_flight_peak
+            .fetch_max(now, Ordering::Relaxed);
+        InFlight { stats: self }
     }
 
     /// Counts `count` events of `what` in the cache of `ReadTree` answers.
@@ -350,6 +514,11 @@ impl Stats {
 
     /// The counters now.
     pub(crate) fn snapshot(&self) -> debug::GetStatsResponse {
+        self.snapshot_with(&PROCESS)
+    }
+
+    /// The counters now, with `process` as the process's.
+    fn snapshot_with(&self, process: &ProcessCounters) -> debug::GetStatsResponse {
         let (fetches, fetches_capped) = self.fetches.snapshot();
         let (cache_hits, hits_capped) = self.cache_hits.snapshot();
         let vfs_requests = VfsRequest::ALL
@@ -380,6 +549,20 @@ impl Stats {
             stalled_calls_running: load(&self.stalled_calls_running),
             stalled_calls_abandoned: load(&self.stalled_calls_abandoned),
             tree_answers: by_name(TreeAnswer::ALL.map(TreeAnswer::name), &self.tree_answers),
+            publishes: by_name(ClaimEnd::ALL.map(ClaimEnd::name), &process.publishes),
+            ancestry_checks: load(&process.ancestry_checks),
+            ancestry_operations_read: load(&process.ancestry_operations_read),
+            head_loads: load(&process.head_loads),
+            head_merges: load(&process.head_merges),
+            background_snapshots: by_name(
+                BackgroundSnapshot::ALL.map(BackgroundSnapshot::name),
+                &self.background_snapshots,
+            ),
+            head_polls: load(&self.head_polls),
+            command_lock_waits: load(&self.command_lock_waits),
+            command_lock_wait_micros: load(&self.command_lock_wait_micros),
+            requests_in_flight: load(&self.requests_in_flight),
+            requests_in_flight_peak: load(&self.requests_in_flight_peak),
         }
     }
 }
@@ -416,6 +599,69 @@ impl Drop for DemandWait<'_> {
             self.stats
                 .demand_read(DemandRead::Cancelled, self.started.elapsed());
         }
+    }
+}
+
+/// A request counted in `requests_in_flight` while this lives.
+pub(crate) struct InFlight<'a> {
+    stats: &'a Stats,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.stats
+            .requests_in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A `tower` layer that counts the requests jj-daemon serves in
+/// `requests_in_flight`, until their answer starts: a streamed answer until
+/// its stream is set up, before its first message.
+#[derive(Clone)]
+pub(crate) struct InFlightLayer(pub Arc<crate::service::Daemon>);
+
+impl<S> tower::Layer<S> for InFlightLayer {
+    type Service = InFlightService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        InFlightService {
+            inner,
+            daemon: self.0.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct InFlightService<S> {
+    inner: S,
+    daemon: Arc<crate::service::Daemon>,
+}
+
+impl<S, R> tower::Service<R> for InFlightService<S>
+where
+    S: tower::Service<R>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: R) -> Self::Future {
+        let daemon = self.daemon.clone();
+        let answer = self.inner.call(request);
+        Box::pin(async move {
+            let _in_flight = daemon.stats.request();
+            answer.await
+        })
     }
 }
 
@@ -475,8 +721,22 @@ impl debug::debug_service_server::DebugService for Services {
 ///  "demand_wait_max_micros": 20000,
 ///  "stalled_calls_running": 0,
 ///  "stalled_calls_abandoned": 0,
-///  "tree_answers": {"evicted": 0, "hit": 5, "miss": 2}}
+///  "tree_answers": {"evicted": 0, "hit": 5, "miss": 2},
+///  "publishes": {"moved_at_check": 0, "published": 3, ...},
+///  "ancestry_checks": 2, "ancestry_operations_read": 7,
+///  "head_loads": 9, "head_merges": 1,
+///  "background_snapshots": {"dirty": 4, "follow": 1, "follow_settled": 0},
+///  "head_polls": 30,
+///  "command_lock_waits": 1, "command_lock_wait_micros": 5000,
+///  "requests_in_flight": 1, "requests_in_flight_peak": 6}
 /// ```
+///
+/// `requests_in_flight` counts a request until its answer starts, the
+/// `debug stats` request included. A streamed answer is counted only until
+/// its stream is set up, before its first message: a `ReadFile` stream that
+/// sends, or waits for a download, is not counted. Nor is a running
+/// `ExecuteTransaction`: it returns its stream after `Accepted`, and the
+/// command runs on a spawned task.
 pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
     let counts = |counts: &debug::FetchCounts| serde_json::json!({"count": counts.count, "bytes": counts.bytes});
     let by_path = |map: &HashMap<String, debug::FetchCounts>| {
@@ -504,6 +764,17 @@ pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
         "stalled_calls_running": stats.stalled_calls_running,
         "stalled_calls_abandoned": stats.stalled_calls_abandoned,
         "tree_answers": sorted(&stats.tree_answers),
+        "publishes": sorted(&stats.publishes),
+        "ancestry_checks": stats.ancestry_checks,
+        "ancestry_operations_read": stats.ancestry_operations_read,
+        "head_loads": stats.head_loads,
+        "head_merges": stats.head_merges,
+        "background_snapshots": sorted(&stats.background_snapshots),
+        "head_polls": stats.head_polls,
+        "command_lock_waits": stats.command_lock_waits,
+        "command_lock_wait_micros": stats.command_lock_wait_micros,
+        "requests_in_flight": stats.requests_in_flight,
+        "requests_in_flight_peak": stats.requests_in_flight_peak,
     })
 }
 
@@ -537,7 +808,7 @@ pub async fn get_stats(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -625,7 +896,7 @@ mod tests {
         stats.backend_op(BackendOp::FileStream);
         stats.demand_read(DemandRead::Miss, Duration::from_micros(1500));
         stats.tree_answers(TreeAnswer::Hit, 2);
-        let json = stats_json(&stats.snapshot());
+        let json = stats_json(&stats.snapshot_with(&ProcessCounters::default()));
         assert_eq!(
             json,
             serde_json::json!({
@@ -654,6 +925,22 @@ mod tests {
                 "stalled_calls_running": 0,
                 "stalled_calls_abandoned": 0,
                 "tree_answers": {"evicted": 0, "hit": 2, "miss": 0},
+                "publishes": {
+                    "moved_at_check": 0,
+                    "moved_at_publish": 0,
+                    "published": 0,
+                    "published_earlier": 0,
+                },
+                "ancestry_checks": 0,
+                "ancestry_operations_read": 0,
+                "head_loads": 0,
+                "head_merges": 0,
+                "background_snapshots": {"dirty": 0, "follow": 0, "follow_settled": 0},
+                "head_polls": 0,
+                "command_lock_waits": 0,
+                "command_lock_wait_micros": 0,
+                "requests_in_flight": 0,
+                "requests_in_flight_peak": 0,
             })
         );
     }
@@ -715,5 +1002,104 @@ mod tests {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.stalled_calls_running, 0);
         assert_eq!(snapshot.stalled_calls_abandoned, 1);
+    }
+
+    #[test]
+    fn test_process_counters() {
+        let process = ProcessCounters::default();
+        process.publish(ClaimEnd::Published);
+        process.publish(ClaimEnd::Published);
+        process.publish(ClaimEnd::MovedAtCheck);
+        process.ancestry_check(3);
+        process.ancestry_check(4);
+        process.head_load();
+        process.head_load();
+        process.head_merge();
+        let snapshot = Stats::default().snapshot_with(&process);
+        assert_eq!(snapshot.publishes.len(), ClaimEnd::ALL.len());
+        assert_eq!(snapshot.publishes["published"], 2);
+        assert_eq!(snapshot.publishes["moved_at_check"], 1);
+        assert_eq!(snapshot.publishes["published_earlier"], 0);
+        assert_eq!(
+            (snapshot.ancestry_checks, snapshot.ancestry_operations_read),
+            (2, 7)
+        );
+        assert_eq!((snapshot.head_loads, snapshot.head_merges), (2, 1));
+    }
+
+    #[test]
+    fn test_background_snapshots_and_head_polls() {
+        let stats = Stats::default();
+        stats.background_snapshot(BackgroundSnapshot::Dirty);
+        stats.background_snapshot(BackgroundSnapshot::Follow);
+        stats.background_snapshot(BackgroundSnapshot::Follow);
+        stats.head_poll();
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.background_snapshots["dirty"], 1);
+        assert_eq!(snapshot.background_snapshots["follow"], 2);
+        assert_eq!(snapshot.background_snapshots["follow_settled"], 0);
+        assert_eq!(snapshot.head_polls, 1);
+    }
+
+    /// Only a take that waited for another holder counts, with its wait.
+    #[test]
+    fn test_command_lock_waits() {
+        let stats = Stats::default();
+        let lock = Mutex::new(());
+        drop(stats.lock_command(&lock));
+        assert_eq!(stats.snapshot().command_lock_waits, 0);
+        std::thread::scope(|scope| {
+            let held = stats.lock_command(&lock);
+            let waiter = scope.spawn(|| drop(stats.lock_command(&lock)));
+            wait_for_command_lock_waiters(&stats, 1);
+            // The wait's clock runs from before the count above.
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+            waiter.join().unwrap();
+        });
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.command_lock_waits, 1);
+        assert!(snapshot.command_lock_wait_micros >= 40_000);
+    }
+
+    /// The counters of the whole process ([`PROCESS`]); the others are 0.
+    pub(crate) fn process_stats() -> debug::GetStatsResponse {
+        Stats::default().snapshot_with(&PROCESS)
+    }
+
+    /// Waits until `count` takes of a command lock found it held, as a
+    /// test's lock holder does before letting go.
+    pub(crate) fn wait_for_command_lock_waiters(stats: &Stats, count: u64) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while stats.command_lock_waiters.load(Ordering::SeqCst) < count {
+            assert!(Instant::now() < deadline, "no take waited for the lock");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn test_requests_in_flight_and_their_peak() {
+        let stats = Stats::default();
+        let first = stats.request();
+        let second = stats.request();
+        drop(first);
+        let third = stats.request();
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            (
+                snapshot.requests_in_flight,
+                snapshot.requests_in_flight_peak
+            ),
+            (2, 2)
+        );
+        drop((second, third));
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            (
+                snapshot.requests_in_flight,
+                snapshot.requests_in_flight_peak
+            ),
+            (0, 2)
+        );
     }
 }

@@ -89,6 +89,69 @@ pub struct GetStatsResponse {
     /// answers that went to make room. Every kind is present.
     #[prost(map = "string, uint64", tag = "14")]
     pub tree_answers: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
+    /// Claims that move a workspace's record on jj-server, by outcome:
+    /// "published", "published_earlier" (an earlier attempt whose answer was
+    /// lost had published it), "moved_at_check" and "moved_at_publish" (the
+    /// record was at an operation this one doesn't build on). A claim whose
+    /// jj-server call fails is not counted; each answered attempt is.
+    #[prost(map = "string, uint64", tag = "15")]
+    pub publishes: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
+    /// Ancestry walks of a claim's check (the record at another operation than
+    /// the proposed one, and not the root).
+    #[prost(uint64, tag = "16")]
+    pub ancestry_checks: u64,
+    /// The operations that `ancestry_checks` read, counting the proposed one.
+    #[prost(uint64, tag = "17")]
+    pub ancestry_operations_read: u64,
+    /// Repository loads at the operation heads (not at --at-operation) for a
+    /// command, a query or a snapshot, counted before the heads are read, so
+    /// failed loads count too. Reloads of the head during a command, the load
+    /// that records lost writes, and the load for a workspace's info are not
+    /// counted.
+    #[prost(uint64, tag = "18")]
+    pub head_loads: u64,
+    /// Merges of divergent operations: a load counted in `head_loads` that
+    /// found several heads
+    /// ("Concurrent modification detected"), fetch merging the local operation
+    /// with the head, and a snapshot or command merging its operation with a
+    /// head that moved meanwhile.
+    #[prost(uint64, tag = "19")]
+    pub head_merges: u64,
+    /// Snapshots jj-daemon took on its own, by cause: "dirty" (jjfsd's
+    /// WorkspaceDirty, an attach, or a retry), "follow" (the head watcher saw
+    /// new heads), "follow_settled" (a follow that found the working copy at
+    /// the head already and did nothing). Counted once the snapshot holds the
+    /// workspace's command lock and the lock of jj-daemon's loaded copy of the
+    /// workspace, whether or not it succeeds then; one that fails before (the
+    /// workspace is no longer served or can't be loaded) is not counted.
+    /// The snapshot at shutdown counts as "dirty".
+    #[prost(map = "string, uint64", tag = "20")]
+    pub background_snapshots: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        u64,
+    >,
+    /// Reads of the operation heads by the head watchers.
+    #[prost(uint64, tag = "21")]
+    pub head_polls: u64,
+    /// Takes of a VFS workspace's command lock that had to wait for another
+    /// holder, counted when the wait ends: a wait still in progress doesn't
+    /// show. A fetch's take, on a thread of its own with a deadline, is not
+    /// counted.
+    #[prost(uint64, tag = "22")]
+    pub command_lock_waits: u64,
+    /// The summed wait of `command_lock_waits`, in microseconds.
+    #[prost(uint64, tag = "23")]
+    pub command_lock_wait_micros: u64,
+    /// gRPC requests jj-daemon is serving now, until their answer starts: a
+    /// streamed answer until its stream is set up, before its first message.
+    /// `ExecuteTransaction` is not counted while its command runs: it returns
+    /// its stream after `Accepted`, and the command runs on a spawned task.
+    /// Not a total.
+    #[prost(uint64, tag = "24")]
+    pub requests_in_flight: u64,
+    /// The most `requests_in_flight` since jj-daemon started. Not a total.
+    #[prost(uint64, tag = "25")]
+    pub requests_in_flight_peak: u64,
 }
 /// Reads of file content from the backend.
 #[allow(clippy::all)]

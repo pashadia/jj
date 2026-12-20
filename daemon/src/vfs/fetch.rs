@@ -658,6 +658,7 @@ fn head_repo(
     let loader = local.loader();
     let head = loader.load_operation(head).block_on().map_err(backend)?;
     notices.push("Concurrent modification detected, resolving automatically.".to_owned());
+    crate::stats::PROCESS.head_merge();
     let (reconciled, _) = loader
         .merge_operations(
             vec![local.operation().clone(), head],

@@ -85,6 +85,61 @@ message GetStatsResponse {
   // "miss" count ReadTree requests that looked an answer up, "evicted" the
   // answers that went to make room. Every kind is present.
   map<string, uint64> tree_answers = 14;
+
+  // The fields below up to `head_merges` count for the whole jj-daemon
+  // process (one jj-daemon per process, outside tests): the code they count
+  // runs without a handle on this jj-daemon.
+
+  // Claims that move a workspace's record on jj-server, by outcome:
+  // "published", "published_earlier" (an earlier attempt whose answer was
+  // lost had published it), "moved_at_check" and "moved_at_publish" (the
+  // record was at an operation this one doesn't build on). A claim whose
+  // jj-server call fails is not counted; each answered attempt is.
+  map<string, uint64> publishes = 15;
+  // Ancestry walks of a claim's check (the record at another operation than
+  // the proposed one, and not the root).
+  uint64 ancestry_checks = 16;
+  // The operations that `ancestry_checks` read, counting the proposed one.
+  uint64 ancestry_operations_read = 17;
+  // Repository loads at the operation heads (not at --at-operation) for a
+  // command, a query or a snapshot, counted before the heads are read, so
+  // failed loads count too. Reloads of the head during a command, the load
+  // that records lost writes, and the load for a workspace's info are not
+  // counted.
+  uint64 head_loads = 18;
+  // Merges of divergent operations: a load counted in `head_loads` that
+  // found several heads
+  // ("Concurrent modification detected"), fetch merging the local operation
+  // with the head, and a snapshot or command merging its operation with a
+  // head that moved meanwhile.
+  uint64 head_merges = 19;
+
+  // Snapshots jj-daemon took on its own, by cause: "dirty" (jjfsd's
+  // WorkspaceDirty, an attach, or a retry), "follow" (the head watcher saw
+  // new heads), "follow_settled" (a follow that found the working copy at
+  // the head already and did nothing). Counted once the snapshot holds the
+  // workspace's command lock and the lock of jj-daemon's loaded copy of the
+  // workspace, whether or not it succeeds then; one that fails before (the
+  // workspace is no longer served or can't be loaded) is not counted.
+  // The snapshot at shutdown counts as "dirty".
+  map<string, uint64> background_snapshots = 20;
+  // Reads of the operation heads by the head watchers.
+  uint64 head_polls = 21;
+  // Takes of a VFS workspace's command lock that had to wait for another
+  // holder, counted when the wait ends: a wait still in progress doesn't
+  // show. A fetch's take, on a thread of its own with a deadline, is not
+  // counted.
+  uint64 command_lock_waits = 22;
+  // The summed wait of `command_lock_waits`, in microseconds.
+  uint64 command_lock_wait_micros = 23;
+  // gRPC requests jj-daemon is serving now, until their answer starts: a
+  // streamed answer until its stream is set up, before its first message.
+  // `ExecuteTransaction` is not counted while its command runs: it returns
+  // its stream after `Accepted`, and the command runs on a spawned task.
+  // Not a total.
+  uint64 requests_in_flight = 24;
+  // The most `requests_in_flight` since jj-daemon started. Not a total.
+  uint64 requests_in_flight_peak = 25;
 }
 
 // Reads of file content from the backend.

@@ -2149,6 +2149,9 @@ async fn test_stats_count_fetches_and_requests_on_git() {
     ]);
     let mut client = harness.objects().await;
     let start = stats(&harness).await;
+    // The stats request itself is in flight.
+    assert_eq!(start.requests_in_flight, 1);
+    assert!(start.requests_in_flight_peak >= 1);
     assert_eq!(start.fetches, Default::default());
     assert_eq!(start.vfs_requests["read_file"], 0);
 
@@ -2348,7 +2351,9 @@ async fn test_stats_count_size_reads_without_git() {
     assert_eq!(fetches_of(&after, "file"), (1, 5));
     assert_eq!(after.vfs_requests["stat_file"], 2);
     // The counters are also readable in-process.
-    assert_eq!(harness.daemon().stats.snapshot(), after);
+    let in_process = harness.daemon().stats.snapshot();
+    assert_eq!(in_process.fetches, after.fetches);
+    assert_eq!(in_process.vfs_requests, after.vfs_requests);
 }
 
 /// A `ReadFile` that fails is counted as a request, but fetches nothing.

@@ -401,6 +401,7 @@ async fn test_dirty_snapshot_waits_for_commands() {
     release_tx.send(()).unwrap();
     holder.join().unwrap();
     answer(&mut jjfsd, vec![]).await;
+    assert_eq!(harness.daemon().stats.snapshot().command_lock_waits, 1);
 }
 
 /// Answers a snapshot request with an error.

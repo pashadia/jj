@@ -701,6 +701,7 @@ async fn test_fetch_merges_two_heads() {
     };
     assert_eq!(heads().len(), 2);
 
+    let before = harness.daemon().stats.snapshot();
     let fetching = fetch_report(&harness, Arc::new(LocalHeads), super::LOCK_WAIT);
     answer_snapshot(&mut jjfsd, vec![]).await;
     let report = fetching.await.unwrap();
@@ -711,6 +712,10 @@ async fn test_fetch_merges_two_heads() {
             .any(|notice| notice.contains("Concurrent modification detected")),
         "{report:?}"
     );
+    // Counted for the process: other tests may load and merge too.
+    let after = harness.daemon().stats.snapshot();
+    assert!(after.head_loads - before.head_loads >= 1, "{after:?}");
+    assert!(after.head_merges - before.head_merges >= 1, "{after:?}");
     let Fetched::Updated {
         operation_id,
         old_operation_id,

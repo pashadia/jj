@@ -570,6 +570,7 @@ fn start_daemon(dir: &Path, socket: &Path) -> (Services, tokio::sync::oneshot::S
     let listener = UnixListener::bind(socket).unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let router = tonic::transport::Server::builder()
+        .layer(crate::stats::InFlightLayer(services.0.clone()))
         .add_service(super::objects::server(services.clone()))
         .add_service(super::control::server(services.clone()))
         .add_service(crate::stats::server(services.clone()));
