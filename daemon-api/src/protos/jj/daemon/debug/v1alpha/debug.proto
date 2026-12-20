@@ -81,6 +81,10 @@ message GetStatsResponse {
   // Such calls that were still running after that wait: jj-daemon stopped
   // waiting, but jj-server may still be serving them.
   uint64 stalled_calls_abandoned = 13;
+  // jj-daemon's cache of ReadTree answers of jj-server trees: "hit" and
+  // "miss" count ReadTree requests that looked an answer up, "evicted" the
+  // answers that went to make room. Every kind is present.
+  map<string, uint64> tree_answers = 14;
 }
 
 // Reads of file content from the backend.

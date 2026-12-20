@@ -151,6 +151,27 @@ impl DemandRead {
     }
 }
 
+/// What happened in the cache of `ReadTree` answers, as `tree_answers`
+/// names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TreeAnswer {
+    Hit,
+    Miss,
+    Evicted,
+}
+
+impl TreeAnswer {
+    const ALL: [Self; 3] = [Self::Hit, Self::Miss, Self::Evicted];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Miss => "miss",
+            Self::Evicted => "evicted",
+        }
+    }
+}
+
 /// Reads of file content from the backend: how many, and how many bytes.
 #[derive(Debug, Default)]
 pub(crate) struct FetchCounter {
@@ -237,6 +258,8 @@ pub(crate) struct Stats {
     demand_wait_max_micros: AtomicU64,
     stalled_calls_running: AtomicU64,
     stalled_calls_abandoned: AtomicU64,
+    /// By [`TreeAnswer`], in the order of [`TreeAnswer::ALL`].
+    tree_answers: [AtomicU64; TreeAnswer::ALL.len()],
 }
 
 impl Default for Stats {
@@ -260,12 +283,18 @@ impl Stats {
             demand_wait_max_micros: AtomicU64::default(),
             stalled_calls_running: AtomicU64::default(),
             stalled_calls_abandoned: AtomicU64::default(),
+            tree_answers: Default::default(),
         }
     }
 
     /// Counts a `VfsObjects` request.
     pub(crate) fn vfs_request(&self, request: VfsRequest) {
         self.vfs_requests[request as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts `count` events of `what` in the cache of `ReadTree` answers.
+    pub(crate) fn tree_answers(&self, what: TreeAnswer, count: u64) {
+        self.tree_answers[what as usize].fetch_add(count, Ordering::Relaxed);
     }
 
     /// Counts an operation asked of jj-server's client library.
@@ -350,6 +379,7 @@ impl Stats {
             demand_wait_max_micros: load(&self.demand_wait_max_micros),
             stalled_calls_running: load(&self.stalled_calls_running),
             stalled_calls_abandoned: load(&self.stalled_calls_abandoned),
+            tree_answers: by_name(TreeAnswer::ALL.map(TreeAnswer::name), &self.tree_answers),
         }
     }
 }
@@ -444,7 +474,8 @@ impl debug::debug_service_server::DebugService for Services {
 ///  "demand_wait_micros": 20125,
 ///  "demand_wait_max_micros": 20000,
 ///  "stalled_calls_running": 0,
-///  "stalled_calls_abandoned": 0}
+///  "stalled_calls_abandoned": 0,
+///  "tree_answers": {"evicted": 0, "hit": 5, "miss": 2}}
 /// ```
 pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
     let counts = |counts: &debug::FetchCounts| serde_json::json!({"count": counts.count, "bytes": counts.bytes});
@@ -472,6 +503,7 @@ pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
         "demand_wait_max_micros": stats.demand_wait_max_micros,
         "stalled_calls_running": stats.stalled_calls_running,
         "stalled_calls_abandoned": stats.stalled_calls_abandoned,
+        "tree_answers": sorted(&stats.tree_answers),
     })
 }
 
@@ -592,6 +624,7 @@ mod tests {
         stats.vfs_request(VfsRequest::ReadFile);
         stats.backend_op(BackendOp::FileStream);
         stats.demand_read(DemandRead::Miss, Duration::from_micros(1500));
+        stats.tree_answers(TreeAnswer::Hit, 2);
         let json = stats_json(&stats.snapshot());
         assert_eq!(
             json,
@@ -620,6 +653,7 @@ mod tests {
                 "demand_wait_max_micros": 1500,
                 "stalled_calls_running": 0,
                 "stalled_calls_abandoned": 0,
+                "tree_answers": {"evicted": 0, "hit": 2, "miss": 0},
             })
         );
     }

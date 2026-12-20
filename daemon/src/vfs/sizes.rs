@@ -26,6 +26,7 @@ use std::sync::Mutex;
 use clru::CLruCache;
 use jj_lib::backend::FileId;
 use jj_lib::backend::TreeId;
+use jj_lib::object_id::ObjectId as _;
 
 /// How many listed file sizes jj-daemon keeps: about 100 bytes each.
 const SIZE_CAPACITY: usize = 1 << 18;
@@ -45,7 +46,9 @@ pub(crate) struct SizeCache {
 
 struct Inner {
     /// Lengths learned from file content: a read, a download or an upload.
-    learned: CLruCache<FileId, u64>,
+    /// By the id's bytes, so that a list of ids is looked up without
+    /// building ids ([`SizeCache::learned_lengths`]).
+    learned: CLruCache<Vec<u8>, u64>,
     /// Sizes from tree listings. Kept apart from `learned`, so that a
     /// listing can neither replace a learned length nor push it out.
     listed: CLruCache<FileId, u64>,
@@ -82,7 +85,7 @@ impl SizeCache {
     /// The size of `id`, if known: the learned length if there is one.
     pub(crate) fn get(&self, id: &FileId) -> Option<u64> {
         let mut inner = self.lock();
-        match inner.learned.get(id) {
+        match inner.learned.get(id.as_bytes()) {
             Some(size) => Some(*size),
             None => inner.listed.get(id).copied(),
         }
@@ -90,20 +93,34 @@ impl SizeCache {
 
     /// The length of `id` learned from its content, if known.
     pub(crate) fn learned(&self, id: &FileId) -> Option<u64> {
-        self.lock().learned.peek(id).copied()
+        self.lock().learned.peek(id.as_bytes()).copied()
+    }
+
+    /// The learned lengths of the files with ids `ids`, in order, looked up
+    /// under one lock.
+    pub(crate) fn learned_lengths<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Vec<Option<u64>> {
+        let inner = self.lock();
+        ids.into_iter()
+            .map(|id| inner.learned.peek(id).copied())
+            .collect()
     }
 
     /// Forgets the learned length of `id`, as eviction would.
     #[cfg(test)]
     pub(crate) fn forget_learned(&self, id: &FileId) {
-        self.lock().learned.pop(id);
+        self.lock().learned.pop(id.as_bytes());
     }
 
-    /// Records the length of `id` learned from its content.
-    pub(crate) fn insert(&self, id: FileId, size: u64) {
+    /// Records the length of `id` learned from its content. Returns whether
+    /// it contradicts the size a listing gave for `id`.
+    pub(crate) fn insert(&self, id: FileId, size: u64) -> bool {
         let mut inner = self.lock();
-        inner.listed.pop(&id);
-        inner.learned.put(id, size);
+        let listed = inner.listed.pop(&id);
+        inner.learned.put(id.as_bytes().to_vec(), size);
+        listed.is_some_and(|listed| listed != size)
     }
 
     /// Records the sizes a listing of `tree` gave for its files, but none
@@ -116,7 +133,7 @@ impl SizeCache {
         let mut inner = self.lock();
         let mut count = 0;
         for (id, size) in sizes {
-            if !inner.learned.contains(&id) {
+            if !inner.learned.contains(id.as_bytes()) {
                 inner.listed.put(id, size);
             }
             count += 1;
@@ -247,5 +264,19 @@ mod tests {
         cache.insert(file(1), 10);
         cache.insert(file(2), 20);
         assert_eq!(cache.get(&file(1)), None);
+    }
+
+    /// A learned length that differs from the listed size contradicts it.
+    #[test]
+    fn test_a_learned_length_reports_a_contradiction() {
+        let cache = SizeCache::with_capacity(10, 10, 10);
+        assert!(!cache.insert(file(1), 10), "nothing listed");
+        cache.insert_tree_sizes(tree(1), [(file(2), 20), (file(3), 99)]);
+        assert!(!cache.insert(file(2), 20));
+        assert!(cache.insert(file(3), 30));
+        assert_eq!(
+            cache.learned_lengths([file(3).as_bytes(), file(4).as_bytes()]),
+            [Some(30), None]
+        );
     }
 }

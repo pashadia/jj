@@ -63,6 +63,7 @@ use crate::service::Daemon;
 use crate::service::Services;
 use crate::stats::BackendOp;
 use crate::stats::DemandRead;
+use crate::stats::TreeAnswer;
 use crate::stats::VfsRequest;
 
 /// The `VfsObjects` server, with the protocol's message size limit.
@@ -442,6 +443,82 @@ fn cache_server_sizes(
             );
         }
     }
+}
+
+/// The `ReadTree` answer of the tree `tree_id` at `path`: for a jj-server
+/// store from the cache of answers if it is there, else [`tree_entries`]'
+/// answer, kept if complete. Sizes and symlink targets are looked up for at
+/// most `budget` after the tree is read. A cached answer's file sizes give
+/// way to lengths learned from content since. Blocks.
+pub(super) fn read_tree_entries(
+    daemon: &Daemon,
+    store: &Arc<Store>,
+    path: RepoPathBuf,
+    tree_id: &TreeId,
+    budget: Duration,
+) -> Result<Arc<Vec<v1alpha::TreeEntry>>, BackendError> {
+    let key = store
+        .backend_impl::<JjServerBackend>()
+        .and_then(|_| namespace_of(store))
+        .map(|namespace| (namespace, tree_id.clone()));
+    // Taken before any size is read: an answer made across a clear is not
+    // kept.
+    let generation = daemon.vfs.tree_answers.generation();
+    if let Some(key) = &key {
+        if let Some(answer) = daemon.vfs.tree_answers.get(key) {
+            daemon.stats.tree_answers(TreeAnswer::Hit, 1);
+            return Ok(with_learned_lengths(daemon, answer));
+        }
+        daemon.stats.tree_answers(TreeAnswer::Miss, 1);
+    }
+    let tree = store.get_tree(path, tree_id).block_on()?;
+    let deadline = Instant::now() + budget;
+    let entries = tree_entries(daemon, store, &tree, || Instant::now() < deadline);
+    if let Some(key) = key {
+        let evicted = daemon.vfs.tree_answers.insert(key, &entries, generation);
+        daemon
+            .stats
+            .tree_answers(TreeAnswer::Evicted, evicted as u64);
+    }
+    Ok(Arc::new(entries))
+}
+
+/// `answer` with each file's size replaced by its length learned from
+/// content, if there is one and it differs: it wins over the size jj-server
+/// listed. `answer` itself if none does.
+fn with_learned_lengths(
+    daemon: &Daemon,
+    answer: Arc<Vec<v1alpha::TreeEntry>>,
+) -> Arc<Vec<v1alpha::TreeEntry>> {
+    let learned = daemon
+        .vfs
+        .sizes
+        .learned_lengths(answer.iter().filter_map(|entry| match &entry.kind {
+            Some(v1alpha::tree_entry::Kind::File(file)) => Some(file.file_id.as_slice()),
+            _ => None,
+        }));
+    let mut learned = learned.into_iter();
+    let corrections: Vec<(usize, u64)> = answer
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let Some(v1alpha::tree_entry::Kind::File(file)) = &entry.kind else {
+                return None;
+            };
+            let length = learned.next().flatten()?;
+            (file.size != Some(length)).then_some((index, length))
+        })
+        .collect();
+    if corrections.is_empty() {
+        return answer;
+    }
+    let mut entries = Arc::unwrap_or_clone(answer);
+    for (index, length) in corrections {
+        if let Some(v1alpha::tree_entry::Kind::File(file)) = &mut entries[index].kind {
+            file.size = Some(length);
+        }
+    }
+    Arc::new(entries)
 }
 
 /// A file to read, in a workspace's store.
@@ -1780,17 +1857,12 @@ impl VfsObjects for Services {
             let path = parse_repo_path(&request.repo_path)?;
             let tree_id = TreeId::new(required_id(request.tree_id, "tree_id")?);
             let store = store_of(&daemon, request.workspace.as_ref())?;
-            let tree = store
-                .get_tree(path, &tree_id)
-                .block_on()
-                .map_err(backend_status)?;
-            let deadline = Instant::now() + READ_TREE_LOOKUP_BUDGET;
-            let entries = tree_entries(&daemon, &store, &tree, || Instant::now() < deadline);
-            Ok(entries)
+            read_tree_entries(&daemon, &store, path, &tree_id, READ_TREE_LOOKUP_BUDGET)
+                .map_err(backend_status)
         })
         .await?;
         Ok(Response::new(v1alpha::ReadTreeResponse {
-            entries,
+            entries: Arc::unwrap_or_clone(entries),
             next_page_token: String::new(),
         }))
     }

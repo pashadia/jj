@@ -51,6 +51,7 @@ pub(crate) mod sizes;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub(crate) mod throttle;
+pub(crate) mod tree_answers;
 pub(crate) mod untrack;
 pub(crate) mod working_copy;
 
@@ -128,6 +129,8 @@ pub(crate) struct VfsState {
     pub(crate) stopping: tokio::sync::watch::Sender<bool>,
     /// File sizes by file id, for `StatFile` and `ReadTree`.
     pub(crate) sizes: sizes::SizeCache,
+    /// Finished `ReadTree` answers of jj-server trees.
+    pub(crate) tree_answers: tree_answers::TreeAnswers,
     /// Per workspace, the notices of background snapshots, for the next
     /// command (at most [`MAX_QUEUED_NOTICES`], the latest).
     queued_notices: Mutex<HashMap<WorkspaceKey, Vec<KeptNotice>>>,
@@ -319,9 +322,12 @@ impl VfsState {
 
     /// Records the length of `id` learned from its content (a download, a
     /// file of the content cache, a read or an upload): it wins over a size a
-    /// tree listing gives.
+    /// tree listing gives. A length that contradicts a listed size drops every cached `ReadTree`
+    /// answer, as one of them may hold the listed size.
     pub(crate) fn cache_size(&self, id: FileId, size: u64) {
-        self.sizes.insert(id, size);
+        if self.sizes.insert(id, size) {
+            self.tree_answers.clear();
+        }
     }
 }
 

@@ -55,6 +55,7 @@ use tonic_jj_server::Streaming;
 
 use super::Sizes;
 use super::Source;
+use super::read_tree_entries;
 use super::tree_entries;
 use crate::stats::Stats;
 use crate::vfs::content_cache::ContentCache;
@@ -130,6 +131,8 @@ struct FakeServer {
     bytes_sent: AtomicUsize,
     /// How long each `ReadTree` takes.
     read_tree_delay: Duration,
+    /// Added to the first `ReadTree` only.
+    first_read_tree_delay: Duration,
     /// Holds each `ReadFile` until this many are running.
     read_file_barrier: Option<tokio::sync::Barrier>,
     /// How many `ReadFile` calls are running, and the most that ever were.
@@ -214,7 +217,9 @@ impl BackendService for FakeServer {
         &self,
         req: Request<ReadTreeRequest>,
     ) -> Result<Response<ReadTreeResponse>, ServerStatus> {
-        self.read_tree_calls.fetch_add(1, Ordering::SeqCst);
+        if self.read_tree_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::time::sleep(self.first_read_tree_delay).await;
+        }
         tokio::time::sleep(self.read_tree_delay).await;
         let req = req.into_inner();
         let entries = self
@@ -2249,4 +2254,223 @@ async fn test_a_wrong_listed_size_is_corrected_by_the_download() {
         assert_eq!(sizes.learned(&id), Some(1000));
         assert_eq!(sizes.get(&id), Some(1000));
     }
+}
+
+/// `ReadTree` of `tree_id` at `path` in `store`, through the cache of
+/// answers, after jj-lib's tree cache was cleared.
+async fn read_tree_at(
+    daemon: &Arc<crate::service::Daemon>,
+    store: &Arc<Store>,
+    path: &str,
+    tree_id: &[u8],
+) -> Arc<Vec<v1alpha::TreeEntry>> {
+    let (daemon, store, tree_id) = (daemon.clone(), store.clone(), TreeId::new(tree_id.to_vec()));
+    let path = RepoPathBuf::from_internal_string(path).unwrap();
+    tokio::task::spawn_blocking(move || {
+        store.clear_caches();
+        read_tree_entries(&daemon, &store, path, &tree_id, Duration::from_secs(10)).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// [`read_tree_at`] the root.
+async fn read_tree_uncached(
+    daemon: &Arc<crate::service::Daemon>,
+    store: &Arc<Store>,
+    tree_id: &[u8],
+) -> Arc<Vec<v1alpha::TreeEntry>> {
+    read_tree_at(daemon, store, "", tree_id).await
+}
+
+/// The file sizes of `entries`.
+fn sizes_of(entries: &[v1alpha::TreeEntry]) -> Vec<Option<u64>> {
+    entries
+        .iter()
+        .map(|entry| match &entry.kind {
+            Some(v1alpha::tree_entry::Kind::File(file)) => file.size,
+            other => panic!("not a file: {other:?}"),
+        })
+        .collect()
+}
+
+/// A directory listed again is answered from jj-daemon's cache: no tree
+/// read and no size call reach jj-server, even with jj-lib's cache empty,
+/// and with nothing learned since, the answer is the one kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_second_read_tree_makes_no_server_call() {
+    let harness = Harness::new().await;
+    let (entries, tree_id) = tree_of(&wide_tree(3));
+    let (store, fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let first = read_tree_uncached(&daemon, &store, &tree_id).await;
+    let calls = fake.read_tree_calls.load(Ordering::SeqCst);
+    assert!(calls > 0);
+    let second = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(second, first);
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), calls);
+    let answers = daemon.stats.snapshot().tree_answers;
+    assert_eq!((answers["hit"], answers["miss"]), (1, 1));
+    let third = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert!(Arc::ptr_eq(&second, &third), "a hit copied the answer");
+}
+
+/// The same tree at two paths is read from jj-server once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_same_tree_at_two_paths_is_read_once() {
+    let harness = Harness::new().await;
+    let (entries, tree_id) = tree_of(&wide_tree(3));
+    let (store, fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let first = read_tree_at(&daemon, &store, "a", &tree_id).await;
+    let calls = fake.read_tree_calls.load(Ordering::SeqCst);
+    let second = read_tree_at(&daemon, &store, "b/c", &tree_id).await;
+    assert_eq!(second, first);
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), calls);
+}
+
+/// The same tree id in two jj-server repositories is read from each, and
+/// each answer has the tree's sizes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_two_repositories_do_not_share_tree_answers() {
+    let harness = Harness::new().await;
+    let files = wide_tree(3);
+    let (entries, tree_id) = tree_of(&files);
+    let server = |entries| FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    };
+    let (store_1, fake_1) = store_of(server(entries.clone()), "proj-1", "repo-1").await;
+    let (store_2, fake_2) = store_of(server(entries), "proj-1", "repo-2").await;
+    let daemon = harness.daemon().clone();
+    let expected: Vec<Option<u64>> = files
+        .iter()
+        .map(|(_, content)| Some(content.len() as u64))
+        .collect();
+
+    let first = read_tree_uncached(&daemon, &store_1, &tree_id).await;
+    let second = read_tree_uncached(&daemon, &store_2, &tree_id).await;
+    assert!(fake_1.read_tree_calls.load(Ordering::SeqCst) > 0);
+    assert!(fake_2.read_tree_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(sizes_of(&first), expected);
+    assert_eq!(sizes_of(&second), expected);
+}
+
+/// A tree listing one file with a wrong size (its real size plus 7), the
+/// file's id and its real size.
+fn tree_with_a_wrong_size() -> (Vec<TreeEntry>, Vec<u8>, FileId, u64) {
+    let (mut entries, tree_id) = tree_of(&wide_tree(1));
+    let Some(tree_value::Value::File(file)) = entries[0]
+        .value
+        .as_mut()
+        .and_then(|value| value.value.as_mut())
+    else {
+        panic!("not a file");
+    };
+    let real = file.size_bytes.unwrap();
+    file.size_bytes = Some(real + 7);
+    let id = FileId::new(file.id.clone());
+    (entries, tree_id, id, real)
+}
+
+/// A length learned from content that contradicts a cached answer's listed
+/// size drops the answers: the next listing is made afresh, with the
+/// learned length, and a later hit keeps it after the size cache lost it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_contradicting_length_drops_the_tree_answers() {
+    let harness = Harness::new().await;
+    let (entries, tree_id, id, real) = tree_with_a_wrong_size();
+    let (store, _fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let listed = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(sizes_of(&listed), [Some(real + 7)]);
+    daemon.vfs.cache_size(id.clone(), real);
+    let relisted = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(sizes_of(&relisted), [Some(real)]);
+    assert_eq!(daemon.stats.snapshot().tree_answers["miss"], 2);
+
+    daemon.vfs.sizes.forget_learned(&id);
+    let cached = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(daemon.stats.snapshot().tree_answers["hit"], 1);
+    assert_eq!(sizes_of(&cached), [Some(real)]);
+}
+
+/// A cached answer reports a length learned from content over the size
+/// jj-server listed, also when the learned length agrees with no listed
+/// size the size cache still holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_cached_tree_answer_reports_a_learned_length() {
+    let harness = Harness::new().await;
+    let (entries, tree_id, id, real) = tree_with_a_wrong_size();
+    let (store, _fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let listed = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(sizes_of(&listed), [Some(real + 7)]);
+    // The listed size went from the size cache: no contradiction is seen,
+    // and the answer stays.
+    daemon
+        .vfs
+        .sizes
+        .insert_tree_sizes(TreeId::new(vec![9; 20]), [(id.clone(), real)]);
+    daemon.vfs.cache_size(id, real);
+    let cached = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(daemon.stats.snapshot().tree_answers["hit"], 1);
+    assert_eq!(sizes_of(&cached), [Some(real)]);
+}
+
+/// The lookup budget starts once the tree is read: a slow tree read leaves
+/// the sizes in the answer, which is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_lookup_budget_starts_after_the_tree_read() {
+    let harness = Harness::new().await;
+    let files = wide_tree(3);
+    let (entries, tree_id) = tree_of(&files);
+    let (store, _fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        first_read_tree_delay: Duration::from_millis(600),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let entries = tokio::task::spawn_blocking({
+        let daemon = daemon.clone();
+        move || {
+            read_tree_entries(
+                &daemon,
+                &store,
+                RepoPathBuf::root(),
+                &TreeId::new(tree_id),
+                Duration::from_millis(300),
+            )
+            .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let expected: Vec<Option<u64>> = files
+        .iter()
+        .map(|(_, content)| Some(content.len() as u64))
+        .collect();
+    assert_eq!(sizes_of(&entries), expected);
 }

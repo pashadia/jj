@@ -84,6 +84,11 @@ pub struct GetStatsResponse {
     /// waiting, but jj-server may still be serving them.
     #[prost(uint64, tag = "13")]
     pub stalled_calls_abandoned: u64,
+    /// jj-daemon's cache of ReadTree answers of jj-server trees: "hit" and
+    /// "miss" count ReadTree requests that looked an answer up, "evicted" the
+    /// answers that went to make room. Every kind is present.
+    #[prost(map = "string, uint64", tag = "14")]
+    pub tree_answers: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
 }
 /// Reads of file content from the backend.
 #[allow(clippy::all)]
