@@ -359,7 +359,7 @@ fn test_debug_stats() {
                 .await
                 .unwrap();
             jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient::new(channel)
-                .list_workspaces(jjfsd_proto::v1alpha::ListWorkspacesRequest {})
+                .list_workspaces(jjfsd_proto::v1alpha::ListWorkspacesRequest::default())
                 .await
                 .unwrap();
         });

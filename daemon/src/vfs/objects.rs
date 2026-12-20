@@ -239,6 +239,18 @@ impl<'a> Sizes<'a> {
 /// jjfsd's deadline for the whole call.
 const READ_TREE_LOOKUP_BUDGET: Duration = Duration::from_millis(1500);
 
+/// How many workspaces `ListWorkspaces` loads at once.
+const LIST_WORKSPACES_CONCURRENCY: usize = 16;
+
+/// How long `ListWorkspaces` waits for every workspace to load. A workspace
+/// not loaded by then is left out: jjfsd gives up on the whole call after
+/// 10 s.
+pub(super) const LIST_WORKSPACES_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long the other workspaces of a repository wait for its first one to
+/// load before they load anyway.
+const FIRST_LOAD_HEAD_START: Duration = Duration::from_secs(1);
+
 /// The longest symlink target `ReadTree` inlines.
 const MAX_INLINE_TARGET_BYTES: usize = 4096;
 
@@ -895,11 +907,13 @@ impl VfsObjects for Services {
 
     async fn list_workspaces(
         &self,
-        _request: Request<v1alpha::ListWorkspacesRequest>,
+        request: Request<v1alpha::ListWorkspacesRequest>,
     ) -> Result<Response<v1alpha::ListWorkspacesResponse>, Status> {
         self.0.stats.vfs_request(VfsRequest::ListWorkspaces);
+        let only = request.into_inner().workspace;
+        let filtered = only.is_some();
         let daemon = self.0.clone();
-        let workspaces = blocking(move || {
+        let entries = blocking(move || {
             let loaded = registry::load_all(&daemon.registry_path)
                 .map_err(|err| Status::internal(err.to_string()))?;
             // An invalid entry mustn't hide the others.
@@ -908,9 +922,15 @@ impl VfsObjects for Services {
             }
             // Listed as `find` serves them.
             let eligible = registry::eligible(&daemon.registry_path, &loaded);
-            let mut workspaces = vec![];
+            let mut entries = vec![];
             for (index, (entry, served)) in eligible.iter().enumerate() {
                 if entry.kind != registry::Kind::Vfs {
+                    continue;
+                }
+                if let Some(only) = &only
+                    && (&entry.repository_id, &entry.workspace_name)
+                        != (&only.repository_id, &only.workspace_name)
+                {
                     continue;
                 }
                 match served {
@@ -938,20 +958,112 @@ impl VfsObjects for Services {
                         continue;
                     }
                 }
-                match workspace_info(&daemon, entry) {
-                    Ok(info) => workspaces.push(info),
-                    // One broken workspace mustn't hide the others.
-                    Err(status) => eprintln!(
-                        "jj-daemon: cannot list workspace {} of repository {}: {}",
-                        entry.workspace_name,
-                        entry.repository_id,
-                        status.message()
-                    ),
-                }
+                entries.push(registry::Entry::clone(entry));
             }
-            Ok(workspaces)
+            Ok(entries)
         })
         .await?;
+        if filtered {
+            // Its own load is the only work: no deadline, and its error is
+            // the answer.
+            let mut workspaces = vec![];
+            if let Some(entry) = entries.into_iter().next() {
+                let daemon = self.0.clone();
+                workspaces.push(blocking(move || workspace_info(&daemon, &entry)).await?);
+            }
+            return Ok(Response::new(v1alpha::ListWorkspacesResponse {
+                workspaces,
+            }));
+        }
+        // Each workspace's load waits on its store (jj-server round trips):
+        // loaded one after another, many workspaces outlast jjfsd's deadline.
+        // The first workspace of a repository loads before the others: it
+        // merges divergent operation heads, if any, and the others then load
+        // the merge. jj-server's op-heads lock doesn't stop two loads from
+        // each writing a merge, so this makes duplicate merges rarer; it
+        // doesn't prevent them (other calls load the same heads).
+        let mut repositories: Vec<Vec<(usize, Arc<registry::Entry>)>> = vec![];
+        for (index, entry) in entries.into_iter().enumerate() {
+            let entry = Arc::new(entry);
+            match repositories
+                .iter_mut()
+                .find(|workspaces| workspaces[0].1.repository_id == entry.repository_id)
+            {
+                Some(workspaces) => workspaces.push((index, entry)),
+                None => repositories.push(vec![(index, entry)]),
+            }
+        }
+        let slots = tokio::sync::Semaphore::new(LIST_WORKSPACES_CONCURRENCY);
+        let timeout = self
+            .0
+            .vfs
+            .list_workspaces_timeout
+            .lock()
+            .expect("timeout lock")
+            .unwrap_or(LIST_WORKSPACES_TIMEOUT);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let load = |(index, entry): (usize, Arc<registry::Entry>)| {
+            let daemon = self.0.clone();
+            let slots = &slots;
+            async move {
+                let info = tokio::time::timeout_at(deadline, async {
+                    let _slot = slots.acquire().await.expect("never closed");
+                    // The answer may have gone already: start no load for it.
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(Status::deadline_exceeded("no slot before the deadline"));
+                    }
+                    let entry = entry.clone();
+                    // A panic is an error of this workspace only.
+                    blocking(move || workspace_info(&daemon, &entry)).await
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Status::deadline_exceeded(format!(
+                        "not loaded within {timeout:?}"
+                    )))
+                });
+                (index, entry, info)
+            }
+        };
+        let mut infos: Vec<_> =
+            futures::future::join_all(repositories.into_iter().map(|workspaces| async {
+                let mut workspaces = workspaces.into_iter();
+                let mut first = std::pin::pin!(load(
+                    workspaces.next().expect("a repository has a workspace")
+                ));
+                // A hung first workspace mustn't hide the others.
+                let (first, mut infos) =
+                    match tokio::time::timeout(FIRST_LOAD_HEAD_START, first.as_mut()).await {
+                        Ok(first) => (first, futures::future::join_all(workspaces.map(load)).await),
+                        Err(_) => {
+                            futures::future::join(
+                                first,
+                                futures::future::join_all(workspaces.map(load)),
+                            )
+                            .await
+                        }
+                    };
+                infos.push(first);
+                infos
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        infos.sort_by_key(|(index, ..)| *index);
+        let mut workspaces = vec![];
+        for (_, entry, info) in infos {
+            match info {
+                Ok(info) => workspaces.push(info),
+                // One broken workspace mustn't hide the others.
+                Err(status) => eprintln!(
+                    "jj-daemon: cannot list workspace {} of repository {}: {}",
+                    entry.workspace_name,
+                    entry.repository_id,
+                    status.message()
+                ),
+            }
+        }
         Ok(Response::new(v1alpha::ListWorkspacesResponse {
             workspaces,
         }))

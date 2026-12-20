@@ -828,7 +828,7 @@ impl ScriptedJjfsd {
     pub async fn listed_root(harness: &Harness) -> Vec<u8> {
         let mut objects = harness.objects().await;
         objects
-            .list_workspaces(v1alpha::ListWorkspacesRequest {})
+            .list_workspaces(v1alpha::ListWorkspacesRequest::default())
             .await
             .unwrap()
             .into_inner()
@@ -1111,6 +1111,51 @@ pub enum OpHeadsFault {
     Fail,
     /// These heads, as from a reader that lags behind the store.
     Stale(Vec<jj_lib::op_store::OperationId>),
+    /// The real heads, after this delay, as from a distant jj-server.
+    Slow(std::time::Duration),
+    /// The real heads, once the call has waited in `Overlap` for the others.
+    Overlap(Arc<Overlap>),
+    /// A panic.
+    Panic,
+}
+
+/// Holds `get_op_heads` calls until `target` of them are held at once, or
+/// for at most `wait`, and records how many were held at once.
+#[derive(Debug)]
+pub struct Overlap {
+    target: usize,
+    wait: std::time::Duration,
+    /// Calls held now, and the most held at once.
+    counts: std::sync::Mutex<(usize, usize)>,
+    changed: std::sync::Condvar,
+}
+
+impl Overlap {
+    pub fn new(target: usize, wait: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            wait,
+            counts: Default::default(),
+            changed: Default::default(),
+        })
+    }
+
+    /// The most calls held at once.
+    pub fn most(&self) -> usize {
+        self.counts.lock().unwrap().1
+    }
+
+    fn hold(&self) {
+        let mut counts = self.counts.lock().unwrap();
+        counts.0 += 1;
+        counts.1 = counts.1.max(counts.0);
+        self.changed.notify_all();
+        let (mut counts, _) = self
+            .changed
+            .wait_timeout_while(counts, self.wait, |counts| counts.1 < self.target)
+            .unwrap();
+        counts.0 -= 1;
+    }
 }
 
 /// A fault-injection hook: an operation-heads store that answers the next
@@ -1119,7 +1164,14 @@ pub enum OpHeadsFault {
 pub struct FaultyOpHeads {
     inner: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
     faults: std::sync::Mutex<std::collections::VecDeque<OpHeadsFault>>,
+    /// Whether `lock` locks nothing, as jj-server's.
+    unlocked: bool,
 }
+
+/// The lock of an operation-heads store that locks nothing.
+struct NoLock;
+
+impl jj_lib::op_heads_store::OpHeadsStoreLock for NoLock {}
 
 #[async_trait::async_trait]
 impl jj_lib::op_heads_store::OpHeadsStore for FaultyOpHeads {
@@ -1145,6 +1197,15 @@ impl jj_lib::op_heads_store::OpHeadsStore for FaultyOpHeads {
                 "test: injected failure reading the operation heads".into(),
             )),
             Some(OpHeadsFault::Stale(heads)) => Ok(heads),
+            Some(OpHeadsFault::Slow(delay)) => {
+                std::thread::sleep(delay);
+                self.inner.get_op_heads().await
+            }
+            Some(OpHeadsFault::Overlap(overlap)) => {
+                overlap.hold();
+                self.inner.get_op_heads().await
+            }
+            Some(OpHeadsFault::Panic) => panic!("test: injected panic reading the operation heads"),
         }
     }
 
@@ -1154,6 +1215,9 @@ impl jj_lib::op_heads_store::OpHeadsStore for FaultyOpHeads {
         Box<dyn jj_lib::op_heads_store::OpHeadsStoreLock + '_>,
         jj_lib::op_heads_store::OpHeadsStoreError,
     > {
+        if self.unlocked {
+            return Ok(Box::new(NoLock));
+        }
         self.inner.lock().await
     }
 }
@@ -1163,6 +1227,16 @@ impl Harness {
     /// answers the next `get_op_heads` calls with `faults` (see
     /// [`FaultyOpHeads`]).
     pub fn repo_loader_with_op_heads_faults(&self, faults: Vec<OpHeadsFault>) -> RepoLoader {
+        self.repo_loader_with_op_heads(faults, false)
+    }
+
+    /// As [`Self::repo_loader_with_op_heads_faults`], with an operation-heads
+    /// lock that locks nothing, as jj-server's.
+    pub fn repo_loader_with_unlocked_op_heads(&self, faults: Vec<OpHeadsFault>) -> RepoLoader {
+        self.repo_loader_with_op_heads(faults, true)
+    }
+
+    fn repo_loader_with_op_heads(&self, faults: Vec<OpHeadsFault>, unlocked: bool) -> RepoLoader {
         let loader = &self.repo_loader;
         RepoLoader::new(
             loader.settings().clone(),
@@ -1172,6 +1246,7 @@ impl Harness {
             Arc::new(FaultyOpHeads {
                 inner: loader.op_heads_store().clone(),
                 faults: std::sync::Mutex::new(faults.into()),
+                unlocked,
             }),
             loader.index_store().clone(),
             loader.submodule_store().clone(),

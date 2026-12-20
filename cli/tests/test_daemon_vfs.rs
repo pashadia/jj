@@ -113,7 +113,7 @@ impl ScriptedJjfsd {
                 .await
                 .unwrap();
             let workspaces = objects_for_hello
-                .list_workspaces(v1alpha::ListWorkspacesRequest {})
+                .list_workspaces(v1alpha::ListWorkspacesRequest::default())
                 .await
                 .unwrap()
                 .into_inner()
@@ -281,7 +281,7 @@ impl ScriptedJjfsd {
         let mut objects = self.objects.clone();
         self.runtime.block_on(async {
             objects
-                .list_workspaces(v1alpha::ListWorkspacesRequest {})
+                .list_workspaces(v1alpha::ListWorkspacesRequest::default())
                 .await
                 .unwrap()
                 .into_inner()
