@@ -13,15 +13,21 @@
 // limitations under the License.
 
 //! Snapshots on `WorkspaceDirty`, at most one per workspace every
-//! [`SNAPSHOT_INTERVAL`], and on the head watcher's follows, at once.
+//! [`SNAPSHOT_INTERVAL`] and [`DIRTY_SETTLE`] after the report at the
+//! earliest, and on the head watcher's follows, at once.
 //!
-//! When jjfsd reports that a workspace is dirty, jj-daemon snapshots it at
-//! once if the workspace's last snapshot (a command's or one of these)
-//! started at least `SNAPSHOT_INTERVAL` ago, and otherwise when that much
-//! time has passed. Reports that arrive meanwhile make one snapshot. Under
-//! continuous writes, that is about one "snapshot working copy" operation
-//! every `SNAPSHOT_INTERVAL`. These snapshots take the workspace's command
-//! lock, so they never run during a command.
+//! When jjfsd reports that a workspace is dirty, jj-daemon snapshots it
+//! `DIRTY_SETTLE` after the task takes the report, or `SNAPSHOT_INTERVAL`
+//! after the workspace's last snapshot (a command's or one of these)
+//! started, whichever is later. jjfsd reports only the first write after a
+//! snapshot walk, so the settle delay lets the snapshot record the rest of
+//! a burst. Reports that arrive meanwhile make one snapshot and don't move
+//! the deadline. Under continuous writes, that is about one "snapshot
+//! working copy" operation every `SNAPSHOT_INTERVAL`, or `DIRTY_SETTLE`
+//! after the last one ends, if that is later. These snapshots take the
+//! workspace's command lock, so they never run during a command; they don't
+//! hold it while they wait, so a command that arrives meanwhile snapshots
+//! the burst itself.
 //!
 //! A failed snapshot is retried with a delay that starts at 1 s and
 //! doubles up to 30 s, timed from the failed attempt's start. Every attempt
@@ -44,11 +50,11 @@
 //! logged and replaced by one that snapshots 2 s later.
 //!
 //! A `WorkspaceDirty` with `stopping` (jjfsd stops, and unmounts after a
-//! short wait) snapshots at once, without waiting for the interval, and also
-//! while a retry is pending, without waiting for the backoff. If such a
-//! snapshot fails, the next one starts 1 s after it did, however often that
-//! repeats: a retry still fits in jjfsd's wait, and a store that fails at
-//! once isn't asked again and again without a pause.
+//! short wait) snapshots at once, without waiting for the interval or the
+//! settle delay, and also while a retry is pending, without waiting for the
+//! backoff. If such a snapshot fails, the next one starts 1 s after it did,
+//! however often that repeats: a retry still fits in jjfsd's wait, and a
+//! store that fails at once isn't asked again and again without a pause.
 //!
 //! When jj-daemon stops, [`final_snapshots`] snapshots every workspace a
 //! jjfsd is attached to, without waiting for the interval or a backoff,
@@ -57,8 +63,8 @@
 //!
 //! When the head watcher sees another machine's operation, the same task
 //! snapshots (and so follows `@`) at once, without waiting for the
-//! interval: the interval batches a burst of local writes, and a follow
-//! has no reason to wait. A report waiting for the interval meanwhile is
+//! interval or the settle delay: those batch a burst of local writes, and a
+//! follow has no reason to wait. A report waiting for either meanwhile is
 //! covered by that snapshot. While a retry is pending, a follow waits for
 //! the 2 s mark after the failed attempt's start (a report waits for the
 //! retry itself), so a failing workspace isn't snapshotted more often than
@@ -89,6 +95,12 @@ use crate::service::Daemon;
 /// that of a snapshot jjfsd's `WorkspaceDirty` causes. Follows don't wait
 /// for it.
 pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long after the task takes jjfsd's `WorkspaceDirty` the snapshot
+/// waits at least, so that it records the rest of a burst of writes, which
+/// jjfsd doesn't report. Later reports don't move this deadline. Follows
+/// and `stopping` reports don't wait for it.
+const DIRTY_SETTLE: Duration = Duration::from_millis(500);
 
 /// How long after a failed snapshot's start to try again while jjfsd is
 /// stopping. Doesn't grow.
@@ -140,6 +152,10 @@ pub(crate) struct Throttle {
     /// handled, for tests.
     #[cfg(test)]
     failures: tokio::sync::watch::Sender<u64>,
+    /// How many reports the snapshot tasks have taken and set a settle
+    /// deadline for, for tests.
+    #[cfg(test)]
+    settles: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for Throttle {
@@ -152,6 +168,8 @@ impl Default for Throttle {
             panic_next: Default::default(),
             #[cfg(test)]
             failures: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            settles: tokio::sync::watch::Sender::new(0),
         }
     }
 }
@@ -178,6 +196,17 @@ impl Throttle {
         tokio::time::timeout(Duration::from_secs(20), failures.wait_for(|n| *n >= count))
             .await
             .expect("the failure didn't reach the throttle")
+            .ok();
+    }
+
+    /// Waits until the snapshot tasks have taken `count` reports in all and
+    /// set their settle deadlines.
+    #[cfg(test)]
+    pub(crate) async fn settles_started(&self, count: u64) {
+        let mut settles = self.settles.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), settles.wait_for(|n| *n >= count))
+            .await
+            .expect("the report didn't reach the snapshot task")
             .ok();
     }
 
@@ -218,8 +247,8 @@ impl Throttle {
     }
 
     /// jjfsd reports that the workspace is dirty: wakes the workspace's
-    /// snapshot task, which waits for the interval. Called on jj-daemon's
-    /// runtime.
+    /// snapshot task, which waits for the settle delay and the interval.
+    /// Called on jj-daemon's runtime.
     pub(crate) fn workspace_dirty(&self, daemon: &Arc<Daemon>, key: &WorkspaceKey) {
         // Stores a permit if the task isn't waiting: reports coalesce, and
         // none is lost.
@@ -228,10 +257,10 @@ impl Throttle {
 
     /// jjfsd reports that the workspace is dirty and that it is stopping
     /// (`WorkspaceDirty.stopping`): it unmounts after a short wait, so the
-    /// task snapshots at once, without waiting for the interval or a failed
-    /// snapshot's backoff. `session` is the reporting jjfsd's session: the
-    /// report counts only while that jjfsd is attached. Called on
-    /// jj-daemon's runtime.
+    /// task snapshots at once, without waiting for the interval, the settle
+    /// delay or a failed snapshot's backoff. `session` is the reporting
+    /// jjfsd's session: the report counts only while that jjfsd is attached.
+    /// Called on jj-daemon's runtime.
     pub(crate) fn workspace_stopping(
         &self,
         daemon: &Arc<Daemon>,
@@ -245,8 +274,8 @@ impl Throttle {
 
     /// The head watcher saw an operation the working copy doesn't record:
     /// wakes the workspace's snapshot task, which snapshots (and follows
-    /// `@`) without waiting for the interval. Called on jj-daemon's
-    /// runtime.
+    /// `@`) without waiting for the interval or the settle delay. Called on
+    /// jj-daemon's runtime.
     pub(crate) fn workspace_follow(&self, daemon: &Arc<Daemon>, key: &WorkspaceKey) {
         self.wake(daemon, key).follow.notify_one();
     }
@@ -255,7 +284,7 @@ impl Throttle {
 /// The wake-ups of a workspace's snapshot task.
 #[derive(Default)]
 struct Wake {
-    /// jjfsd's `WorkspaceDirty`: snapshot, throttled.
+    /// jjfsd's `WorkspaceDirty`: snapshot after the settle delay, throttled.
     dirty: Notify,
     /// The head watcher: snapshot at once.
     follow: Notify,
@@ -277,8 +306,8 @@ impl Wake {
     }
 }
 
-/// Snapshots the workspace whenever it is dirty, throttled, and whenever
-/// the head watcher asks, at once.
+/// Snapshots the workspace whenever it is dirty, after the settle delay and
+/// throttled, and whenever the head watcher asks, at once.
 async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wake>) {
     let _guard = TaskGuard {
         daemon: daemon.clone(),
@@ -301,13 +330,16 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
                 daemon.vfs.throttle.clock().sleep_until(start + delay),
             ),
         };
-        // Whether to snapshot without waiting for the interval: only for a
-        // follow, and not while a retry is pending, so that a failing
-        // workspace isn't snapshotted more often than the interval allows.
+        // Whether to snapshot without waiting for the interval or the settle
+        // delay: only for a follow, and not while a retry is pending, so that
+        // a failing workspace isn't snapshotted more often than the interval
+        // allows.
         let mut follow = false;
-        // Whether jjfsd is stopping: that doesn't wait for the interval
-        // either.
+        // Whether jjfsd is stopping: that doesn't wait for the interval or
+        // the settle delay either.
         let mut jjfsd_stops = false;
+        // When a report that the task took lets the snapshot start.
+        let mut settle_until: Option<Instant> = None;
         // Whether anything but the head watcher asked for this snapshot: a
         // report from jjfsd or a retry.
         let mut dirty = tokio::select! {
@@ -326,7 +358,10 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
             // Not while a retry is pending: jjfsd reports the workspace
             // dirty again after each walk or upload it fails, which would
             // cut the backoff short. The retry covers the report.
-            () = wake_ups.dirty.notified(), if retry.is_none() => true,
+            () = wake_ups.dirty.notified(), if retry.is_none() => {
+                settle_until = Some(daemon.vfs.throttle.clock().now() + DIRTY_SETTLE);
+                true
+            }
             () = retry_due => {
                 jjfsd_stops = failed_stopping
                     .is_some_and(|(_, session)| session == daemon.vfs.sessions.session_id(&key));
@@ -341,13 +376,20 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         {
             panic!("the test asked the snapshot task to panic");
         }
-        // A command's snapshot may start meanwhile and move the mark; a
-        // follow ends the wait, unless a retry is pending.
+        #[cfg(test)]
+        if settle_until.is_some() {
+            throttle.settles.send_modify(|settles| *settles += 1);
+        }
+        // The task holds no lock while it waits: a command's snapshot may
+        // start meanwhile and move the mark. A follow ends the wait, unless
+        // a retry is pending.
         while !follow
             && !jjfsd_stops
-            && let Some(last) = throttle.last_start(&key)
+            && let Some(due) = throttle
+                .last_start(&key)
+                .map(|last| last + SNAPSHOT_INTERVAL)
+                .max(settle_until)
         {
-            let due = last + SNAPSHOT_INTERVAL;
             let clock = throttle.clock();
             if clock.now() >= due {
                 break;

@@ -1055,6 +1055,13 @@ impl ManualClock {
     }
 }
 
+/// Waits until the snapshot tasks have taken `count` reports from jjfsd in
+/// all, then moves the clock through the 0.5 s settle delay.
+pub(crate) async fn settle(harness: &Harness, clock: &ManualClock, count: u64) {
+    harness.daemon().vfs.throttle.settles_started(count).await;
+    clock.advance(std::time::Duration::from_millis(500));
+}
+
 impl super::throttle::Clock for ManualClock {
     fn now(&self) -> std::time::Instant {
         *self.now.borrow()
