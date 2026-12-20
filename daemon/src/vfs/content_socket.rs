@@ -264,7 +264,8 @@ pub(super) async fn open(
     let mut retried = false;
     loop {
         let ready = {
-            let ensure = cache.ensure(&key, known_size, objects::start_download(source));
+            // Counted once per request, not again when it retries.
+            let ensure = objects::ensure_on_demand(source, &cache, &key, known_size, !retried);
             let mut ensure = std::pin::pin!(ensure);
             let mut tick =
                 tokio::time::interval_at(tokio::time::Instant::now() + cache.tick(), cache.tick());

@@ -367,6 +367,8 @@ pub(crate) struct Ready {
     /// Whether the request found the file ready, rather than waiting for its
     /// download.
     pub hit: bool,
+    /// Whether the request waited for a download that was already running.
+    pub joined: bool,
 }
 
 /// The bytes of a file being renamed into `files/`, counted in
@@ -758,6 +760,7 @@ impl ContentCache {
                     }
                 }
             };
+            let joined = matches!(step, Step::Join(_));
             let pin = match step {
                 Step::Check(pin, start) => {
                     if let Some((path, size)) = start {
@@ -787,6 +790,7 @@ impl ContentCache {
                         path,
                         size,
                         hit: true,
+                        joined: false,
                     });
                 }
                 Step::WaitGone(shared) => {
@@ -809,6 +813,7 @@ impl ContentCache {
                 path,
                 size,
                 hit: false,
+                joined,
             });
         }
     }

@@ -61,6 +61,8 @@ use super::required_workspace;
 use crate::registry;
 use crate::service::Daemon;
 use crate::service::Services;
+use crate::stats::BackendOp;
+use crate::stats::DemandRead;
 use crate::stats::VfsRequest;
 
 /// The `VfsObjects` server, with the protocol's message size limit.
@@ -201,7 +203,7 @@ impl<'a> Sizes<'a> {
         {
             return Ok(None);
         }
-        let target = self.store.read_symlink(path, id).block_on()?;
+        let target = read_symlink(self.daemon, self.store, path, id)?;
         Ok((target.len() <= MAX_INLINE_TARGET_BYTES).then_some(target))
     }
 
@@ -237,6 +239,25 @@ impl<'a> Sizes<'a> {
         self.daemon.vfs.cache_size(id.clone(), size);
         Ok(size)
     }
+}
+
+/// Reads the target of the symlink `id` from `store`, counting a call to
+/// jj-server if the store is there. Blocks.
+fn read_symlink(
+    daemon: &Daemon,
+    store: &Store,
+    path: &RepoPath,
+    id: &SymlinkId,
+) -> Result<String, BackendError> {
+    let is_server = store.backend_impl::<JjServerBackend>().is_some();
+    if is_server {
+        daemon.stats.backend_op(BackendOp::Symlink);
+    }
+    let target = store.read_symlink(path, id).block_on();
+    if is_server && target.is_err() {
+        daemon.stats.backend_op_failed(BackendOp::Symlink);
+    }
+    target
 }
 
 /// How long `ReadTree` looks sizes and symlink targets up, per tree. On a
@@ -398,6 +419,7 @@ fn cache_server_sizes(
     if cached == files || known.is_some_and(|known| cached >= known) || !in_budget() {
         return;
     }
+    daemon.stats.backend_op(BackendOp::TreeSizes);
     let sizes = server.read_tree_file_sizes(tree.dir(), tree.id());
     let sizes = match tokio::runtime::Handle::try_current() {
         // A blocking thread of jj-daemon's runtime, as `ReadTree` runs on.
@@ -412,10 +434,13 @@ fn cache_server_sizes(
     };
     match sizes {
         Ok(sizes) => daemon.vfs.sizes.insert_tree_sizes(tree.id().clone(), sizes),
-        Err(err) => eprintln!(
-            "jj-daemon: cannot read the file sizes of tree {} in jj-server: {err}",
-            tree.id().hex()
-        ),
+        Err(err) => {
+            daemon.stats.backend_op_failed(BackendOp::TreeSizes);
+            eprintln!(
+                "jj-daemon: cannot read the file sizes of tree {} in jj-server: {err}",
+                tree.id().hex()
+            );
+        }
     }
 }
 
@@ -502,7 +527,9 @@ pub(super) fn start_download(source: &Source) -> impl Fn(Download) + use<> {
                         return;
                     };
                     let result = match file {
-                        Ok(file) => server_download(&mut download, file, &source).await,
+                        Ok(file) => server_download(&mut download, file, &source)
+                            .await
+                            .map_err(|failure| failure.counted(&source)),
                         Err(status) => Err(status),
                     };
                     tokio::task::spawn_blocking(move || {
@@ -529,14 +556,66 @@ pub(super) fn start_download(source: &Source) -> impl Fn(Download) + use<> {
     }
 }
 
+/// Why a jj-server download failed.
+enum Failure {
+    /// jj-server-lib or jj-server reported an error.
+    Backend(Status),
+    /// jj-server sent nothing for the stall timeout.
+    Stalled(Status),
+    /// The download had to stop: no request waits for it, or the cache
+    /// closes.
+    Stopped(Status),
+    /// Writing the file failed.
+    Write(Status),
+    /// jj-server sent another length than the size the download expects.
+    Length(Status),
+}
+
+impl Failure {
+    /// The status, after counting a failure of jj-server (an error or a
+    /// stall) as a failed file stream. A stop or a local error is not one.
+    fn counted(self, source: &Source) -> Status {
+        match self {
+            Self::Backend(status) | Self::Stalled(status) => {
+                source.daemon.stats.backend_op_failed(BackendOp::FileStream);
+                status
+            }
+            Self::Stopped(status) | Self::Write(status) | Self::Length(status) => status,
+        }
+    }
+}
+
+/// Waits for the file `key` in `cache`, starting its download from `source`
+/// if no request did: a request's wait for the file, counted in
+/// `demand_reads` if `count` (once per request, not again when it retries).
+pub(super) async fn ensure_on_demand(
+    source: &Source,
+    cache: &Arc<ContentCache>,
+    key: &content_cache::Key,
+    known_size: Option<u64>,
+    count: bool,
+) -> Result<content_cache::Ready, Status> {
+    let wait = count.then(|| source.daemon.stats.demand_wait());
+    let ready = cache.ensure(key, known_size, start_download(source)).await;
+    if let Some(wait) = wait {
+        wait.end(match &ready {
+            Ok(ready) if ready.hit => DemandRead::Hit,
+            Ok(ready) if ready.joined => DemandRead::Joined,
+            Ok(_) => DemandRead::Miss,
+            Err(_) => DemandRead::Failed,
+        });
+    }
+    ready
+}
+
 /// Waits at most `stall` for the download to have to stop; returns why.
-async fn stopped_or_stalled(download: &Download, stall: Duration) -> Status {
+async fn stopped_or_stalled(download: &Download, stall: Duration) -> Failure {
     tokio::select! {
-        status = download.stopped() => status,
-        () = tokio::time::sleep(stall) => Status::unavailable(format!(
+        status = download.stopped() => Failure::Stopped(status),
+        () = tokio::time::sleep(stall) => Failure::Stalled(Status::unavailable(format!(
             "jj-server sent nothing for {} s",
             stall.as_secs_f64()
-        )),
+        ))),
     }
 }
 
@@ -551,11 +630,12 @@ async fn server_download(
     download: &mut Download,
     file: std::fs::File,
     source: &Source,
-) -> Result<u64, Status> {
+) -> Result<u64, Failure> {
     let server = source
         .store
         .backend_impl::<JjServerBackend>()
         .expect("a jj-server store");
+    source.daemon.stats.backend_op(BackendOp::FileStream);
     let mut file = tokio::fs::File::from_std(file);
     let stall = download.stall_timeout();
     let setup_stall = download.setup_stall_timeout();
@@ -568,15 +648,24 @@ async fn server_download(
         download.size()
     ));
     let mut chunks = tokio::select! {
-        chunks = &mut setup => chunks.map_err(backend_status)?,
-        status = stopped_or_stalled(download, setup_stall) => {
+        chunks = &mut setup => chunks.map_err(|err| Failure::Backend(backend_status(err)))?,
+        failure = stopped_or_stalled(download, setup_stall) => {
             // Dropping the setup wouldn't end the call it started. The entry
             // stays, leaving, until the call returns, so that no second call
             // for the file starts while it runs, or for one more setup stall
-            // timeout at most.
+            // timeout at most. Only a stall counts as a stalled call.
+            let stalled = matches!(failure, Failure::Stalled(_))
+                .then(|| source.daemon.stats.stalled_call());
+            let (Failure::Stalled(status) | Failure::Stopped(status)) = &failure else {
+                unreachable!("stopped_or_stalled stops or stalls");
+            };
             download.leave(status.clone());
-            tokio::time::timeout(setup_stall, setup).await.ok();
-            return Err(status);
+            if tokio::time::timeout(setup_stall, setup).await.is_err()
+                && let Some(stalled) = stalled
+            {
+                stalled.abandon();
+            }
+            return Err(failure);
         }
     };
     let fetched = source
@@ -588,33 +677,33 @@ async fn server_download(
         let chunk = tokio::select! {
             chunk = chunks.next() => chunk,
             // Dropping `chunks` ends the call.
-            status = stopped_or_stalled(download, stall) => return Err(status),
+            failure = stopped_or_stalled(download, stall) => return Err(failure),
         };
         let Some(chunk) = chunk else {
             break;
         };
-        let chunk = chunk.map_err(backend_status)?;
+        let chunk = chunk.map_err(|err| Failure::Backend(backend_status(err)))?;
         written += chunk.len() as u64;
         if written > download.max_size() {
-            return Err(Status::internal(match download.size() {
+            return Err(Failure::Length(Status::internal(match download.size() {
                 Some(size) => format!("jj-server sent more than the file's {size} bytes"),
                 None => format!(
                     "the file is larger than jj-daemon's limit of {} bytes for a file whose size \
                      is unknown",
                     download.max_size()
                 ),
-            }));
+            })));
         }
         file.write_all(&chunk)
             .await
-            .map_err(|err| download.write_error(&err))?;
+            .map_err(|err| Failure::Write(download.write_error(&err)))?;
         fetched.add_bytes(chunk.len() as u64);
         download.add_progress(chunk.len() as u64);
     }
     file.flush()
         .await
-        .map_err(|err| download.write_error(&err))?;
-    check_size(download, written)
+        .map_err(|err| Failure::Write(download.write_error(&err)))?;
+    check_size(download, written).map_err(Failure::Length)
 }
 
 /// Downloads the file `source` from the store (the Git backend) into
@@ -775,7 +864,8 @@ pub(super) async fn serve_cached(
     }
     let mut retried = false;
     loop {
-        let ensure = cache.ensure(&key, known_size, start_download(&source));
+        // Counted once per request, not again when it retries.
+        let ensure = ensure_on_demand(&source, &cache, &key, known_size, !retried);
         // jjfsd went away: dropping `ensure` unpins.
         let Some(ready) =
             wait_with_keepalive(ensure, cache.tick(), || cache.progress(&key), &tx).await
@@ -1046,7 +1136,9 @@ pub(super) async fn stat_size(source: &Source, lookup: StatLookup) -> Result<u64
     match lookup {
         StatLookup::Known(size) => Ok(size),
         StatLookup::Download(cache, key) => {
-            let size = cache.ensure(&key, None, start_download(source)).await?.size;
+            let size = ensure_on_demand(source, &cache, &key, None, true)
+                .await?
+                .size;
             source.daemon.vfs.cache_size(source.id.clone(), size);
             Ok(size)
         }
@@ -1746,10 +1838,7 @@ impl VfsObjects for Services {
             let path = parse_repo_path(&request.repo_path)?;
             let id = SymlinkId::new(required_id(request.symlink_id, "symlink_id")?);
             let store = store_of(&daemon, request.workspace.as_ref())?;
-            store
-                .read_symlink(&path, &id)
-                .block_on()
-                .map_err(backend_status)
+            read_symlink(&daemon, &store, &path, &id).map_err(backend_status)
         })
         .await?;
         Ok(Response::new(v1alpha::ReadSymlinkResponse { target }))

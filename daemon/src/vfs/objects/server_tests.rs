@@ -583,6 +583,12 @@ impl Fixture {
         };
         (counts(&stats.fetches), counts(&stats.cache_hits))
     }
+
+    /// The demand reads, as (hit, joined, miss).
+    fn demand_reads(&self) -> (u64, u64, u64) {
+        let reads = self.harness.daemon().stats.snapshot().demand_reads;
+        (reads["hit"], reads["joined"], reads["miss"])
+    }
 }
 
 fn count_files(dir: &std::path::Path) -> usize {
@@ -808,6 +814,16 @@ async fn test_a_wrong_digest_caches_nothing() {
         // Not remembered as broken: the next read asks again.
         read_through_daemon(&source, 0, Some(10)).await.unwrap_err();
         assert_eq!(fixture.calls(), 2);
+        // Two failed waits. With the size, jj-server-lib's check failed the
+        // streams; without, jj-daemon checked the downloaded files.
+        let stats = fixture.harness.daemon().stats.snapshot();
+        assert_eq!(fixture.demand_reads(), (0, 0, 0));
+        assert_eq!(stats.demand_reads["failed"], 2, "{known_size}");
+        let failed_streams = if known_size { 2 } else { 0 };
+        assert_eq!(
+            stats.backend_op_failures["file_streams"], failed_streams,
+            "{known_size}"
+        );
     }
 }
 
@@ -927,6 +943,12 @@ async fn test_concurrent_reads_share_one_download() {
     assert_eq!(fixture.calls(), 1);
     // Neither found the file ready: no hits.
     assert_eq!(fixture.fetches_and_hits().1, (0, 0));
+    assert_eq!(fixture.demand_reads(), (0, 1, 1));
+    read_through_daemon(&source, 0, Some(1)).await.unwrap();
+    assert_eq!(fixture.demand_reads(), (1, 1, 1));
+    let stats = fixture.harness.daemon().stats.snapshot();
+    assert_eq!(stats.backend_ops["file_streams"], 1);
+    assert_eq!(stats.backend_op_failures["file_streams"], 0);
 }
 
 /// A read that waits for a download that makes progress sends empty
@@ -1130,6 +1152,52 @@ async fn test_a_dropped_read_ends_while_jj_server_stalls() {
     .expect("the download still runs 3 s after jjfsd went away");
 }
 
+/// A reader that leaves while jj-server holds the setup stops the download:
+/// a cancelled wait, neither a stall nor a failed file stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_reader_leaving_during_setup_is_not_a_stall() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let fixture = Fixture::with(
+        FakeServer {
+            held: Some(held.clone()),
+            ..fake
+        },
+        ContentCacheOptions::default(),
+        Duration::from_secs(5),
+        TICK,
+    )
+    .await;
+    // With the size known, a download stops when no reader is left.
+    fixture
+        .harness
+        .daemon()
+        .vfs
+        .cache_size(id.clone(), content.len() as u64);
+    let key = fixture.key(&id);
+    let rx = start_read(&fixture.source(&id), 0, None).await;
+    until("the call started", || fixture.calls() == 1).await;
+
+    drop(rx);
+
+    until("the download stopped", || {
+        fixture
+            .cache
+            .entry(&key)
+            .is_some_and(|(state, ..)| state == State::Leaving)
+    })
+    .await;
+    let stats = fixture.harness.daemon().stats.snapshot();
+    assert_eq!(stats.stalled_calls_running, 0);
+    assert_eq!(stats.demand_reads["cancelled"], 1);
+    held.add_permits(1);
+    until("the entry is gone", || fixture.cache.entry(&key).is_none()).await;
+    let stats = fixture.harness.daemon().stats.snapshot();
+    assert_eq!(stats.stalled_calls_abandoned, 0);
+    assert_eq!(stats.backend_op_failures["file_streams"], 0);
+}
+
 /// jj-server holds its answer past the stall timeout: the readers get the
 /// error then, but no second call for the file starts until the first one
 /// returns, or for one more stall timeout at most. A reader that comes
@@ -1159,6 +1227,11 @@ async fn test_a_stalled_setup_keeps_the_entry_one_more_stall_timeout() {
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
     assert!(err.message().contains("sent nothing"), "{err}");
     assert_eq!(fixture.cache.entry(&key), Some((State::Leaving, 0, false)));
+    let stalled = || {
+        let stats = fixture.harness.daemon().stats.snapshot();
+        (stats.stalled_calls_running, stats.stalled_calls_abandoned)
+    };
+    assert_eq!(stalled(), (1, 0));
 
     let err = read_through_daemon(&source, 0, None).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
@@ -1169,9 +1242,14 @@ async fn test_a_stalled_setup_keeps_the_entry_one_more_stall_timeout() {
     assert!(left.elapsed() >= stall - Duration::from_millis(100));
     let next = spawn_read(&source, 0, None);
     until("the second call started", || fixture.calls() == 2).await;
+    // The first call never returned: jj-daemon stopped waiting for it.
+    assert_eq!(stalled(), (0, 1));
     held.add_permits(2);
     assert_eq!(next.await.unwrap().unwrap(), content);
     assert_eq!(fixture.calls(), 2);
+    let stats = fixture.harness.daemon().stats.snapshot();
+    assert_eq!(stats.backend_ops["file_streams"], 2);
+    assert_eq!(stats.backend_op_failures["file_streams"], 1);
     assert_eq!(fixture.files_on_disk(), (vec![], 1));
 }
 
@@ -1472,6 +1550,8 @@ async fn test_a_tree_without_server_sizes_is_asked_for_once() {
         after_fourth, after_first,
         "every listing asked jj-server again"
     );
+    let calls = harness.daemon().stats.snapshot().backend_ops;
+    assert_eq!(calls["tree_sizes"], 1);
 }
 
 /// A slow jj-server doesn't hold `ReadTree` past its lookup budget: the
@@ -2036,6 +2116,9 @@ async fn test_a_damaged_cached_file_is_downloaded_again() {
 
     assert_eq!(read_whole(&file, content.len()), content);
     assert_eq!(fixture.calls(), 2);
+    // The handoff found the damaged file, then downloaded it again: one
+    // wait, counted as it first ended.
+    assert_eq!(fixture.demand_reads(), (1, 0, 1));
 }
 
 /// A file evicted after the handoff stays readable through the descriptor,
