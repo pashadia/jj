@@ -527,9 +527,7 @@ pub(super) fn start_download(source: &Source) -> impl Fn(Download) + use<> {
                         return;
                     };
                     let result = match file {
-                        Ok(file) => server_download(&mut download, file, &source)
-                            .await
-                            .map_err(|failure| failure.counted(&source)),
+                        Ok(file) => server_download_retrying(&mut download, file, &source).await,
                         Err(status) => Err(status),
                     };
                     tokio::task::spawn_blocking(move || {
@@ -540,6 +538,9 @@ pub(super) fn start_download(source: &Source) -> impl Fn(Download) + use<> {
                             }
                             Ok(size)
                         });
+                        if let Ok(size) = result {
+                            source.daemon.vfs.cache_size(source.id.clone(), size);
+                        }
                         download.finish(result);
                     })
                     .await
@@ -550,6 +551,9 @@ pub(super) fn start_download(source: &Source) -> impl Fn(Download) + use<> {
         } else {
             tokio::task::spawn_blocking(crate::telemetry::in_current_span(move || {
                 let result = store_download(&mut download, &source);
+                if let Ok(size) = result {
+                    source.daemon.vfs.cache_size(source.id.clone(), size);
+                }
                 download.finish(result);
             }));
         }
@@ -597,6 +601,10 @@ pub(super) async fn ensure_on_demand(
 ) -> Result<content_cache::Ready, Status> {
     let wait = count.then(|| source.daemon.stats.demand_wait());
     let ready = cache.ensure(key, known_size, start_download(source)).await;
+    if let Ok(ready) = &ready {
+        // The cached file's length, checked against its id.
+        source.daemon.vfs.cache_size(source.id.clone(), ready.size);
+    }
     if let Some(wait) = wait {
         wait.end(match &ready {
             Ok(ready) if ready.hit => DemandRead::Hit,
@@ -606,6 +614,58 @@ pub(super) async fn ensure_on_demand(
         });
     }
     ready
+}
+
+/// [`server_download`], once more without the size if the download had one
+/// that only a listing gave (not a learned length), and failed on a length
+/// that differs from it or on an error of the backend other than a missing
+/// file. jj-server-lib checks a whole read against the file's id with the
+/// size in the hash, so content of another length is not verified, and fails
+/// as either. The retry reads the file without a size, and jj-daemon checks
+/// the temporary file against the id; its length is then learned. Counts a
+/// failure of each try.
+async fn server_download_retrying(
+    download: &mut Download,
+    file: std::fs::File,
+    source: &Source,
+) -> Result<u64, Status> {
+    use tokio::io::AsyncSeekExt as _;
+
+    let mut file = tokio::fs::File::from_std(file);
+    let failure = match server_download(download, &mut file, source).await {
+        Ok(size) => return Ok(size),
+        Err(failure) => failure,
+    };
+    let retry = download
+        .size()
+        .is_some_and(|size| source.daemon.vfs.sizes.learned(&source.id) != Some(size))
+        && match &failure {
+            Failure::Length(_) => true,
+            Failure::Backend(status) => status.code() != tonic::Code::NotFound,
+            Failure::Stalled(_) | Failure::Stopped(_) | Failure::Write(_) => false,
+        };
+    let status = failure.counted(source);
+    if !retry {
+        return Err(status);
+    }
+    eprintln!(
+        "jj-daemon: cannot download {} with its listed size ({status}); downloading it once more \
+         without it",
+        source.path.as_internal_file_string()
+    );
+    // A failed try can leave its last write running. Through the same
+    // `tokio::fs::File`, `set_len` waits for that write, so it can't land in
+    // the retry's content.
+    file.set_len(0)
+        .await
+        .map_err(|err| download.write_error(&err))?;
+    file.rewind()
+        .await
+        .map_err(|err| download.write_error(&err))?;
+    download.forget_size();
+    server_download(download, &mut file, source)
+        .await
+        .map_err(|failure| failure.counted(source))
 }
 
 /// Waits at most `stall` for the download to have to stop; returns why.
@@ -628,7 +688,7 @@ async fn stopped_or_stalled(download: &Download, stall: Duration) -> Failure {
 /// written. Returns the file's size.
 async fn server_download(
     download: &mut Download,
-    file: std::fs::File,
+    file: &mut tokio::fs::File,
     source: &Source,
 ) -> Result<u64, Failure> {
     let server = source
@@ -636,7 +696,6 @@ async fn server_download(
         .backend_impl::<JjServerBackend>()
         .expect("a jj-server store");
     source.daemon.stats.backend_op(BackendOp::FileStream);
-    let mut file = tokio::fs::File::from_std(file);
     let stall = download.stall_timeout();
     let setup_stall = download.setup_stall_timeout();
     let length = download.size().is_none().then_some(u64::MAX);

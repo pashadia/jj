@@ -1111,6 +1111,15 @@ impl Download {
         self.size
     }
 
+    /// Forgets the size known before the download, for one more try without
+    /// it: the size was wrong.
+    pub(crate) fn forget_size(&mut self) {
+        self.size = None;
+        if let Some(slot) = self.cache.lock().slot_mut(&self.key, &self.shared) {
+            slot.size = None;
+        }
+    }
+
     /// How long the download may wait for each chunk from the backend.
     pub(crate) fn stall_timeout(&self) -> Duration {
         self.cache.stall_timeout

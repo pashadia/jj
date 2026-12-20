@@ -37,6 +37,7 @@ use jj_lib::backend::TreeId;
 use jj_lib::files::FileMergeHunkLevel;
 use jj_lib::files::MergeOptions;
 use jj_lib::merge::SameChange;
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::signing::Signer;
 use jj_lib::store::Store;
@@ -1288,6 +1289,11 @@ async fn test_stat_file_downloads_once_and_the_read_is_a_hit() {
         fixture.cache.entry(&key) == Some((State::Ready, 0, false))
     })
     .await;
+    // The download learned the length, though its requester went away.
+    assert_eq!(
+        fixture.harness.daemon().vfs.sizes.learned(&id),
+        Some(content.len() as u64)
+    );
 
     assert_eq!(
         read_through_daemon(&source, 0, None).await.unwrap(),
@@ -1435,13 +1441,11 @@ async fn test_a_clean_stop_keeps_the_cache() {
     fixture.reopen();
     (fixture.store, fixture.fake) = store_on(FakeServer::default()).await;
     assert!(!fixture.cache.root().join("clean").exists());
+    // The read learned the length; the next jj-daemon starts without it.
+    fixture.harness.daemon().vfs.sizes.forget_learned(&id);
     assert_eq!(fixture.harness.daemon().vfs.cached_size(&id), None);
     let source = fixture.source(&id);
 
-    assert_eq!(
-        read_through_daemon(&source, 0, None).await.unwrap(),
-        content
-    );
     let size = tokio::task::spawn_blocking({
         let source = source.clone();
         move || match super::stat_lookup(&source).unwrap() {
@@ -1452,6 +1456,10 @@ async fn test_a_clean_stop_keeps_the_cache() {
     .await
     .unwrap();
     assert_eq!(size, content.len() as u64);
+    assert_eq!(
+        read_through_daemon(&source, 0, None).await.unwrap(),
+        content
+    );
     assert_eq!(fixture.calls(), 0);
 }
 
@@ -2150,4 +2158,95 @@ async fn test_an_evicted_file_stays_readable_through_its_descriptor() {
     assert_eq!(fixture.cache.entry(&fixture.key(&first_id)), None);
     assert_eq!(fixture.cache.used_bytes(), 3000);
     assert_eq!(read_whole(&file, first.len()), first);
+}
+
+/// Every way jj-daemon gets a file's content records its length as
+/// learned: a `ReadFile` download, a descriptor handoff, a `StatFile`
+/// download, and a later hit of the cached file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_reads_record_learned_lengths() {
+    let contents = [content_of(1000), content_of(2000), content_of(3000)];
+    let ids: Vec<FileId> = contents
+        .iter()
+        .map(|content| FileId::new(git_blob_id(content)))
+        .collect();
+    let fixture = Fixture::new(FakeServer {
+        files: ids
+            .iter()
+            .zip(&contents)
+            .map(|(id, content)| (id.as_bytes().to_vec(), content.clone()))
+            .collect(),
+        ..FakeServer::default()
+    })
+    .await;
+    let sizes = &fixture.harness.daemon().vfs.sizes;
+    let learned = |n: usize| sizes.learned(&ids[n]);
+
+    read_through_daemon(&fixture.source(&ids[0]), 0, None)
+        .await
+        .unwrap();
+    assert_eq!(learned(0), Some(1000));
+    handed_file(hand_over(&fixture.source(&ids[1])).await, 2000);
+    assert_eq!(learned(1), Some(2000));
+    let source = fixture.source(&ids[2]);
+    let lookup = tokio::task::spawn_blocking({
+        let source = source.clone();
+        move || super::stat_lookup(&source)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    super::stat_size(&source, lookup).await.unwrap();
+    assert_eq!(learned(2), Some(3000));
+
+    // A hit learns the length again after the learned map lost it.
+    sizes.forget_learned(&ids[0]);
+    read_through_daemon(&fixture.source(&ids[0]), 0, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(learned(0), Some(1000));
+}
+
+/// A download that fails on a listed size while the write of its last chunk
+/// may still run is retried into a file that holds only the retry's bytes:
+/// the cached file has the file's length and content, and is not downloaded
+/// a third time. Repeated, as the failed write is not always still running.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_retry_caches_only_the_retried_bytes() {
+    for round in 0..20 {
+        let content = content_of(1000);
+        let (fake, id) = serving(&content);
+        let fixture = Fixture::new(fake).await;
+        let sizes = &fixture.harness.daemon().vfs.sizes;
+        sizes.insert_tree_sizes(TreeId::new(vec![9; 20]), [(id.clone(), 1007)]);
+
+        let read = read_through_daemon(&fixture.source(&id), 0, None).await;
+
+        assert_eq!(read.unwrap(), content, "round {round}");
+        let cached = walk_files(&fixture.cache.root().join("files"));
+        assert_eq!(cached.len(), 1, "round {round}");
+        assert_eq!(std::fs::read(&cached[0]).unwrap(), content, "round {round}");
+        assert_eq!(fixture.calls(), 2, "round {round}");
+    }
+}
+
+/// A wrong size from a listing doesn't make the file unreadable: the
+/// download fails on the length, runs once more without the size, and the
+/// real length is learned.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_wrong_listed_size_is_corrected_by_the_download() {
+    for listed in [1007, 993] {
+        let content = content_of(1000);
+        let (fake, id) = serving(&content);
+        let fixture = Fixture::new(fake).await;
+        let sizes = &fixture.harness.daemon().vfs.sizes;
+        sizes.insert_tree_sizes(TreeId::new(vec![9; 20]), [(id.clone(), listed)]);
+
+        let read = read_through_daemon(&fixture.source(&id), 0, None).await;
+
+        assert_eq!(read.unwrap(), content, "listed {listed}");
+        assert_eq!(fixture.calls(), 2, "listed {listed}");
+        assert_eq!(sizes.learned(&id), Some(1000));
+        assert_eq!(sizes.get(&id), Some(1000));
+    }
 }

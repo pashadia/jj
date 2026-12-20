@@ -317,7 +317,9 @@ impl VfsState {
         self.sizes.get(id)
     }
 
-    /// Records the size of `id`.
+    /// Records the length of `id` learned from its content (a download, a
+    /// file of the content cache, a read or an upload): it wins over a size a
+    /// tree listing gives.
     pub(crate) fn cache_size(&self, id: FileId, size: u64) {
         self.sizes.insert(id, size);
     }
