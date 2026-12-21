@@ -992,7 +992,7 @@ async fn test_an_unknown_size_download_stops_at_the_cap() {
         .await
         .unwrap_err();
 
-    assert!(err.message().contains("more than"), "{err}");
+    assert!(err.message().contains("jj-daemon's limit"), "{err}");
     until("the entry is gone", || {
         cache.entry(&fixture.key(&id)).is_none()
     })

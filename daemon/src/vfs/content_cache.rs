@@ -1237,7 +1237,11 @@ fn file_matches(
                 "jj-daemon is stopping",
             ));
         }
-        let n = file.read(&mut buffer)?;
+        let n = match file.read(&mut buffer) {
+            // `Interrupted` from here on means `stop`.
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
         if n == 0 {
             break;
         }

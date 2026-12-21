@@ -576,7 +576,8 @@ async fn server_download(
             return Err(Status::internal(match download.size() {
                 Some(size) => format!("jj-server sent more than the file's {size} bytes"),
                 None => format!(
-                    "jj-server sent more than {} bytes of a file of unknown size",
+                    "the file is larger than jj-daemon's limit of {} bytes for a file whose size \
+                     is unknown",
                     download.max_size()
                 ),
             }));
