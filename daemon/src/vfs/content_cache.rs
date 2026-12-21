@@ -556,6 +556,16 @@ impl ContentCache {
                         if closing {
                             return Err(Status::unavailable("jj-daemon is stopping"));
                         }
+                        // A download that failed (for example, its jj-server
+                        // call stalled) fails this request too, at once:
+                        // its call may run for one more setup stall
+                        // timeout, past jjfsd's deadline. Only one that
+                        // stopped for want of readers is waited for.
+                        if let Some(Err(status)) = &*slot.shared.outcome.borrow()
+                            && status.code() != tonic::Code::Cancelled
+                        {
+                            return Err(status.clone());
+                        }
                         Step::WaitGone(slot.shared.clone())
                     }
                     Some(slot) => {

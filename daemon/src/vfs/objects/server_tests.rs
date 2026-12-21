@@ -1026,8 +1026,9 @@ async fn test_a_dropped_read_ends_while_jj_server_stalls() {
 
 /// jj-server holds its answer past the stall timeout: the readers get the
 /// error then, but no second call for the file starts until the first one
-/// returns, or for one more stall timeout at most; a reader that comes
-/// meanwhile waits, then downloads afresh.
+/// returns, or for one more stall timeout at most. A reader that comes
+/// meanwhile gets the error at once, rather than waiting past jjfsd's
+/// deadline; one that comes after downloads afresh.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_stalled_setup_keeps_the_entry_one_more_stall_timeout() {
     let content = content_of(1000);
@@ -1053,13 +1054,15 @@ async fn test_a_stalled_setup_keeps_the_entry_one_more_stall_timeout() {
     assert!(err.message().contains("sent nothing"), "{err}");
     assert_eq!(fixture.cache.entry(&key), Some((State::Leaving, 0, false)));
 
-    let next = spawn_read(&source, 0, None);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!next.is_finished());
+    let err = read_through_daemon(&source, 0, None).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
     assert_eq!(fixture.calls(), 1, "a second call started");
+    assert!(left.elapsed() < stall / 2, "waited {:?}", left.elapsed());
 
-    until("the second call started", || fixture.calls() == 2).await;
+    until("the entry is gone", || fixture.cache.entry(&key).is_none()).await;
     assert!(left.elapsed() >= stall - Duration::from_millis(100));
+    let next = spawn_read(&source, 0, None);
+    until("the second call started", || fixture.calls() == 2).await;
     held.add_permits(2);
     assert_eq!(next.await.unwrap().unwrap(), content);
     assert_eq!(fixture.calls(), 2);

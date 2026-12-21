@@ -385,8 +385,8 @@ async fn test_close_ends_a_wait_for_a_leaving_entry() {
     let mut first = std::pin::pin!(first);
     assert!(futures::poll!(first.as_mut()).is_pending());
     let mut download = slot.lock().unwrap().take().unwrap();
-    // As `server_download` does on a stall while the setup still runs.
-    download.leave(Status::unavailable("stalled"));
+    // As a download does when no request waits for it any more.
+    download.leave(Status::cancelled("no request waits"));
     assert!(first.await.is_err());
     let second = cache.ensure(&k, Some(1), |_download| {});
     let mut second = std::pin::pin!(second);
