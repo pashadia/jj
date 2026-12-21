@@ -248,7 +248,7 @@ const LIST_WORKSPACES_CONCURRENCY: usize = 16;
 pub(super) const LIST_WORKSPACES_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How long the other workspaces of a repository wait for its first one to
-/// load before they load anyway.
+/// load, counted from the start of that load, before they load anyway.
 const FIRST_LOAD_HEAD_START: Duration = Duration::from_secs(1);
 
 /// The longest symlink target `ReadTree` inlines.
@@ -965,7 +965,7 @@ impl VfsObjects for Services {
         .await?;
         if filtered {
             // Its own load is the only work: no deadline, and its error is
-            // the answer.
+            // the answer. A name not served gives an empty list.
             let mut workspaces = vec![];
             if let Some(entry) = entries.into_iter().next() {
                 let daemon = self.0.clone();
@@ -1002,7 +1002,15 @@ impl VfsObjects for Services {
             .expect("timeout lock")
             .unwrap_or(LIST_WORKSPACES_TIMEOUT);
         let deadline = tokio::time::Instant::now() + timeout;
-        let load = |(index, entry): (usize, Arc<registry::Entry>)| {
+        // The semaphore is per call: old jjfsds (which list every workspace)
+        // starting together run up to this many loads each.
+        //
+        // The deadline drops only the wait: a load already on the blocking
+        // pool runs on, holding its thread, and may still write a merge of
+        // the operation heads. That merge adds an operation and replaces only
+        // the heads it merges, so it overwrites no newer state.
+        let load = |(index, entry): (usize, Arc<registry::Entry>),
+                    started: Option<Arc<tokio::sync::Notify>>| {
             let daemon = self.0.clone();
             let slots = &slots;
             async move {
@@ -1011,6 +1019,9 @@ impl VfsObjects for Services {
                     // The answer may have gone already: start no load for it.
                     if tokio::time::Instant::now() >= deadline {
                         return Err(Status::deadline_exceeded("no slot before the deadline"));
+                    }
+                    if let Some(started) = started {
+                        started.notify_one();
                     }
                     let entry = entry.clone();
                     // A panic is an error of this workspace only.
@@ -1028,21 +1039,25 @@ impl VfsObjects for Services {
         let mut infos: Vec<_> =
             futures::future::join_all(repositories.into_iter().map(|workspaces| async {
                 let mut workspaces = workspaces.into_iter();
+                let started = Arc::new(tokio::sync::Notify::new());
                 let mut first = std::pin::pin!(load(
-                    workspaces.next().expect("a repository has a workspace")
+                    workspaces.next().expect("a repository has a workspace"),
+                    Some(started.clone())
                 ));
-                // A hung first workspace mustn't hide the others.
-                let (first, mut infos) =
-                    match tokio::time::timeout(FIRST_LOAD_HEAD_START, first.as_mut()).await {
-                        Ok(first) => (first, futures::future::join_all(workspaces.map(load)).await),
-                        Err(_) => {
-                            futures::future::join(
-                                first,
-                                futures::future::join_all(workspaces.map(load)),
-                            )
-                            .await
-                        }
-                    };
+                // A hung first workspace mustn't hide the others. The head
+                // start runs from the first load's start, not from its wait
+                // for a slot.
+                let head_start = async {
+                    started.notified().await;
+                    tokio::time::sleep(FIRST_LOAD_HEAD_START).await;
+                };
+                let others = workspaces.map(|workspace| load(workspace, None));
+                let (first, mut infos) = tokio::select! {
+                    first = first.as_mut() => (first, futures::future::join_all(others).await),
+                    () = head_start => {
+                        futures::future::join(first, futures::future::join_all(others)).await
+                    }
+                };
                 infos.push(first);
                 infos
             }))

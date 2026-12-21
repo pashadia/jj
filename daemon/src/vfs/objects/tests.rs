@@ -406,6 +406,75 @@ async fn test_list_workspaces_for_one_workspace_loads_only_it() {
     assert_eq!(others.most(), 0);
 }
 
+/// A call for one workspace answers its load's error, and an empty list for
+/// a workspace not served.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_for_one_workspace_answers_its_error_or_nothing() {
+    let harness = Harness::new().await;
+    let broken = add_workspace(
+        &harness,
+        "repo-1",
+        "default",
+        harness.repo_loader_with_op_heads_faults(vec![OpHeadsFault::Fail]),
+        "default",
+    );
+    let mut client = harness.objects().await;
+    let status = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(broken),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Internal, "{status:?}");
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(v1alpha::WorkspaceRef {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "missing".to_owned(),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.workspaces, vec![]);
+}
+
+/// The other workspaces of a repository wait for its first one from the
+/// start of its load, not from its wait for a slot: with every slot taken
+/// for longer than the head start, the two still don't load at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_head_start_counts_from_the_first_load() {
+    let harness = Harness::new().await;
+    let busy = super::FIRST_LOAD_HEAD_START * 2;
+    for i in 1..=super::LIST_WORKSPACES_CONCURRENCY {
+        add_workspace(
+            &harness,
+            &format!("repo-{i}"),
+            "default",
+            harness.repo_loader_with_op_heads_faults(vec![OpHeadsFault::Slow(busy)]),
+            "default",
+        );
+    }
+    // Both would read the heads at the same time, if they loaded at once.
+    let overlap = crate::vfs::testutil::Overlap::new(2, Duration::from_millis(500));
+    let queued: Vec<_> = ["default", "other"]
+        .into_iter()
+        .map(|name| {
+            add_workspace(
+                &harness,
+                "repo-queued",
+                name,
+                harness
+                    .repo_loader_with_op_heads_faults(vec![OpHeadsFault::Overlap(overlap.clone())]),
+                "default",
+            )
+        })
+        .collect();
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert!(listed.ends_with(&queued), "{listed:?}");
+    assert_eq!(overlap.most(), 1);
+}
+
 /// A conflicted working-copy commit is served as a tree whose conflicted
 /// files hold conflict markers, never as a conflict.
 #[tokio::test(flavor = "multi_thread")]
