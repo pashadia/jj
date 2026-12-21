@@ -665,10 +665,13 @@ impl ContentCache {
         }
     }
 
-    /// After [`Self::close`]: waits at most `drain` for the downloads and
-    /// removals to end, then syncs the files published in this session and
-    /// writes the `clean` mark, so that the next start keeps the cache. If
-    /// the wait runs out or a sync fails, writes no mark.
+    /// After [`Self::close`]: waits at most `drain` for the downloads that
+    /// may still publish to end, then syncs the files published in this
+    /// session and writes the `clean` mark, so that the next start keeps the
+    /// cache. If the wait runs out or a sync fails, writes no mark. A
+    /// download that left (its entry is `Leaving`) never publishes, so it
+    /// isn't waited for, even if its jj-server call still runs; nor is the
+    /// removal of a file, which the next start checks or drops anyway.
     pub(crate) async fn finish(&self, drain: Duration) {
         let deadline = tokio::time::Instant::now() + drain;
         loop {
@@ -676,7 +679,7 @@ impl ContentCache {
                 .lock()
                 .entries
                 .values()
-                .any(|slot| slot.state != State::Ready);
+                .any(|slot| slot.state == State::Downloading);
             if !busy {
                 break;
             }
@@ -695,7 +698,11 @@ impl ContentCache {
             inner
                 .entries
                 .values()
-                .filter(|slot| !slot.transient && inner.published.contains(&slot.path))
+                .filter(|slot| {
+                    slot.state == State::Ready
+                        && !slot.transient
+                        && inner.published.contains(&slot.path)
+                })
                 .map(|slot| slot.path.clone())
                 .collect()
         };

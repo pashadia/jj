@@ -1216,8 +1216,9 @@ async fn test_without_a_clean_stop_the_cache_is_dropped() {
     assert_eq!(fixture.calls(), 2);
 }
 
-/// Stopping fails a running download: its file is not published, and the
-/// cache is marked clean only once the download is gone.
+/// Stopping fails a running download: its file is not published. A
+/// download stopped while its jj-server call still runs can't publish, so
+/// the cache is marked clean without waiting for the call.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_stop_fails_a_running_download() {
     let content = content_of(1000);
@@ -1229,19 +1230,23 @@ async fn test_stop_fails_a_running_download() {
     })
     .await;
     let source = fixture.source(&id);
+    let key = fixture.key(&id);
     let read = spawn_read(&source, 0, None);
     until("the download started", || fixture.calls() == 1).await;
 
     fixture.cache.close();
     let err = read.await.unwrap().unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
-    // The call to jj-server is still held: no mark yet.
+    // The call to jj-server is still held, and the entry leaving.
+    assert_eq!(fixture.cache.entry(&key), Some((State::Leaving, 0, false)));
     fixture.cache.finish(Duration::from_millis(200)).await;
-    assert!(!fixture.cache.root().join("clean").exists());
+    assert!(fixture.cache.root().join("clean").exists());
 
     held.add_permits(1);
-    fixture.cache.finish(Duration::from_secs(5)).await;
-    assert!(fixture.cache.root().join("clean").exists());
+    until("the download is gone", || {
+        fixture.cache.entry(&key).is_none()
+    })
+    .await;
     assert_eq!(fixture.files_on_disk(), (vec![], 0));
     let err = read_through_daemon(&source, 0, None).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
