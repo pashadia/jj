@@ -28,6 +28,7 @@ use crate::vfs::testutil::Harness;
 use crate::vfs::testutil::ManualClock;
 use crate::vfs::testutil::ScriptedJjfsd;
 use crate::vfs::testutil::changed;
+use crate::vfs::testutil::settle;
 
 async fn dirty(jjfsd: &ScriptedJjfsd) {
     jjfsd
@@ -76,22 +77,18 @@ async fn answer(jjfsd: &mut ScriptedJjfsd, entries: Vec<v1alpha::ChangedEntry>) 
     }
 }
 
-/// The first `WorkspaceDirty` snapshots at once, and its changes become a
-/// commit.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_dirty_snapshots_at_once() {
-    let harness = Harness::new().await;
-    let clock = ManualClock::new();
-    harness.daemon().vfs.throttle.set_clock(clock.clone());
-    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
-    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
-    dirty(&jjfsd).await;
-    answer(
-        &mut jjfsd,
-        vec![changed("a", Kind::Deleted(Default::default()))],
-    )
-    .await;
-    // The snapshot is published after the checkout; wait for it.
+/// Checks that no snapshot is pending after the last one: moves the clock
+/// past the 2 s mark and the settle delay twice, so that a report the task
+/// takes late is covered too.
+async fn expect_no_pending_snapshot(clock: &ManualClock, jjfsd: &mut ScriptedJjfsd) {
+    for _ in 0..2 {
+        clock.advance(Duration::from_millis(2500));
+        jjfsd.expect_no_request().await;
+    }
+}
+
+/// Waits until the last operation is a snapshot.
+async fn snapshot_published(harness: &Harness) {
     for _ in 0..200 {
         if harness.repo().operation().metadata().description == "snapshot working copy" {
             break;
@@ -102,7 +99,231 @@ async fn test_dirty_snapshots_at_once() {
         harness.repo().operation().metadata().description,
         "snapshot working copy"
     );
+}
+
+/// The first `WorkspaceDirty` snapshots after the settle delay, and its
+/// changes become a commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dirty_snapshot_records_the_changes() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
+    answer(
+        &mut jjfsd,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    // The snapshot is published after the checkout; wait for it.
+    snapshot_published(&harness).await;
     assert_eq!(harness.wc_files(), Vec::<String>::new());
+}
+
+/// A `WorkspaceDirty` snapshots 0.5 s after the task takes it, not before.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dirty_waits_for_the_settle_delay() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(1).await;
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(499));
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(1));
+    answer(&mut jjfsd, vec![]).await;
+}
+
+/// The task holds no lock during the settle delay: a command that arrives
+/// meanwhile snapshots with the clock still. The task's report still makes
+/// one snapshot, at the 2 s mark after the command's snapshot started, and
+/// that snapshot records what jjfsd holds then.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_command_during_the_settle_snapshots_itself() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(1).await;
+    clock.advance(Duration::from_millis(100));
+    let command = harness.locked_snapshot();
+    answer(&mut jjfsd, vec![]).await;
+    jjfsd
+        .race(command)
+        .await
+        .expect("a request before the command ended")
+        .unwrap();
+    clock.advance(Duration::from_millis(400));
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(1599));
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(1));
+    answer(
+        &mut jjfsd,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    snapshot_published(&harness).await;
+    assert_eq!(harness.wc_files(), Vec::<String>::new());
+    expect_no_pending_snapshot(&clock, &mut jjfsd).await;
+}
+
+/// Reports during the settle delay don't move its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_repeated_reports_do_not_extend_the_settle() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let daemon = harness.daemon().clone();
+    let key = crate::vfs::key_of(&harness.workspace);
+    dirty(&jjfsd).await;
+    daemon.vfs.throttle.settles_started(1).await;
+    // The later reports reach the task before the clock moves on.
+    for _ in 0..4 {
+        clock.advance(Duration::from_millis(100));
+        daemon.vfs.workspace_dirty(&daemon, &key);
+    }
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(100));
+    // One snapshot for the five reports.
+    answer(&mut jjfsd, vec![]).await;
+    expect_no_pending_snapshot(&clock, &mut jjfsd).await;
+}
+
+/// A report taken shortly before the 2 s mark still waits for the settle
+/// delay.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_late_report_in_the_interval_still_settles() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let snapshot = harness.snapshot();
+    answer(&mut jjfsd, vec![]).await;
+    snapshot.await.unwrap();
+    clock.advance(Duration::from_millis(1900));
+    dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(1).await;
+    clock.advance(Duration::from_millis(100));
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(399));
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(1));
+    answer(&mut jjfsd, vec![]).await;
+}
+
+/// After a quick snapshot, the next report waits for the 2 s mark only:
+/// the settle delay ends before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_quick_snapshots_keep_the_interval() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
+    answer(
+        &mut jjfsd,
+        vec![changed("a", Kind::Deleted(Default::default()))],
+    )
+    .await;
+    dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(2).await;
+    clock.advance(Duration::from_millis(1999));
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(1));
+    answer(&mut jjfsd, vec![]).await;
+}
+
+/// A report that arrives during a slow snapshot waits for that snapshot,
+/// then for the settle delay: here 0.5 s after the snapshot ends, later
+/// than the 2 s mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_slow_snapshot_is_followed_after_the_settle() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
+    let ToJjfsd::SnapshotRequest(slow) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    dirty(&jjfsd).await;
+    clock.advance(Duration::from_millis(1800));
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: slow.request_id,
+            snapshot_gen: 1,
+            entries: vec![],
+            base_root_tree_id: jjfsd.root.clone(),
+        }))
+        .await;
+    harness.daemon().vfs.throttle.settles_started(2).await;
+    clock.advance(Duration::from_millis(499));
+    jjfsd.expect_no_request().await;
+    clock.advance(Duration::from_millis(1));
+    answer(&mut jjfsd, vec![]).await;
+}
+
+/// A report that jjfsd is stopping ends the settle delay.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stopping_skips_the_settle() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(1).await;
+    jjfsd.expect_no_request().await;
+    dirty_stopping(&jjfsd).await;
+    answer(&mut jjfsd, vec![]).await;
+}
+
+/// A follow ends the settle delay, and a follow sent with a report while a
+/// snapshot runs snapshots as soon as that one ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_follow_cuts_the_settle_short() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let daemon = harness.daemon().clone();
+    let key = crate::vfs::key_of(&harness.workspace);
+    dirty(&jjfsd).await;
+    daemon.vfs.throttle.settles_started(1).await;
+    jjfsd.expect_no_request().await;
+    daemon.vfs.workspace_follow(&daemon, &key);
+    answer(&mut jjfsd, vec![]).await;
+
+    clock.advance(Duration::from_secs(5));
+    dirty(&jjfsd).await;
+    settle(&harness, &clock, 2).await;
+    let ToJjfsd::SnapshotRequest(running) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    dirty(&jjfsd).await;
+    daemon.vfs.workspace_follow(&daemon, &key);
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: running.request_id,
+            snapshot_gen: 1,
+            entries: vec![],
+            base_root_tree_id: jjfsd.root.clone(),
+        }))
+        .await;
+    // One snapshot for both, without waiting for the 2 s mark.
+    answer(&mut jjfsd, vec![]).await;
+    jjfsd.expect_no_request().await;
+    expect_no_pending_snapshot(&clock, &mut jjfsd).await;
 }
 
 /// A `WorkspaceDirty` within 2 s of the last snapshot's start waits for the
@@ -114,10 +335,12 @@ async fn test_dirty_waits_for_the_interval_and_coalesces() {
     harness.daemon().vfs.throttle.set_clock(clock.clone());
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     answer(&mut jjfsd, vec![]).await;
 
     clock.advance(Duration::from_millis(500));
     dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(2).await;
     dirty(&jjfsd).await;
     jjfsd.expect_no_request().await;
     clock.advance(Duration::from_millis(1400));
@@ -126,11 +349,12 @@ async fn test_dirty_waits_for_the_interval_and_coalesces() {
     clock.advance(Duration::from_millis(100));
     answer(&mut jjfsd, vec![]).await;
     // One snapshot for the three reports.
-    jjfsd.expect_no_request().await;
+    expect_no_pending_snapshot(&clock, &mut jjfsd).await;
 
-    // A report 2 s or more after the last start snapshots at once.
-    clock.advance(Duration::from_secs(5));
+    // A report 2 s or more after the last start waits for the settle
+    // delay only.
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 3).await;
     answer(&mut jjfsd, vec![]).await;
 }
 
@@ -146,6 +370,7 @@ async fn test_command_snapshot_moves_the_mark() {
     snapshot.await.unwrap();
     clock.advance(Duration::from_secs(1));
     dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(1).await;
     jjfsd.expect_no_request().await;
     clock.advance(Duration::from_secs(1));
     answer(&mut jjfsd, vec![]).await;
@@ -171,6 +396,7 @@ async fn test_dirty_snapshot_waits_for_commands() {
     });
     locked_rx.await.unwrap();
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     jjfsd.expect_no_request().await;
     release_tx.send(()).unwrap();
     holder.join().unwrap();
@@ -200,6 +426,7 @@ async fn test_failed_snapshot_is_retried_with_backoff() {
     harness.daemon().vfs.throttle.set_clock(clock.clone());
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     fail_snapshot(&mut jjfsd).await;
     jjfsd.expect_no_request().await;
     // The first retry is due after 1 s, but the throttle's 2 s mark comes
@@ -245,6 +472,7 @@ async fn test_failure_before_start_waits_before_retrying() {
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     // One successful snapshot sets the mark.
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     answer(&mut jjfsd, vec![]).await;
     // A minute later, the registry becomes unreadable (say, a bad edit).
     clock.advance(Duration::from_secs(60));
@@ -252,6 +480,7 @@ async fn test_failure_before_start_waits_before_retrying() {
     let good = std::fs::read_to_string(&registry).unwrap();
     std::fs::write(&registry, "not [ toml").unwrap();
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 2).await;
     // Let the failure reach the throttle, then fix the registry.
     harness.daemon().vfs.throttle.failures_handled(1).await;
     std::fs::write(&registry, good).unwrap();
@@ -285,6 +514,7 @@ async fn test_dirty_snapshot_merges_writes_on_a_moved_at() {
         &[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))],
     ));
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     answer(
         &mut jjfsd,
         vec![changed("a", Kind::Deleted(Default::default()))],
@@ -323,6 +553,7 @@ async fn test_follow_during_backoff_waits_for_the_interval() {
     harness.daemon().vfs.throttle.set_clock(clock.clone());
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     fail_snapshot(&mut jjfsd).await;
     jjfsd.expect_no_request().await;
     let daemon = harness.daemon().clone();
@@ -364,6 +595,7 @@ async fn test_error_a_retry_cant_fix_waits_for_the_next_report() {
     harness.daemon().vfs.throttle.set_clock(clock.clone());
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     answer_on_unknown_base(
         &mut jjfsd,
         vec![changed("a", Kind::Deleted(Default::default()))],
@@ -374,6 +606,7 @@ async fn test_error_a_retry_cant_fix_waits_for_the_next_report() {
         jjfsd.expect_no_request().await;
     }
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 2).await;
     answer(&mut jjfsd, vec![]).await;
 }
 
@@ -386,6 +619,7 @@ async fn test_broken_connection_waits_for_the_next_report() {
     harness.daemon().vfs.throttle.set_clock(clock.clone());
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     let ToJjfsd::SnapshotRequest(_) = jjfsd.next_request().await else {
         panic!("expected a snapshot request");
     };
@@ -398,6 +632,7 @@ async fn test_broken_connection_waits_for_the_next_report() {
         jjfsd.expect_no_request().await;
     }
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 2).await;
     answer(&mut jjfsd, vec![]).await;
 }
 
@@ -412,6 +647,7 @@ async fn test_dirty_during_backoff_waits_for_the_backoff() {
     harness.daemon().vfs.throttle.set_clock(clock.clone());
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     fail_snapshot(&mut jjfsd).await;
     clock.advance(Duration::from_secs(2));
     fail_snapshot(&mut jjfsd).await;
@@ -440,6 +676,7 @@ async fn test_follow_during_a_long_backoff_snapshots_at_the_interval() {
     harness.daemon().vfs.throttle.set_clock(clock.clone());
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     fail_snapshot(&mut jjfsd).await;
     clock.advance(Duration::from_secs(2));
     fail_snapshot(&mut jjfsd).await;
@@ -470,6 +707,8 @@ async fn test_panicked_task_is_replaced_and_snapshots() {
     throttle.panic_on_next_wake();
     dirty(&jjfsd).await;
     throttle.failures_handled(1).await;
+    // The new task's settle delay ends before the 2 s mark.
+    throttle.settles_started(1).await;
     clock.advance(Duration::from_millis(1900));
     jjfsd.expect_no_request().await;
     clock.advance(Duration::from_millis(100));
@@ -503,6 +742,7 @@ async fn test_final_snapshot_skips_the_interval() {
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     answer(&mut jjfsd, vec![]).await;
     clock.advance(Duration::from_millis(500));
     dirty(&jjfsd).await;
@@ -528,8 +768,33 @@ async fn test_final_snapshot_skips_the_interval() {
         "snapshot working copy"
     );
     assert_eq!(harness.wc_files(), Vec::<String>::new());
-    // The report waiting for the interval doesn't snapshot again.
+    // The report waiting for the interval doesn't snapshot with the clock
+    // still. This doesn't stop the task, as `serve` does after it.
     jjfsd.expect_no_request().await;
+}
+
+/// When jj-daemon stops, the final snapshot doesn't wait for a first
+/// report's settle delay either.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_snapshot_skips_the_settle() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(1).await;
+    jjfsd.expect_no_request().await;
+    let stop = {
+        let daemon = harness.daemon().clone();
+        tokio::spawn(async move {
+            super::final_snapshots(&daemon, Duration::from_secs(20)).await;
+        })
+    };
+    answer(&mut jjfsd, vec![]).await;
+    tokio::time::timeout(Duration::from_secs(20), stop)
+        .await
+        .expect("the final snapshots didn't end")
+        .unwrap();
 }
 
 /// A jjfsd that attaches again while jj-daemon stops, which fails the
@@ -708,6 +973,7 @@ async fn test_stopping_skips_the_interval() {
     harness.daemon().vfs.throttle.set_clock(clock.clone());
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     answer(&mut jjfsd, vec![]).await;
     clock.advance(Duration::from_millis(500));
     dirty(&jjfsd).await;
@@ -728,6 +994,7 @@ async fn test_stopping_skips_the_backoff() {
     harness.daemon().vfs.throttle.set_clock(clock.clone());
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     fail_snapshot(&mut jjfsd).await;
     clock.advance(Duration::from_secs(2));
     fail_snapshot(&mut jjfsd).await;

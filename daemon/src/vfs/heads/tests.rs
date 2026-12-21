@@ -35,6 +35,7 @@ use crate::vfs::testutil::Harness;
 use crate::vfs::testutil::ManualClock;
 use crate::vfs::testutil::ScriptedJjfsd;
 use crate::vfs::testutil::changed;
+use crate::vfs::testutil::settle;
 use crate::vfs::testutil::write_tree;
 
 /// A harness whose head watcher polls on a manual clock.
@@ -170,6 +171,7 @@ async fn test_own_snapshots_do_not_wake_the_watcher() {
             stopping: false,
         }))
         .await;
+    settle(&harness, &clock, 1).await;
     answer(
         &mut jjfsd,
         vec![changed("a", Kind::Deleted(Default::default()))],
@@ -320,6 +322,7 @@ async fn test_hung_head_read_does_not_block_commands() {
             stopping: false,
         }))
         .await;
+    settle(&harness, &clock, 1).await;
     answer(&mut jjfsd, vec![], false).await;
     // The command lock is free again.
     let lock = harness
@@ -567,6 +570,7 @@ async fn test_follow_does_not_wait_for_the_snapshot_interval() {
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     // A snapshot sets the throttle's mark.
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     answer(&mut jjfsd, vec![], false).await;
     // Let it finish before another machine moves `@`.
     jjfsd.expect_no_request().await;
@@ -576,7 +580,7 @@ async fn test_follow_does_not_wait_for_the_snapshot_interval() {
         &[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))],
     );
     harness.set_wc_tree_behind_jjfsd(moved.clone());
-    // The next poll, 1 s after the snapshot, follows at once.
+    // The next poll comes before the 2 s mark, and follows at once.
     clock.advance(HEAD_POLL_INTERVAL);
     assert!(HEAD_POLL_INTERVAL < crate::vfs::throttle::SNAPSHOT_INTERVAL);
     let checkout = answer(&mut jjfsd, vec![], true).await.unwrap();
@@ -592,9 +596,11 @@ async fn test_follow_cuts_a_dirty_wait_short() {
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
     answer(&mut jjfsd, vec![], false).await;
     // A report within 2 s waits.
     dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(2).await;
     jjfsd.expect_no_request().await;
     let store = harness.repo().store().clone();
     harness.set_wc_tree_behind_jjfsd(write_tree(&store, &[("b", Content::File(b"b\n"))]));
@@ -620,6 +626,7 @@ async fn test_dirty_after_a_follow_still_waits_for_the_interval() {
     answer(&mut jjfsd, vec![], true).await;
     wait_until(|| harness.wc_files() == ["a", "b"]).await;
     dirty(&jjfsd).await;
+    harness.daemon().vfs.throttle.settles_started(1).await;
     jjfsd.expect_no_request().await;
     clock.advance(Duration::from_millis(1900));
     jjfsd.expect_no_request().await;
