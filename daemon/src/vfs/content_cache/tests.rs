@@ -416,6 +416,42 @@ async fn test_close_removes_the_newest_transient_file() {
     assert_eq!(cache.entry(&key("a", 1)), None);
 }
 
+/// Without the cache, readers that take turns on two files download each
+/// once: a few newest transient files stay between their reads.
+#[tokio::test]
+async fn test_interleaved_reads_keep_their_transient_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = ContentCacheOptions {
+        persistent: false,
+        ..ContentCacheOptions::default()
+    };
+    let cache = Arc::new(ContentCache::open(dir.path().to_owned(), options).unwrap());
+    let starts = AtomicUsize::new(0);
+    let (a, b) = (key_of("a", b"a"), key_of("a", b"b"));
+
+    for _ in 0..3 {
+        drop(cache.ensure(&a, None, writes(b"a", &starts)).await.unwrap());
+        drop(cache.ensure(&b, None, writes(b"b", &starts)).await.unwrap());
+    }
+
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    // Only the newest few stay.
+    for n in 0..KEPT_TRANSIENTS {
+        let content = [n as u8 + 10];
+        drop(
+            cache
+                .ensure(&key_of("a", &content), None, writes(&content, &starts))
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(cache.entry(&a), None);
+    assert_eq!(
+        fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+        KEPT_TRANSIENTS
+    );
+}
+
 /// A symlink in place of `files` is removed, not followed.
 #[tokio::test]
 async fn test_a_symlink_in_place_of_files_is_replaced() {

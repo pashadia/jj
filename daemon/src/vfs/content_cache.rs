@@ -52,12 +52,14 @@
 //! A verified file that is not cached (with `--no-content-cache`, or when
 //! the rename into `files/` fails) is *transient*: it stays in `tmp/`, is
 //! served like a cached file, and is deleted after its last reader, except
-//! the newest one, which stays until another replaces it or the cache
-//! closes. jjfsd reads a file in many requests with no pin between them:
-//! without it, each would download the whole file again.
+//! the [`KEPT_TRANSIENTS`] newest ones, which stay until newer ones replace
+//! them or the cache closes. jjfsd reads a file in many requests with no pin
+//! between them, and several readers may take turns: without them, each
+//! request would download the whole file again.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -93,13 +95,16 @@ const SETUP_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 10 s.
 const TICK: Duration = Duration::from_secs(3);
 
+/// How many of the newest transient files stay after their last reader.
+const KEPT_TRANSIENTS: usize = 4;
+
 /// How jj-daemon caches file content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ContentCacheOptions {
     /// Whether downloaded files are kept for later reads and across
     /// restarts. Without it every file is transient: downloaded for one
-    /// read, and kept only while it is the newest such file.
+    /// read, and kept only while it is one of the few newest such files.
     pub persistent: bool,
     /// Files on the Git backend of at least this size go through the cache;
     /// smaller ones are read from the store for each request. `None`: none
@@ -216,8 +221,9 @@ struct Slot {
 struct Inner {
     entries: HashMap<Key, Slot>,
     closing: bool,
-    /// The newest transient entry, kept after its last reader.
-    newest_transient: Option<(Key, Arc<Shared>)>,
+    /// The newest transient entries, oldest first, kept after their last
+    /// reader.
+    newest_transients: VecDeque<(Key, Arc<Shared>)>,
     /// The files published in this session, which a clean stop syncs.
     published: HashSet<PathBuf>,
 }
@@ -231,9 +237,23 @@ impl Inner {
     }
 
     fn is_newest_transient(&self, shared: &Arc<Shared>) -> bool {
-        self.newest_transient
-            .as_ref()
-            .is_some_and(|(_, newest)| Arc::ptr_eq(newest, shared))
+        self.newest_transients
+            .iter()
+            .any(|(_, newest)| Arc::ptr_eq(newest, shared))
+    }
+
+    /// Makes `key`'s entry `Leaving` if it is still `shared`'s, `Ready` and
+    /// read by no request; returns what to remove.
+    fn leave_if_unread(
+        &mut self,
+        key: Key,
+        shared: Arc<Shared>,
+    ) -> Option<(Key, Arc<Shared>, PathBuf)> {
+        let slot = self.slot_mut(&key, &shared)?;
+        (slot.state == State::Ready && slot.pins == 0).then(|| {
+            slot.state = State::Leaving;
+            (key, shared, slot.path.clone())
+        })
     }
 }
 
@@ -369,7 +389,7 @@ impl ContentCache {
             inner: Mutex::new(Inner {
                 entries,
                 closing: false,
-                newest_transient: None,
+                newest_transients: VecDeque::new(),
                 published: HashSet::new(),
             }),
             closed: watch::Sender::new(false),
@@ -679,9 +699,9 @@ impl ContentCache {
             if inner.slot_mut(key, shared).is_some() {
                 inner.entries.remove(key);
             }
-            if inner.is_newest_transient(shared) {
-                inner.newest_transient = None;
-            }
+            inner
+                .newest_transients
+                .retain(|(_, newest)| !Arc::ptr_eq(newest, shared));
         }
         shared.gone.send_replace(true);
     }
@@ -689,10 +709,10 @@ impl ContentCache {
     /// Stops publishing, and stops every download: their waiters get an
     /// error, as do the requests that wait for a leaving entry, so that
     /// their requests end.
-    /// The newest transient file goes too, if no request reads it (else
-    /// with its last reader).
+    /// The newest transient files go too, if no request reads them (else
+    /// with their last reader).
     pub(crate) fn close(&self) {
-        let newest = {
+        let newest: Vec<_> = {
             let mut inner = self.lock();
             inner.closing = true;
             for slot in inner.entries.values() {
@@ -700,16 +720,13 @@ impl ContentCache {
                     slot.shared.wake.notify_one();
                 }
             }
-            inner.newest_transient.take().and_then(|(key, shared)| {
-                let slot = inner.slot_mut(&key, &shared)?;
-                (slot.state == State::Ready && slot.pins == 0).then(|| {
-                    slot.state = State::Leaving;
-                    (key, shared, slot.path.clone())
-                })
-            })
+            std::mem::take(&mut inner.newest_transients)
+                .into_iter()
+                .filter_map(|(key, shared)| inner.leave_if_unread(key, shared))
+                .collect()
         };
         self.closed.send_replace(true);
-        if let Some((key, shared, path)) = newest {
+        for (key, shared, path) in newest {
             fs::remove_file(path).ok();
             self.remove(&key, &shared);
         }
@@ -958,16 +975,15 @@ impl Download {
             slot.transient = transient;
             slot.verified = true;
             if transient {
-                let older = inner
-                    .newest_transient
-                    .replace((self.key.clone(), self.shared.clone()));
-                older.and_then(|(key, shared)| {
-                    let slot = inner.slot_mut(&key, &shared)?;
-                    (slot.state == State::Ready && slot.pins == 0).then(|| {
-                        slot.state = State::Leaving;
-                        (key, shared, slot.path.clone())
-                    })
-                })
+                inner
+                    .newest_transients
+                    .push_back((self.key.clone(), self.shared.clone()));
+                if inner.newest_transients.len() > KEPT_TRANSIENTS {
+                    let (key, shared) = inner.newest_transients.pop_front().expect("not empty");
+                    inner.leave_if_unread(key, shared)
+                } else {
+                    None
+                }
             } else {
                 inner.published.insert(path.clone());
                 None

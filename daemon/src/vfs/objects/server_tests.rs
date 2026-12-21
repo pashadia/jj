@@ -1104,8 +1104,8 @@ async fn test_a_rename_failure_serves_the_transient_file() {
 }
 
 /// With `--no-content-cache`, a file read in many ranges is still
-/// downloaded once: the newest transient file stays between the reads. A
-/// newer one replaces it.
+/// downloaded once: the newest transient files stay between the reads, a
+/// newer one next to it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_without_the_cache_ranges_of_a_file_make_one_download() {
     let content = content_of(10 << 20);
@@ -1150,11 +1150,11 @@ async fn test_without_the_cache_ranges_of_a_file_make_one_download() {
             .unwrap(),
         other
     );
-    until("the older transient file is gone", || {
-        fixture.cache.entry(&fixture.key(&id)).is_none()
-    })
-    .await;
-    assert_eq!(fixture.files_on_disk().0.len(), 1);
+    assert_eq!(
+        fixture.cache.entry(&fixture.key(&id)),
+        Some((State::Ready, 0, true))
+    );
+    assert_eq!(fixture.files_on_disk().0.len(), 2);
 }
 
 /// A jj-daemon that stopped cleanly leaves its cache to the next one: a
