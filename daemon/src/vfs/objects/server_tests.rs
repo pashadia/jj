@@ -844,6 +844,38 @@ async fn test_a_broken_cached_file_is_downloaded_again() {
     assert_eq!(fixture.calls(), 2);
 }
 
+/// A cached file that can't be opened for a reason that says nothing about
+/// it (here: no permission; in production, out of descriptors) stays: the
+/// read fails with `UNAVAILABLE`, and nothing is downloaded again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_cached_file_that_cannot_be_opened_stays() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if jj_daemon_api::endpoint::euid() == 0 {
+        return; // root opens any file.
+    }
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let source = fixture.source(&id);
+    read_through_daemon(&source, 0, None).await.unwrap();
+    let path = fixture
+        .cache
+        .ensure(&fixture.key(&id), None, |_| panic!("no download"))
+        .await
+        .unwrap()
+        .path
+        .clone();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err = read_through_daemon(&source, 0, None).await.unwrap_err();
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    assert!(path.exists());
+    assert_eq!(fixture.calls(), 1);
+}
+
 /// The same file id in two jj-server repositories is two cached files:
 /// each is downloaded from its own repository.
 #[tokio::test(flavor = "multi_thread")]

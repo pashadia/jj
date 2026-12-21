@@ -592,6 +592,7 @@ impl ContentCache {
                             (State::Ready, Some(size)) => {
                                 let start = (!slot.checking).then(|| {
                                     slot.checking = true;
+                                    slot.shared.checked.send_replace(false);
                                     (slot.path.clone(), size)
                                 });
                                 Step::Check(pin, start)
@@ -644,7 +645,16 @@ impl ContentCache {
                             return Err(Status::unavailable("jj-daemon is stopping"));
                         }
                     }
-                    // Verified, or gone: the next turn finds out which.
+                    // Verified, or gone: the next turn finds out which. Else
+                    // the check could not open the file.
+                    let unchecked = self.lock().slot_mut(key, &pin.shared).is_some_and(|slot| {
+                        slot.state == State::Ready && !slot.verified && !slot.checking
+                    });
+                    if unchecked {
+                        return Err(Status::unavailable(
+                            "cannot open a file of the content cache to check it",
+                        ));
+                    }
                     continue;
                 }
                 Step::Hit(pin, path, size) => {
@@ -702,11 +712,21 @@ impl ContentCache {
                 match inner.slot_mut(&key, &shared) {
                     Some(slot) if slot.state == State::Ready => {
                         slot.checking = false;
-                        if matches
-                            .as_ref()
-                            .is_err_and(|err| err.kind() == io::ErrorKind::Interrupted)
+                        if let Err(err) = &matches
+                            && !matches!(
+                                err.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                            )
                         {
-                            // Stopped at close: left unchecked.
+                            // Stopped at close, or an error that says nothing
+                            // about the file (out of descriptors, say): left
+                            // unchecked.
+                            if err.kind() != io::ErrorKind::Interrupted {
+                                eprintln!(
+                                    "jj-daemon: cannot check {} of the content cache ({err})",
+                                    path.display()
+                                );
+                            }
                             false
                         } else if matches.as_ref().is_ok_and(|matches| *matches) {
                             slot.verified = true;
@@ -1214,7 +1234,8 @@ fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
 
 /// Whether the file at `path` has `size` bytes and hashes to `id`, as a
 /// Git blob. Adds the bytes it reads to `progress`. Ends with an
-/// `Interrupted` error as soon as `stop` says so. Blocks.
+/// `Interrupted` error as soon as `stop` says so, and an `InvalidData` one
+/// if a read fails. Blocks.
 fn file_matches(
     path: &Path,
     id: &FileId,
@@ -1245,7 +1266,7 @@ fn file_matches(
         let n = match file.read(&mut buffer) {
             // `Interrupted` from here on means `stop`.
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            read => read?,
+            read => read.map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
         };
         if n == 0 {
             break;

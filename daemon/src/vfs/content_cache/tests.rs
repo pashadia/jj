@@ -55,6 +55,56 @@ fn writes<'a>(content: &'a [u8], starts: &'a AtomicUsize) -> impl Fn(Download) +
     }
 }
 
+/// A cached file found at the start that can't be opened for its check, for
+/// a reason that says nothing about it (here: no permission; in production,
+/// out of descriptors), stays unchecked: the read fails with `UNAVAILABLE`,
+/// and a later read checks it.
+#[tokio::test]
+async fn test_a_check_that_cannot_open_the_file_leaves_it() {
+    if jj_daemon_api::endpoint::euid() == 0 {
+        return; // root opens any file.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let starts = AtomicUsize::new(0);
+    let abc = key_of("a", b"abc");
+    let path = {
+        let cache = open(dir.path());
+        let path = cache
+            .ensure(&abc, None, writes(b"abc", &starts))
+            .await
+            .unwrap()
+            .path
+            .clone();
+        cache.close();
+        cache.finish(Duration::from_secs(5)).await;
+        path
+    };
+    let cache = open(dir.path());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        cache.ensure(&abc, None, writes(b"abc", &starts)),
+    )
+    .await
+    .expect("the read ends");
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    let err = failed.err().expect("the read fails");
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    assert!(path.exists());
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    let ready = tokio::time::timeout(
+        Duration::from_secs(5),
+        cache.ensure(&abc, None, writes(b"abc", &starts)),
+    )
+    .await
+    .expect("the read ends")
+    .unwrap();
+    assert!(ready.hit);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
 /// The same file id in two namespaces is two files.
 #[tokio::test]
 async fn test_namespaces_are_apart() {

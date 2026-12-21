@@ -803,6 +803,17 @@ pub(super) async fn serve_cached(
                 }
                 return;
             }
+            // The file may be fine: out of descriptors, say.
+            Ok(Err(err)) if !is_broken(&err) => {
+                let status = Status::unavailable(format!(
+                    "cannot open {} of the content cache: {err}",
+                    ready.path.display()
+                ));
+                // Unpinned before the reply, which may end the read.
+                drop(ready);
+                tx.send(Err(status)).await.ok();
+                return;
+            }
             Ok(Err(err)) if !retried => {
                 eprintln!(
                     "jj-daemon: cannot read {} of the content cache ({err}); downloading it again",
@@ -863,8 +874,8 @@ pub(super) async fn wait_with_keepalive<T>(
 /// Sends the bytes `offset..end` of the file at `path`, which must be a
 /// regular file of `size` bytes, in chunks of up to `MAX_CHUNK_BYTES`.
 /// Returns the bytes sent (fewer if the receiver went away), `Ok(Err)` if
-/// the file can't be opened or read before anything was sent, and `Err` if
-/// it fails after that.
+/// the file can't be opened or read before anything was sent (see
+/// [`is_broken`]), and `Err` if it fails after that.
 fn serve_file(
     path: &Path,
     size: u64,
@@ -879,7 +890,10 @@ fn serve_file(
         if metadata.is_file() && metadata.len() == size {
             Ok(file)
         } else {
-            Err(std::io::Error::other(format!("not a file of {size} bytes")))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("not a file of {size} bytes"),
+            ))
         }
     }) {
         Ok(file) => file,
@@ -898,7 +912,10 @@ fn serve_file(
             usize::try_from(end - position).map_or(buffer.len(), |len| len.min(buffer.len()));
         if let Err(err) = file.read_exact_at(&mut buffer[..want], position) {
             if position == offset {
-                return Ok(Err(err));
+                return Ok(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    err,
+                )));
             }
             return Err(Status::unavailable(format!(
                 "cannot read {} of the content cache: {err}",
@@ -915,6 +932,16 @@ fn serve_file(
         position += want as u64;
     }
     Ok(Ok(position - offset))
+}
+
+/// Whether `err`, an `Ok(Err)` of [`serve_file`], says the cached file is
+/// broken: missing, of another size, or unreadable. Any other error (out of
+/// descriptors, say) leaves the file.
+fn is_broken(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+    )
 }
 
 /// How `StatFile` finds a file's size.
