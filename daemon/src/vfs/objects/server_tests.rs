@@ -138,6 +138,8 @@ struct FakeServer {
     slow_file: Option<Vec<u8>>,
     /// Sends the first chunk of a file, then nothing, without ending.
     stall_after_first_chunk: bool,
+    /// How long it waits before each chunk.
+    chunk_delay: Duration,
     /// Holds each `ReadFile` until it takes a permit.
     held: Option<Arc<tokio::sync::Semaphore>>,
     /// How many `ReadFile` streams were dropped.
@@ -285,6 +287,17 @@ impl BackendService for FakeServer {
             let _ = &dropped;
             chunk
         };
+        if !self.chunk_delay.is_zero() {
+            let delay = self.chunk_delay;
+            return Ok(Response::new(Box::pin(
+                futures::stream::iter(chunks)
+                    .then(move |chunk| async move {
+                        tokio::time::sleep(delay).await;
+                        chunk
+                    })
+                    .map(counted),
+            )));
+        }
         if self.stall_after_first_chunk {
             let first = futures::stream::iter(chunks.into_iter().take(1));
             return Ok(Response::new(Box::pin(
@@ -812,10 +825,38 @@ async fn test_concurrent_reads_share_one_download() {
     assert_eq!(fixture.fetches_and_hits().1, (0, 0));
 }
 
-/// A read that waits for a download sends empty chunks, so that jjfsd
-/// doesn't give up on it.
+/// A read that waits for a download that makes progress sends empty
+/// chunks, so that jjfsd doesn't give up on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_waiting_read_sends_empty_chunks() {
+    let content = content_of(20 << 16);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::with(
+        FakeServer {
+            chunk_delay: Duration::from_millis(50),
+            ..fake
+        },
+        ContentCacheOptions::default(),
+        STALL,
+        Duration::from_millis(50),
+    )
+    .await;
+    let mut rx = start_read(&fixture.source(&id), 0, None).await;
+
+    for _ in 0..2 {
+        assert_eq!(rx.recv().await.unwrap().unwrap().data, b"");
+    }
+    let mut read = vec![];
+    while let Some(chunk) = rx.recv().await {
+        read.extend(chunk.unwrap().data);
+    }
+    assert_eq!(read, content);
+}
+
+/// While jj-server sends nothing, a waiting read sends no empty chunks
+/// either, so that jjfsd's own deadline ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_read_sends_no_empty_chunks_without_progress() {
     let content = content_of(1000);
     let (fake, id) = serving(&content);
     let held = held();
@@ -831,15 +872,46 @@ async fn test_a_waiting_read_sends_empty_chunks() {
     .await;
     let mut rx = start_read(&fixture.source(&id), 0, None).await;
 
-    for _ in 0..2 {
-        assert_eq!(rx.recv().await.unwrap().unwrap().data, b"");
-    }
+    let waited = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+
+    assert!(waited.is_err(), "sent {waited:?}");
     held.add_permits(1);
-    let mut read = vec![];
-    while let Some(chunk) = rx.recv().await {
-        read.extend(chunk.unwrap().data);
-    }
-    assert_eq!(read, content);
+}
+
+/// A jj-server call that doesn't answer fails the read after the setup
+/// stall timeout, well before the stall timeout for chunks.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_stalled_setup_fails_after_the_setup_stall_timeout() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let fixture = Fixture::new(FakeServer {
+        held: Some(held.clone()),
+        ..fake
+    })
+    .await;
+    let cache = Arc::new(
+        ContentCache::open(
+            fixture.dir.path().join("setup"),
+            ContentCacheOptions::default(),
+        )
+        .unwrap()
+        .with_timeouts(STALL, TICK)
+        .with_setup_stall_timeout(Duration::from_millis(300)),
+    );
+    fixture.harness.daemon().vfs.set_content_cache(Ok(cache));
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_through_daemon(&fixture.source(&id), 0, None),
+    )
+    .await
+    .expect("still waiting 5 s after the setup stall timeout")
+    .unwrap_err();
+
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    assert!(err.message().contains("sent nothing"), "{err}");
+    held.add_permits(1);
 }
 
 /// jjfsd gives up on a read while jj-server stalls: the download stops, its

@@ -79,12 +79,18 @@ use tokio::sync::Notify;
 use tokio::sync::watch;
 use tonic::Status;
 
-/// How long a download may wait for each answer from the backend (the
-/// stream, then each chunk) before it fails.
+/// How long a download may wait for each chunk from the backend before it
+/// fails.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How often a request that waits for a download sends an empty chunk:
-/// jjfsd gives each chunk 10 s.
+/// How long a jj-server download may wait for the call to answer before it
+/// fails, and how long its entry then waits for the call to end. Readers
+/// get no empty chunks meanwhile, and jjfsd gives a read 10 s.
+const SETUP_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a request that waits for a download sends an empty chunk, if
+/// the download made progress since the last one: jjfsd gives each chunk
+/// 10 s.
 const TICK: Duration = Duration::from_secs(3);
 
 /// How jj-daemon caches file content.
@@ -152,6 +158,8 @@ struct Shared {
     gone: watch::Sender<bool>,
     /// Wakes the download: its last pin dropped, or the cache closes.
     wake: Notify,
+    /// The bytes downloaded, or checked against the id, so far.
+    progress: AtomicU64,
 }
 
 impl Shared {
@@ -160,6 +168,7 @@ impl Shared {
             outcome: watch::Sender::new(None),
             gone: watch::Sender::new(false),
             wake: Notify::new(),
+            progress: AtomicU64::new(0),
         })
     }
 
@@ -234,6 +243,7 @@ pub(crate) struct ContentCache {
     persistent: bool,
     min_local_bytes: Option<u64>,
     stall_timeout: Duration,
+    setup_stall_timeout: Duration,
     tick: Duration,
     next_tmp: AtomicU64,
     inner: Mutex<Inner>,
@@ -350,6 +360,7 @@ impl ContentCache {
             persistent: options.persistent,
             min_local_bytes: options.min_local_bytes,
             stall_timeout: STALL_TIMEOUT,
+            setup_stall_timeout: SETUP_STALL_TIMEOUT,
             tick: TICK,
             next_tmp: AtomicU64::new(0),
             inner: Mutex::new(Inner {
@@ -363,11 +374,20 @@ impl ContentCache {
         })
     }
 
-    /// With other timeouts than [`STALL_TIMEOUT`] and [`TICK`].
+    /// With other timeouts than [`STALL_TIMEOUT`] and [`TICK`]; the setup
+    /// stall timeout is at most `stall_timeout`.
     #[cfg(test)]
     pub(crate) fn with_timeouts(mut self, stall_timeout: Duration, tick: Duration) -> Self {
         self.stall_timeout = stall_timeout;
+        self.setup_stall_timeout = SETUP_STALL_TIMEOUT.min(stall_timeout);
         self.tick = tick;
+        self
+    }
+
+    /// With another timeout than [`SETUP_STALL_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) fn with_setup_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.setup_stall_timeout = timeout;
         self
     }
 
@@ -378,6 +398,15 @@ impl ContentCache {
     /// How often a request that waits for a download sends an empty chunk.
     pub(crate) fn tick(&self) -> Duration {
         self.tick
+    }
+
+    /// The progress of `key`'s entry: bytes downloaded or checked. A
+    /// request sends an empty chunk only if this grew.
+    pub(crate) fn progress(&self, key: &Key) -> u64 {
+        self.lock()
+            .entries
+            .get(key)
+            .map_or(0, |slot| slot.shared.progress.load(Ordering::Relaxed))
     }
 
     /// Whether a file of `size` bytes on the Git backend goes through the
@@ -544,7 +573,8 @@ impl ContentCache {
         let matches = tokio::task::spawn_blocking({
             let path = path.to_owned();
             let id = pin.key.1.clone();
-            move || file_matches(&path, &id, size)
+            let shared = pin.shared.clone();
+            move || file_matches(&path, &id, size, &shared.progress)
         })
         .await
         .unwrap_or_else(|err| Err(io::Error::other(err)));
@@ -716,9 +746,19 @@ impl Download {
         self.size
     }
 
-    /// How long the download may wait for each answer from the backend.
+    /// How long the download may wait for each chunk from the backend.
     pub(crate) fn stall_timeout(&self) -> Duration {
         self.cache.stall_timeout
+    }
+
+    /// How long a jj-server download may wait for the call to answer.
+    pub(crate) fn setup_stall_timeout(&self) -> Duration {
+        self.cache.setup_stall_timeout
+    }
+
+    /// Counts `bytes` more downloaded.
+    pub(crate) fn add_progress(&self, bytes: u64) {
+        self.shared.progress.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Creates the temporary file to download into.
@@ -976,8 +1016,8 @@ fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
 }
 
 /// Whether the file at `path` has `size` bytes and hashes to `id`, as a
-/// Git blob. Blocks.
-fn file_matches(path: &Path, id: &FileId, size: u64) -> io::Result<bool> {
+/// Git blob. Adds the bytes it reads to `progress`. Blocks.
+fn file_matches(path: &Path, id: &FileId, size: u64, progress: &AtomicU64) -> io::Result<bool> {
     use std::io::Read as _;
 
     let mut file = fs::File::open(path)?;
@@ -998,6 +1038,7 @@ fn file_matches(path: &Path, id: &FileId, size: u64) -> io::Result<bool> {
         }
         hasher.update(&buffer[..n]);
         read += n as u64;
+        progress.fetch_add(n as u64, Ordering::Relaxed);
     }
     let digest = hasher.try_finalize().map_err(io::Error::other)?;
     Ok(read == size && digest.as_bytes() == id.as_bytes())

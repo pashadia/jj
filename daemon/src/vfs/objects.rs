@@ -523,17 +523,18 @@ async fn server_download(
         .expect("a jj-server store");
     let mut file = tokio::fs::File::from_std(file);
     let stall = download.stall_timeout();
+    let setup_stall = download.setup_stall_timeout();
     let mut setup =
         std::pin::pin!(server.read_file_range(&source.path, &source.id, 0, None, download.size()));
     let mut chunks = tokio::select! {
         chunks = &mut setup => chunks.map_err(backend_status)?,
-        status = stopped_or_stalled(download, stall) => {
+        status = stopped_or_stalled(download, setup_stall) => {
             // Dropping the setup wouldn't end the call it started. The entry
             // stays, leaving, until the call returns, so that no second call
-            // for the file starts while it runs, or for one more stall
+            // for the file starts while it runs, or for one more setup stall
             // timeout at most.
             download.leave(status.clone());
-            tokio::time::timeout(stall, setup).await.ok();
+            tokio::time::timeout(setup_stall, setup).await.ok();
             return Err(status);
         }
     };
@@ -564,6 +565,7 @@ async fn server_download(
             .await
             .map_err(|err| download.write_error(&err))?;
         fetched.add_bytes(chunk.len() as u64);
+        download.add_progress(chunk.len() as u64);
     }
     file.flush()
         .await
@@ -608,6 +610,7 @@ fn store_download(download: &mut Download, source: &Source) -> Result<u64, Statu
             file.write_all(&buffer[..read])
                 .map_err(|err| download.write_error(&err))?;
             fetched.add_bytes(read as u64);
+            download.add_progress(read as u64);
             written += read as u64;
         }
     }
@@ -707,8 +710,9 @@ fn serve_store(
 }
 
 /// Answers a `ReadFile` of `source` from the content cache: waits for the
-/// file (sending an empty chunk every [`ContentCache::tick`], so that jjfsd
-/// doesn't give up), then sends the range. A file that can't be opened is
+/// file (sending an empty chunk every [`ContentCache::tick`] while the
+/// download makes progress, so that jjfsd doesn't give up on a slow one but
+/// does on a stalled one), then sends the range. A file that can't be opened is
 /// removed and asked for once more.
 pub(super) async fn serve_cached(
     route: Route,
@@ -732,12 +736,18 @@ pub(super) async fn serve_cached(
             let mut ensure = std::pin::pin!(ensure);
             let mut tick =
                 tokio::time::interval_at(tokio::time::Instant::now() + cache.tick(), cache.tick());
+            let mut progress = cache.progress(&key);
             loop {
                 tokio::select! {
                     ready = &mut ensure => break ready,
                     // jjfsd went away: dropping `ensure` unpins.
                     () = tx.closed() => return,
                     _ = tick.tick() => {
+                        let now = cache.progress(&key);
+                        if now == progress {
+                            continue;
+                        }
+                        progress = now;
                         let empty = v1alpha::ReadFileResponse { data: vec![] };
                         if tx.send(Ok(empty)).await.is_err() {
                             return;
