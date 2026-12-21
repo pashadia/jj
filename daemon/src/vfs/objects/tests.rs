@@ -2538,3 +2538,93 @@ fn test_stalled_uploads_leave_threads_for_other_requests() {
     });
     runtime.shutdown_timeout(Duration::from_secs(1));
 }
+
+/// A `ReadFile` that comes while the content cache is still opening waits
+/// for it, then reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_read_waits_for_the_cache_to_open() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("file", Content::File(b"12345"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    let cache = harness.daemon().vfs.content_cache().unwrap();
+    harness.daemon().vfs.content_cache.send_replace(None);
+
+    let request = v1alpha::ReadFileRequest {
+        workspace: Some(harness.workspace.clone()),
+        repo_path: "file".to_owned(),
+        file_id,
+        offset: 0,
+        length: None,
+    };
+    let read = tokio::spawn(async move {
+        let mut stream = client.read_file(request).await?.into_inner();
+        let mut content = vec![];
+        while let Some(chunk) = stream.message().await? {
+            content.extend(chunk.data);
+        }
+        Ok::<_, tonic::Status>(content)
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!read.is_finished(), "the read didn't wait for the cache");
+    harness.daemon().vfs.set_content_cache(Ok(cache));
+
+    assert_eq!(read.await.unwrap().unwrap(), b"12345");
+}
+
+/// A stop while the content cache is still opening waits for the open at
+/// most its bound: then jj-daemon stops, and so do the waits for the open
+/// (a `ReadFile`'s, say). The cache that opens later is closed at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_stop_waits_for_the_cache_open_at_most_its_bound() {
+    let harness = Harness::new().await;
+    let cache = harness.daemon().vfs.content_cache().unwrap();
+    harness.daemon().vfs.content_cache.send_replace(None);
+    let daemon = harness.daemon().clone();
+    let waiter = tokio::spawn(async move { daemon.vfs.content_cache_opened().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished(), "the wait didn't wait for the open");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        harness.daemon().vfs.stop(Duration::from_millis(100)),
+    )
+    .await
+    .expect("the stop waited for the open past its bound");
+
+    assert!(*harness.daemon().vfs.stopping.borrow());
+    tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("a wait for the open outlived the stop")
+        .unwrap();
+    let Err(err) = harness.daemon().vfs.content_cache() else {
+        panic!("a content cache before the open");
+    };
+    assert!(err.message().contains("stopping"), "{err}");
+    harness.daemon().vfs.set_content_cache(Ok(cache.clone()));
+    assert!(cache.is_closed());
+}
+
+/// `StatFile` of a file that isn't on jj-server doesn't wait for the
+/// content cache to open.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stat_file_off_jj_server_does_not_wait_for_the_cache() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("file", Content::File(b"12345"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    harness.daemon().vfs.content_cache.send_replace(None);
+
+    let size = tokio::time::timeout(
+        Duration::from_secs(5),
+        stat_file(&harness, &mut client, "file", &file_id),
+    )
+    .await
+    .expect("StatFile didn't wait for the cache");
+
+    assert_eq!(size.unwrap(), 5);
+}

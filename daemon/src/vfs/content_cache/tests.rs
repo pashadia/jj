@@ -942,7 +942,7 @@ async fn test_a_full_disk_does_not_count_a_file_it_cannot_delete() {
     let shard = a.parent().unwrap();
     fs::set_permissions(shard, fs::Permissions::from_mode(0o500)).unwrap();
 
-    let freed = cache.evict_for_full_disk(None);
+    let (freed, _) = cache.evict_for_full_disk(None);
 
     fs::set_permissions(shard, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(freed, 3);
@@ -959,9 +959,9 @@ async fn test_a_full_disk_does_not_count_a_file_it_cannot_delete() {
         assert!(futures::poll!(read.as_mut()).is_pending());
     }
     let mut download = slot.lock().unwrap().take().unwrap();
-    assert_eq!(download.evict_for_full_disk()(), 1);
+    assert_eq!(download.evict_for_full_disk()().0, 1);
     drop(fetch(&cache, &key("a", 5), b"w").await);
-    assert_eq!(download.evict_for_full_disk()(), 0);
+    assert_eq!(download.evict_for_full_disk()().0, 0);
     assert_eq!(cache.entry(&key("a", 5)), Some((State::Ready, 0, false)));
 }
 
@@ -974,7 +974,7 @@ async fn test_a_full_disk_does_not_count_a_file_already_gone() {
     drop(fetch(&cache, &key("a", 2), b"yyy").await);
     fs::remove_file(&a).unwrap();
 
-    assert_eq!(cache.evict_for_full_disk(None), 3);
+    assert_eq!(cache.evict_for_full_disk(None).0, 3);
 }
 
 /// An eviction that runs after the cache closed (it was queued on the
@@ -996,7 +996,240 @@ async fn test_a_full_disk_after_close_removes_nothing() {
 
     cache.close();
 
-    assert_eq!(evict(), 0);
+    assert_eq!(evict(), (0, false));
     assert!(a.exists());
     assert_eq!(cache.entry(&key("a", 1)), Some((State::Ready, 0, false)));
+}
+
+/// The entries of `dir`.
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect()
+}
+
+/// A start without the mark doesn't delete the old files: it moves them
+/// aside. Here they couldn't be deleted at all (a directory with no
+/// permissions), yet the cache opens, empty.
+#[tokio::test]
+async fn test_a_crash_start_does_not_wait_for_the_old_files() {
+    if jj_daemon_api::endpoint::euid() == 0 {
+        return; // root removes anything.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path()));
+    let locked = dir.path().join("files/ns/01");
+    fs::create_dir_all(locked.join("sub")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let opened = ContentCache::open(dir.path().to_owned(), ContentCacheOptions::default());
+
+    // Wherever it is now, so that the temporary directory can go.
+    for name in names(&dir.path().join("trash")) {
+        let moved = dir.path().join("trash").join(name).join("ns/01");
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).ok();
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).ok();
+    opened.unwrap();
+    assert!(names(&dir.path().join("files")).is_empty());
+}
+
+/// Every start empties `trash/`: the files a start without the mark
+/// dropped, and what an earlier jj-daemon left there.
+#[tokio::test]
+async fn test_the_trash_is_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let trash = dir.path().join("trash");
+    drop(fetch(&open(dir.path()), &key("a", 1), b"x").await);
+    fs::create_dir_all(trash.join("old")).unwrap();
+    fs::write(trash.join("old/x"), b"x").unwrap();
+
+    let cache = open(dir.path());
+    until("the trash is empty", || names(&trash).is_empty()).await;
+    assert_eq!(cache.entry(&key("a", 1)), None);
+    drop(fetch(&cache, &key("a", 2), b"y").await);
+    cache.close();
+    cache.finish(Duration::from_secs(5)).await;
+    drop(cache);
+    fs::create_dir_all(trash.join("old")).unwrap();
+    fs::write(trash.join("old/x"), b"x").unwrap();
+
+    let cache = open(dir.path());
+    until("the trash is empty again", || names(&trash).is_empty()).await;
+    assert_eq!(cache.entry(&key("a", 2)), Some((State::Ready, 0, false)));
+}
+
+/// A symlink in place of `trash` is removed, not followed.
+#[tokio::test]
+async fn test_a_symlink_in_place_of_trash_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    drop(open(&root));
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("x"), b"x").unwrap();
+    fs::remove_dir(root.join("trash")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, root.join("trash")).unwrap();
+
+    let _cache = open(&root);
+
+    assert!(fs::symlink_metadata(root.join("trash")).unwrap().is_dir());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(elsewhere.join("x").exists());
+}
+
+/// A full disk empties `trash/` too: after a crash, the dropped files may be
+/// what fills it.
+#[tokio::test]
+async fn test_a_full_disk_empties_the_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let trash = dir.path().join("trash");
+    let cache = open(dir.path());
+    until("the start emptied the trash", || {
+        cache.trash_emptied_at_start()
+    })
+    .await;
+    fs::create_dir_all(trash.join("old")).unwrap();
+    fs::write(trash.join("old/x"), b"x").unwrap();
+
+    assert_eq!(cache.evict_for_full_disk(None), (0, true));
+
+    assert!(names(&trash).is_empty());
+    assert_eq!(cache.evict_for_full_disk(None), (0, false));
+}
+
+/// A `trash/` that cannot be created (here: an immutable file in its place;
+/// in production, say, no inodes left) doesn't stop the cache from opening:
+/// a clean start keeps its files, and a start without the mark deletes them
+/// in place.
+#[tokio::test]
+async fn test_a_cache_opens_without_a_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = {
+        let cache = open(dir.path());
+        let a = fetch(&cache, &key("a", 1), b"x").await.path.clone();
+        cache.close();
+        cache.finish(Duration::from_secs(5)).await;
+        a
+    };
+    let trash = dir.path().join("trash");
+    fs::remove_dir(&trash).unwrap();
+    fs::write(&trash, b"").unwrap();
+    let chflags = |flag: &str| {
+        std::process::Command::new("chflags")
+            .arg(flag)
+            .arg(&trash)
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if !chflags("uchg") {
+        return; // No user-settable immutable flag (Linux).
+    }
+
+    let clean = ContentCache::open(dir.path().to_owned(), ContentCacheOptions::default());
+    let clean_entry = clean.as_ref().ok().map(|cache| cache.entry(&key("a", 1)));
+    drop(clean);
+    let crashed = ContentCache::open(dir.path().to_owned(), ContentCacheOptions::default());
+    let crashed_files = crashed.as_ref().ok().map(|_| a.exists());
+    drop(crashed);
+
+    chflags("nouchg");
+    assert_eq!(clean_entry, Some(Some((State::Ready, 0, false))));
+    assert_eq!(crashed_files, Some(false));
+}
+
+/// A trash that held anything gets the download one more try, even if an
+/// entry stays: its tree may have freed space before the entry that stays.
+#[tokio::test]
+async fn test_a_full_disk_retries_for_any_trash() {
+    if jj_daemon_api::endpoint::euid() == 0 {
+        return; // root removes files from read-only directories.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let trash = dir.path().join("trash");
+    let cache = open(dir.path());
+    until("the start emptied the trash", || {
+        cache.trash_emptied_at_start()
+    })
+    .await;
+    fs::create_dir_all(trash.join("old")).unwrap();
+    fs::write(trash.join("old/x"), b"x").unwrap();
+    fs::set_permissions(trash.join("old"), fs::Permissions::from_mode(0o500)).unwrap();
+
+    let evicted = cache.evict_for_full_disk(None);
+
+    fs::set_permissions(trash.join("old"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(evicted, (0, true));
+}
+
+/// A full disk that waits for the start's thread, which removes the trash
+/// meanwhile, tries again: the space came back while it waited.
+#[tokio::test]
+async fn test_a_full_disk_that_waits_for_the_start_thread_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let trash = dir.path().join("trash");
+    let cache = open(dir.path());
+    until("the start emptied the trash", || {
+        cache.trash_emptied_at_start()
+    })
+    .await;
+    fs::create_dir_all(trash.join("old")).unwrap();
+    fs::write(trash.join("old/x"), b"x").unwrap();
+    // Stands in for the start's thread, still removing the trash.
+    let held = cache.emptying_trash.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let start_thread = std::thread::spawn({
+        let trash = trash.clone();
+        move || {
+            let _emptying = held.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            fs::remove_dir_all(trash.join("old")).unwrap();
+        }
+    });
+    locked_rx.recv().unwrap();
+
+    let evicted = cache.evict_for_full_disk(None);
+
+    start_thread.join().unwrap();
+    assert_eq!(evicted, (0, true));
+}
+
+/// A `trash` that is a symlink the start can't replace (here: immutable) is
+/// never used: the files of a start without the mark are deleted in place,
+/// and a full disk doesn't empty what the link points to.
+#[tokio::test]
+async fn test_a_symlink_trash_that_stays_is_not_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let a = fetch(&open(&root), &key("a", 1), b"x").await.path.clone();
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("canary"), b"x").unwrap();
+    let trash = root.join("trash");
+    fs::remove_dir(&trash).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &trash).unwrap();
+    let chflags = |flag: &str| {
+        std::process::Command::new("chflags")
+            .args(["-h", flag])
+            .arg(&trash)
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if !chflags("uchg") {
+        return; // No user-settable immutable flag (Linux).
+    }
+
+    let cache = ContentCache::open(root.clone(), ContentCacheOptions::default());
+    let evicted = cache
+        .as_ref()
+        .ok()
+        .map(|cache| cache.evict_for_full_disk(None));
+    drop(cache);
+
+    chflags("nouchg");
+    assert_eq!(evicted, Some((0, false)));
+    assert!(!a.exists());
+    assert_eq!(names(&elsewhere), ["canary"]);
 }

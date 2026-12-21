@@ -774,10 +774,10 @@ async fn server_download_evicting(
     if let Some(status) = download.stopping() {
         return Err(Failure::Stopped(status));
     }
-    let freed = tokio::task::spawn_blocking(download.evict_for_full_disk())
+    let (freed, trashed) = tokio::task::spawn_blocking(download.evict_for_full_disk())
         .await
-        .unwrap_or(0);
-    if freed == 0 {
+        .unwrap_or((0, false));
+    if freed == 0 && !trashed {
         return Err(Failure::Full(Status::unavailable(format!(
             "{}; no cached file could be removed",
             status.message()
@@ -788,8 +788,9 @@ async fn server_download_evicting(
         .await
         .map_err(|failure| match failure {
             Failure::Full(status) => Failure::Full(Status::unavailable(format!(
-                "{} (after removing {freed} bytes of cached files)",
-                status.message()
+                "{} (after removing {freed} bytes of cached files{})",
+                status.message(),
+                if trashed { " and the trash" } else { "" }
             ))),
             failure => failure,
         })
@@ -1946,18 +1947,25 @@ impl VfsObjects for Services {
         self.0.stats.vfs_request(VfsRequest::StatFile);
         let request = request.into_inner();
         let daemon = self.0.clone();
-        let (source, lookup) = blocking(move || {
+        let source = blocking(move || {
             let path = parse_repo_path(&request.repo_path)?;
             let id = FileId::new(required_id(request.file_id, "file_id")?);
             let store = store_of(&daemon, request.workspace.as_ref())?;
-            let source = Source {
+            Ok(Source {
                 daemon,
                 store,
                 path,
                 id,
-            };
-            let lookup = stat_lookup(&source)?;
-            Ok((source, lookup))
+            })
+        })
+        .await?;
+        // Only a jj-server file's size may need the content cache.
+        if source.store.backend_impl::<JjServerBackend>().is_some() {
+            self.0.vfs.content_cache_opened().await;
+        }
+        let lookup = blocking({
+            let source = source.clone();
+            move || stat_lookup(&source)
         })
         .await?;
         let size = stat_size(&source, lookup).await?;
@@ -1969,6 +1977,7 @@ impl VfsObjects for Services {
         request: Request<v1alpha::ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
         self.0.stats.vfs_request(VfsRequest::ReadFile);
+        self.0.vfs.content_cache_opened().await;
         let request = request.into_inner();
         let daemon = self.0.clone();
         let (offset, length) = (request.offset, request.length);

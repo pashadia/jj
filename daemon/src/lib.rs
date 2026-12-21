@@ -105,6 +105,12 @@ impl ServeOptions {
 /// to end before it gives up on marking the cache clean.
 const CONTENT_CACHE_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a stop waits for the content cache to open, to close it and
+/// mark it clean: a stop during a long walk, or on a hung file system, goes
+/// on without it, and the next start may drop the cached files (see
+/// `VfsState::stop`).
+const CONTENT_CACHE_OPEN_AT_STOP: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Serves requests on `socket_path` for the workspaces registered in
 /// `registry_path`, until `stop` completes or a client drains jj-daemon.
 /// Transaction records go to `ledger_dir`, or without it to the directory
@@ -165,6 +171,7 @@ pub async fn serve_with_options(
     // Taking either lock may wait up to two seconds (see
     // `endpoint::try_lock_with_wait`), so take them off the runtime's
     // threads.
+    let cache_dir = ledger::content_cache_dir_for_registry(&registry_path);
     let (socket_lock, daemon) = tokio::task::spawn_blocking({
         let socket_path = socket_path.clone();
         let shutdown = shutdown.clone();
@@ -174,16 +181,7 @@ pub async fn serve_with_options(
             let socket_lock = endpoint::lock(&socket_path)?;
             // Before the socket: a jj-daemon that may not start mustn't
             // replace another one's socket.
-            let cache_dir = ledger::content_cache_dir_for_registry(&registry_path);
             let daemon = Daemon::new(shutdown, ledger_dir, registry_path)?;
-            // Without any cache, jj-daemon still serves everything but
-            // jj-server files' content.
-            let cache = vfs::content_cache::ContentCache::open_or_fallback(
-                cache_dir,
-                options.content_cache,
-            )
-            .map(Arc::new);
-            daemon.vfs.set_content_cache(cache);
             Ok((socket_lock, daemon))
         }
     })
@@ -211,6 +209,20 @@ pub async fn serve_with_options(
         Err(_) => true,
     });
     let services = Services(Arc::new(daemon));
+    // After the bind: the open walks every cached file, which may take
+    // seconds, and jj waits only one second for a starting jj-daemon. Only
+    // the content calls wait for it. Without any cache, jj-daemon still
+    // serves everything but jj-server files' content.
+    let opening = services.0.clone();
+    tokio::spawn(async move {
+        let cache = tokio::task::spawn_blocking(move || {
+            vfs::content_cache::ContentCache::open_or_fallback(cache_dir, options.content_cache)
+                .map(Arc::new)
+        })
+        .await
+        .unwrap_or_else(|err| Err(format!("the content cache failed to open ({err})")));
+        opening.vfs.set_content_cache(cache);
+    });
     // Ends when jj-daemon starts to stop (`vfs.stopping`).
     let (content_task, content_endpoint) = match content_socket {
         Some((listener, endpoint)) => (
@@ -234,13 +246,11 @@ pub async fn serve_with_options(
         // and the next jj-daemon records the rest, but only if jjfsd doesn't
         // stop before that.
         vfs::throttle::final_snapshots(&stopping, vfs::throttle::FINAL_SNAPSHOT_TIMEOUT).await;
-        // Fail the reads that wait for downloads, so that they end.
-        if let Ok(cache) = stopping.vfs.content_cache() {
-            cache.close();
-        }
-        // End jjfsd's long-lived `Control` streams, which a graceful
-        // shutdown would otherwise wait for.
-        stopping.vfs.stopping.send_replace(true);
+        // Fail the reads that wait for downloads, so that they end, and
+        // jjfsd's long-lived `Control` streams, which a graceful shutdown
+        // would otherwise wait for. A stop during the open waits for it, so
+        // that the cache is marked clean, but not for long.
+        stopping.vfs.stop(CONTENT_CACHE_OPEN_AT_STOP).await;
     };
     tonic::transport::Server::builder()
         // Each request in a span, of the caller's trace if it sends one.

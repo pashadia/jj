@@ -2633,3 +2633,68 @@ fn test_a_full_quota_is_a_full_disk() {
         &std::io::ErrorKind::PermissionDenied.into()
     ));
 }
+
+/// With no cached file to remove but something in `trash/`, a full disk
+/// empties the trash and downloads once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_full_disk_retries_after_emptying_the_trash() {
+    let (a, c) = (content_of(1000), content_of(1001));
+    let (fake, ids) = serving_all(&[&a, &c]);
+    let fixture = Fixture::new(fake).await;
+    let read = read_through_daemon(&fixture.source(&ids[0]), 0, None).await;
+    assert_eq!(read.unwrap(), a);
+    let pinned = fixture
+        .cache
+        .ensure(&fixture.key(&ids[0]), None, |_| unreachable!("cached"))
+        .await
+        .unwrap();
+    let trash = fixture.cache.root().join("trash");
+    until("the start emptied the trash", || {
+        fixture.cache.trash_emptied_at_start()
+    })
+    .await;
+    std::fs::create_dir(trash.join("old")).unwrap();
+    fixture.cache.set_disk_bytes(1500);
+
+    let err = read_through_daemon(&fixture.source(&ids[1]), 0, None)
+        .await
+        .unwrap_err();
+
+    // The test's disk doesn't count the trash: the second try is full too.
+    assert!(err.message().contains("and the trash"), "{err}");
+    assert_eq!(fixture.calls(), 3);
+    drop(pinned);
+}
+
+/// jjfsd going away while the content cache opens ends its connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_ends_when_jjfsd_goes_away_during_the_open() {
+    let harness = Harness::new().await;
+    let daemon = harness.daemon().clone();
+    daemon.vfs.content_cache.send_replace(None);
+    let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let request = v1alpha::OpenContentRequest {
+        workspace: Some(harness.workspace.clone()),
+        repo_path: "file".to_owned(),
+        file_id: vec![1; 20],
+    };
+    jjfsd_proto::content::write_frame(&jjfsd_end, &request, None)
+        .await
+        .unwrap();
+    let handle = tokio::spawn(async move {
+        crate::vfs::content_socket::handle(&daemon_end, daemon, Duration::from_secs(10)).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!handle.is_finished());
+
+    drop(jjfsd_end);
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the connection ends when jjfsd goes away")
+        .unwrap();
+    assert_eq!(
+        ended.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionAborted
+    );
+}

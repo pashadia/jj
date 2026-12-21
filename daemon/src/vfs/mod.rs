@@ -144,8 +144,10 @@ pub(crate) struct VfsState {
     follow_skipped: Mutex<std::collections::HashSet<WorkspaceKey>>,
     /// The limits on `WriteFile` uploads, and their turns.
     uploads: Mutex<Arc<objects::Uploads>>,
-    /// The content cache, or why it can't be used. Set at start.
-    content_cache: Mutex<Option<Result<Arc<content_cache::ContentCache>, String>>>,
+    /// The content cache, or why it can't be used. Set at start, once the
+    /// cache is open.
+    content_cache:
+        tokio::sync::watch::Sender<Option<Result<Arc<content_cache::ContentCache>, String>>>,
 }
 
 /// See [`VfsState::before_claim`].
@@ -298,19 +300,69 @@ impl VfsState {
         self.uploads.lock().expect("uploads lock").clone()
     }
 
-    /// Sets the content cache, or why it can't be used.
+    /// Sets the content cache, or why it can't be used. A cache that opens
+    /// after jj-daemon started to stop is closed at once: the stop no
+    /// longer waits to close it (see [`Self::stop`], and what that costs
+    /// there).
     pub(crate) fn set_content_cache(
         &self,
         cache: Result<Arc<content_cache::ContentCache>, String>,
     ) {
-        *self.content_cache.lock().expect("content cache lock") = Some(cache);
+        self.content_cache.send_replace(Some(cache));
+        if *self.stopping.borrow()
+            && let Ok(cache) = self.content_cache()
+        {
+            cache.close();
+        }
+    }
+
+    /// Waits until the content cache is set, or jj-daemon stops: jj-daemon
+    /// opens it after it starts to listen, as the open may walk many files.
+    pub(crate) async fn content_cache_opened(&self) {
+        let mut opened = self.content_cache.subscribe();
+        let mut stopping = self.stopping.subscribe();
+        // Both senders live in `self`.
+        tokio::select! {
+            _ = opened.wait_for(Option::is_some) => {}
+            _ = stopping.wait_for(|stopping| *stopping) => {}
+        }
+    }
+
+    /// Starts to stop: waits at most `open_wait` for the content cache to
+    /// open, closes it so that the reads that wait for downloads end, then
+    /// ends jjfsd's `Control` streams and the waits for the open. A cache
+    /// that opens later is closed by [`Self::set_content_cache`]. If its
+    /// open ends while the server still drains, the stop marks it clean as
+    /// usual. If it ends after that, or never, it gets no `clean` mark, which
+    /// the open removed before its walk: the next start drops the cached
+    /// files.
+    pub(crate) async fn stop(&self, open_wait: std::time::Duration) {
+        if tokio::time::timeout(open_wait, self.content_cache_opened())
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "jj-daemon: the content cache didn't open within {open_wait:?}; stopping without \
+                 it"
+            );
+        }
+        if let Ok(cache) = self.content_cache() {
+            cache.close();
+        }
+        self.stopping.send_replace(true);
+        // An open that ended between the close above and `stopping`: its
+        // `set_content_cache` may have seen jj-daemon not stopping yet.
+        if let Ok(cache) = self.content_cache() {
+            cache.close();
+        }
     }
 
     /// The content cache, or `UNAVAILABLE` with why there is none.
     pub(crate) fn content_cache(&self) -> Result<Arc<content_cache::ContentCache>, Status> {
-        match &*self.content_cache.lock().expect("content cache lock") {
+        match &*self.content_cache.borrow() {
             Some(Ok(cache)) => Ok(cache.clone()),
             Some(Err(why)) => Err(Status::unavailable(why.clone())),
+            None if *self.stopping.borrow() => Err(Status::unavailable("jj-daemon is stopping")),
             None => Err(Status::unavailable("jj-daemon has no content cache")),
         }
     }
