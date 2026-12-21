@@ -94,7 +94,7 @@ const SETUP_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// the download made progress since the last one. jjfsd gives each message
 /// 10 s, so a download whose bytes come less than 10 s apart must be
 /// answered within well under 10 s of each: at most one tick late.
-pub(crate) const TICK: Duration = Duration::from_millis(500);
+pub(crate) const TICK: Duration = Duration::from_millis(250);
 
 /// The most a jj-server download whose size is unknown may write: it is
 /// checked against its id only at the end.

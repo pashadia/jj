@@ -925,7 +925,7 @@ async fn test_a_waiting_read_sends_empty_chunks() {
     assert_eq!(read, content);
 }
 
-/// A download that writes at 2.9 s and 12.4 s, 9.5 s apart, keeps a read
+/// A download that writes at 2.9 s and 12.6 s, 9.7 s apart, keeps a read
 /// going with the real tick: jjfsd, which gives each message 10 s, gets one
 /// within 10 s of the last.
 #[tokio::test(start_paused = true)]
@@ -938,7 +938,7 @@ async fn test_a_moving_download_gets_replies_within_jjfsds_deadline() {
         async move {
             tokio::time::sleep(Duration::from_millis(2900)).await;
             progress.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(9500)).await;
+            tokio::time::sleep(Duration::from_millis(9700)).await;
             progress.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(9500)).await;
         }
