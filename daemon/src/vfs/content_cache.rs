@@ -61,6 +61,9 @@
 //! download removes the least recently used cached files that no request
 //! pins, then reserves the file's bytes until its rename ends. A file that
 //! cannot fit is transient. A start removes files over the budget.
+//!
+//! A download that finds the disk full removes cached files that no request
+//! pins, least recently used first, and starts over once.
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -357,6 +360,10 @@ pub(crate) struct ContentCache {
     /// The temporary directory `root` is in, for a fallback cache: removed
     /// with the cache.
     scratch: Option<tempfile::TempDir>,
+    /// How many bytes the disk holds for the cached files and a download,
+    /// for tests of a full disk: see [`Download::test_disk`].
+    #[cfg(test)]
+    disk_bytes: AtomicU64,
 }
 
 /// A file ready to be read, pinned until this is dropped.
@@ -524,6 +531,8 @@ impl ContentCache {
             closed: watch::Sender::new(false),
             _lock: lock,
             scratch: None,
+            #[cfg(test)]
+            disk_bytes: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -595,6 +604,13 @@ impl ContentCache {
     pub(crate) fn with_setup_stall_timeout(mut self, timeout: Duration) -> Self {
         self.setup_stall_timeout = timeout;
         self
+    }
+
+    /// Makes the disk full once the cached files and a download's bytes
+    /// pass `bytes`.
+    #[cfg(test)]
+    pub(crate) fn set_disk_bytes(&self, bytes: u64) {
+        self.disk_bytes.store(bytes, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -754,6 +770,7 @@ impl ContentCache {
                             size: known_size,
                             tmp: None,
                             left: AtomicBool::new(false),
+                            evicted: false,
                             finished: false,
                         };
                         Step::Start(self.pin(key, &shared), download)
@@ -845,6 +862,53 @@ impl ContentCache {
         }
         inner.reserved += size;
         Ok(Some(Reservation { cache: self, size }))
+    }
+
+    /// Removes cached files that no request pins, least recently used first,
+    /// for a download that found the disk full: until `bytes` are freed, or
+    /// every one if `None`. Returns the bytes of the files deleted: one that
+    /// stays on disk stays counted, and one already gone frees nothing.
+    /// After [`Self::close`], removes nothing. Blocks.
+    fn evict_for_full_disk(&self, bytes: Option<u64>) -> u64 {
+        let victims: Vec<_> = {
+            let mut inner = self.lock();
+            if inner.closing {
+                return 0;
+            }
+            let mut picked = 0;
+            let mut keys = Vec::new();
+            for (key, slot) in inner.entries.iter().rev() {
+                if bytes.is_some_and(|bytes| picked >= bytes) {
+                    break;
+                }
+                if slot.state == State::Ready && slot.pins == 0 && !slot.transient {
+                    picked += slot.cached_bytes();
+                    keys.push(key.clone());
+                }
+            }
+            keys.into_iter()
+                .map(|key| {
+                    let slot = inner.entries.peek_mut(&key).expect("just found");
+                    slot.state = State::Leaving;
+                    let bytes = slot.cached_bytes();
+                    (key, slot.shared.clone(), slot.path.clone(), bytes)
+                })
+                .collect()
+        };
+        let (mut files, mut freed) = (0, 0);
+        for (key, shared, path, bytes) in victims {
+            if self.delete_and_remove(&key, &shared, &path) {
+                files += 1;
+                freed += bytes;
+            }
+        }
+        if files > 0 {
+            eprintln!(
+                "jj-daemon: the disk is full; removed {files} files ({freed} bytes) from the \
+                 content cache"
+            );
+        }
+        freed
     }
 
     fn pin(self: &Arc<Self>, key: &Key, shared: &Arc<Shared>) -> Pin {
@@ -947,7 +1011,9 @@ impl ContentCache {
     /// waits for the file system.
     fn remove_leaving(self: &Arc<Self>, key: Key, shared: Arc<Shared>, path: PathBuf) {
         let cache = self.clone();
-        let remove = move || cache.delete_and_remove(&key, &shared, &path);
+        let remove = move || {
+            cache.delete_and_remove(&key, &shared, &path);
+        };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(remove)),
             Err(_) => remove(),
@@ -956,9 +1022,10 @@ impl ContentCache {
 
     /// Deletes `path`, the file of `key`'s leaving entry, then removes the
     /// entry. A file that stays on disk keeps its bytes in the budget until
-    /// the next start.
-    fn delete_and_remove(&self, key: &Key, shared: &Arc<Shared>, path: &Path) {
-        if let Err(err) = fs::remove_file(path)
+    /// the next start. Returns whether this call deleted the file.
+    fn delete_and_remove(&self, key: &Key, shared: &Arc<Shared>, path: &Path) -> bool {
+        let deleted = fs::remove_file(path);
+        if let Err(err) = &deleted
             && err.kind() != io::ErrorKind::NotFound
         {
             let mut inner = self.lock();
@@ -974,6 +1041,7 @@ impl ContentCache {
             }
         }
         self.remove(key, shared);
+        deleted.is_ok()
     }
 
     /// Removes the leaving entry of `key`, if it is still `shared`'s, and
@@ -1102,6 +1170,8 @@ pub(crate) struct Download {
     /// Whether the entry is `Leaving` and its waiters were told. Atomic, as
     /// [`Self::stopping`] sets it through a shared reference.
     left: AtomicBool,
+    /// Whether the download removed cached files for a full disk.
+    evicted: bool,
     finished: bool,
 }
 
@@ -1183,6 +1253,33 @@ impl Download {
     /// The error for a failed write to the temporary file.
     pub(crate) fn write_error(&self, err: &io::Error) -> Status {
         write_error(self.tmp.as_deref().unwrap_or(Path::new("")), err)
+    }
+
+    /// What removes cached files for this download, which found the disk
+    /// full (see [`ContentCache::evict_for_full_disk`]), to run on the
+    /// blocking pool: enough for the whole file if its size is known, else
+    /// every one. Only once per download: later, it removes nothing.
+    pub(crate) fn evict_for_full_disk(&mut self) -> impl FnOnce() -> u64 + Send + use<> {
+        let first = !std::mem::replace(&mut self.evicted, true);
+        let (cache, size) = (self.cache.clone(), self.size);
+        move || {
+            if first {
+                cache.evict_for_full_disk(size)
+            } else {
+                0
+            }
+        }
+    }
+
+    /// For tests: a full disk if the cached files and the download's
+    /// `written` bytes pass the bytes set with
+    /// [`ContentCache::set_disk_bytes`].
+    #[cfg(test)]
+    pub(crate) fn test_disk(&self, written: u64) -> io::Result<()> {
+        if self.cache.lock().used + written > self.cache.disk_bytes.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
     }
 
     /// Why the download must stop, if it must: the cache closes, or no

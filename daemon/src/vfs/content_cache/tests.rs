@@ -926,3 +926,77 @@ async fn test_a_published_reservation_is_not_counted_twice() {
     assert!(old.exists());
     assert_eq!(cache.entry(&key("a", 1)), Some((State::Ready, 0, false)));
 }
+
+/// A full disk removes only the files it deletes from the count: a cached
+/// file that cannot be deleted stays counted, and is not reported freed. A
+/// download removes files for a full disk once.
+#[tokio::test]
+async fn test_a_full_disk_does_not_count_a_file_it_cannot_delete() {
+    if jj_daemon_api::endpoint::euid() == 0 {
+        return; // root removes files from read-only directories.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let a = fetch(&cache, &key("a", 1), b"xx").await.path.clone();
+    let b = fetch(&cache, &key("a", 2), b"yyy").await.path.clone();
+    let shard = a.parent().unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let freed = cache.evict_for_full_disk(None);
+
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(freed, 3);
+    assert!(a.exists());
+    assert!(!b.exists());
+    assert_eq!(bytes(&cache), (2, 0));
+
+    drop(fetch(&cache, &key("a", 3), b"z").await);
+    let slot = Arc::new(Mutex::new(None));
+    let k = key("a", 4);
+    {
+        let read = cache.ensure(&k, Some(1), capture(&slot));
+        let mut read = std::pin::pin!(read);
+        assert!(futures::poll!(read.as_mut()).is_pending());
+    }
+    let mut download = slot.lock().unwrap().take().unwrap();
+    assert_eq!(download.evict_for_full_disk()(), 1);
+    drop(fetch(&cache, &key("a", 5), b"w").await);
+    assert_eq!(download.evict_for_full_disk()(), 0);
+    assert_eq!(cache.entry(&key("a", 5)), Some((State::Ready, 0, false)));
+}
+
+/// A cached file that was already gone frees nothing on a full disk.
+#[tokio::test]
+async fn test_a_full_disk_does_not_count_a_file_already_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let a = fetch(&cache, &key("a", 1), b"xx").await.path.clone();
+    drop(fetch(&cache, &key("a", 2), b"yyy").await);
+    fs::remove_file(&a).unwrap();
+
+    assert_eq!(cache.evict_for_full_disk(None), 3);
+}
+
+/// An eviction that runs after the cache closed (it was queued on the
+/// blocking pool before) removes nothing.
+#[tokio::test]
+async fn test_a_full_disk_after_close_removes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let a = fetch(&cache, &key("a", 1), b"xx").await.path.clone();
+    let slot = Arc::new(Mutex::new(None));
+    let k = key("a", 2);
+    {
+        let read = cache.ensure(&k, Some(1), capture(&slot));
+        let mut read = std::pin::pin!(read);
+        assert!(futures::poll!(read.as_mut()).is_pending());
+    }
+    let mut download = slot.lock().unwrap().take().unwrap();
+    let evict = download.evict_for_full_disk();
+
+    cache.close();
+
+    assert_eq!(evict(), 0);
+    assert!(a.exists());
+    assert_eq!(cache.entry(&key("a", 1)), Some((State::Ready, 0, false)));
+}
