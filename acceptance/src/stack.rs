@@ -625,7 +625,9 @@ impl Stack {
     /// content caches ([`launch::content_cache_dir`]), jjfsd's state, and
     /// the local backend's backing repository. On the server backend also
     /// jj-server's SQLite store, if it has one (it stands in for the remote
-    /// server).
+    /// server), and jj-server-daemon's disk cache under `XDG_CACHE_HOME`,
+    /// which jj-daemon's jj-server client starts by default and which keeps
+    /// the blobs it fetched.
     ///
     /// Not on the list: the observer, the server backend's backing
     /// workspace `server-ws`, and the second backing directory `backing-b`.
@@ -642,6 +644,9 @@ impl Stack {
             dirs.extend(self.backing.clone());
         }
         dirs.extend(self.server_state.clone());
+        if self.backend == Backend::Server {
+            dirs.push(self.ctx.home.join("cache").join("jj-server"));
+        }
         if let Some(second) = &self.second {
             dirs.extend([second.mount.clone(), second.jjfsd_state.clone()]);
             dirs.push(launch::ledger_dir(&second.registry));
