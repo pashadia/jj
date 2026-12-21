@@ -348,6 +348,16 @@ impl BackendService for FakeServer {
 
 /// A store on jj-server's backend, served by `fake`.
 async fn store_on(fake: FakeServer) -> (Arc<Store>, Arc<FakeServer>) {
+    store_of(fake, "proj-1", "repo-1").await
+}
+
+/// A store of the jj-server repository `repo_id` in `project_id`, served by
+/// `fake`.
+async fn store_of(
+    fake: FakeServer,
+    project_id: &str,
+    repo_id: &str,
+) -> (Arc<Store>, Arc<FakeServer>) {
     let fake = Arc::new(fake);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -361,8 +371,8 @@ async fn store_on(fake: FakeServer) -> (Arc<Store>, Arc<FakeServer>) {
     );
     let backend = JjServerBackend::from_config(JjServerConfig {
         server_url: url,
-        repo_id: "repo-1".to_owned(),
-        project_id: Some("proj-1".to_owned()),
+        repo_id: repo_id.to_owned(),
+        project_id: Some(project_id.to_owned()),
     });
     let store = Store::new(
         Box::new(backend),
@@ -799,6 +809,63 @@ async fn test_a_wrong_digest_caches_nothing() {
         read_through_daemon(&source, 0, Some(10)).await.unwrap_err();
         assert_eq!(fixture.calls(), 2);
     }
+}
+
+/// A cached file that can't be read (here: cut short) is removed and
+/// downloaded again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_broken_cached_file_is_downloaded_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let source = fixture.source(&id);
+    read_through_daemon(&source, 0, None).await.unwrap();
+    let path = fixture
+        .cache
+        .ensure(&fixture.key(&id), None, |_| panic!("no download"))
+        .await
+        .unwrap()
+        .path
+        .clone();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(10)
+        .unwrap();
+
+    assert_eq!(
+        read_through_daemon(&source, 0, None).await.unwrap(),
+        content
+    );
+    assert_eq!(fixture.calls(), 2);
+}
+
+/// The same file id in two jj-server repositories is two cached files:
+/// each is downloaded from its own repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_repositories_have_their_own_cached_files() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let (other_fake, _) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let (other_store, other_fake) = store_of(other_fake, "proj-1", "repo-2").await;
+    let other = Source {
+        store: other_store,
+        ..fixture.source(&id)
+    };
+
+    read_through_daemon(&fixture.source(&id), 0, None)
+        .await
+        .unwrap();
+    assert_eq!(read_through_daemon(&other, 0, None).await.unwrap(), content);
+
+    assert_eq!(fixture.calls(), 1);
+    assert_eq!(other_fake.read_file_calls.lock().unwrap().len(), 1);
+    assert_eq!(count_files(&fixture.cache.root().join("files")), 2);
 }
 
 /// Two reads of a file at once share one download.
