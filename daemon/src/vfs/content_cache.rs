@@ -661,6 +661,11 @@ impl ContentCache {
             .join(format!("{hex}-{size}"))
     }
 
+    /// The message of the `UNAVAILABLE` from [`Self::ensure`] when the check
+    /// of a cached file could not open it: the file stays, unchecked, for a
+    /// later request to check.
+    pub(crate) const UNCHECKED: &str = "cannot open a file of the content cache to check it";
+
     /// A verified local file of `key`, pinned. If the cache has none, a
     /// download starts with `start`, which must call [`Download::finish`];
     /// `known_size` is the file's size, if known. Waits for the download, if
@@ -772,9 +777,7 @@ impl ContentCache {
                         slot.state == State::Ready && !slot.verified && !slot.checking
                     });
                     if unchecked {
-                        return Err(Status::unavailable(
-                            "cannot open a file of the content cache to check it",
-                        ));
+                        return Err(Status::unavailable(Self::UNCHECKED));
                     }
                     continue;
                 }

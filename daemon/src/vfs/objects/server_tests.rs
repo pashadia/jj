@@ -1671,6 +1671,14 @@ fn read_whole(file: &std::fs::File, size: usize) -> Vec<u8> {
     buffer
 }
 
+/// The error of an `error` reply; panics on any other.
+fn fetch_error(reply: &v1alpha::open_content_response::Reply) -> &v1alpha::OpenContentError {
+    match reply {
+        v1alpha::open_content_response::Reply::Error(error) => error,
+        other => panic!("not an error reply: {other:?}"),
+    }
+}
+
 fn is_use_read_file(reply: &v1alpha::open_content_response::Reply) -> bool {
     matches!(reply, v1alpha::open_content_response::Reply::UseReadFile(_))
 }
@@ -1769,22 +1777,70 @@ async fn test_content_socket_sends_no_pending_without_progress() {
 }
 
 /// A file jj-server doesn't have, and any request while the cache closes,
-/// get `use_read_file`: `ReadFile` reports the error.
+/// get `error` with the status `ReadFile` would fail with: jjfsd fails the
+/// read rather than wait again through `ReadFile`.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_content_socket_answers_use_read_file_on_errors() {
+async fn test_content_socket_answers_error_when_the_content_cannot_be_fetched() {
     let content = content_of(1000);
     let (fake, id) = serving(&content);
     let fixture = Fixture::new(fake).await;
 
     let missing = fixture.source(&FileId::new(git_blob_id(b"missing")));
     let (_, reply, fds) = hand_over(&missing).await;
-    assert!(is_use_read_file(&reply), "{reply:?}");
+    let error = fetch_error(&reply);
+    assert_eq!(
+        tonic::Code::from(error.code),
+        tonic::Code::NotFound,
+        "{error:?}"
+    );
     assert!(fds.is_empty());
+    assert_eq!(fixture.calls(), 1);
 
     fixture.cache.close();
     let (_, reply, fds) = hand_over(&fixture.source(&id)).await;
+    let error = fetch_error(&reply);
+    assert_eq!(
+        tonic::Code::from(error.code),
+        tonic::Code::Unavailable,
+        "{error:?}"
+    );
+    assert!(fds.is_empty());
+}
+
+/// A cached file found at the start that its first check cannot open (here:
+/// no permission; in production, out of descriptors) gets `use_read_file`:
+/// its content was fetched, and `ReadFile` checks it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_answers_use_read_file_when_the_check_cannot_open_the_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if jj_daemon_api::endpoint::euid() == 0 {
+        return; // root opens any file.
+    }
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let mut fixture = Fixture::new(fake).await;
+    read_through_daemon(&fixture.source(&id), 0, None)
+        .await
+        .unwrap();
+    let path = fixture
+        .cache
+        .ensure(&fixture.key(&id), None, |_| panic!("no download"))
+        .await
+        .unwrap()
+        .path
+        .clone();
+    fixture.cache.close();
+    fixture.cache.finish(Duration::from_secs(5)).await;
+    fixture.reopen();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (_, reply, fds) = hand_over(&fixture.source(&id)).await;
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
     assert!(is_use_read_file(&reply), "{reply:?}");
     assert!(fds.is_empty());
+    assert_eq!(fixture.calls(), 1);
 }
 
 /// A request for a workspace jj-daemon does not serve has no route:
@@ -1855,7 +1911,7 @@ async fn test_content_socket_unpins_when_jjfsd_goes_away() {
         let timeout = crate::vfs::content_socket::CALL_TIMEOUT;
         crate::vfs::content_socket::open(route, &source, &daemon_end, timeout)
             .await
-            .map(|opened| opened.is_some())
+            .map(|opened| matches!(opened, Ok(Some(_))))
     });
     let pins = || fixture.cache.entry(&key).map_or(0, |(_, pins, _)| pins);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

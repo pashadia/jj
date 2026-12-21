@@ -25,11 +25,15 @@
 //!   [`MAX_CONNECTIONS`] at once, more are closed at accept. One request per
 //!   connection, each frame under [`CALL_TIMEOUT`].
 //! * **Answer.** The calls `ReadFile` makes: the route, then `ensure`, with a
-//!   `pending` frame at each tick in which the download moved. Any failure
-//!   is `use_read_file`, so `ReadFile` reports the error or serves the file
-//!   another way. A file that can't be opened is invalidated and asked for
-//!   once more, unless the error says nothing about the file (a lack of
-//!   descriptors, say).
+//!   `pending` frame at each tick in which the download moved. A failed
+//!   `ensure` of a jj-server file is `error` with its status, which jjfsd
+//!   fails the read with: `ReadFile` would fail the same way after waiting
+//!   for a second download. Every failure that `ReadFile` can get past is
+//!   `use_read_file`: any on a local Git file, which `ReadFile` reads from
+//!   Git, a check that could not open a cached file, which `ReadFile` makes
+//!   again, and any failure outside `ensure`. A file that can't be opened is
+//!   invalidated and asked for once more, unless the error says nothing about
+//!   the file (a lack of descriptors, say).
 //! * **Lifetime.** jj-daemon keeps nothing: the pin ends once the file is
 //!   open, and the descriptor keeps the bytes readable after an eviction,
 //!   outside the cache's byte budget, until jjfsd closes it.
@@ -47,6 +51,7 @@ use std::time::Duration;
 
 use jj_daemon_api::endpoint;
 use jj_lib::backend::FileId;
+use jj_server_lib::backend::JjServerBackend;
 use jjfsd_proto::content;
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::open_content_response::Reply;
@@ -54,6 +59,7 @@ use tokio::net::UnixListener;
 use tokio::net::UnixStream;
 
 use super::blocking;
+use super::content_cache::ContentCache;
 use super::objects;
 use super::objects::Route;
 use super::objects::Source;
@@ -194,22 +200,37 @@ pub(super) async fn handle(
     .await;
     let opened = match routed {
         Ok((source, Some(route))) => open(route, &source, stream, timeout).await?,
-        _ => None,
+        _ => Ok(None),
     };
     answer(stream, opened, &daemon, timeout).await
 }
 
-/// Sends the terminal reply: `file` with the descriptor, or
-/// `use_read_file`.
+/// Sends the terminal reply: `file` with the descriptor, `use_read_file`,
+/// or `error` when the content could not be fetched.
 pub(super) async fn answer(
     stream: &UnixStream,
-    opened: Option<(std::fs::File, u64)>,
+    opened: Result<Option<(std::fs::File, u64)>, tonic::Status>,
     daemon: &Daemon,
     timeout: Duration,
 ) -> io::Result<()> {
-    let Some((file, size)) = opened else {
-        let reply = reply(Reply::UseReadFile(v1alpha::OpenContentUseReadFile {}));
-        return within(timeout, content::write_frame(stream, &reply, None)).await;
+    let (file, size) = match opened {
+        Ok(Some(opened)) => opened,
+        Ok(None) => {
+            let reply = reply(Reply::UseReadFile(v1alpha::OpenContentUseReadFile {}));
+            return within(timeout, content::write_frame(stream, &reply, None)).await;
+        }
+        Err(status) => {
+            let mut message = status.message();
+            if message.len() > content::MAX_ERROR_MESSAGE_BYTES {
+                let end = message.floor_char_boundary(content::MAX_ERROR_MESSAGE_BYTES);
+                message = &message[..end];
+            }
+            let reply = reply(Reply::Error(v1alpha::OpenContentError {
+                code: status.code() as i32,
+                message: message.to_owned(),
+            }));
+            return within(timeout, content::write_frame(stream, &reply, None)).await;
+        }
     };
     let reply = reply(Reply::File(v1alpha::OpenContentFile { size }));
     within(
@@ -227,13 +248,14 @@ fn reply(reply: Reply) -> v1alpha::OpenContentResponse {
 
 /// The cached file of `source`, open read-only, and its size: waits for it
 /// as `ReadFile` does, sending `pending` at each tick in which the download
-/// moved. `None` when it cannot be handed over.
+/// moved. `None` when it cannot be handed over; the status of `ensure` when
+/// the content could not be fetched.
 pub(super) async fn open(
     route: Route,
     source: &Source,
     stream: &UnixStream,
     timeout: Duration,
-) -> io::Result<Option<(std::fs::File, u64)>> {
+) -> io::Result<Result<Option<(std::fs::File, u64)>, tonic::Status>> {
     let Route {
         cache,
         key,
@@ -274,8 +296,18 @@ pub(super) async fn open(
                 }
             }
         };
-        let Ok(ready) = ready else {
-            return Ok(None);
+        let ready = match ready {
+            Ok(ready) => ready,
+            // `ReadFile` serves a local Git file from Git when the cache
+            // can't give it (a full disk, say), and checks a cached file
+            // again: no descriptor, but nothing that fails the read.
+            Err(_) if source.store.backend_impl::<JjServerBackend>().is_none() => {
+                return Ok(Ok(None));
+            }
+            Err(status) if status.message() == ContentCache::UNCHECKED => return Ok(Ok(None)),
+            // `ReadFile` would fail with the same status, after waiting for
+            // the content again.
+            Err(status) => return Ok(Err(status)),
         };
         // `ready` pins the file until the open is done.
         let opened = tokio::task::spawn_blocking({
@@ -299,9 +331,9 @@ pub(super) async fn open(
         .await
         .map_err(io::Error::other)?;
         match opened {
-            Opened::File(file, size) => return Ok(Some((file, size))),
+            Opened::File(file, size) => return Ok(Ok(Some((file, size)))),
             Opened::Invalidated if !retried => retried = true,
-            Opened::Not | Opened::Invalidated => return Ok(None),
+            Opened::Not | Opened::Invalidated => return Ok(Ok(None)),
         }
     }
 }

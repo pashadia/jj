@@ -4533,7 +4533,7 @@ dependencies = [
 [[package]]
 name = "jjfsd-proto"
 version = "0.1.0"
-source = "git+https://github.com/jj-vcs/jj-vfs?rev=673a549a94d0b54c34a48a02e4fddaf0d17f93b5#673a549a94d0b54c34a48a02e4fddaf0d17f93b5"
+source = "git+https://github.com/jj-vcs/jj-vfs?rev=304368b4c4749c97aefda3b0d581a35415ec099c#304368b4c4749c97aefda3b0d581a35415ec099c"
 dependencies = [
  "prost 0.14.6",
  "rustix",
