@@ -1003,10 +1003,13 @@ impl Download {
     }
 
     fn fail(&mut self, status: Status) {
-        self.leave(status);
+        // The file goes first: a file renamed into `files/` by a publish
+        // that then found the cache closing must be gone before the entry
+        // stops being `Downloading`, which `ContentCache::finish` waits for.
         if let Some(tmp) = self.tmp.take() {
             fs::remove_file(tmp).ok();
         }
+        self.leave(status);
         self.cache.remove(&self.key, &self.shared);
     }
 
