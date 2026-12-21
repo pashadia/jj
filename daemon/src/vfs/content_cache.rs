@@ -990,9 +990,11 @@ impl Download {
             };
             slot.state = State::Leaving;
             self.left.store(true, Ordering::Release);
+            // In the same critical section: a request that finds the entry
+            // `Leaving` finds the outcome too.
+            self.shared.outcome.send_replace(Some(Err(status.clone())));
             status
         };
-        self.shared.outcome.send_replace(Some(Err(status.clone())));
         Some(status)
     }
 
@@ -1013,9 +1015,12 @@ impl Download {
         if self.left.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(slot) = self.cache.lock().slot_mut(&self.key, &self.shared) {
+        let mut inner = self.cache.lock();
+        if let Some(slot) = inner.slot_mut(&self.key, &self.shared) {
             slot.state = State::Leaving;
         }
+        // In the same critical section: a request that finds the entry
+        // `Leaving` finds the outcome too.
         self.shared.outcome.send_replace(Some(Err(status)));
     }
 
@@ -1030,13 +1035,11 @@ impl Download {
     }
 
     fn fail(&mut self, status: Status) {
-        // The file goes first: a file renamed into `files/` by a publish
-        // that then found the cache closing must be gone before the entry
-        // stops being `Downloading`, which `ContentCache::finish` waits for.
+        // Readers get the error before the file is deleted.
+        self.leave(status);
         if let Some(tmp) = self.tmp.take() {
             fs::remove_file(tmp).ok();
         }
-        self.leave(status);
         self.cache.remove(&self.key, &self.shared);
     }
 
@@ -1079,9 +1082,11 @@ impl Download {
         let replaced = {
             let mut inner = self.cache.lock();
             if inner.closing {
-                // Closed since the check above: the file goes with the entry.
+                // Closed since the check above. A file renamed into `files/`
+                // must be gone before the entry stops being `Downloading`,
+                // which `ContentCache::finish` waits for.
                 drop(inner);
-                self.tmp = Some(path);
+                fs::remove_file(&path).ok();
                 return Err(Status::unavailable("jj-daemon is stopping"));
             }
             let slot = inner
