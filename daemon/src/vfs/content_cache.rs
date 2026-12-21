@@ -695,13 +695,20 @@ impl ContentCache {
         let cache = self.clone();
         let (key, shared) = (pin.key.clone(), pin.shared.clone());
         tokio::task::spawn_blocking(move || {
-            let matches = file_matches(&path, &key.1, size, &shared.progress, &|| false);
+            let closed = || *cache.closed.borrow();
+            let matches = file_matches(&path, &key.1, size, &shared.progress, &closed);
             let leaving = {
                 let mut inner = cache.lock();
                 match inner.slot_mut(&key, &shared) {
                     Some(slot) if slot.state == State::Ready => {
                         slot.checking = false;
-                        if matches.as_ref().is_ok_and(|matches| *matches) {
+                        if matches
+                            .as_ref()
+                            .is_err_and(|err| err.kind() == io::ErrorKind::Interrupted)
+                        {
+                            // Stopped at close: left unchecked.
+                            false
+                        } else if matches.as_ref().is_ok_and(|matches| *matches) {
                             slot.verified = true;
                             false
                         } else {

@@ -501,6 +501,50 @@ async fn test_concurrent_first_reads_check_the_file_once() {
     assert_eq!(cache.progress(&k), content.len() as u64, "bytes hashed");
 }
 
+/// The first-read check of a cached file stops when the cache closes: it
+/// leaves the file unchecked (not removed), and lets go of the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_first_read_check_stops_when_the_cache_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let content: Vec<u8> = (0..256 << 20).map(|i: u32| (i % 251) as u8).collect();
+    let k = key_of("a", &content);
+    let path = {
+        let cache = open(dir.path());
+        let starts = AtomicUsize::new(0);
+        let ready = cache
+            .ensure(&k, None, writes(&content, &starts))
+            .await
+            .unwrap();
+        let path = ready.path.clone();
+        drop(ready);
+        cache.close();
+        cache.finish(Duration::from_secs(5)).await;
+        path
+    };
+    let cache = open(dir.path());
+    let read = tokio::spawn({
+        let cache = cache.clone();
+        let k = k.clone();
+        async move {
+            cache
+                .ensure(&k, None, |_| panic!("no download"))
+                .await
+                .err()
+        }
+    });
+    until("the check started", || cache.progress(&k) > 0).await;
+
+    cache.close();
+
+    assert!(read.await.unwrap().is_some());
+    until("the check let go of the cache", || {
+        Arc::strong_count(&cache) == 1
+    })
+    .await;
+    assert!(cache.progress(&k) < content.len() as u64, "hashed it all");
+    assert!(path.exists());
+}
+
 /// Checking a downloaded file stops when the cache closes, so that a slow
 /// check doesn't hold up the stop.
 #[tokio::test]
