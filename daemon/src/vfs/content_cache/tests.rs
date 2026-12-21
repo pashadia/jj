@@ -461,6 +461,46 @@ async fn test_interleaved_reads_keep_their_transient_files() {
     );
 }
 
+/// Concurrent first reads of a file found at the start check it once; the
+/// others wait for that check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_first_reads_check_the_file_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let content: Vec<u8> = (0..32 << 20).map(|i: u32| (i % 251) as u8).collect();
+    let k = key_of("a", &content);
+    {
+        let cache = open(dir.path());
+        let starts = AtomicUsize::new(0);
+        drop(
+            cache
+                .ensure(&k, None, writes(&content, &starts))
+                .await
+                .unwrap(),
+        );
+        cache.close();
+        cache.finish(Duration::from_secs(5)).await;
+    }
+    let cache = open(dir.path());
+
+    let reads: Vec<_> = (0..4)
+        .map(|_| {
+            let cache = cache.clone();
+            let k = k.clone();
+            tokio::spawn(async move {
+                cache
+                    .ensure(&k, None, |_| panic!("no download"))
+                    .await
+                    .map(|ready| ready.hit)
+            })
+        })
+        .collect();
+    for read in reads {
+        assert!(read.await.unwrap().unwrap());
+    }
+
+    assert_eq!(cache.progress(&k), content.len() as u64, "bytes hashed");
+}
+
 /// Checking a downloaded file stops when the cache closes, so that a slow
 /// check doesn't hold up the stop.
 #[tokio::test]

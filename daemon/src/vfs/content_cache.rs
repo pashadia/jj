@@ -165,6 +165,8 @@ struct Shared {
     wake: Notify,
     /// The bytes downloaded, or checked against the id, so far.
     progress: AtomicU64,
+    /// Set when the check of a `Ready` entry's file found at the start ends.
+    checked: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -174,6 +176,7 @@ impl Shared {
             gone: watch::Sender::new(false),
             wake: Notify::new(),
             progress: AtomicU64::new(0),
+            checked: watch::Sender::new(false),
         })
     }
 
@@ -211,6 +214,9 @@ struct Slot {
     /// Whether the file of a `Ready` entry was checked against its id in
     /// this session.
     verified: bool,
+    /// Whether a request checks the file of an unverified `Ready` entry:
+    /// the others wait for that check.
+    checking: bool,
     /// Whether the download stops when no pin is left. A download started
     /// without a known size runs to its end: `StatFile` waits for it with
     /// no empty chunks, so jjfsd may give up, and its retry then finds the
@@ -532,8 +538,10 @@ impl ContentCache {
         start: impl Fn(Download),
     ) -> Result<Ready, Status> {
         enum Step {
-            /// The entry is ready; the flag says whether it was verified.
-            Hit(Pin, PathBuf, u64, bool),
+            Hit(Pin, PathBuf, u64),
+            /// The entry is ready but unverified: wait for its check, which
+            /// this request starts if it holds the file and size.
+            Check(Pin, Option<(PathBuf, u64)>),
             Join(Pin),
             Start(Pin, Download),
             /// The entry is leaving.
@@ -554,8 +562,15 @@ impl ContentCache {
                         slot.pins += 1;
                         let pin = self.pin(key, &slot.shared);
                         match (slot.state, slot.size) {
+                            (State::Ready, Some(size)) if slot.verified => {
+                                Step::Hit(pin, slot.path.clone(), size)
+                            }
                             (State::Ready, Some(size)) => {
-                                Step::Hit(pin, slot.path.clone(), size, slot.verified)
+                                let start = (!slot.checking).then(|| {
+                                    slot.checking = true;
+                                    (slot.path.clone(), size)
+                                });
+                                Step::Check(pin, start)
                             }
                             _ => Step::Join(pin),
                         }
@@ -575,6 +590,7 @@ impl ContentCache {
                                 transient: false,
                                 path: PathBuf::new(),
                                 verified: false,
+                                checking: false,
                                 stop_unpinned: known_size.is_some(),
                             },
                         );
@@ -592,11 +608,22 @@ impl ContentCache {
                 }
             };
             let pin = match step {
-                Step::Hit(pin, path, size, verified) => {
-                    if !verified && !self.verify(&pin, &path, size).await {
-                        // Gone: the next turn downloads it again.
-                        continue;
+                Step::Check(pin, start) => {
+                    if let Some((path, size)) = start {
+                        self.start_check(&pin, path, size);
                     }
+                    let mut closed = self.closed.subscribe();
+                    let mut checked = pin.shared.checked.subscribe();
+                    tokio::select! {
+                        _ = checked.wait_for(|checked| *checked) => {}
+                        _ = closed.wait_for(|closed| *closed) => {
+                            return Err(Status::unavailable("jj-daemon is stopping"));
+                        }
+                    }
+                    // Verified, or gone: the next turn finds out which.
+                    continue;
+                }
+                Step::Hit(pin, path, size) => {
                     return Ok(Ready {
                         pin,
                         path,
@@ -637,35 +664,43 @@ impl ContentCache {
     }
 
     /// Checks the file at `path`, of `pin`'s entry, against its id, on the
-    /// blocking pool. Marks the entry verified if it matches; else removes
-    /// the file and the entry, and returns false.
-    async fn verify(self: &Arc<Self>, pin: &Pin, path: &Path, size: u64) -> bool {
-        let matches = tokio::task::spawn_blocking({
-            let path = path.to_owned();
-            let id = pin.key.1.clone();
-            let shared = pin.shared.clone();
-            move || file_matches(&path, &id, size, &shared.progress, &|| false)
-        })
-        .await
-        .unwrap_or_else(|err| Err(io::Error::other(err)));
-        match matches {
-            Ok(true) => {
-                if let Some(slot) = self.lock().slot_mut(&pin.key, &pin.shared) {
-                    slot.verified = true;
+    /// blocking pool, whether or not the request still waits. Marks the
+    /// entry verified if it matches and is still `Ready`; removes the file
+    /// and the entry if it doesn't match. Then wakes the requests that wait.
+    fn start_check(self: &Arc<Self>, pin: &Pin, path: PathBuf, size: u64) {
+        let cache = self.clone();
+        let (key, shared) = (pin.key.clone(), pin.shared.clone());
+        tokio::task::spawn_blocking(move || {
+            let matches = file_matches(&path, &key.1, size, &shared.progress, &|| false);
+            let leaving = {
+                let mut inner = cache.lock();
+                match inner.slot_mut(&key, &shared) {
+                    Some(slot) if slot.state == State::Ready => {
+                        slot.checking = false;
+                        if matches.as_ref().is_ok_and(|matches| *matches) {
+                            slot.verified = true;
+                            false
+                        } else {
+                            slot.state = State::Leaving;
+                            true
+                        }
+                    }
+                    // Invalidated meanwhile.
+                    _ => false,
                 }
-                true
-            }
-            matches => {
+            };
+            if leaving {
                 let why = matches.map_or_else(|err| err.to_string(), |_| "wrong content".into());
                 eprintln!(
                     "jj-daemon: {} of the content cache doesn't match its id ({why}); downloading \
                      it again",
                     path.display()
                 );
-                self.invalidate_pin(pin);
-                false
+                fs::remove_file(&path).ok();
+                cache.remove(&key, &shared);
             }
-        }
+            shared.checked.send_replace(true);
+        });
     }
 
     /// Removes the file of `ready`, which could not be read, if it is still
@@ -1117,6 +1152,7 @@ fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
                         transient: false,
                         path,
                         verified: false,
+                        checking: false,
                         stop_unpinned: false,
                     },
                 );
