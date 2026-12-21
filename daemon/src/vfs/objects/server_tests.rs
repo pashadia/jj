@@ -925,6 +925,47 @@ async fn test_a_waiting_read_sends_empty_chunks() {
     assert_eq!(read, content);
 }
 
+/// A download that writes at 2.9 s and 12.4 s, 9.5 s apart, keeps a read
+/// going with the real tick: jjfsd, which gives each message 10 s, gets one
+/// within 10 s of the last.
+#[tokio::test(start_paused = true)]
+async fn test_a_moving_download_gets_replies_within_jjfsds_deadline() {
+    use std::sync::atomic::AtomicU64;
+
+    let progress = Arc::new(AtomicU64::new(0));
+    let wait = {
+        let progress = progress.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(2900)).await;
+            progress.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(9500)).await;
+            progress.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(9500)).await;
+        }
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let waiter = tokio::spawn(async move {
+        super::wait_with_keepalive(
+            wait,
+            crate::vfs::content_cache::TICK,
+            || progress.load(Ordering::SeqCst),
+            &tx,
+        )
+        .await
+    });
+
+    let mut replies = 0;
+    while let Some(reply) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("no reply for 10 s")
+    {
+        reply.unwrap();
+        replies += 1;
+    }
+    assert!(waiter.await.unwrap().is_some());
+    assert_eq!(replies, 2);
+}
+
 /// While jj-server sends nothing, a waiting read sends no empty chunks
 /// either, so that jjfsd's own deadline ends it.
 #[tokio::test(flavor = "multi_thread")]

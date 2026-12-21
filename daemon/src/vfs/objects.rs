@@ -749,30 +749,12 @@ pub(super) async fn serve_cached(
     }
     let mut retried = false;
     loop {
-        let ready = {
-            let ensure = cache.ensure(&key, known_size, start_download(&source));
-            let mut ensure = std::pin::pin!(ensure);
-            let mut tick =
-                tokio::time::interval_at(tokio::time::Instant::now() + cache.tick(), cache.tick());
-            let mut progress = cache.progress(&key);
-            loop {
-                tokio::select! {
-                    ready = &mut ensure => break ready,
-                    // jjfsd went away: dropping `ensure` unpins.
-                    () = tx.closed() => return,
-                    _ = tick.tick() => {
-                        let now = cache.progress(&key);
-                        if now == progress {
-                            continue;
-                        }
-                        progress = now;
-                        let empty = v1alpha::ReadFileResponse { data: vec![] };
-                        if tx.send(Ok(empty)).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
+        let ensure = cache.ensure(&key, known_size, start_download(&source));
+        // jjfsd went away: dropping `ensure` unpins.
+        let Some(ready) =
+            wait_with_keepalive(ensure, cache.tick(), || cache.progress(&key), &tx).await
+        else {
+            return;
         };
         let ready = match ready {
             Ok(ready) => ready,
@@ -839,6 +821,37 @@ pub(super) async fn serve_cached(
                 cache.invalidate(&ready);
                 tx.send(Err(status)).await.ok();
                 return;
+            }
+        }
+    }
+}
+
+/// Waits for `wait`, sending `tx` an empty chunk at the end of every `tick`
+/// in which `progress` grew, so that jjfsd doesn't give up on a download
+/// that moves but does on one that doesn't. `None` if jjfsd went away.
+pub(super) async fn wait_with_keepalive<T>(
+    wait: impl Future<Output = T>,
+    tick: Duration,
+    progress: impl Fn() -> u64,
+    tx: &tokio::sync::mpsc::Sender<Result<v1alpha::ReadFileResponse, Status>>,
+) -> Option<T> {
+    let mut wait = std::pin::pin!(wait);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
+    let mut last = progress();
+    loop {
+        tokio::select! {
+            done = &mut wait => return Some(done),
+            () = tx.closed() => return None,
+            _ = ticks.tick() => {
+                let now = progress();
+                if now == last {
+                    continue;
+                }
+                last = now;
+                let empty = v1alpha::ReadFileResponse { data: vec![] };
+                if tx.send(Ok(empty)).await.is_err() {
+                    return None;
+                }
             }
         }
     }

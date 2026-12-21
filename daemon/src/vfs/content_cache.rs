@@ -91,9 +91,10 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const SETUP_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often a request that waits for a download sends an empty chunk, if
-/// the download made progress since the last one: jjfsd gives each chunk
-/// 10 s.
-const TICK: Duration = Duration::from_secs(3);
+/// the download made progress since the last one. jjfsd gives each message
+/// 10 s, so a download whose bytes come less than 10 s apart must be
+/// answered within well under 10 s of each: at most one tick late.
+pub(crate) const TICK: Duration = Duration::from_millis(500);
 
 /// How many of the newest transient files stay after their last reader.
 const KEPT_TRANSIENTS: usize = 4;
