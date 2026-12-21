@@ -36,6 +36,15 @@ fn key_of(namespace: &str, content: &[u8]) -> Key {
     (namespace.to_owned(), FileId::new(id.as_bytes().to_vec()))
 }
 
+/// Waits up to 5 s for `done`: files are removed on the blocking pool.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// A `start` that downloads `content` at once, and counts its downloads.
 fn writes<'a>(content: &'a [u8], starts: &'a AtomicUsize) -> impl Fn(Download) + 'a {
     move |mut download| {
@@ -107,7 +116,7 @@ async fn test_a_late_invalidate_leaves_the_new_file() {
         .unwrap();
 
     cache.invalidate(&first);
-    assert_eq!(cache.entry(&key), None);
+    until("the entry is gone", || cache.entry(&key).is_none()).await;
     assert!(!second.path.exists());
     let fresh = cache
         .ensure(&key, None, writes(b"y", &starts))
@@ -297,7 +306,7 @@ async fn test_an_unusable_directory_falls_back_to_a_temporary_cache() {
     drop(ready);
     cache.close();
     drop(cache);
-    assert!(!root.exists());
+    until("the temporary directory is gone", || !root.exists()).await;
 }
 
 /// One jj-daemon at a time uses a cache directory.
@@ -412,8 +421,8 @@ async fn test_close_removes_the_newest_transient_file() {
     drop(ready);
     assert!(path.exists(), "the newest transient file is kept");
     cache.close();
-    assert!(!path.exists());
-    assert_eq!(cache.entry(&key("a", 1)), None);
+    until("the file is gone", || !path.exists()).await;
+    until("the entry is gone", || cache.entry(&key("a", 1)).is_none()).await;
 }
 
 /// Without the cache, readers that take turns on two files download each

@@ -408,7 +408,8 @@ pub(super) struct Source {
 /// The name of the content cache's namespace for `store`'s backing
 /// repository: the jj-server repository, or the Git repository. `None` for
 /// other backends, whose files are never cached. File ids are content
-/// hashes, checked on every download, so a namespace only keeps
+/// hashes (jj-server downloads are checked against them, and so is a cached
+/// file at its first read after a start), so a namespace only keeps
 /// repositories apart.
 fn namespace_of(store: &Store) -> Option<String> {
     let name = if let Some(server) = store.backend_impl::<JjServerBackend>() {

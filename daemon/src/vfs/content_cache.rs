@@ -319,8 +319,8 @@ impl Drop for Pin {
             }
         };
         if let Some(path) = leaving {
-            fs::remove_file(path).ok();
-            self.cache.remove(&self.key, &self.shared);
+            self.cache
+                .remove_leaving(self.key.clone(), self.shared.clone(), path);
         }
     }
 }
@@ -639,7 +639,7 @@ impl ContentCache {
     /// Checks the file at `path`, of `pin`'s entry, against its id, on the
     /// blocking pool. Marks the entry verified if it matches; else removes
     /// the file and the entry, and returns false.
-    async fn verify(&self, pin: &Pin, path: &Path, size: u64) -> bool {
+    async fn verify(self: &Arc<Self>, pin: &Pin, path: &Path, size: u64) -> bool {
         let matches = tokio::task::spawn_blocking({
             let path = path.to_owned();
             let id = pin.key.1.clone();
@@ -671,11 +671,11 @@ impl ContentCache {
     /// Removes the file of `ready`, which could not be read, if it is still
     /// the entry's file. Of several requests that find the same file broken,
     /// one removes it.
-    pub(crate) fn invalidate(&self, ready: &Ready) {
+    pub(crate) fn invalidate(self: &Arc<Self>, ready: &Ready) {
         self.invalidate_pin(&ready.pin);
     }
 
-    fn invalidate_pin(&self, pin: &Pin) {
+    fn invalidate_pin(self: &Arc<Self>, pin: &Pin) {
         let Pin { key, shared, .. } = pin;
         let path = {
             let mut inner = self.lock();
@@ -687,8 +687,22 @@ impl ContentCache {
                 _ => return,
             }
         };
-        fs::remove_file(path).ok();
-        self.remove(key, shared);
+        self.remove_leaving(key.clone(), shared.clone(), path);
+    }
+
+    /// Deletes `path`, the file of `key`'s leaving entry, then removes the
+    /// entry: on the blocking pool if on a runtime, so that no async worker
+    /// waits for the file system.
+    fn remove_leaving(self: &Arc<Self>, key: Key, shared: Arc<Shared>, path: PathBuf) {
+        let cache = self.clone();
+        let remove = move || {
+            fs::remove_file(path).ok();
+            cache.remove(&key, &shared);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+            Err(_) => remove(),
+        }
     }
 
     /// Removes the leaving entry of `key`, if it is still `shared`'s, and
@@ -711,7 +725,7 @@ impl ContentCache {
     /// their requests end.
     /// The newest transient files go too, if no request reads them (else
     /// with their last reader).
-    pub(crate) fn close(&self) {
+    pub(crate) fn close(self: &Arc<Self>) {
         let newest: Vec<_> = {
             let mut inner = self.lock();
             inner.closing = true;
@@ -727,8 +741,7 @@ impl ContentCache {
         };
         self.closed.send_replace(true);
         for (key, shared, path) in newest {
-            fs::remove_file(path).ok();
-            self.remove(&key, &shared);
+            self.remove_leaving(key, shared, path);
         }
     }
 
