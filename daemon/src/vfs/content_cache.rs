@@ -252,6 +252,9 @@ pub(crate) struct ContentCache {
     closed: watch::Sender<bool>,
     /// Held while this jj-daemon uses `root`.
     _lock: fs::File,
+    /// The temporary directory `root` is in, for a fallback cache: removed
+    /// with the cache.
+    scratch: Option<tempfile::TempDir>,
 }
 
 /// A file ready to be read, pinned until this is dropped.
@@ -371,7 +374,54 @@ impl ContentCache {
             }),
             closed: watch::Sender::new(false),
             _lock: lock,
+            scratch: None,
         })
+    }
+
+    /// Opens the cache in `root`. If that fails, falls back to a cache that
+    /// keeps no files, in a new private temporary directory, so that
+    /// jj-server files can still be read; says so once. `Err` with why only
+    /// if neither can be opened.
+    pub(crate) fn open_or_fallback(
+        root: PathBuf,
+        options: ContentCacheOptions,
+    ) -> Result<Self, String> {
+        let err = match Self::open(root.clone(), options) {
+            Ok(cache) => return Ok(cache),
+            Err(err) => err,
+        };
+        let fallback = tempfile::Builder::new()
+            .prefix("jj-daemon-content-cache-")
+            .tempdir()
+            .and_then(|scratch| {
+                let options = ContentCacheOptions {
+                    persistent: false,
+                    ..options
+                };
+                let mut cache = Self::open(scratch.path().to_owned(), options)?;
+                cache.scratch = Some(scratch);
+                Ok(cache)
+            });
+        match fallback {
+            Ok(cache) => {
+                eprintln!(
+                    "jj-daemon: cannot use the content cache in {} ({err}); using a temporary one \
+                     in {}, which keeps no files",
+                    root.display(),
+                    cache.root.display()
+                );
+                Ok(cache)
+            }
+            Err(fallback_err) => {
+                let why = format!(
+                    "cannot use the content cache in {} ({err}), nor a temporary one \
+                     ({fallback_err})",
+                    root.display()
+                );
+                eprintln!("jj-daemon: {why}");
+                Err(why)
+            }
+        }
     }
 
     /// With other timeouts than [`STALL_TIMEOUT`] and [`TICK`]; the setup

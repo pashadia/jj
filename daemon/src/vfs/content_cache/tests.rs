@@ -275,6 +275,31 @@ async fn test_start_without_the_mark_drops_the_files() {
     assert_eq!(cache.entry(&key("a", 1)), None);
 }
 
+/// A cache directory that can't be used (here: another jj-daemon's) gives
+/// a cache that keeps no files, in a temporary directory that goes with it.
+#[tokio::test]
+async fn test_an_unusable_directory_falls_back_to_a_temporary_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let _other = open(dir.path());
+    let cache = Arc::new(
+        ContentCache::open_or_fallback(dir.path().to_owned(), ContentCacheOptions::default())
+            .unwrap(),
+    );
+    let root = cache.root().to_owned();
+    assert!(!root.starts_with(dir.path()), "{}", root.display());
+    let starts = AtomicUsize::new(0);
+    let x = key_of("a", b"x");
+
+    let ready = cache.ensure(&x, None, writes(b"x", &starts)).await.unwrap();
+
+    assert_eq!(fs::read(&ready.path).unwrap(), b"x");
+    assert_eq!(cache.entry(&x), Some((State::Ready, 1, true)));
+    drop(ready);
+    cache.close();
+    drop(cache);
+    assert!(!root.exists());
+}
+
 /// One jj-daemon at a time uses a cache directory.
 #[test]
 fn test_the_directory_is_locked() {

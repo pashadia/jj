@@ -176,19 +176,13 @@ pub async fn serve_with_options(
             // replace another one's socket.
             let cache_dir = ledger::content_cache_dir_for_registry(&registry_path);
             let daemon = Daemon::new(shutdown, ledger_dir, registry_path)?;
-            // Without its cache, jj-daemon still serves everything but
+            // Without any cache, jj-daemon still serves everything but
             // jj-server files' content.
-            let cache =
-                vfs::content_cache::ContentCache::open(cache_dir.clone(), options.content_cache)
-                    .map(Arc::new)
-                    .map_err(|err| {
-                        let why = format!(
-                            "cannot use the content cache in {}: {err}",
-                            cache_dir.display()
-                        );
-                        eprintln!("jj-daemon: {why}");
-                        why
-                    });
+            let cache = vfs::content_cache::ContentCache::open_or_fallback(
+                cache_dir,
+                options.content_cache,
+            )
+            .map(Arc::new);
             daemon.vfs.set_content_cache(cache);
             Ok((socket_lock, daemon))
         }
