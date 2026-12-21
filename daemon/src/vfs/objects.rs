@@ -572,12 +572,14 @@ async fn server_download(
         };
         let chunk = chunk.map_err(backend_status)?;
         written += chunk.len() as u64;
-        if let Some(size) = download.size()
-            && written > size
-        {
-            return Err(Status::internal(format!(
-                "jj-server sent more than the file's {size} bytes"
-            )));
+        if written > download.max_size() {
+            return Err(Status::internal(match download.size() {
+                Some(size) => format!("jj-server sent more than the file's {size} bytes"),
+                None => format!(
+                    "jj-server sent more than {} bytes of a file of unknown size",
+                    download.max_size()
+                ),
+            }));
         }
         file.write_all(&chunk)
             .await

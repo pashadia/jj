@@ -966,6 +966,39 @@ async fn test_a_moving_download_gets_replies_within_jjfsds_deadline() {
     assert_eq!(replies, 2);
 }
 
+/// A download whose size is unknown fails once jj-server sends more than
+/// the cap, rather than filling the disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_unknown_size_download_stops_at_the_cap() {
+    let content = content_of(1 << 20);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::new(fake).await;
+    let cache = Arc::new(
+        ContentCache::open(
+            fixture.dir.path().join("capped"),
+            ContentCacheOptions::default(),
+        )
+        .unwrap()
+        .with_timeouts(STALL, TICK)
+        .with_max_unknown_size(100 << 10),
+    );
+    fixture
+        .harness
+        .daemon()
+        .vfs
+        .set_content_cache(Ok(cache.clone()));
+
+    let err = read_through_daemon(&fixture.source(&id), 0, None)
+        .await
+        .unwrap_err();
+
+    assert!(err.message().contains("more than"), "{err}");
+    until("the entry is gone", || {
+        cache.entry(&fixture.key(&id)).is_none()
+    })
+    .await;
+}
+
 /// While jj-server sends nothing, a waiting read sends no empty chunks
 /// either, so that jjfsd's own deadline ends it.
 #[tokio::test(flavor = "multi_thread")]

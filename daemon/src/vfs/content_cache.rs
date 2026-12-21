@@ -96,6 +96,10 @@ const SETUP_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// answered within well under 10 s of each: at most one tick late.
 pub(crate) const TICK: Duration = Duration::from_millis(500);
 
+/// The most a jj-server download whose size is unknown may write: it is
+/// checked against its id only at the end.
+const MAX_UNKNOWN_SIZE: u64 = 16 << 30;
+
 /// How many of the newest transient files stay after their last reader.
 const KEPT_TRANSIENTS: usize = 4;
 
@@ -272,6 +276,7 @@ pub(crate) struct ContentCache {
     stall_timeout: Duration,
     setup_stall_timeout: Duration,
     tick: Duration,
+    max_unknown_size: u64,
     next_tmp: AtomicU64,
     inner: Mutex<Inner>,
     /// Set by [`Self::close`]: wakes the requests that wait for a leaving
@@ -392,6 +397,7 @@ impl ContentCache {
             stall_timeout: STALL_TIMEOUT,
             setup_stall_timeout: SETUP_STALL_TIMEOUT,
             tick: TICK,
+            max_unknown_size: MAX_UNKNOWN_SIZE,
             next_tmp: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 entries,
@@ -458,6 +464,13 @@ impl ContentCache {
         self.stall_timeout = stall_timeout;
         self.setup_stall_timeout = SETUP_STALL_TIMEOUT.min(stall_timeout);
         self.tick = tick;
+        self
+    }
+
+    /// With another cap than [`MAX_UNKNOWN_SIZE`].
+    #[cfg(test)]
+    pub(crate) fn with_max_unknown_size(mut self, bytes: u64) -> Self {
+        self.max_unknown_size = bytes;
         self
     }
 
@@ -887,6 +900,12 @@ impl Download {
     /// How long the download may wait for each chunk from the backend.
     pub(crate) fn stall_timeout(&self) -> Duration {
         self.cache.stall_timeout
+    }
+
+    /// The most bytes the download may write: its size if known, else a
+    /// cap.
+    pub(crate) fn max_size(&self) -> u64 {
+        self.size.unwrap_or(self.cache.max_unknown_size)
     }
 
     /// How long a jj-server download may wait for the call to answer.
