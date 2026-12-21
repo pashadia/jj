@@ -1697,9 +1697,33 @@ async fn test_content_socket_hands_over_a_cached_file_read_only() {
 }
 
 /// A file not cached yet is downloaded once, with `pending` frames while
-/// jjfsd waits, then handed over.
+/// jjfsd waits and the download moves, then handed over.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_content_socket_sends_pending_while_it_downloads() {
+    let content = content_of(20 << 16);
+    let (fake, id) = serving(&content);
+    let fixture = Fixture::with(
+        FakeServer {
+            chunk_delay: Duration::from_millis(50),
+            ..fake
+        },
+        ContentCacheOptions::default(),
+        STALL,
+        Duration::from_millis(50),
+    )
+    .await;
+    let source = fixture.source(&id);
+    let handed = hand_over(&source).await;
+    assert!(handed.0 >= 2, "{} pending frames", handed.0);
+    let file = handed_file(handed, content.len());
+    assert_eq!(read_whole(&file, content.len()), content);
+    assert_eq!(fixture.calls(), 1);
+}
+
+/// A download that doesn't move gets no `pending` frame: jjfsd gives up on
+/// it as it would on a silent `ReadFile`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_sends_no_pending_without_progress() {
     let content = content_of(1000);
     let (fake, id) = serving(&content);
     let held = held();
@@ -1714,14 +1738,34 @@ async fn test_content_socket_sends_pending_while_it_downloads() {
     )
     .await;
     let source = fixture.source(&id);
-    let handoff = tokio::spawn(async move { hand_over(&source).await });
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    let route = tokio::task::spawn_blocking({
+        let source = source.clone();
+        move || super::cache_route(&source)
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let wait = tokio::spawn(async move {
+        let timeout = crate::vfs::content_socket::CALL_TIMEOUT;
+        crate::vfs::content_socket::open(route, &source, &daemon_end, timeout).await
+    });
+
+    let frame = tokio::time::timeout(
+        Duration::from_millis(500),
+        jjfsd_proto::content::read_frame::<v1alpha::OpenContentResponse>(
+            &jjfsd_end,
+            jjfsd_proto::content::MAX_RESPONSE_BYTES,
+            1,
+        ),
+    )
+    .await;
+
+    assert!(frame.is_err(), "sent {frame:?}");
+    drop(jjfsd_end);
+    wait.await.unwrap().ok();
     held.add_permits(1);
-    let handed = handoff.await.unwrap();
-    assert!(handed.0 >= 2, "{} pending frames", handed.0);
-    let file = handed_file(handed, content.len());
-    assert_eq!(read_whole(&file, content.len()), content);
-    assert_eq!(fixture.calls(), 1);
 }
 
 /// A file jj-server doesn't have, and any request while the cache closes,

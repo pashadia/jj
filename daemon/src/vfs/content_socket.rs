@@ -25,10 +25,11 @@
 //!   [`MAX_CONNECTIONS`] at once, more are closed at accept. One request per
 //!   connection, each frame under [`CALL_TIMEOUT`].
 //! * **Answer.** The calls `ReadFile` makes: the route, then `ensure`, with a
-//!   `pending` frame at each tick. Any failure is `use_read_file`, so
-//!   `ReadFile` reports the error or serves the file another way. A file that
-//!   can't be opened is invalidated and asked for once more, unless the error
-//!   says nothing about the file (a lack of descriptors, say).
+//!   `pending` frame at each tick in which the download moved. Any failure
+//!   is `use_read_file`, so `ReadFile` reports the error or serves the file
+//!   another way. A file that can't be opened is invalidated and asked for
+//!   once more, unless the error says nothing about the file (a lack of
+//!   descriptors, say).
 //! * **Lifetime.** jj-daemon keeps nothing: the pin ends once the file is
 //!   open, and the descriptor keeps the bytes readable after an eviction,
 //!   outside the cache's byte budget, until jjfsd closes it.
@@ -225,8 +226,8 @@ fn reply(reply: Reply) -> v1alpha::OpenContentResponse {
 }
 
 /// The cached file of `source`, open read-only, and its size: waits for it
-/// as `ReadFile` does, sending `pending` at each tick. `None` when it cannot
-/// be handed over.
+/// as `ReadFile` does, sending `pending` at each tick in which the download
+/// moved. `None` when it cannot be handed over.
 pub(super) async fn open(
     route: Route,
     source: &Source,
@@ -245,6 +246,7 @@ pub(super) async fn open(
             let mut ensure = std::pin::pin!(ensure);
             let mut tick =
                 tokio::time::interval_at(tokio::time::Instant::now() + cache.tick(), cache.tick());
+            let mut last = cache.progress(&key);
             loop {
                 tokio::select! {
                     ready = &mut ensure => break ready,
@@ -256,7 +258,16 @@ pub(super) async fn open(
                             "jjfsd went away",
                         ));
                     }
+                    // Only a download that moves gets `pending`, as in
+                    // `ReadFile`: jjfsd gives up on one that doesn't. A new
+                    // entry (after a failed check) starts again from zero.
                     _ = tick.tick() => {
+                        let now = cache.progress(&key);
+                        let moved = now > last;
+                        last = now;
+                        if !moved {
+                            continue;
+                        }
                         let pending = reply(Reply::Pending(v1alpha::OpenContentPending {}));
                         within(timeout, content::write_frame(stream, &pending, None)).await?;
                     }
