@@ -36,3 +36,4 @@ mod second_mount_fetch;
 mod self_test;
 mod status_in_mount;
 mod unsupported_commands_in_mount;
+mod workspace_versions;

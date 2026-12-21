@@ -519,6 +519,13 @@ pub fn logged_lookups(log: &str, name: &str) -> usize {
         .count()
 }
 
+/// How many FUSE reads of inode `ino` a jjfsd log written with
+/// [`JJFSD_LOG_REQUESTS`] has (fuser 0.18: `ino 0x… READ fh …`).
+pub fn logged_reads(log: &str, ino: u64) -> usize {
+    let pattern = format!("ino {ino:#018x} READ fh ");
+    log.lines().filter(|line| line.contains(&pattern)).count()
+}
+
 /// [`jjfsd`] for one of several jjfsds of a test: `name` names the process
 /// and its log (`logs/<name>.log`), `log_filter` is its `RUST_LOG`.
 #[expect(clippy::too_many_arguments, reason = "jjfsd's flags, one each")]

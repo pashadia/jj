@@ -904,11 +904,17 @@ fn mount_problems(mount: &Path, expected: &Tree, previous: &Tree) -> Vec<String>
 
 /// Runs `call`, system calls in the mount, on its own thread: `None` if it
 /// has not returned within [`CALL_TIMEOUT`]. A thread left blocked in the
-/// mount returns when teardown stops jjfsd.
+/// mount returns when teardown stops jjfsd. A panic in `call` panics here.
 pub(crate) fn bounded<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || sender.send(call()));
-    receiver.recv_timeout(CALL_TIMEOUT).ok()
+    match receiver.recv_timeout(CALL_TIMEOUT) {
+        Ok(value) => Some(value),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("a call in the mount panicked (its message is above)")
+        }
+    }
 }
 
 /// An I/O error with its errno.

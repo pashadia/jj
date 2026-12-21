@@ -208,6 +208,9 @@ pub struct Stack {
     jjfsd_log: &'static str,
     observer: Option<Observer>,
     second: Option<Second>,
+    /// The name and jjfsd of each workspace [`Stack::add_workspace`]
+    /// mounted.
+    workspace_jjfsds: Vec<(String, ManagedChild)>,
     torn_down: bool,
     /// Dropped last: the temporary root outlives every process.
     pub ctx: Ctx,
@@ -267,6 +270,7 @@ impl Stack {
             jjfsd_log,
             observer: None,
             second: None,
+            workspace_jjfsds: Vec::new(),
             torn_down: false,
             ctx,
         };
@@ -361,16 +365,7 @@ impl Stack {
         .or_red();
         // The VFS working copy does not use the files `server clone` checked
         // out: delete them, so that nothing can serve them.
-        for entry in std::fs::read_dir(&backing).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_name() != ".jj" {
-                if entry.file_type().unwrap().is_dir() {
-                    std::fs::remove_dir_all(entry.path()).unwrap();
-                } else {
-                    std::fs::remove_file(entry.path()).unwrap();
-                }
-            }
-        }
+        delete_checkout(&backing);
         self.backing = Some(backing);
         self.daemon = Some(launch::daemon_serve(&self.ctx, &self.socket, &self.registry).or_red());
     }
@@ -472,6 +467,89 @@ impl Stack {
         .or_red();
         let jjfsd = second.jjfsd.insert(jjfsd);
         wait_for_mount(ctx, jjfsd, &second.mount, Settle::JjStatus);
+    }
+
+    /// Adds workspace `name` of the fixture repository at the fixture commit,
+    /// registers it with the running jj-daemon (`add-vfs`) and mounts it with
+    /// a jjfsd of its own at `<root>/mnt-ws-<name>`, which it returns once `jj
+    /// status` works there. One jj-daemon then serves several workspaces of
+    /// one repository, each with its own `@`. Teardown covers the jjfsd. Its
+    /// files are named `*-ws-<name>`, apart from [`Stack::start_second`]'s
+    /// `*-b`; its jjfsd logs every FUSE request
+    /// ([`Stack::workspace_jjfsd_log`]).
+    ///
+    /// Local backend: `jj workspace add` in the observer's directory, a plain
+    /// workspace of the backing repository. Server backend: `server clone`
+    /// creates the server's workspace record, as for `default`. Either way the
+    /// files checked out into `<root>/backing-ws-<name>` are deleted, as
+    /// `set_up_server` does for `server-ws`: nothing but the mount may serve
+    /// them.
+    pub fn add_workspace(&mut self, name: &str) -> PathBuf {
+        let root = self.ctx.root.clone();
+        let backing = root.join(format!("backing-ws-{name}"));
+        let mount = root.join(format!("mnt-ws-{name}"));
+        match self
+            .observer
+            .as_ref()
+            .expect("a started stack has an observer")
+        {
+            Observer::Local { dir } => {
+                let output = launch::jj(
+                    &self.ctx,
+                    dir,
+                    [
+                        "workspace",
+                        "add",
+                        "--name",
+                        name,
+                        "-r",
+                        &self.fixture_commit,
+                        backing.to_str().unwrap(),
+                    ],
+                    launch::COMMAND_TIMEOUT,
+                );
+                assert!(output.success(), "{}", output.describe());
+            }
+            Observer::Server { url, .. } => launch::create_server_workspace(
+                &self.ctx,
+                url,
+                REPOSITORY_ID,
+                name,
+                fixture::BOOKMARK,
+                &backing,
+            )
+            .or_red(),
+        }
+        delete_checkout(&backing);
+        launch::daemon_add_vfs(
+            &self.ctx,
+            &self.registry,
+            REPOSITORY_ID,
+            name,
+            &mount,
+            &backing,
+        )
+        .or_red();
+        let mut jjfsd = launch::jjfsd_as(
+            &self.ctx,
+            &format!("jjfsd-ws-{name}"),
+            &self.socket,
+            REPOSITORY_ID,
+            name,
+            &mount,
+            &root.join(format!("jjfsd-state-ws-{name}")),
+            launch::JJFSD_LOG_REQUESTS,
+        )
+        .or_red();
+        wait_for_mount(&self.ctx, &mut jjfsd, &mount, Settle::JjStatus);
+        self.workspace_jjfsds.push((name.to_owned(), jjfsd));
+        mount
+    }
+
+    /// The log of the jjfsd of workspace `name` ([`Stack::add_workspace`]),
+    /// with a line for every FUSE request ([`launch::JJFSD_LOG_REQUESTS`]).
+    pub fn workspace_jjfsd_log(&self, name: &str) -> PathBuf {
+        self.ctx.logs.join(format!("jjfsd-ws-{name}.log"))
     }
 
     /// Makes `backing-b`, the second jj-daemon's backing: a second
@@ -1022,9 +1100,11 @@ impl Stack {
             Some(second) => (second.jjfsd.take(), second.daemon.take()),
             None => (None, None),
         };
+        let workspace_jjfsds = std::mem::take(&mut self.workspace_jjfsds);
         let managed: Vec<u32> = [&self.jjfsd, &self.daemon, &second_jjfsd, &second_daemon]
             .into_iter()
             .flatten()
+            .chain(workspace_jjfsds.iter().map(|(_, jjfsd)| jjfsd))
             .chain(self.server.as_ref().map(|server| &server.child))
             .map(ManagedChild::pid)
             .collect();
@@ -1034,7 +1114,13 @@ impl Stack {
             // pass below decides.
             eprintln!("teardown: alive after SIGKILL, before the stack stops: {survivors:?}");
         }
-        for mut jjfsd in self.jjfsd.take().into_iter().chain(second_jjfsd) {
+        for mut jjfsd in self
+            .jjfsd
+            .take()
+            .into_iter()
+            .chain(second_jjfsd)
+            .chain(workspace_jjfsds.into_iter().map(|(_, jjfsd)| jjfsd))
+        {
             jjfsd.stop(Duration::from_secs(10));
         }
         match mount::mounts_under(&root) {
@@ -1069,18 +1155,41 @@ impl Stack {
     }
 
     fn print_logs(&self) {
+        let workspaces = self
+            .workspace_jjfsds
+            .iter()
+            .map(|(name, _)| format!("jjfsd-ws-{name}.log"));
         for name in [
             "jj-server.log",
             "jj-daemon.log",
             "jjfsd.log",
             "jj-daemon-b.log",
             "jjfsd-b.log",
-        ] {
-            if self.ctx.logs.join(name).exists() {
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(workspaces)
+        {
+            if self.ctx.logs.join(&name).exists() {
                 eprintln!(
                     "--- {name}, last lines ---\n{}",
-                    launch::log_tail(&self.ctx, name, 40)
+                    launch::log_tail(&self.ctx, &name, 40)
                 );
+            }
+        }
+    }
+}
+
+/// Deletes everything in the local workspace `dir` but `.jj`: a VFS working
+/// copy does not use the checked-out files, and nothing may serve them.
+fn delete_checkout(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != ".jj" {
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                std::fs::remove_file(entry.path()).unwrap();
             }
         }
     }
