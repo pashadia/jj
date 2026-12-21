@@ -99,6 +99,9 @@ pub(crate) struct VfsState {
     /// How long `ListWorkspaces` waits for every workspace to load, if not
     /// `objects::LIST_WORKSPACES_TIMEOUT`. Set by tests.
     pub(crate) list_workspaces_timeout: Mutex<Option<std::time::Duration>>,
+    /// The `ListWorkspaces` loads that may run at once, across calls. A load
+    /// holds its slot until it ends, also after its call has answered.
+    pub(crate) list_workspaces_slots: objects::LoadSlots,
     /// The environment jj-daemon resolves configuration with for its own
     /// work in VFS workspaces (loading stores; later, snapshots that jjfsd
     /// asks for). It starts as jj-daemon's own environment and follows the

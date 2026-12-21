@@ -239,8 +239,19 @@ impl<'a> Sizes<'a> {
 /// jjfsd's deadline for the whole call.
 const READ_TREE_LOOKUP_BUDGET: Duration = Duration::from_millis(1500);
 
-/// How many workspaces `ListWorkspaces` loads at once.
+/// How many workspaces `ListWorkspaces` loads at once, across calls.
 const LIST_WORKSPACES_CONCURRENCY: usize = 16;
+
+/// The slots of [`LIST_WORKSPACES_CONCURRENCY`].
+pub(crate) struct LoadSlots(Arc<tokio::sync::Semaphore>);
+
+impl Default for LoadSlots {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(
+            LIST_WORKSPACES_CONCURRENCY,
+        )))
+    }
+}
 
 /// How long `ListWorkspaces` waits for every workspace to load. A workspace
 /// not loaded by then is left out: jjfsd gives up on the whole call after
@@ -993,7 +1004,7 @@ impl VfsObjects for Services {
                 None => repositories.push(vec![(index, entry)]),
             }
         }
-        let slots = tokio::sync::Semaphore::new(LIST_WORKSPACES_CONCURRENCY);
+        let slots = self.0.vfs.list_workspaces_slots.0.clone();
         let timeout = self
             .0
             .vfs
@@ -1002,20 +1013,19 @@ impl VfsObjects for Services {
             .expect("timeout lock")
             .unwrap_or(LIST_WORKSPACES_TIMEOUT);
         let deadline = tokio::time::Instant::now() + timeout;
-        // The semaphore is per call: old jjfsds (which list every workspace)
-        // starting together run up to this many loads each.
-        //
         // The deadline drops only the wait: a load already on the blocking
-        // pool runs on, holding its thread, and may still write a merge of
-        // the operation heads. That merge adds an operation and replaces only
-        // the heads it merges, so it overwrites no newer state.
+        // pool runs on, holding its thread and its slot, and may still write
+        // a merge of the operation heads. That merge adds an operation and
+        // replaces only the heads it merges, so it overwrites no newer state.
+        // The slots are jj-daemon's, not the call's: loads that outlive their
+        // call keep later calls from starting more.
         let load = |(index, entry): (usize, Arc<registry::Entry>),
                     started: Option<Arc<tokio::sync::Notify>>| {
             let daemon = self.0.clone();
-            let slots = &slots;
+            let slots = slots.clone();
             async move {
                 let info = tokio::time::timeout_at(deadline, async {
-                    let _slot = slots.acquire().await.expect("never closed");
+                    let slot = slots.acquire_owned().await.expect("never closed");
                     // The answer may have gone already: start no load for it.
                     if tokio::time::Instant::now() >= deadline {
                         return Err(Status::deadline_exceeded("no slot before the deadline"));
@@ -1025,7 +1035,11 @@ impl VfsObjects for Services {
                     }
                     let entry = entry.clone();
                     // A panic is an error of this workspace only.
-                    blocking(move || workspace_info(&daemon, &entry)).await
+                    blocking(move || {
+                        let _slot = slot;
+                        workspace_info(&daemon, &entry)
+                    })
+                    .await
                 })
                 .await
                 .unwrap_or_else(|_| {

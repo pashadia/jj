@@ -312,6 +312,46 @@ async fn test_list_workspaces_leaves_out_a_hung_workspace() {
     assert!(elapsed < hang, "listing took {elapsed:?}");
 }
 
+/// A load that outlives its call keeps its slot: once hung loads hold every
+/// slot, a later call starts no more loads and leaves its workspaces out,
+/// until the hung loads end.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_hung_loads_keep_their_slots() {
+    let harness = Harness::new().await;
+    let timeout = Duration::from_secs(1);
+    *harness.daemon().vfs.list_workspaces_timeout.lock().unwrap() = Some(timeout);
+    let hang = timeout * 4;
+    for i in 1..=super::LIST_WORKSPACES_CONCURRENCY {
+        add_workspace(
+            &harness,
+            &format!("repo-{i}"),
+            "default",
+            harness.repo_loader_with_op_heads_faults(vec![OpHeadsFault::Slow(hang)]),
+            "default",
+        );
+    }
+    let start = std::time::Instant::now();
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert_eq!(listed, vec![], "the hung loads are left out");
+    let late = add_workspace(
+        &harness,
+        "repo-late",
+        "default",
+        harness.repo_loader_with_op_heads_faults(vec![]),
+        "default",
+    );
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert!(
+        start.elapsed() < hang,
+        "the second call ended at {:?}",
+        start.elapsed()
+    );
+    assert_eq!(listed, vec![], "no slot while the hung loads run");
+    tokio::time::sleep(hang.saturating_sub(start.elapsed()) + timeout / 2).await;
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert!(listed.contains(&late), "{listed:?}");
+}
+
 /// Two workspaces of a repository with divergent operation heads, on a
 /// store whose op-heads lock locks nothing (as jj-server's), merge them
 /// once: the second loads the first's merge. Loaded at once, each would
