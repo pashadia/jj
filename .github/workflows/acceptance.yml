@@ -8,6 +8,19 @@
 # job. The job summary shows the revisions built and every test's outcome.
 name: acceptance
 
+# A manual run is named after the revisions it was given, so a tool can find
+# the run for one exact set of commits: gcs-jj-infra's bin/deploy gives full
+# commit ids and looks for "acceptance server=<id> vfs=<id> fork=<id>". An
+# empty input keeps the pin and shows as "pin". Other runs keep GitHub's
+# default name (an empty run-name).
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && format(
+  'acceptance server={0} vfs={1} fork={2}',
+  inputs.jj_server_rev || 'pin',
+  inputs.jj_vfs_rev || 'pin',
+  inputs.fork_daemon_rev || 'pin'
+  ) || '' }}
+
 # Runs only when the harness, its CI or the workspace's dependencies change.
 # The pins live in this file, so a pin bump runs it too.
 on:
