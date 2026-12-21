@@ -29,6 +29,13 @@ fn key(namespace: &str, n: u8) -> Key {
     (namespace.to_owned(), FileId::new(vec![n; 20]))
 }
 
+/// The key of `content`, with its real id, in `namespace`.
+fn key_of(namespace: &str, content: &[u8]) -> Key {
+    let id =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content).unwrap();
+    (namespace.to_owned(), FileId::new(id.as_bytes().to_vec()))
+}
+
 /// A `start` that downloads `content` at once, and counts its downloads.
 fn writes<'a>(content: &'a [u8], starts: &'a AtomicUsize) -> impl Fn(Download) + 'a {
     move |mut download| {
@@ -154,17 +161,18 @@ async fn test_no_download_starts_after_close() {
 async fn test_start_finds_the_cached_files() {
     let dir = tempfile::tempdir().unwrap();
     let starts = AtomicUsize::new(0);
+    let abc = key_of("a", b"abc");
     let (good, ready) = {
         let cache = open(dir.path());
         let ready = cache
-            .ensure(&key("a", 1), None, writes(b"abc", &starts))
+            .ensure(&abc, None, writes(b"abc", &starts))
             .await
             .unwrap();
         let path = ready.path.clone();
         drop(ready);
         cache.close();
         cache.finish(Duration::from_secs(5)).await;
-        (path, cache.entry(&key("a", 1)))
+        (path, cache.entry(&abc))
     };
     assert_eq!(ready, Some((State::Ready, 0, false)));
     let shard = good.parent().unwrap();
@@ -181,9 +189,9 @@ async fn test_start_finds_the_cached_files() {
 
     let cache = open(dir.path());
 
-    assert_eq!(cache.entry(&key("a", 1)), Some((State::Ready, 0, false)));
-    assert_eq!(cache.size_of(&key("a", 1)), Some(3));
-    assert_eq!(cache.entry(&(key("a", 1).0, id)), None);
+    assert_eq!(cache.entry(&abc), Some((State::Ready, 0, false)));
+    assert_eq!(cache.size_of(&abc), Some(3));
+    assert_eq!(cache.entry(&(abc.0.clone(), id)), None);
     assert!(good.exists());
     assert!(!wrong_length.exists());
     assert!(!bad_name.exists());
@@ -191,11 +199,59 @@ async fn test_start_finds_the_cached_files() {
     assert!(outside.exists());
     assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
     let hit = cache
-        .ensure(&key("a", 1), None, writes(b"abc", &starts))
+        .ensure(&abc, None, writes(b"abc", &starts))
         .await
         .unwrap();
     assert!(hit.hit);
     assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+/// A cached file found at the start is checked against its id at its first
+/// read: one changed since (same length) is downloaded again. Cached files
+/// are read-only.
+#[tokio::test]
+async fn test_a_changed_cached_file_is_downloaded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let starts = AtomicUsize::new(0);
+    let abc = key_of("a", b"abc");
+    let path = {
+        let cache = open(dir.path());
+        let ready = cache
+            .ensure(&abc, None, writes(b"abc", &starts))
+            .await
+            .unwrap();
+        let path = ready.path.clone();
+        drop(ready);
+        cache.close();
+        cache.finish(Duration::from_secs(5)).await;
+        path
+    };
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path, b"xyz").unwrap();
+
+    let cache = open(dir.path());
+    let ready = cache
+        .ensure(&abc, None, writes(b"abc", &starts))
+        .await
+        .unwrap();
+
+    assert!(!ready.hit);
+    assert_eq!(fs::read(&ready.path).unwrap(), b"abc");
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    drop(ready);
+    // Checked once: the next read is a hit.
+    assert!(
+        cache
+            .ensure(&abc, None, writes(b"abc", &starts))
+            .await
+            .unwrap()
+            .hit
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
 }
 
 /// A start without the `clean` mark drops every cached file.

@@ -28,7 +28,7 @@
 //!   start.
 //!
 //! An entry is `Downloading` (owned by its download; requests join it),
-//! `Ready` (a verified file exists; requests pin it while they read it) or
+//! `Ready` (a file exists; requests pin it while they read it) or
 //! `Leaving` (being removed: nobody joins it, and a request that finds it
 //! waits until it is gone, then starts over). Rules:
 //!
@@ -42,6 +42,12 @@
 //! * A request acts on an entry only if the map still holds that entry.
 //! * After [`ContentCache::close`], nothing is published and no download
 //!   starts.
+//!
+//! A file downloaded in this session is trusted: a jj-server file was
+//! checked against its id as it came in, and a Git file comes from the local
+//! repository. A file found at the start is checked against its id once, at
+//! its first read, and downloaded again if it doesn't match. Published files
+//! are read-only.
 //!
 //! A verified file that is not cached (with `--no-content-cache`, or when
 //! the rename into `files/` fails) is *transient*: it stays in `tmp/`, is
@@ -188,6 +194,9 @@ struct Slot {
     transient: bool,
     /// The file of a `Ready` entry.
     path: PathBuf,
+    /// Whether the file of a `Ready` entry was checked against its id in
+    /// this session.
+    verified: bool,
     /// Whether the download stops when no pin is left. A download started
     /// without a known size runs to its end: `StatFile` waits for it with
     /// no empty chunks, so jjfsd may give up, and its retry then finds the
@@ -424,7 +433,8 @@ impl ContentCache {
         start: impl Fn(Download),
     ) -> Result<Ready, Status> {
         enum Step {
-            Hit(Pin, PathBuf, u64),
+            /// The entry is ready; the flag says whether it was verified.
+            Hit(Pin, PathBuf, u64, bool),
             Join(Pin),
             Start(Pin, Download),
             /// The entry is leaving.
@@ -445,7 +455,9 @@ impl ContentCache {
                         slot.pins += 1;
                         let pin = self.pin(key, &slot.shared);
                         match (slot.state, slot.size) {
-                            (State::Ready, Some(size)) => Step::Hit(pin, slot.path.clone(), size),
+                            (State::Ready, Some(size)) => {
+                                Step::Hit(pin, slot.path.clone(), size, slot.verified)
+                            }
                             _ => Step::Join(pin),
                         }
                     }
@@ -463,6 +475,7 @@ impl ContentCache {
                                 pins: 1,
                                 transient: false,
                                 path: PathBuf::new(),
+                                verified: false,
                                 stop_unpinned: known_size.is_some(),
                             },
                         );
@@ -480,7 +493,11 @@ impl ContentCache {
                 }
             };
             let pin = match step {
-                Step::Hit(pin, path, size) => {
+                Step::Hit(pin, path, size, verified) => {
+                    if !verified && !self.verify(&pin, &path, size).await {
+                        // Gone: the next turn downloads it again.
+                        continue;
+                    }
                     return Ok(Ready {
                         pin,
                         path,
@@ -520,11 +537,46 @@ impl ContentCache {
         }
     }
 
+    /// Checks the file at `path`, of `pin`'s entry, against its id, on the
+    /// blocking pool. Marks the entry verified if it matches; else removes
+    /// the file and the entry, and returns false.
+    async fn verify(&self, pin: &Pin, path: &Path, size: u64) -> bool {
+        let matches = tokio::task::spawn_blocking({
+            let path = path.to_owned();
+            let id = pin.key.1.clone();
+            move || file_matches(&path, &id, size)
+        })
+        .await
+        .unwrap_or_else(|err| Err(io::Error::other(err)));
+        match matches {
+            Ok(true) => {
+                if let Some(slot) = self.lock().slot_mut(&pin.key, &pin.shared) {
+                    slot.verified = true;
+                }
+                true
+            }
+            matches => {
+                let why = matches.map_or_else(|err| err.to_string(), |_| "wrong content".into());
+                eprintln!(
+                    "jj-daemon: {} of the content cache doesn't match its id ({why}); downloading \
+                     it again",
+                    path.display()
+                );
+                self.invalidate_pin(pin);
+                false
+            }
+        }
+    }
+
     /// Removes the file of `ready`, which could not be read, if it is still
     /// the entry's file. Of several requests that find the same file broken,
     /// one removes it.
     pub(crate) fn invalidate(&self, ready: &Ready) {
-        let Pin { key, shared, .. } = &ready.pin;
+        self.invalidate_pin(&ready.pin);
+    }
+
+    fn invalidate_pin(&self, pin: &Pin) {
+        let Pin { key, shared, .. } = pin;
         let path = {
             let mut inner = self.lock();
             match inner.slot_mut(key, shared) {
@@ -761,6 +813,8 @@ impl Download {
         if self.left.load(Ordering::Acquire) {
             return Err(Status::aborted("the download was stopped"));
         }
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o400))
+            .map_err(|err| self.write_error(&err))?;
         if self.cache.lock().closing {
             return Err(Status::unavailable("jj-daemon is stopping"));
         }
@@ -805,6 +859,7 @@ impl Download {
             slot.size = Some(size);
             slot.path = path.clone();
             slot.transient = transient;
+            slot.verified = true;
             if transient {
                 let older = inner
                     .newest_transient
@@ -910,6 +965,7 @@ fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
                         pins: 0,
                         transient: false,
                         path,
+                        verified: false,
                         stop_unpinned: false,
                     },
                 );
@@ -917,6 +973,34 @@ fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
         }
     }
     Ok(entries)
+}
+
+/// Whether the file at `path` has `size` bytes and hashes to `id`, as a
+/// Git blob. Blocks.
+fn file_matches(path: &Path, id: &FileId, size: u64) -> io::Result<bool> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() != size {
+        return Ok(false);
+    }
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    hasher.update(&gix::objs::encode::loose_header(
+        gix::objs::Kind::Blob,
+        size,
+    ));
+    let mut buffer = vec![0; 1 << 20];
+    let mut read = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        read += n as u64;
+    }
+    let digest = hasher.try_finalize().map_err(io::Error::other)?;
+    Ok(read == size && digest.as_bytes() == id.as_bytes())
 }
 
 /// The id and size in a cached file's name, `<id in hex>-<size>`.
