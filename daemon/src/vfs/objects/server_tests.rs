@@ -685,7 +685,12 @@ async fn test_ranged_reads_download_the_file_once() {
     }
 
     assert_eq!(read, content);
-    assert_eq!(*fixture.fake.read_file_calls.lock().unwrap(), [(0, 0)]);
+    // With no size known, a read with a length past 512 MiB, which
+    // jj-server-lib streams without holding it: jj-daemon checks the file.
+    assert_eq!(
+        *fixture.fake.read_file_calls.lock().unwrap(),
+        [(0, u64::MAX)]
+    );
     assert!(fixture.fake.bytes_sent.load(Ordering::SeqCst) <= 11 << 20);
     let len = content.len() as u64;
     assert_eq!(

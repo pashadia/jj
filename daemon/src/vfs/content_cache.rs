@@ -830,6 +830,27 @@ impl Download {
         self.cache.setup_stall_timeout
     }
 
+    /// Checks the downloaded file, of `size` bytes, against its id (on the
+    /// blocking pool): for a download whose size was unknown, which the
+    /// backend didn't check.
+    pub(crate) fn check_file(&self, size: u64) -> Result<(), Status> {
+        let tmp = self
+            .tmp
+            .as_deref()
+            .expect("a finished download wrote a file");
+        match file_matches(tmp, &self.key.1, size, &self.shared.progress) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Status::internal(format!(
+                "ReadFile: the {size} bytes jj-server sent don't hash to {}",
+                self.key.1.hex()
+            ))),
+            Err(err) => Err(Status::unavailable(format!(
+                "cannot read the content cache's temporary file {}: {err}",
+                tmp.display()
+            ))),
+        }
+    }
+
     /// Counts `bytes` more downloaded.
     pub(crate) fn add_progress(&self, bytes: u64) {
         self.shared.progress.fetch_add(bytes, Ordering::Relaxed);

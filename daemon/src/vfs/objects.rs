@@ -481,9 +481,18 @@ fn start_download(source: &Source) -> impl Fn(Download) + use<> {
                         Ok(file) => server_download(&mut download, file, &source).await,
                         Err(status) => Err(status),
                     };
-                    tokio::task::spawn_blocking(move || download.finish(result))
-                        .await
-                        .ok();
+                    tokio::task::spawn_blocking(move || {
+                        // Without the size, jj-server-lib didn't check it.
+                        let result = result.and_then(|size| {
+                            if download.size().is_none() {
+                                download.check_file(size)?;
+                            }
+                            Ok(size)
+                        });
+                        download.finish(result);
+                    })
+                    .await
+                    .ok();
                 }
                 .instrument(tracing::Span::current()),
             );
@@ -508,9 +517,11 @@ async fn stopped_or_stalled(download: &Download, stall: Duration) -> Status {
 }
 
 /// Downloads the jj-server file `source` into `file`, `download`'s file: the
-/// whole file, which jj-server-lib checks against its id at the end (with the
-/// size known as it streams; without it, up to 512 MiB). The only place that
-/// reads file content from jj-server. Counts one fetch, with the bytes
+/// whole file. With its size known, jj-server-lib checks it against its id
+/// as it streams. Without, it is read with a length past jj-server-lib's
+/// 512 MiB limit, which jj-server-lib passes on unchecked and without
+/// holding it in memory; the caller checks the written file. The only place
+/// that reads file content from jj-server. Counts one fetch, with the bytes
 /// written. Returns the file's size.
 async fn server_download(
     download: &mut Download,
@@ -524,8 +535,14 @@ async fn server_download(
     let mut file = tokio::fs::File::from_std(file);
     let stall = download.stall_timeout();
     let setup_stall = download.setup_stall_timeout();
-    let mut setup =
-        std::pin::pin!(server.read_file_range(&source.path, &source.id, 0, None, download.size()));
+    let length = download.size().is_none().then_some(u64::MAX);
+    let mut setup = std::pin::pin!(server.read_file_range(
+        &source.path,
+        &source.id,
+        0,
+        length,
+        download.size()
+    ));
     let mut chunks = tokio::select! {
         chunks = &mut setup => chunks.map_err(backend_status)?,
         status = stopped_or_stalled(download, setup_stall) => {
