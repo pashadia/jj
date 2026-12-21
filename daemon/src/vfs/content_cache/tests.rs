@@ -461,6 +461,26 @@ async fn test_interleaved_reads_keep_their_transient_files() {
     );
 }
 
+/// Checking a downloaded file stops when the cache closes, so that a slow
+/// check doesn't hold up the stop.
+#[tokio::test]
+async fn test_a_file_check_stops_when_the_cache_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let k = key_of("a", b"abc");
+    let slot = Arc::new(Mutex::new(None));
+    let first = cache.ensure(&k, None, capture(&slot));
+    let mut first = std::pin::pin!(first);
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let mut download = slot.lock().unwrap().take().unwrap();
+    download.create_file().unwrap().write_all(b"abc").unwrap();
+
+    cache.close();
+
+    let err = download.check_file(3).unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+}
+
 /// A symlink in place of `files` is removed, not followed.
 #[tokio::test]
 async fn test_a_symlink_in_place_of_files_is_replaced() {

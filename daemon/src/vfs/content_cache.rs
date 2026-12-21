@@ -644,7 +644,7 @@ impl ContentCache {
             let path = path.to_owned();
             let id = pin.key.1.clone();
             let shared = pin.shared.clone();
-            move || file_matches(&path, &id, size, &shared.progress)
+            move || file_matches(&path, &id, size, &shared.progress, &|| false)
         })
         .await
         .unwrap_or_else(|err| Err(io::Error::other(err)));
@@ -851,8 +851,12 @@ impl Download {
             .tmp
             .as_deref()
             .expect("a finished download wrote a file");
-        match file_matches(tmp, &self.key.1, size, &self.shared.progress) {
+        let closed = || *self.cache.closed.borrow();
+        match file_matches(tmp, &self.key.1, size, &self.shared.progress, &closed) {
             Ok(true) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                Err(Status::unavailable("jj-daemon is stopping"))
+            }
             Ok(false) => Err(Status::internal(format!(
                 "ReadFile: the {size} bytes jj-server sent don't hash to {}",
                 self.key.1.hex()
@@ -1123,8 +1127,15 @@ fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
 }
 
 /// Whether the file at `path` has `size` bytes and hashes to `id`, as a
-/// Git blob. Adds the bytes it reads to `progress`. Blocks.
-fn file_matches(path: &Path, id: &FileId, size: u64, progress: &AtomicU64) -> io::Result<bool> {
+/// Git blob. Adds the bytes it reads to `progress`. Ends with an
+/// `Interrupted` error as soon as `stop` says so. Blocks.
+fn file_matches(
+    path: &Path,
+    id: &FileId,
+    size: u64,
+    progress: &AtomicU64,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<bool> {
     use std::io::Read as _;
 
     let mut file = fs::File::open(path)?;
@@ -1139,6 +1150,12 @@ fn file_matches(path: &Path, id: &FileId, size: u64, progress: &AtomicU64) -> io
     let mut buffer = vec![0; 1 << 20];
     let mut read = 0u64;
     loop {
+        if stop() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "jj-daemon is stopping",
+            ));
+        }
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
