@@ -724,13 +724,18 @@ impl ContentCache {
         let Pin { key, shared, .. } = pin;
         let path = {
             let mut inner = self.lock();
-            match inner.slot_mut(key, shared) {
+            let path = match inner.slot_mut(key, shared) {
                 Some(slot) if slot.state == State::Ready => {
                     slot.state = State::Leaving;
                     slot.path.clone()
                 }
                 _ => return,
-            }
+            };
+            // It no longer counts as one of the newest transient files.
+            inner
+                .newest_transients
+                .retain(|(_, newest)| !Arc::ptr_eq(newest, shared));
+            path
         };
         self.remove_leaving(key.clone(), shared.clone(), path);
     }
