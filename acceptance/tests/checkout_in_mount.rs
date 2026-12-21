@@ -47,7 +47,16 @@
 //! lookups that follow the jj command the probe is stat'ed again, and the
 //! log must show no further lookup of it: the kernel still held its entry,
 //! so it held the others too. Either check failing is a harness error, not
-//! red. jjfsd serves files with `FOPEN_KEEP_CACHE` and
+//! red. One exception: if [`NEGATIVE_TTL`] or more passed from the first
+//! ENOENT lookup to the probe's second `stat` (a slow jj command on a
+//! loaded machine; on CI a `jj new` that usually takes 0.12 s once took
+//! 1.24 s), the probe's entry may simply have expired, and the attempt
+//! proves nothing either way. The whole test then runs again on a fresh
+//! stack, up to [`ATTEMPTS`] times, and fails as a harness error only if
+//! no attempt could observe the negative entries. A longer timeout would
+//! avoid this, but jjfsd at the pin has no way to set it.
+//!
+//! jjfsd serves files with `FOPEN_KEEP_CACHE` and
 //! without `FUSE_AUTO_INVAL_DATA`, so the cached pages of `bin/run.sh`,
 //! whose size does not change, go only if the checkout invalidates them.
 //!
@@ -130,6 +139,9 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(1);
 const NEGATIVE_MARGIN: Duration = Duration::from_millis(100);
 /// A name at the root that no tree has: the probe of negative entries.
 const PROBE: &str = "never-created.txt";
+/// How many times the test runs, each on a fresh stack, while the jj
+/// command takes so long that the negative entries may have expired.
+const ATTEMPTS: u32 = 3;
 /// For a snapshot to land: two throttle intervals and margin.
 const SNAPSHOT_WAIT: Duration = SNAPSHOT_INTERVAL
     .saturating_mul(2)
@@ -231,18 +243,42 @@ fn changed_summary(extra: &[&str]) -> String {
 #[test]
 fn local() {
     run_test(TEST, "local", Backend::Local.needs(), || {
-        body(Backend::Local);
+        attempts(Backend::Local);
     });
 }
 
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        body(Backend::Server);
+        attempts(Backend::Server);
     });
 }
 
-fn body(backend: Backend) {
+/// Runs [`body`], each time on a fresh stack, until an attempt observes the
+/// negative entries, at most [`ATTEMPTS`] times.
+fn attempts(backend: Backend) {
+    let mut reasons = Vec::new();
+    for attempt in 1..=ATTEMPTS {
+        match body(backend) {
+            Ok(()) => return,
+            Err(reason) => {
+                loud(&format!(
+                    "{TEST}: attempt {attempt} of {ATTEMPTS} could not observe the negative \
+                     entries; {reason}"
+                ));
+                reasons.push(reason);
+            }
+        }
+    }
+    panic!(
+        "cannot test negative entries: none of {ATTEMPTS} attempts could observe them:\n{}",
+        reasons.join("\n")
+    );
+}
+
+/// The test on a fresh stack: `Err` if it could not observe the negative
+/// entries, as [`check_mount`] says.
+fn body(backend: Backend) -> Result<(), String> {
     let stack = Stack::start_logging_requests(backend);
     let t0 = fixture_tree();
     let t1 = changed_tree();
@@ -265,7 +301,7 @@ fn body(backend: Backend) {
         &t0,
         "after the changes, before any checkout",
         None,
-    );
+    )?;
 
     // Round 1: jj new <fixture commit>, from T1 to T0.
     let negative = warm(&stack, &t1, &t0);
@@ -278,7 +314,7 @@ fn body(backend: Backend) {
         &t1,
         "right after `jj new` to the fixture commit",
         Some(&negative),
-    );
+    )?;
     check_status(&stack, &head, "after `jj new`");
     write_after(&stack, AFTER_NEW);
     let round1 = format!("A {AFTER_NEW}\n");
@@ -347,7 +383,7 @@ fn body(backend: Backend) {
         &before_edit,
         "right after `jj edit` to W1 and the append",
         Some(&negative),
-    );
+    )?;
     // After `jj edit` the working-copy commit is W1 itself; a snapshot
     // before the append that changed the tree would have rewritten it.
     check_eq!(
@@ -394,6 +430,7 @@ fn body(backend: Backend) {
         vec![commit],
         "{workspace} at the head"
     );
+    Ok(())
 }
 
 /// Runs `jj args` in the mount; it must succeed.
@@ -647,14 +684,17 @@ struct Negative {
 /// and each must exist. Right after them [`PROBE`] is stat'ed again, and
 /// jjfsd's log must show no lookup of it since the warm-up: else the
 /// kernel no longer held the probe's negative entry, so it may not have
-/// held the others at these lookups, and the test fails as a harness error.
+/// held the others at these lookups. If [`NEGATIVE_TTL`] or more passed
+/// from the warm-up's first ENOENT lookup to that `stat`, the entry may
+/// have expired: `Err`, this attempt could not observe the negative
+/// entries. Sooner, the test fails as a harness error.
 fn check_mount(
     stack: &Stack,
     expected: &Tree,
     previous: &Tree,
     when: &str,
     negative: Option<&Negative>,
-) {
+) -> Result<(), String> {
     let mount = stack.mount.clone();
     let expected = expected.clone();
     let previous = previous.clone();
@@ -673,14 +713,15 @@ fn check_mount(
         }
         let added_done = Instant::now();
         let probe = probing.then(|| std::fs::symlink_metadata(mount.join(PROBE)));
+        let probed = Instant::now();
         problems.extend(mount_problems(&mount, &expected, &previous));
-        (added_done, probe, problems)
+        (added_done, probe, probed, problems)
     });
     let elapsed = started.elapsed();
     // The bound covers the whole check (the 10 MiB file, 1,000 entries),
     // not one call, so running out of it is a harness error, as for a
     // command that times out.
-    let Some((added_done, probe, problems)) = result else {
+    let Some((added_done, probe, probed, problems)) = result else {
         panic!(
             "checking the mount {when} did not finish within {CALL_TIMEOUT:?}: the whole check, \
              not one call, ran out of time"
@@ -694,19 +735,31 @@ fn check_mount(
     }
     if let Some(negative) = negative {
         let window = added_done.duration_since(negative.first);
+        // The probe's entry is younger than this.
+        let probe_age = probed.duration_since(negative.first);
         let probe_lookups =
             launch::logged_lookups(&read_log_from(stack.jjfsd_log(), negative.log_to), PROBE);
+        let probe_absent = probe.as_ref().is_some_and(|probe| {
+            probe
+                .as_ref()
+                .is_err_and(|err| err.raw_os_error() == Some(libc::ENOENT))
+        });
+        if probe_absent && probe_lookups > 0 && probe_age >= NEGATIVE_TTL {
+            return Err(format!(
+                "the probe {PROBE}, stat'ed again {probe_age:?} after the warm-up's first ENOENT \
+                 lookup {when}, reached jjfsd ({probe_lookups} lookups), so its negative entry \
+                 may have expired ({NEGATIVE_TTL:?} at the pin); the lookups of the added paths \
+                 ended {window:?} after it"
+            ));
+        }
         assert!(
-            probe_lookups == 0
-                && probe.as_ref().is_some_and(|probe| probe
-                    .as_ref()
-                    .is_err_and(|err| err.raw_os_error() == Some(libc::ENOENT))),
+            probe_lookups == 0 && probe_absent,
             "cannot test negative entries: the probe {PROBE}, stat'ed again after the last lookup \
-             of an added path {when}, {window:?} after the warm-up's first ENOENT lookup, reached \
-             jjfsd ({probe_lookups} lookups; stat gave {probe:?}): the kernel no longer held its \
-             negative entry, so it may not have held the others. Either jjfsd's negative entries \
-             last less than that ({NEGATIVE_TTL:?} at the pin), or jjfsd dropped the probe's \
-             entry in the checkout."
+             of an added path {when}, {probe_age:?} after the warm-up's first ENOENT lookup, \
+             reached jjfsd ({probe_lookups} lookups; stat gave {probe:?}): the kernel no longer \
+             held its negative entry, so it may not have held the others. Either jjfsd's negative \
+             entries last less than that ({NEGATIVE_TTL:?} at the pin), or jjfsd dropped the \
+             probe's entry in the checkout."
         );
         loud(&format!(
             "{TEST}: {window:?} from the first negative lookup to the last lookup of an added \
@@ -716,6 +769,7 @@ fn check_mount(
     loud(&format!(
         "{TEST}: the mount {when} shows the new tree ({elapsed:?})"
     ));
+    Ok(())
 }
 
 fn mount_problems(mount: &Path, expected: &Tree, previous: &Tree) -> Vec<String> {
