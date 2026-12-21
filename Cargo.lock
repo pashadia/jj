@@ -4532,7 +4532,7 @@ dependencies = [
 [[package]]
 name = "jjfsd-proto"
 version = "0.1.0"
-source = "git+https://github.com/jj-vcs/jj-vfs?rev=14b19a2fcadec7286d1a735b6a103d14381af6db#14b19a2fcadec7286d1a735b6a103d14381af6db"
+source = "git+https://github.com/jj-vcs/jj-vfs?rev=0676e28719e407da9260df13fccd78d848ae7b03#0676e28719e407da9260df13fccd78d848ae7b03"
 dependencies = [
  "prost 0.14.6",
  "tonic 0.14.9",

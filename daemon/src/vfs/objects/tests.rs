@@ -32,12 +32,13 @@ use tonic::transport::Channel;
 
 use crate::vfs::testutil::Content;
 use crate::vfs::testutil::Harness;
+use crate::vfs::testutil::OpHeadsFault;
 use crate::vfs::testutil::write_tree;
 
 /// The root tree of the harness's workspace, from `ListWorkspaces`.
 async fn root_tree(client: &mut VfsObjectsClient<Channel>) -> Vec<u8> {
     let response = client
-        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .list_workspaces(v1alpha::ListWorkspacesRequest::default())
         .await
         .unwrap()
         .into_inner();
@@ -153,7 +154,7 @@ async fn test_list_workspaces() {
     let commit = harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let mut client = harness.objects().await;
     let response = client
-        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .list_workspaces(v1alpha::ListWorkspacesRequest::default())
         .await
         .unwrap()
         .into_inner();
@@ -166,6 +167,352 @@ async fn test_list_workspaces() {
             operation_id: repo.op_id().to_bytes(),
         }]
     );
+}
+
+/// Registers VFS workspace `name` of repository `repository` (beside the
+/// harness's own) and has jj-daemon load it with `repo_loader`, as the
+/// harness's jj workspace `backing_name`.
+fn add_workspace(
+    harness: &Harness,
+    repository: &str,
+    name: &str,
+    repo_loader: jj_lib::repo::RepoLoader,
+    backing_name: &str,
+) -> v1alpha::WorkspaceRef {
+    let workspace = v1alpha::WorkspaceRef {
+        repository_id: repository.to_owned(),
+        workspace_name: name.to_owned(),
+    };
+    if workspace != harness.workspace {
+        let registry_path = &harness.daemon().registry_path;
+        let dir = registry_path.parent().unwrap();
+        crate::registry::add(
+            registry_path,
+            &crate::registry::Entry {
+                repository_id: workspace.repository_id.clone(),
+                workspace_name: workspace.workspace_name.clone(),
+                backing_root: dir.join(format!("backing-{repository}-{name}")),
+                client_root: dir.join(format!("mount-{repository}-{name}")),
+                kind: crate::registry::Kind::Vfs,
+            },
+        )
+        .unwrap();
+    }
+    harness.daemon().vfs.loaded.lock().unwrap().insert(
+        crate::vfs::key_of(&workspace),
+        std::sync::Arc::new(crate::vfs::Loaded {
+            repo_loader,
+            workspace_name: jj_lib::ref_name::WorkspaceNameBuf::from(backing_name),
+        }),
+    );
+    workspace
+}
+
+/// The workspaces `ListWorkspaces` lists, and how long it took.
+async fn listed_workspaces(harness: &Harness) -> (Vec<v1alpha::WorkspaceRef>, Duration) {
+    let mut client = harness.objects().await;
+    let start = std::time::Instant::now();
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let listed = response
+        .workspaces
+        .into_iter()
+        .map(|info| info.workspace.unwrap())
+        .collect();
+    (listed, start.elapsed())
+}
+
+/// The workspaces of a repository load at once, after its first, in
+/// registry order, without the one that fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_loads_workspaces_concurrently() {
+    const COUNT: usize = 8;
+    const BROKEN: usize = 3;
+    let harness = Harness::new().await;
+    // All but the first and the broken one wait for each other.
+    let overlap = crate::vfs::testutil::Overlap::new(COUNT - 2, Duration::from_secs(2));
+    let workspaces: Vec<_> = (0..COUNT)
+        .map(|i| {
+            let fault = match i {
+                0 => vec![],
+                BROKEN => vec![OpHeadsFault::Fail],
+                _ => vec![OpHeadsFault::Overlap(overlap.clone())],
+            };
+            let name = if i == 0 {
+                "default".to_owned()
+            } else {
+                format!("ws-{i}")
+            };
+            add_workspace(
+                &harness,
+                "repo-1",
+                &name,
+                harness.repo_loader_with_op_heads_faults(fault),
+                "default",
+            )
+        })
+        .collect();
+    let (listed, _) = listed_workspaces(&harness).await;
+    let mut expected = workspaces.clone();
+    expected.remove(BROKEN);
+    assert_eq!(listed, expected);
+    assert_eq!(overlap.most(), COUNT - 2);
+}
+
+/// A workspace that panics while loading is left out; the others are
+/// listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_leaves_out_a_panicking_workspace() {
+    let harness = Harness::new().await;
+    let default = add_workspace(
+        &harness,
+        "repo-1",
+        "default",
+        harness.repo_loader_with_op_heads_faults(vec![]),
+        "default",
+    );
+    add_workspace(
+        &harness,
+        "repo-2",
+        "default",
+        harness.repo_loader_with_op_heads_faults(vec![OpHeadsFault::Panic]),
+        "default",
+    );
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert_eq!(listed, vec![default]);
+}
+
+/// A workspace whose store doesn't answer in time is left out, and the
+/// others are listed before jjfsd's deadline, even those of its repository
+/// that load after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_leaves_out_a_hung_workspace() {
+    let harness = Harness::new().await;
+    *harness.daemon().vfs.list_workspaces_timeout.lock().unwrap() = Some(Duration::from_secs(3));
+    let hang = Duration::from_secs(5);
+    add_workspace(
+        &harness,
+        "repo-1",
+        "default",
+        harness.repo_loader_with_op_heads_faults(vec![OpHeadsFault::Slow(hang)]),
+        "default",
+    );
+    let other = add_workspace(
+        &harness,
+        "repo-1",
+        "other",
+        harness.repo_loader_with_op_heads_faults(vec![]),
+        "default",
+    );
+    let (listed, elapsed) = listed_workspaces(&harness).await;
+    assert_eq!(listed, vec![other]);
+    assert!(elapsed < hang, "listing took {elapsed:?}");
+}
+
+/// A load that outlives its call keeps its slot: once hung loads hold every
+/// slot, a later call starts no more loads and leaves its workspaces out,
+/// until the hung loads end.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_hung_loads_keep_their_slots() {
+    let harness = Harness::new().await;
+    let timeout = Duration::from_secs(1);
+    *harness.daemon().vfs.list_workspaces_timeout.lock().unwrap() = Some(timeout);
+    let hang = timeout * 4;
+    for i in 1..=super::LIST_WORKSPACES_CONCURRENCY {
+        add_workspace(
+            &harness,
+            &format!("repo-{i}"),
+            "default",
+            harness.repo_loader_with_op_heads_faults(vec![OpHeadsFault::Slow(hang)]),
+            "default",
+        );
+    }
+    let start = std::time::Instant::now();
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert_eq!(listed, vec![], "the hung loads are left out");
+    let late = add_workspace(
+        &harness,
+        "repo-late",
+        "default",
+        harness.repo_loader_with_op_heads_faults(vec![]),
+        "default",
+    );
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert!(
+        start.elapsed() < hang,
+        "the second call ended at {:?}",
+        start.elapsed()
+    );
+    assert_eq!(listed, vec![], "no slot while the hung loads run");
+    tokio::time::sleep(hang.saturating_sub(start.elapsed()) + timeout / 2).await;
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert!(listed.contains(&late), "{listed:?}");
+}
+
+/// Two workspaces of a repository with divergent operation heads, on a
+/// store whose op-heads lock locks nothing (as jj-server's), merge them
+/// once: the second loads the first's merge. Loaded at once, each would
+/// write a merge of its own (a merge records its workspace).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_merges_divergent_heads_once() {
+    let harness = Harness::new().await;
+    let repo = harness.repo();
+    let wc_id = harness.wc_commit().id().clone();
+    // One side checks `default`'s commit out in workspace `other` too.
+    let mut tx = repo.start_transaction();
+    tx.repo_mut()
+        .set_wc_commit(jj_lib::ref_name::WorkspaceNameBuf::from("other"), wc_id)
+        .unwrap();
+    tx.commit("test: one side").block_on().unwrap();
+    repo.start_transaction()
+        .commit("test: other side")
+        .block_on()
+        .unwrap();
+    let op_heads = || {
+        harness
+            .repo_loader_with_op_heads_faults(vec![])
+            .op_heads_store()
+            .get_op_heads()
+            .block_on()
+            .unwrap()
+    };
+    assert_eq!(op_heads().len(), 2);
+    // Both read the heads at the same time, if they load at once.
+    let overlap = crate::vfs::testutil::Overlap::new(2, Duration::from_millis(300));
+    let workspaces: Vec<_> = ["default", "other"]
+        .into_iter()
+        .map(|name| {
+            add_workspace(
+                &harness,
+                "repo-1",
+                name,
+                harness.repo_loader_with_unlocked_op_heads(vec![OpHeadsFault::Overlap(
+                    overlap.clone(),
+                )]),
+                name,
+            )
+        })
+        .collect();
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert_eq!(listed, workspaces);
+    assert_eq!(op_heads().len(), 1);
+}
+
+/// A call for one workspace lists only it, and loads no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_for_one_workspace_loads_only_it() {
+    let harness = Harness::new().await;
+    // Counts the other workspaces' loads, without holding them.
+    let others = crate::vfs::testutil::Overlap::new(1, Duration::ZERO);
+    let mut wanted = None;
+    for (repository, name) in [
+        ("repo-1", "default"),
+        ("repo-1", "other"),
+        ("repo-2", "default"),
+    ] {
+        let fault = if name == "other" {
+            vec![]
+        } else {
+            vec![OpHeadsFault::Overlap(others.clone())]
+        };
+        let workspace = add_workspace(
+            &harness,
+            repository,
+            name,
+            harness.repo_loader_with_op_heads_faults(fault),
+            "default",
+        );
+        if name == "other" {
+            wanted = Some(workspace);
+        }
+    }
+    let mut client = harness.objects().await;
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: wanted.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let listed: Vec<_> = response
+        .workspaces
+        .into_iter()
+        .map(|info| info.workspace)
+        .collect();
+    assert_eq!(listed, vec![wanted]);
+    assert_eq!(others.most(), 0);
+}
+
+/// A call for one workspace answers its load's error, and an empty list for
+/// a workspace not served.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_for_one_workspace_answers_its_error_or_nothing() {
+    let harness = Harness::new().await;
+    let broken = add_workspace(
+        &harness,
+        "repo-1",
+        "default",
+        harness.repo_loader_with_op_heads_faults(vec![OpHeadsFault::Fail]),
+        "default",
+    );
+    let mut client = harness.objects().await;
+    let status = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(broken),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Internal, "{status:?}");
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(v1alpha::WorkspaceRef {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "missing".to_owned(),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.workspaces, vec![]);
+}
+
+/// The other workspaces of a repository wait for its first one from the
+/// start of its load, not from its wait for a slot: with every slot taken
+/// for longer than the head start, the two still don't load at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_head_start_counts_from_the_first_load() {
+    let harness = Harness::new().await;
+    let busy = super::FIRST_LOAD_HEAD_START * 2;
+    for i in 1..=super::LIST_WORKSPACES_CONCURRENCY {
+        add_workspace(
+            &harness,
+            &format!("repo-{i}"),
+            "default",
+            harness.repo_loader_with_op_heads_faults(vec![OpHeadsFault::Slow(busy)]),
+            "default",
+        );
+    }
+    // Both would read the heads at the same time, if they loaded at once.
+    let overlap = crate::vfs::testutil::Overlap::new(2, Duration::from_millis(500));
+    let queued: Vec<_> = ["default", "other"]
+        .into_iter()
+        .map(|name| {
+            add_workspace(
+                &harness,
+                "repo-queued",
+                name,
+                harness
+                    .repo_loader_with_op_heads_faults(vec![OpHeadsFault::Overlap(overlap.clone())]),
+                "default",
+            )
+        })
+        .collect();
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert!(listed.ends_with(&queued), "{listed:?}");
+    assert_eq!(overlap.most(), 1);
 }
 
 /// A conflicted working-copy commit is served as a tree whose conflicted
@@ -1556,7 +1903,7 @@ async fn test_only_vfs_workspaces_are_served() {
     .unwrap();
     let mut client = harness.objects().await;
     let response = client
-        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .list_workspaces(v1alpha::ListWorkspacesRequest::default())
         .await
         .unwrap()
         .into_inner();
@@ -1589,7 +1936,7 @@ async fn test_a_workspace_named_by_an_invalid_entry_is_not_listed() {
     let registry_path = harness.daemon().registry_path.clone();
     let mut client = harness.objects().await;
     let listed = client
-        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .list_workspaces(v1alpha::ListWorkspacesRequest::default())
         .await
         .unwrap()
         .into_inner()
@@ -1604,7 +1951,7 @@ async fn test_a_workspace_named_by_an_invalid_entry_is_not_listed() {
     );
     std::fs::write(&registry_path, text).unwrap();
     let response = client
-        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .list_workspaces(v1alpha::ListWorkspacesRequest::default())
         .await
         .unwrap()
         .into_inner();
@@ -1620,7 +1967,7 @@ async fn test_listing_and_find_agree_with_an_invalid_duplicate() {
     let mut client = harness.objects().await;
     // The harness's workspace is served, and its repository loaded.
     let listed = client
-        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .list_workspaces(v1alpha::ListWorkspacesRequest::default())
         .await
         .unwrap()
         .into_inner()
@@ -1650,7 +1997,7 @@ async fn test_listing_and_find_agree_with_an_invalid_duplicate() {
         "{err}"
     );
     let response = client
-        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .list_workspaces(v1alpha::ListWorkspacesRequest::default())
         .await
         .unwrap()
         .into_inner();
@@ -1720,7 +2067,7 @@ async fn test_serve_serves_vfs_objects() {
         .into_inner();
     assert_eq!(response.version, Some(jjfsd_proto::PROTOCOL_VERSION));
     let response = client
-        .list_workspaces(v1alpha::ListWorkspacesRequest {})
+        .list_workspaces(v1alpha::ListWorkspacesRequest::default())
         .await
         .unwrap()
         .into_inner();
