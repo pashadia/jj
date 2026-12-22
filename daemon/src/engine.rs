@@ -50,6 +50,7 @@ use jj_lib::revset::RevsetExpression;
 use jj_lib::revset::RevsetExtensions;
 use jj_lib::revset::UserRevsetExpression;
 use jj_lib::rewrite;
+use jj_lib::settings::UserSettings;
 use jj_lib::transaction::Transaction;
 use jj_lib::workspace::Workspace;
 use pollster::FutureExt as _;
@@ -387,6 +388,8 @@ pub(crate) fn snapshot(
 pub struct Revsets {
     env: WorkspaceEnvironment,
     extensions: Arc<RevsetExtensions>,
+    /// The invocation's settings, for the commit summaries in errors.
+    settings: UserSettings,
 }
 
 impl Revsets {
@@ -408,7 +411,11 @@ impl Revsets {
             revset_aliases,
         )
         .map_err(DaemonError::internal)?;
-        Ok(Self { env, extensions })
+        Ok(Self {
+            env,
+            extensions,
+            settings: invocation.settings.clone(),
+        })
     }
 
     /// The workspace environment.
@@ -563,11 +570,11 @@ impl Revsets {
     }
 
     /// Refuses to rewrite `ids` if one of them is immutable, as stock jj's
-    /// `check_rewritable` does. The caller skips this with
+    /// `check_rewritable` does, with its hints. The caller skips this with
     /// `--ignore-immutable`.
     pub fn check_rewritable(
         &self,
-        repo: &dyn jj_lib::repo::Repo,
+        repo: &ReadonlyRepo,
         ids: &[CommitId],
     ) -> Result<(), DaemonError> {
         if ids.is_empty() {
@@ -591,14 +598,57 @@ impl Revsets {
             .map_err(invalid_immutable_heads)?;
         // Like stock jj, look only at the first hit, and refuse the rewrite
         // if the immutable set can't be evaluated.
+        let to_rewrite = RevsetExpression::commits(ids.to_vec());
         let first_hit = immutable
-            .intersection(&RevsetExpression::commits(ids.to_vec()))
+            .intersection(&to_rewrite)
             .evaluate(repo)
             .map_err(evaluation_error)?
             .stream()
             .next()
             .block_on();
-        check_first_immutable_hit(first_hit)
+        let hit_id = first_hit
+            .as_ref()
+            .and_then(|hit| hit.as_ref().ok())
+            .cloned();
+        let Err(mut err) = check_first_immutable_hit(first_hit) else {
+            return Ok(());
+        };
+        // Without the hints if they fail (e.g. a broken summary template):
+        // the error itself matters more.
+        if let Some(id) = hit_id {
+            err.hints = self
+                .immutable_commit_hints(repo, &immutable, &to_rewrite, &id)
+                .unwrap_or_default();
+        }
+        Err(err)
+    }
+
+    /// Stock jj's hints for an error that refuses to rewrite the immutable
+    /// commit `id`: its summary, and how many immutable commits rewriting
+    /// `to_rewrite` would rewrite.
+    fn immutable_commit_hints(
+        &self,
+        repo: &ReadonlyRepo,
+        immutable: &Arc<revset::ResolvedRevsetExpression>,
+        to_rewrite: &Arc<revset::ResolvedRevsetExpression>,
+        id: &CommitId,
+    ) -> Result<Vec<String>, DaemonError> {
+        let commit = repo.store().get_commit(id).map_err(DaemonError::internal)?;
+        let rewrite_count = immutable
+            .intersection(&to_rewrite.descendants())
+            .evaluate(repo)
+            .map_err(evaluation_error)?
+            .count_estimate()
+            .block_on()
+            .map_err(evaluation_error)?;
+        let templates = crate::query::Templates::new(repo, self, self.settings.config())?;
+        let text = self
+            .settings
+            .get_string("templates.commit_summary")
+            .map_err(DaemonError::config)?;
+        let template = templates.commit_template(&text, &["commit"])?;
+        let hints = jj_cli::cli_util::immutable_commit_hints(&commit, &template, rewrite_count);
+        Ok(crate::error::hint_texts(&hints))
     }
 }
 

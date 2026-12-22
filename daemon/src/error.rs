@@ -66,17 +66,7 @@ impl DaemonError {
         let sources = iter::successors(err.error.source(), |&err| err.source())
             .map(|err| err.to_string())
             .collect();
-        let hints = err
-            .hints
-            .iter()
-            .map(|hint| match hint {
-                ErrorHint::PlainText(text) => text.clone(),
-                ErrorHint::Formatted(recorded) => {
-                    let text = String::from_utf8_lossy(recorded.data());
-                    text.strip_suffix('\n').unwrap_or(&text).to_owned()
-                }
-            })
-            .collect();
+        let hints = hint_texts(&err.hints);
         Self {
             sources,
             hints,
@@ -336,6 +326,20 @@ impl From<DaemonError> for tonic::Status {
         let details = err.to_rpc_status();
         Self::with_details(err.code, err.message, details.encode_to_vec().into())
     }
+}
+
+/// The text of stock jj's `hints`, as jj-daemon sends them.
+pub fn hint_texts(hints: &[ErrorHint]) -> Vec<String> {
+    hints
+        .iter()
+        .map(|hint| match hint {
+            ErrorHint::PlainText(text) => text.clone(),
+            ErrorHint::Formatted(recorded) => {
+                let text = String::from_utf8_lossy(recorded.data());
+                text.strip_suffix('\n').unwrap_or(&text).to_owned()
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
