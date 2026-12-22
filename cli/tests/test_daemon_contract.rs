@@ -1407,6 +1407,27 @@ fn test_signing_program_gets_the_clients_environment() {
     }
 }
 
+/// Serving jj-daemon isolates its process: a program that jj-lib starts
+/// outside a client's environment gets an empty one, never jj-daemon's own
+/// (here the test process's), which may hold jj-daemon's credentials.
+#[test]
+fn test_programs_outside_a_command_get_no_daemon_environment() {
+    let dir = tempfile::Builder::new()
+        .prefix("jjd-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let _daemon = Daemon::start(
+        &dir.path().join("run").join("daemon.sock"),
+        &dir.path().join("workspaces.toml"),
+        &dir.path().join("transactions"),
+    );
+    let mut command = std::process::Command::new("/usr/bin/env");
+    jj_lib::subprocess_env::apply(&mut command);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+}
+
 fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<_> = text.lines().collect();
     lines[lines.len().saturating_sub(count)..].join("\n")
