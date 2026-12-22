@@ -2015,10 +2015,75 @@ fn test_version_of_another_jj_daemon() {
     assert_eq!(
         output.stderr.normalized(),
         format!(
-            "Warning: jj speaks protocol {}, but jj-daemon speaks protocol v2\n",
+            "Warning: jj {} speaks protocol {}, but jj-daemon 9.9.9 speaks protocol v2\n",
+            env!("CARGO_PKG_VERSION"),
             jj_daemon_api::PROTOCOL_VERSION
         )
     );
+}
+
+/// A jj-daemon of another major protocol version: the error names both
+/// builds and says which one to upgrade.
+#[test]
+fn test_jj_daemon_of_another_major_version() {
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    let socket = contract.daemon.socket.clone();
+    let client = contract.daemon_env.work_dir("client");
+    let stub = |protocol_version| OtherVersion {
+        protocol_version,
+        capabilities: &[],
+        transactions: Default::default(),
+    };
+    let jj = env!("CARGO_PKG_VERSION");
+    let ours = jj_daemon_api::PROTOCOL_VERSION;
+
+    let output = with_stub(&socket, stub("v0"), || client.run_jj(["status"]));
+    assert_eq!(
+        output.stderr.normalized(),
+        format!(
+            "Error: jj {jj} speaks protocol {ours}, but jj-daemon 9.9.9 speaks protocol v0\nHint: \
+             jj-daemon is older than jj. Restart or upgrade it, or ask whoever runs it on this \
+             machine.\n"
+        )
+    );
+    assert_eq!(output.status.code(), Some(1));
+
+    let output = with_stub(&socket, stub("v2"), || client.run_jj(["status"]));
+    assert_eq!(
+        output.stderr.normalized(),
+        format!(
+            "Error: jj {jj} speaks protocol {ours}, but jj-daemon 9.9.9 speaks protocol v2\nHint: \
+             jj is older than jj-daemon. Upgrade jj to the version of jj-daemon, or ask whoever \
+             runs jj-daemon on this machine which jj to use.\n"
+        )
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// A jj-daemon of jj's major protocol version that doesn't have a request
+/// (gRPC's UNIMPLEMENTED, without jj-daemon's error details): it is older
+/// than jj.
+#[test]
+fn test_jj_daemon_without_the_request() {
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    let socket = contract.daemon.socket.clone();
+    let client = contract.daemon_env.work_dir("client");
+    let stub = OtherVersion {
+        protocol_version: jj_daemon_api::PROTOCOL_VERSION,
+        capabilities: &[],
+        transactions: Default::default(),
+    };
+
+    let output = with_stub(&socket, stub, || client.run_jj(["new", "root()"]));
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: Not supported by jj-daemon 9.9.9: not implemented
+    Hint: jj-daemon is older than jj. Restart or upgrade it, or ask whoever runs it on this machine.
+    [EOF]
+    [exit status: 1]
+    ");
 }
 
 /// jj-daemon advertises a capability for each request variant added to
@@ -2092,10 +2157,7 @@ fn test_older_jj_daemon() {
     // One parent goes as a single revset, which any jj-daemon takes: the
     // request reaches this stub.
     let output = with_stub(&socket, old(), || client.run_jj(["new", "root()"]));
-    assert!(
-        !output.stderr.normalized().contains("older than jj"),
-        "{output}"
-    );
+    assert!(!output.stderr.normalized().contains("it lacks"), "{output}");
     assert!(
         output.stderr.normalized().contains("not implemented"),
         "{output}"

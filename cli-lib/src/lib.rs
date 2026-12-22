@@ -61,12 +61,19 @@ pub enum ClientError {
         source: io::Error,
     },
     /// jj-daemon speaks a different major protocol version.
-    #[error("jj speaks protocol {client}, but jj-daemon speaks protocol {daemon}")]
+    #[error(
+        "jj {client_build} speaks protocol {client}, but jj-daemon {daemon_build} speaks protocol \
+         {daemon}"
+    )]
     IncompatibleProtocol {
         /// The version this client speaks.
         client: String,
         /// The version jj-daemon selected.
         daemon: String,
+        /// This client's build (jj's version).
+        client_build: String,
+        /// jj-daemon's build, as it answered `CheckCompatibility`.
+        daemon_build: String,
     },
     /// jj-daemon doesn't advertise a capability the request needs: it is
     /// older than the client.
@@ -132,6 +139,16 @@ impl ClientError {
         }
     }
 
+    /// For [`Self::IncompatibleProtocol`], whether jj-daemon speaks an older
+    /// major protocol version than this client: `None` for any other error,
+    /// or if a version has no major number to compare.
+    pub fn daemon_is_older(&self) -> Option<bool> {
+        let Self::IncompatibleProtocol { client, daemon, .. } = self else {
+            return None;
+        };
+        Some(protocol_major_number(daemon)? < protocol_major_number(client)?)
+    }
+
     /// Whether this error leaves the outcome of a transaction unknown: the
     /// connection broke, so jj-daemon may or may not have run it. An error
     /// from jj-daemon means it refused the transaction before running it.
@@ -139,7 +156,11 @@ impl ClientError {
         match self {
             // jj-daemon may have got the request and be running it.
             Self::ConnectionLost(_) | Self::NoAnswer(_) => true,
-            Self::Status(status) => error_info(status).is_none(),
+            // UNIMPLEMENTED without jj-daemon's details is gRPC's answer to a
+            // request jj-daemon doesn't have: it ran nothing.
+            Self::Status(status) => {
+                error_info(status).is_none() && status.code() != tonic::Code::Unimplemented
+            }
             Self::Unavailable { .. }
             | Self::Untrusted { .. }
             | Self::IncompatibleProtocol { .. }
@@ -222,6 +243,11 @@ fn protocol_major(version: &str) -> &str {
     }
 }
 
+/// The number in `version`'s major part (`1` in `v1alpha`), if it has one.
+fn protocol_major_number(version: &str) -> Option<u64> {
+    protocol_major(version).strip_prefix('v')?.parse().ok()
+}
+
 /// Checks jj-daemon's `CheckCompatibility` answer: only a different major
 /// protocol version refuses. Additions within a major version are backwards
 /// compatible.
@@ -236,6 +262,8 @@ pub fn check_compatibility_response(
         Err(ClientError::IncompatibleProtocol {
             client: client.to_owned(),
             daemon: daemon.clone(),
+            client_build: env!("CARGO_PKG_VERSION").to_owned(),
+            daemon_build: response.jj_version.clone(),
         })
     }
 }
@@ -316,6 +344,10 @@ mod tests {
         assert!(no_answer.is_retryable());
         assert!(no_answer.leaves_outcome_unknown());
         assert!(ClientError::from(tonic::Status::unavailable("reset")).leaves_outcome_unknown());
+        assert!(
+            !ClientError::from(tonic::Status::unimplemented("no such method"))
+                .leaves_outcome_unknown()
+        );
         assert!(!expired.leaves_outcome_unknown());
         assert!(
             !status(tonic::Code::InvalidArgument, "WORKSPACE_MISMATCH").leaves_outcome_unknown()
@@ -379,6 +411,7 @@ mod tests {
     fn test_check_compatibility_response() {
         let response = |version: &str| v1alpha::CheckCompatibilityResponse {
             protocol_version: version.to_owned(),
+            jj_version: "9.9.9".to_owned(),
             ..Default::default()
         };
         check_compatibility_response(&response("v1alpha")).unwrap();
@@ -386,9 +419,21 @@ mod tests {
         let err = check_compatibility_response(&response("v2")).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "jj speaks protocol v1alpha, but jj-daemon speaks protocol v2"
+            format!(
+                "jj {} speaks protocol v1alpha, but jj-daemon 9.9.9 speaks protocol v2",
+                env!("CARGO_PKG_VERSION")
+            )
         );
-        // A daemon that selects no version is just as incompatible.
-        check_compatibility_response(&response("")).unwrap_err();
+        assert_eq!(err.daemon_is_older(), Some(false));
+        let older = check_compatibility_response(&response("v0")).unwrap_err();
+        assert_eq!(older.daemon_is_older(), Some(true));
+        // A daemon that selects no version is just as incompatible, and
+        // neither older nor newer.
+        let none = check_compatibility_response(&response("")).unwrap_err();
+        assert_eq!(none.daemon_is_older(), None);
+        assert_eq!(
+            ClientError::Protocol("x".to_owned()).daemon_is_older(),
+            None
+        );
     }
 }
