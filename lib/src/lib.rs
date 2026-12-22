@@ -103,6 +103,7 @@ pub use jj_core::store;
 pub use jj_core::str_util;
 pub use jj_local_util::stacked_table;
 pub mod submodule_store;
+pub mod subprocess_env;
 pub use jj_local_util::subprocess_util;
 #[cfg(feature = "testing")]
 pub mod test_signing_backend;
