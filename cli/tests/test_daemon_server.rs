@@ -163,7 +163,27 @@ impl Drop for Daemon {
 /// fails.
 #[track_caller]
 fn server_jj(binary: &Path, env: &TestEnvironment, dir: &Path, args: &[&str]) -> String {
-    let output = Command::new(binary)
+    let output = server_jj_command(Command::new(binary), env, dir, args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{binary:?} {args:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// `command` set up to run jj-server's `jj` with `args` in `dir`, as
+/// [`server_jj`] runs it. `command` is the binary itself, or a program that
+/// runs it, such as `unshare`.
+fn server_jj_command(
+    mut command: Command,
+    env: &TestEnvironment,
+    dir: &Path,
+    args: &[&str],
+) -> Command {
+    command
         .args(args)
         .current_dir(dir)
         .env_clear()
@@ -174,15 +194,8 @@ fn server_jj(binary: &Path, env: &TestEnvironment, dir: &Path, args: &[&str]) ->
         .env("JJ_CONFIG", env.config_path())
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{binary:?} {args:?} failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
+        .env("NO_COLOR", "1");
+    command
 }
 
 /// Copies the directory `from` to `to`, recursively.
@@ -514,6 +527,97 @@ fn test_daemon_server_workspace() {
     );
     let log = client1.run_jj(["log"]).success();
     assert!(log.stdout.raw().contains("from daemon 2"), "{log}");
+}
+
+/// Runs jj in `dir` with no network: in a user and network namespace of its
+/// own (`unshare -rn`), where the only interface is a loopback that is down.
+/// jj still reaches jj-daemon, as a Unix socket is a file, but no TCP
+/// connection can succeed, to jj-server or anywhere else.
+fn run_jj_without_network(env: &TestEnvironment, dir: &Path, args: &[&str]) -> String {
+    let jj = env.new_jj_cmd();
+    let output = Command::new("unshare")
+        .arg("-rn")
+        .arg("--")
+        .arg(jj.get_program())
+        .args(args)
+        .env_clear()
+        .envs(jj.get_envs().filter_map(|(key, value)| Some((key, value?))))
+        .current_dir(dir)
+        .output()
+        .expect("unshare is missing: it is in util-linux");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "jj {args:?} without network: {}\n{stderr}",
+        output.status
+    );
+    String::from_utf8(output.stdout).unwrap() + &stderr
+}
+
+/// The jj CLI works through jj-daemon with no network at all: every command
+/// succeeds, and its result is in jj-server.
+#[test]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
+fn test_daemon_server_cli_needs_no_network() {
+    let repo = ServerRepo::new();
+    let daemon = repo.daemon(1);
+    repo.add(&daemon, "client1", "backing1");
+    let client = repo.root().join("client1");
+
+    // The namespace does cut jj-server off: a TCP connection to it fails.
+    // Unprivileged user namespaces must be allowed (on Ubuntu 24.04:
+    // `sysctl kernel.apparmor_restrict_unprivileged_userns=0`).
+    let address = repo.server.url.strip_prefix("http://").unwrap();
+    let (host, port) = address.rsplit_once(':').unwrap();
+    let probe = Command::new("unshare")
+        .args(["-rn", "--", "bash", "-c"])
+        .arg(format!("exec 3<>/dev/tcp/{host}/{port}"))
+        .output()
+        .unwrap();
+    let probe_err = String::from_utf8_lossy(&probe.stderr);
+    assert!(
+        !probe_err.contains("unshare:"),
+        "unshare -rn can't create the namespace: {probe_err}"
+    );
+    assert!(
+        !probe.status.success(),
+        "jj-server at {address} is reachable inside the namespace"
+    );
+
+    let log = run_jj_without_network(&repo.env, &client, &["log"]);
+    assert!(log.contains('@'), "{log}");
+    run_jj_without_network(&repo.env, &client, &["new"]);
+    run_jj_without_network(&repo.env, &client, &["describe", "-m", "no network"]);
+    let status = run_jj_without_network(&repo.env, &client, &["status"]);
+    assert!(status.contains("no network"), "{status}");
+
+    // jj-daemon published the commands: a fresh clone, which reads only
+    // from jj-server, has the commit at the workspace's record.
+    repo.clone_workspace("check", "check");
+    let described = repo.described("check", "no network");
+    assert_eq!(described.len(), 1);
+    assert!(described[0].starts_with(&repo.record("check").0));
+
+    // A CLI that reads from jj-server itself, as jj-server's own jj does in
+    // its workspace, fails there: the check above would catch one.
+    // It runs as `server_jj` runs it, with the network cut.
+    let mut unshare = Command::new("unshare");
+    unshare.args(["-rn", "--"]).arg(&repo.server_jj_bin);
+    let server_cli = server_jj_command(unshare, &repo.env, &repo.root().join("check"), &["log"])
+        .output()
+        .unwrap();
+    let server_cli_err = String::from_utf8_lossy(&server_cli.stderr);
+    assert!(
+        !server_cli.status.success(),
+        "jj-server's jj worked without network:\n{}",
+        String::from_utf8_lossy(&server_cli.stdout)
+    );
+    assert!(
+        server_cli_err.contains("tcp connect error"),
+        "{server_cli_err}"
+    );
+    // The same command with the network works.
+    repo.jj_server("check", &["log"]);
 }
 
 /// `ws1`'s record points at an operation this machine hasn't seen: another
