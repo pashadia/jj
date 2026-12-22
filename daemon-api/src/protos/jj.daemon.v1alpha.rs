@@ -234,8 +234,11 @@ pub struct ResolveInvocationRequest {
     /// Per-invocation environment. Only the allowlisted keys are accepted
     /// (JJ_USER, JJ_EMAIL, JJ_TIMESTAMP, JJ_OP_TIMESTAMP, JJ_OP_HOSTNAME,
     /// JJ_OP_USERNAME, JJ_RANDOMNESS_SEED, JJ_CONFIG, JJ_EDITOR, EDITOR, VISUAL,
-    /// HOME, XDG_CONFIG_HOME, PATH, SSH_AUTH_SOCK, GPG_TTY, GIT\_\*); others are
-    /// rejected with INVALID_ARGUMENT. Never persisted.
+    /// HOME, XDG_CONFIG_HOME, PATH, SSH_AUTH_SOCK, GPG_TTY, GNUPGHOME, NO_COLOR,
+    /// GIT\_\*); others are rejected with INVALID_ARGUMENT. Never persisted.
+    /// It is also the whole environment of the programs the command starts
+    /// (e.g. gpg or ssh-keygen to sign): jj-daemon never gives them its own
+    /// environment, nor one command's environment to another command.
     #[prost(map = "string, string", tag = "6")]
     pub environment: ::std::collections::HashMap<
         ::prost::alloc::string::String,

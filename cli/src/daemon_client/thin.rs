@@ -206,10 +206,26 @@ fn args_attribute(words: &[String]) -> String {
     quoted.join(" ")
 }
 
-/// The environment variables jj-daemon accepts.
-fn allowed_environment() -> HashMap<String, String> {
-    env::vars()
+/// The environment variables jj-daemon accepts: those it allows, without
+/// the ones that need a capability it doesn't advertise.
+fn allowed_environment(
+    compatibility: &v1alpha::CheckCompatibilityResponse,
+) -> HashMap<String, String> {
+    forwarded_environment(env::vars(), compatibility)
+}
+
+/// [`allowed_environment`] of `vars`.
+fn forwarded_environment(
+    vars: impl IntoIterator<Item = (String, String)>,
+    compatibility: &v1alpha::CheckCompatibilityResponse,
+) -> HashMap<String, String> {
+    vars.into_iter()
         .filter(|(key, _)| jj_daemon_api::environment_key_allowed(key))
+        .filter(|(key, _)| {
+            jj_daemon_api::environment_key_capability(key).is_none_or(|capability| {
+                jj_cli_lib::require_capability(compatibility, capability).is_ok()
+            })
+        })
         .collect()
 }
 
@@ -833,7 +849,8 @@ async fn fetch_with_retries(
             let compatibility = client.check_compatibility().await?;
             jj_cli_lib::require_capability(&compatibility, capability::WORKSPACE_FETCH)?;
             sent = true;
-            let fetch = client.fetch_workspace(&workspace.workspace, allowed_environment());
+            let fetch =
+                client.fetch_workspace(&workspace.workspace, allowed_environment(&compatibility));
             let mut fetch = std::pin::pin!(fetch);
             if waited {
                 return fetch.await;
@@ -1147,7 +1164,7 @@ async fn attempt(
             config_overrides: globals.config.clone(),
             at_operation: globals.at_operation.clone().unwrap_or_default(),
             args: rest,
-            environment: allowed_environment(),
+            environment: allowed_environment(&compatibility),
             terminal_path: None,
             operation_attributes: HashMap::from([("args".to_owned(), args_attribute(args))]),
             workspace: Some(workspace.workspace.clone()),
@@ -1993,6 +2010,35 @@ mod tests {
         assert!(run_scripted(&script, &mut state).await.is_ok());
         assert_eq!(*script.sent.borrow(), ["t1".to_owned(), new_id]);
         assert_eq!(*script.edited.borrow(), ["first\n", "first\n"]);
+    }
+
+    #[test]
+    fn test_forwarded_environment_needs_the_capability_of_gnupghome() {
+        let vars = || {
+            [
+                ("GNUPGHOME", "/g"),
+                ("SSH_AUTH_SOCK", "/s"),
+                ("CARGO_HOME", "/c"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        };
+        let keys = |compatibility| {
+            let mut keys: Vec<_> = forwarded_environment(vars(), &compatibility)
+                .into_keys()
+                .collect();
+            keys.sort();
+            keys
+        };
+        // An older jj-daemon would reject GNUPGHOME: it is left out.
+        assert_eq!(
+            keys(v1alpha::CheckCompatibilityResponse::default()),
+            ["SSH_AUTH_SOCK"]
+        );
+        let newer = v1alpha::CheckCompatibilityResponse {
+            daemon_capabilities: vec![capability::ENVIRONMENT_PROGRAMS.to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(keys(newer), ["GNUPGHOME", "SSH_AUTH_SOCK"]);
     }
 
     #[test]
