@@ -56,12 +56,17 @@
 //! them or the cache closes. jjfsd reads a file in many requests with no pin
 //! between them, and several readers may take turns: without them, each
 //! request would download the whole file again.
+//!
+//! The cached files stay within a byte budget. To publish a file, its
+//! download removes the least recently used cached files that no request
+//! pins, then reserves the file's bytes until its rename ends. A file that
+//! cannot fit is transient. A start removes files over the budget.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -75,6 +80,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use clru::CLruCache;
 use jj_lib::backend::FileId;
 use jj_lib::object_id::ObjectId as _;
 use tokio::sync::Notify;
@@ -115,11 +121,15 @@ pub struct ContentCacheOptions {
     /// smaller ones are read from the store for each request. `None`: none
     /// do. jj-server files always go through the cache.
     pub min_local_bytes: Option<u64>,
+    /// How many bytes the cached files may take together.
+    pub max_bytes: u64,
 }
 
 impl ContentCacheOptions {
     /// The default `min_local_bytes`: 128 KiB.
     pub const DEFAULT_MIN_LOCAL_BYTES: u64 = 128 << 10;
+    /// The default `max_bytes`: 10 GiB.
+    pub const DEFAULT_MAX_BYTES: u64 = 10 << 30;
 }
 
 impl Default for ContentCacheOptions {
@@ -127,6 +137,7 @@ impl Default for ContentCacheOptions {
         Self {
             persistent: true,
             min_local_bytes: Some(Self::DEFAULT_MIN_LOCAL_BYTES),
+            max_bytes: Self::DEFAULT_MAX_BYTES,
         }
     }
 }
@@ -229,8 +240,29 @@ struct Slot {
     stop_unpinned: bool,
 }
 
+impl Slot {
+    /// The bytes this entry counts in `Inner::used`: its size if it has a
+    /// cached file, `Ready` or `Leaving`.
+    fn cached_bytes(&self) -> u64 {
+        if self.transient || self.path.as_os_str().is_empty() {
+            0
+        } else {
+            self.size.unwrap_or(0)
+        }
+    }
+}
+
+/// The removals that make room for a file: each entry's key, signals and
+/// file.
+type Victims = Vec<(Key, Arc<Shared>, PathBuf)>;
+
 struct Inner {
-    entries: HashMap<Key, Slot>,
+    /// Least recently used last. It never evicts by itself.
+    entries: CLruCache<Key, Slot>,
+    /// The bytes of the cached files: see [`Slot::cached_bytes`].
+    used: u64,
+    /// The bytes of the files being renamed into `files/`.
+    reserved: u64,
     closing: bool,
     /// The newest transient entries, oldest first, kept after their last
     /// reader.
@@ -243,7 +275,7 @@ impl Inner {
     /// The entry of `key`, if it is still the one `shared` belongs to.
     fn slot_mut(&mut self, key: &Key, shared: &Arc<Shared>) -> Option<&mut Slot> {
         self.entries
-            .get_mut(key)
+            .peek_mut(key)
             .filter(|slot| Arc::ptr_eq(&slot.shared, shared))
     }
 
@@ -266,6 +298,43 @@ impl Inner {
             (key, shared, slot.path.clone())
         })
     }
+
+    /// Whether `size` more bytes fit in `budget`.
+    fn fits(&self, size: u64, budget: u64) -> bool {
+        self.used + self.reserved + size <= budget
+    }
+
+    /// Picks the least recently used cached files that no request pins,
+    /// enough for `size` more bytes to fit in `budget`, and makes them
+    /// `Leaving`: the caller removes them. `None` if they are not enough.
+    fn pick(&mut self, size: u64, budget: u64) -> Option<Victims> {
+        if size > budget {
+            return None;
+        }
+        let mut over = (self.used + self.reserved + size).saturating_sub(budget);
+        let mut keys = Vec::new();
+        for (key, slot) in self.entries.iter().rev() {
+            if over == 0 {
+                break;
+            }
+            if slot.state == State::Ready && slot.pins == 0 && !slot.transient {
+                over = over.saturating_sub(slot.cached_bytes());
+                keys.push(key.clone());
+            }
+        }
+        if over > 0 {
+            return None;
+        }
+        let victims = keys
+            .into_iter()
+            .map(|key| {
+                let slot = self.entries.peek_mut(&key).expect("just found");
+                slot.state = State::Leaving;
+                (key, slot.shared.clone(), slot.path.clone())
+            })
+            .collect();
+        Some(victims)
+    }
 }
 
 /// The content cache of one jj-daemon.
@@ -273,6 +342,7 @@ pub(crate) struct ContentCache {
     root: PathBuf,
     persistent: bool,
     min_local_bytes: Option<u64>,
+    max_bytes: u64,
     stall_timeout: Duration,
     setup_stall_timeout: Duration,
     tick: Duration,
@@ -297,6 +367,29 @@ pub(crate) struct Ready {
     /// Whether the request found the file ready, rather than waiting for its
     /// download.
     pub hit: bool,
+}
+
+/// The bytes of a file being renamed into `files/`, counted in
+/// `Inner::reserved` until this is dropped.
+struct Reservation<'a> {
+    cache: &'a ContentCache,
+    size: u64,
+}
+
+impl Reservation<'_> {
+    /// Moves the reserved bytes into `inner.used`, in the critical section
+    /// that makes the file cached: a publisher never sees them twice.
+    fn into_used(self, inner: &mut Inner) {
+        inner.reserved -= self.size;
+        inner.used += self.size;
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.cache.lock().reserved -= self.size;
+    }
 }
 
 /// One request's pin on an entry. Dropping it unpins.
@@ -341,7 +434,7 @@ impl ContentCache {
     /// Opens the cache in `root`, creating it if needed: owner-only, and
     /// locked against another jj-daemon. Drops the cached files unless the
     /// last jj-daemon stopped cleanly and `options` keep files, empties
-    /// `tmp/`, and finds the cached files.
+    /// `tmp/`, finds the cached files and removes those over the budget.
     pub(crate) fn open(root: PathBuf, options: ContentCacheOptions) -> io::Result<Self> {
         crate::ledger::create_dir(&root)?;
         let metadata = fs::symlink_metadata(&root)?;
@@ -389,11 +482,30 @@ impl ContentCache {
         remove_dir_all(&root.join("tmp"))?;
         real_dir(&root.join("tmp"))?;
         real_dir(&files)?;
-        let entries = walk(&files)?;
+        let mut entries = walk(&files)?;
+        let mut used: u64 = entries.iter().map(|(_, slot)| slot.cached_bytes()).sum();
+        while used > options.max_bytes
+            && let Some((_, slot)) = entries.pop_back()
+        {
+            match fs::remove_file(&slot.path) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    // As at run time: the file stays on disk, and its bytes
+                    // stay counted until the next start.
+                    eprintln!(
+                        "jj-daemon: cannot remove {} from the content cache ({err}); its {} bytes \
+                         stay counted until the next start",
+                        slot.path.display(),
+                        slot.cached_bytes()
+                    );
+                }
+                _ => used -= slot.cached_bytes(),
+            }
+        }
         Ok(Self {
             root,
             persistent: options.persistent,
             min_local_bytes: options.min_local_bytes,
+            max_bytes: options.max_bytes,
             stall_timeout: STALL_TIMEOUT,
             setup_stall_timeout: SETUP_STALL_TIMEOUT,
             tick: TICK,
@@ -401,6 +513,8 @@ impl ContentCache {
             next_tmp: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 entries,
+                used,
+                reserved: 0,
                 closing: false,
                 newest_transients: VecDeque::new(),
                 published: HashSet::new(),
@@ -510,7 +624,7 @@ impl ContentCache {
     pub(crate) fn size_of(&self, key: &Key) -> Option<u64> {
         self.lock()
             .entries
-            .get(key)
+            .peek(key)
             .filter(|slot| slot.state != State::Leaving)
             .and_then(|slot| slot.size)
     }
@@ -520,7 +634,7 @@ impl ContentCache {
     pub(crate) fn entry(&self, key: &Key) -> Option<(State, usize, bool)> {
         self.lock()
             .entries
-            .get(key)
+            .peek(key)
             .map(|slot| (slot.state, slot.pins, slot.transient))
     }
 
@@ -565,6 +679,7 @@ impl ContentCache {
             let step = {
                 let mut inner = self.lock();
                 let closing = inner.closing;
+                // A lookup makes the entry the most recently used.
                 match inner.entries.get_mut(key) {
                     Some(slot) if slot.state == State::Leaving => {
                         if closing {
@@ -605,7 +720,7 @@ impl ContentCache {
                     }
                     None => {
                         let shared = Shared::new();
-                        inner.entries.insert(
+                        inner.entries.put(
                             key.clone(),
                             Slot {
                                 shared: shared.clone(),
@@ -689,6 +804,35 @@ impl ContentCache {
         }
     }
 
+    /// Makes room for a cached file of `size` bytes and reserves it: removes
+    /// the least recently used files that no request pins, if that is
+    /// enough. `None` if the file cannot fit or nothing is cached; an error
+    /// if the cache closes.
+    fn make_room(&self, size: u64) -> Result<Option<Reservation<'_>>, Status> {
+        let victims = {
+            let mut inner = self.lock();
+            if inner.closing {
+                return Err(Status::unavailable("jj-daemon is stopping"));
+            }
+            if !self.persistent {
+                return Ok(None);
+            }
+            inner.pick(size, self.max_bytes)
+        };
+        let Some(victims) = victims else {
+            return Ok(None);
+        };
+        for (key, shared, path) in victims {
+            self.delete_and_remove(&key, &shared, &path);
+        }
+        let mut inner = self.lock();
+        if !inner.fits(size, self.max_bytes) {
+            return Ok(None);
+        }
+        inner.reserved += size;
+        Ok(Some(Reservation { cache: self, size }))
+    }
+
     fn pin(self: &Arc<Self>, key: &Key, shared: &Arc<Shared>) -> Pin {
         Pin {
             cache: self.clone(),
@@ -752,8 +896,7 @@ impl ContentCache {
                      it again",
                     path.display()
                 );
-                fs::remove_file(&path).ok();
-                cache.remove(&key, &shared);
+                cache.delete_and_remove(&key, &shared, &path);
             }
         });
     }
@@ -790,14 +933,33 @@ impl ContentCache {
     /// waits for the file system.
     fn remove_leaving(self: &Arc<Self>, key: Key, shared: Arc<Shared>, path: PathBuf) {
         let cache = self.clone();
-        let remove = move || {
-            fs::remove_file(path).ok();
-            cache.remove(&key, &shared);
-        };
+        let remove = move || cache.delete_and_remove(&key, &shared, &path);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(remove)),
             Err(_) => remove(),
         }
+    }
+
+    /// Deletes `path`, the file of `key`'s leaving entry, then removes the
+    /// entry. A file that stays on disk keeps its bytes in the budget until
+    /// the next start.
+    fn delete_and_remove(&self, key: &Key, shared: &Arc<Shared>, path: &Path) {
+        if let Err(err) = fs::remove_file(path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            let mut inner = self.lock();
+            if let Some(slot) = inner.slot_mut(key, shared) {
+                let bytes = slot.cached_bytes();
+                // `remove` subtracts them.
+                inner.used += bytes;
+                eprintln!(
+                    "jj-daemon: cannot remove {} from the content cache ({err}); its {bytes} \
+                     bytes stay counted until the next start",
+                    path.display()
+                );
+            }
+        }
+        self.remove(key, shared);
     }
 
     /// Removes the leaving entry of `key`, if it is still `shared`'s, and
@@ -806,7 +968,9 @@ impl ContentCache {
         {
             let mut inner = self.lock();
             if inner.slot_mut(key, shared).is_some() {
-                inner.entries.remove(key);
+                let slot = inner.entries.pop(key).expect("just found");
+                inner.used -= slot.cached_bytes();
+                inner.published.remove(&slot.path);
             }
             inner
                 .newest_transients
@@ -824,7 +988,7 @@ impl ContentCache {
         let newest: Vec<_> = {
             let mut inner = self.lock();
             inner.closing = true;
-            for slot in inner.entries.values() {
+            for (_, slot) in &inner.entries {
                 if slot.state == State::Downloading {
                     slot.shared.wake.notify_one();
                 }
@@ -853,8 +1017,8 @@ impl ContentCache {
             let busy = self
                 .lock()
                 .entries
-                .values()
-                .any(|slot| slot.state == State::Downloading);
+                .iter()
+                .any(|(_, slot)| slot.state == State::Downloading);
             if !busy {
                 break;
             }
@@ -872,13 +1036,13 @@ impl ContentCache {
             let inner = self.lock();
             inner
                 .entries
-                .values()
-                .filter(|slot| {
+                .iter()
+                .filter(|(_, slot)| {
                     slot.state == State::Ready
                         && !slot.transient
                         && inner.published.contains(&slot.path)
                 })
-                .map(|slot| slot.path.clone())
+                .map(|(_, slot)| slot.path.clone())
                 .collect()
         };
         let root = self.root.clone();
@@ -1079,11 +1243,10 @@ impl Download {
         }
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o400))
             .map_err(|err| self.write_error(&err))?;
-        if self.cache.lock().closing {
-            return Err(Status::unavailable("jj-daemon is stopping"));
-        }
-        let cached = if self.cache.persistent {
-            let path = self.cache.file_path(&self.key, size);
+        let cache = self.cache.clone();
+        let mut reservation = cache.make_room(size)?;
+        let cached = if reservation.is_some() {
+            let path = cache.file_path(&self.key, size);
             let renamed = fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -1137,6 +1300,10 @@ impl Download {
                     None
                 }
             } else {
+                reservation
+                    .take()
+                    .expect("a cached file had room")
+                    .into_used(&mut inner);
                 inner.published.insert(path.clone());
                 None
             }
@@ -1191,8 +1358,9 @@ fn remove_dir_all(dir: &Path) -> io::Result<()> {
 /// symlinks. A file whose name doesn't parse, whose length differs from the
 /// size in its name, or whose id has a file already is deleted. Anything
 /// that is not a regular file or a directory is left alone.
-fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
-    let mut entries = HashMap::new();
+fn walk(files: &Path) -> io::Result<CLruCache<Key, Slot>> {
+    let mut entries = CLruCache::new(NonZeroUsize::MAX);
+    let mut modified = Vec::new();
     for namespace in fs::read_dir(files)? {
         let namespace = namespace?;
         let Some(name) = namespace.file_name().to_str().map(str::to_owned) else {
@@ -1212,16 +1380,27 @@ fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
                     continue;
                 }
                 let path = file.path();
+                let metadata = file.metadata().ok();
                 let parsed = parse_file_name(&file.file_name()).filter(|(id, size)| {
-                    file.metadata()
-                        .is_ok_and(|metadata| metadata.len() == *size)
-                        && !entries.contains_key(&(name.clone(), id.clone()))
+                    metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.len() == *size)
+                        && !entries.contains(&(name.clone(), id.clone()))
                 });
                 let Some((id, size)) = parsed else {
-                    fs::remove_file(&path)?;
+                    match fs::remove_file(&path) {
+                        // Gone meanwhile.
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        removed => removed?,
+                    }
                     continue;
                 };
-                entries.insert(
+                // Without a time, the file is the least recently written.
+                let written = metadata
+                    .and_then(|metadata| metadata.modified().ok())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                modified.push((written, (name.clone(), id.clone())));
+                entries.put(
                     (name.clone(), id),
                     Slot {
                         shared: Shared::new(),
@@ -1237,6 +1416,12 @@ fn walk(files: &Path) -> io::Result<HashMap<Key, Slot>> {
                 );
             }
         }
+    }
+    // Least recently written last: a file's use time does not survive a
+    // restart.
+    modified.sort();
+    for (_, key) in modified {
+        entries.get(&key);
     }
     Ok(entries)
 }

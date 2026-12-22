@@ -102,6 +102,11 @@ struct ServeArgs {
     /// latest one).
     #[arg(long)]
     no_content_cache: bool,
+    /// How many bytes the content cache's files may take on disk. When a new
+    /// file needs room, the least recently read files that no read uses go;
+    /// a file that cannot fit is not cached. 10 GiB by default.
+    #[arg(long, value_name = "BYTES", conflicts_with = "no_content_cache")]
+    content_cache_size: Option<u64>,
 }
 
 impl ServeArgs {
@@ -130,6 +135,9 @@ impl ServeArgs {
         };
         let mut content_cache = jj_daemon::ContentCacheOptions::default();
         content_cache.persistent = !self.no_content_cache;
+        if let Some(size) = self.content_cache_size {
+            content_cache.max_bytes = size;
+        }
         Ok(jj_daemon::ServeOptions::default()
             .with_head_poll(self.head_poll_interval.unwrap_or_default())
             .with_uploads(uploads)
@@ -413,6 +421,33 @@ mod tests {
         assert!(
             Command::try_parse_from(["jj-daemon", "serve", "--max-concurrent-uploads", "64"])
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_content_cache_size() {
+        let options = |args: &[&str]| {
+            let Command::Serve(args) =
+                Command::try_parse_from([&["jj-daemon", "serve"], args].concat()).unwrap()
+            else {
+                panic!();
+            };
+            args.options().unwrap().content_cache
+        };
+        assert_eq!(
+            options(&[]).max_bytes,
+            jj_daemon::ContentCacheOptions::DEFAULT_MAX_BYTES
+        );
+        assert_eq!(options(&["--content-cache-size", "1000"]).max_bytes, 1000);
+        assert!(
+            Command::try_parse_from([
+                "jj-daemon",
+                "serve",
+                "--content-cache-size",
+                "1000",
+                "--no-content-cache"
+            ])
+            .is_err()
         );
     }
 }
