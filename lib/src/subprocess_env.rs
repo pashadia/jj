@@ -64,6 +64,12 @@ pub fn with_env<T>(
 /// Sets the environment of `command` for the current scope: the one given
 /// to [`with_env`], an empty one after [`isolate`], or else the process's
 /// own.
+///
+/// The command's `Debug`, which the signing backends log with
+/// `tracing::info!(?command)`, then shows the variables set here, such as
+/// `SSH_AUTH_SOCK` or `GNUPGHOME`. jj-daemon keeps jj-lib's events out of
+/// the telemetry it exports (`exported` in its `telemetry.rs`); a process
+/// that exports them should do the same.
 pub fn apply(command: &mut Command) {
     let scoped = SCOPE.with(|scope| scope.borrow().clone());
     match scoped {
