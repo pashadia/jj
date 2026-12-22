@@ -412,7 +412,7 @@ impl ContentCache {
     }
 
     /// Opens the cache in `root`. If that fails, falls back to a cache that
-    /// keeps no files, in a new private temporary directory, so that
+    /// keeps no files across restarts, in a new private temporary directory, so that
     /// jj-server files can still be read; says so once. `Err` with why only
     /// if neither can be opened.
     pub(crate) fn open_or_fallback(
@@ -439,7 +439,7 @@ impl ContentCache {
             Ok(cache) => {
                 eprintln!(
                     "jj-daemon: cannot use the content cache in {} ({err}); using a temporary one \
-                     in {}, which keeps no files",
+                     in {}, which keeps no files across restarts",
                     root.display(),
                     cache.root.display()
                 );
@@ -709,7 +709,7 @@ impl ContentCache {
             let matches = file_matches(&path, &key.1, size, &shared.progress, &closed);
             let leaving = {
                 let mut inner = cache.lock();
-                match inner.slot_mut(&key, &shared) {
+                let leaving = match inner.slot_mut(&key, &shared) {
                     Some(slot) if slot.state == State::Ready => {
                         slot.checking = false;
                         if let Err(err) = &matches
@@ -738,7 +738,12 @@ impl ContentCache {
                     }
                     // Invalidated meanwhile.
                     _ => false,
-                }
+                };
+                // Under the lock that cleared `checking`: a request that
+                // starts the next check takes the lock after this, so its
+                // `send_replace(false)` can't be overwritten by this `true`.
+                shared.checked.send_replace(true);
+                leaving
             };
             if leaving {
                 let why = matches.map_or_else(|err| err.to_string(), |_| "wrong content".into());
@@ -750,7 +755,6 @@ impl ContentCache {
                 fs::remove_file(&path).ok();
                 cache.remove(&key, &shared);
             }
-            shared.checked.send_replace(true);
         });
     }
 
@@ -880,7 +884,12 @@ impl ContentCache {
         let root = self.root.clone();
         let marked = tokio::task::spawn_blocking(move || {
             for path in published {
-                fs::File::open(path)?.sync_data()?;
+                match fs::File::open(path) {
+                    Ok(file) => file.sync_data()?,
+                    // Removed since the listing (invalidated): nothing to sync.
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
             }
             let clean = root.join("clean");
             let marked = fs::File::create(&clean)
