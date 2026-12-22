@@ -696,20 +696,34 @@ pub fn publish_on_heads(
 /// happened all the same: jj-server's client library gives it a deadline,
 /// and an answer lost to that deadline, or to a broken connection, says
 /// nothing about whether jj-server moved the heads. So after an error this
-/// reads the heads again, within `reconcile_timeout`, and an operation that
-/// is a head now is published. A retry of an operation that an earlier
-/// attempt published is published too, rather than refused as moved.
+/// reads the heads again, and an operation that is a head now is published.
+/// A retry of an operation that an earlier attempt published is published
+/// too, rather than refused as moved.
+///
+/// In jj-server, each read of the heads here (the check before a publish
+/// `on_heads`, and the one after an error) ends within `timeout`
+/// ([`CLAIM_TIMEOUT`], jj-daemon's deadline for a call to jj-server); the
+/// update between them has the client library's own deadline (30 s, plus
+/// time for the objects it carries). So a publish to a jj-server that never
+/// answers ends within the update's deadline and twice `timeout`. A local
+/// store reads the disk, with no deadline.
 fn publish_locally(
     repo_loader: &RepoLoader,
     operation: &Operation,
     on_heads: bool,
-    reconcile_timeout: Duration,
+    timeout: Duration,
 ) -> Result<(), DaemonError> {
+    let on_server = repo_loader.op_heads_store().name() == JJ_SERVER;
     let moved = async {
         let op_heads_store = repo_loader.op_heads_store();
         let _lock = op_heads_store.lock().await?;
         if on_heads {
-            let heads = op_heads_store.get_op_heads().await?;
+            // A deadline that runs out drops only this read, before the
+            // update: nothing has changed then.
+            let heads = within(on_server, timeout, async {
+                Ok(op_heads_store.get_op_heads().await?)
+            })
+            .await?;
             if heads.contains(operation.id()) {
                 return Ok(false);
             }
@@ -729,10 +743,8 @@ fn publish_locally(
     let moved = match moved {
         Ok(moved) => moved,
         // A local store's I/O errors are the disk's, not jj-server's.
-        Err(err) if repo_loader.op_heads_store().name() != JJ_SERVER => {
-            return Err(DaemonError::internal(err));
-        }
-        Err(_) if is_head(repo_loader, operation.id(), reconcile_timeout) => false,
+        Err(err) if !on_server => return Err(DaemonError::internal(err)),
+        Err(_) if is_head(repo_loader, operation.id(), timeout) => false,
         Err(err) => return Err(server_error(&*err, false)),
     };
     if moved {
@@ -747,16 +759,48 @@ fn publish_locally(
 /// Whether `id` is one of `repo_loader`'s operation heads, as read within
 /// `timeout`. False if the heads can't be read.
 fn is_head(repo_loader: &RepoLoader, id: &OperationId, timeout: Duration) -> bool {
-    let op_heads_store = repo_loader.op_heads_store().clone();
-    let id = id.clone();
-    jj_server_lib::util::run_async(move || async move {
-        let heads = tokio::time::timeout(timeout, op_heads_store.get_op_heads())
-            .await
-            .map_err(|_| format!("jj-server didn't answer within {timeout:?}"))??;
-        Ok(heads.contains(&id))
+    within(true, timeout, async {
+        Ok(repo_loader
+            .op_heads_store()
+            .get_op_heads()
+            .await?
+            .contains(id))
     })
+    .block_on()
     .unwrap_or(false)
 }
+
+/// Runs `read`, a read of jj-server, within `timeout` if `on_server`; a
+/// read of a local store runs as it is. A read that runs out of `timeout`
+/// fails with an I/O error of kind `TimedOut`, which [`server_error`] takes
+/// for a jj-server that can't be reached; it is dropped then, and changes
+/// nothing, as it only reads (an RPC that the client library started for it
+/// may run on until its own end).
+///
+/// `read` runs on the caller's thread; the timer runs on jj-server's client
+/// runtime, as the caller may have no Tokio runtime, and ends at `timeout`
+/// whatever `read` does.
+async fn within<T>(
+    on_server: bool,
+    timeout: Duration,
+    read: impl Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
+) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
+    if !on_server {
+        return read.await;
+    }
+    let deadline = jj_server_lib::util::run_on_tokio(async move {
+        tokio::time::sleep(timeout).await;
+        Ok(())
+    });
+    match futures::future::select(std::pin::pin!(read), std::pin::pin!(deadline)).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(_) => Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("jj-server didn't answer within {timeout:?}"),
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,16 +1211,27 @@ mod tests {
         update: Update,
         hang_reads: bool,
     ) -> (RepoLoader, Arc<ServerOpHeads>, Operation) {
+        unpublished_with(dir, |inner| {
+            Arc::new(ServerOpHeads {
+                inner,
+                update,
+                hang_reads,
+                updates: Default::default(),
+            })
+        })
+    }
+
+    /// A new local repository whose operation heads are `op_heads` of its
+    /// local ones, and an operation written on its head but not published.
+    fn unpublished_with<H: jj_lib::op_heads_store::OpHeadsStore + 'static>(
+        dir: &std::path::Path,
+        op_heads: impl FnOnce(Arc<dyn jj_lib::op_heads_store::OpHeadsStore>) -> Arc<H>,
+    ) -> (RepoLoader, Arc<H>, Operation) {
         let (workspace, repo) = Workspace::init_simple(&settings(), dir, WorkspaceName::DEFAULT)
             .block_on()
             .unwrap();
         let loader = workspace.repo_loader();
-        let op_heads = Arc::new(ServerOpHeads {
-            inner: loader.op_heads_store().clone(),
-            update,
-            hang_reads,
-            updates: Default::default(),
-        });
+        let op_heads = op_heads(loader.op_heads_store().clone());
         let loader = RepoLoader::new(
             loader.settings().clone(),
             loader.store().clone(),
@@ -1232,6 +1287,25 @@ mod tests {
         let (loader, _, operation) = unpublished_on(temp_dir.path(), Update::Refuse, true);
         let err = within_10s(move || {
             publish_locally(&loader, &operation, false, Duration::from_millis(200))
+        })
+        .unwrap_err();
+        assert_server_unavailable(&err);
+    }
+
+    /// A jj-server that never answers the read of the heads before a publish
+    /// on them: the publish still ends, within the deadlines of that read and
+    /// of the one after the error, with `SERVER_UNAVAILABLE`.
+    #[test]
+    fn test_publish_on_heads_reads_the_heads_within_a_deadline() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (loader, _, operation) = unpublished_with(temp_dir.path(), |_| {
+            Arc::new(JjServerOpHeadsStore::new(
+                "repo".to_owned(),
+                format!("http://{}", hung_server()),
+            ))
+        });
+        let err = within_10s(move || {
+            publish_locally(&loader, &operation, true, Duration::from_millis(200))
         })
         .unwrap_err();
         assert_server_unavailable(&err);
