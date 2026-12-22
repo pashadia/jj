@@ -213,6 +213,10 @@ pub async fn serve_with_options(
     // seconds, and jj waits only one second for a starting jj-daemon. Only
     // the content calls wait for it. Without any cache, jj-daemon still
     // serves everything but jj-server files' content.
+    services
+        .0
+        .vfs
+        .set_min_local_bytes(options.content_cache.min_local_bytes);
     let opening = services.0.clone();
     tokio::spawn(async move {
         let cache = tokio::task::spawn_blocking(move || {
