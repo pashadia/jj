@@ -1305,7 +1305,10 @@ fn test_default_config() -> TestResult {
         .new_jj_cmd()
         .get_envs()
         .filter_map(|(name, _)| name.to_str())
-        .filter(|&name| name.starts_with("JJ_") && name != "JJ_CONFIG")
+        // Keep jj-server's daemon off, as in every test.
+        .filter(|&name| {
+            name.starts_with("JJ_") && name != "JJ_CONFIG" && name != "JJ_SERVER_USE_DAEMON"
+        })
         .map(|name| name.to_owned())
         .sorted_unstable()
         .collect_vec();

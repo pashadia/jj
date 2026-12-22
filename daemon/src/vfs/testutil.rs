@@ -609,6 +609,15 @@ pub(crate) struct TestServer {
 impl TestServer {
     pub fn start() -> Self {
         use std::io::BufRead as _;
+        // This process loads jj-server workspaces with jj-server-lib: keep it
+        // off jj-server-daemon, which would otherwise be the user's own one
+        // (in their real state directory) or one that outlives the test.
+        static DIRECT: std::sync::Once = std::sync::Once::new();
+        DIRECT.call_once(|| {
+            // SAFETY: set once, before this test starts jj-server or loads a
+            // workspace; nothing in the test harness reads it concurrently.
+            unsafe { std::env::set_var("JJ_SERVER_USE_DAEMON", "0") };
+        });
         let binary = std::env::var_os("JJ_SERVER_BIN").expect("JJ_SERVER_BIN");
         let mut child = std::process::Command::new(binary)
             .args(["--store-type", "memory", "--port", "0"])
@@ -655,6 +664,8 @@ impl TestServer {
             .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            // jj-server-daemon would outlive the test.
+            .env("JJ_SERVER_USE_DAEMON", "0")
             .env("HOME", dir.join("home"))
             .env("JJ_CONFIG", dir.join("config.toml"))
             .output()

@@ -235,9 +235,11 @@ jobs:
             sudo mount -t tmpfs -o "size=16m,uid=$(id -u),gid=$(id -g),mode=0700" tmpfs "/mnt/small-fs/$backend"
           done
 
-      - name: Build jj-server and its CLI
+      - name: Build jj-server, its CLI and jj-server-daemon
         working-directory: ext/jj-server
-        run: cargo build --locked -p jj-server --bin jj-server -p cli --bin jj
+        run: >-
+          cargo build --locked -p jj-server --bin jj-server -p cli --bin jj
+          -p jj-server-daemon --bin jj-server-daemon
       - name: Build jjfsd
         working-directory: ext/jj-vfs
         run: cargo build --locked -p jjfsd
@@ -253,6 +255,8 @@ jobs:
           install -m 0755 ext/jj-server/target/debug/jj "$bins/jj-server-cli"
           install -m 0755 ext/jj-vfs/target/debug/jjfsd "$bins/jjfsd"
           install -m 0755 ext/fork/target/debug/jj-daemon "$bins/jj-daemon"
+          # jj-daemon starts the jj-server-daemon next to it (jj-server-lib's default).
+          install -m 0755 ext/jj-server/target/debug/jj-server-daemon "$bins/jj-server-daemon"
           install -m 0755 ext/fork/target/debug/jj "$bins/jj"
           ls -l "$bins"
       - name: Build the acceptance tests
