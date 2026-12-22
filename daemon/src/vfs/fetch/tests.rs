@@ -310,6 +310,44 @@ async fn test_fetch_merges_unsnapshotted_writes() {
     jjfsd.expect_no_request().await;
 }
 
+/// A fetch that merges writes into a moved `@` signs the commit it writes
+/// as a command would: the signing program gets the environment of the
+/// latest client (here its `GNUPGHOME`), not an empty one nor jj-daemon's
+/// own.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_signs_with_the_clients_environment() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let gnupghome = harness.sign_with_client_gnupghome();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    publish_elsewhere(
+        &harness,
+        &[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))],
+    );
+    let file = jjfsd.write_file(b"c\n").await;
+
+    let fetching = fetch(&harness);
+    answer_snapshot(
+        &mut jjfsd,
+        vec![changed(
+            "c",
+            Kind::File(v1alpha::changed_entry::File {
+                file_id: file,
+                executable: false,
+            }),
+        )],
+    )
+    .await;
+    jjfsd.answer_checkouts_until(fetching).await.unwrap();
+    assert_eq!(harness.wc_files(), ["a", "b", "c"]);
+    assert!(harness.wc_commit().is_signed(), "the merge is signed");
+    let seen = std::fs::read_to_string(gnupghome.join("env")).unwrap();
+    assert!(
+        seen.contains(&format!("GNUPGHOME={}\n", gnupghome.display())),
+        "{seen}"
+    );
+}
+
 /// Without an attached jjfsd, there is nothing to check the head out on.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_needs_jjfsd() {

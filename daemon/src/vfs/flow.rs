@@ -3566,9 +3566,22 @@ pub(crate) fn background_snapshot(
     let entry = super::registry_entry(daemon, &workspace)
         .map_err(|status| DaemonError::precondition("VFS_NOT_SERVED", status.message()))?;
     let invocation = super::background_invocation(daemon, &entry)?;
+    // The programs the snapshot starts (gpg or ssh-keygen to sign the
+    // commit it writes) get the latest client's environment, as its
+    // configuration does, never jj-daemon's own.
+    invocation.with_environment(|| background_snapshot_as(daemon, key, cause, &invocation))
+}
+
+/// [`background_snapshot`] with the configuration of `invocation`.
+fn background_snapshot_as(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    cause: Cause,
+    invocation: &Invocation,
+) -> Result<(), DaemonError> {
     let lock = daemon.vfs.command_lock_of(key);
     let _command = super::lock_command(&lock);
-    let cached = daemon.workspaces.get(&invocation)?;
+    let cached = daemon.workspaces.get(invocation)?;
     let mut locked = daemon.workspaces.lock(&cached)?;
     // An error in the check means "not settled": the snapshot runs, and
     // reports it if it persists.
@@ -3582,9 +3595,9 @@ pub(crate) fn background_snapshot(
     // stay as they are, for that command: they aren't this snapshot's.
     let mut notices = vec![];
     let load_head = |workspace: &Workspace, notices: &mut Vec<String>| {
-        engine::load_repo_reporting(workspace, &invocation, notices)
+        engine::load_repo_reporting(workspace, invocation, notices)
     };
-    let result = snapshot_once(daemon, &mut locked, &invocation, &mut notices, &load_head);
+    let result = snapshot_once(daemon, &mut locked, invocation, &mut notices, &load_head);
     if let Ok(done) = &result
         && done.follow_skipped
     {

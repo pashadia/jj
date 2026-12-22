@@ -138,8 +138,10 @@ pub async fn serve_with_options(
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // The programs a command starts (e.g. gpg to sign) get the client's
-    // forwarded environment; outside a command (e.g. a background snapshot),
-    // an empty one. Never jj-daemon's own, which may hold its credentials.
+    // forwarded environment, and those of jj-daemon's own work in a VFS
+    // workspace (a background snapshot, a fetch) the latest client's; any
+    // other, an empty one. Never jj-daemon's own, which may hold its
+    // credentials.
     jj_lib::subprocess_env::isolate();
     let shutdown = Arc::new(Notify::new());
     let ledger_dir = ledger_dir.unwrap_or_else(|| ledger::dir_for_registry(&registry_path));
