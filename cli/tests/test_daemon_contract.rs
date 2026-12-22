@@ -22,6 +22,7 @@
 //! operation ids. jj-daemon runs in this process, so a test can stop and
 //! restart it.
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
@@ -1353,6 +1354,78 @@ fn test_ignore_immutable_working_copy_stays() {
     Parent commit (@-)      : qpvuntsm 8466042f first
     [EOF]
     ");
+}
+
+#[test]
+fn test_signing_program_gets_the_clients_environment() {
+    let mut contract = contract_with_history();
+    // A gpg that writes down its environment in $GNUPGHOME and gives a fixed
+    // signature, so that the signed commit is the same with both.
+    for env in [&mut contract.daemon_env, &mut contract.stock_env] {
+        let gnupghome = env.env_root().join("gnupg");
+        std::fs::create_dir(&gnupghome).unwrap();
+        let program = env.env_root().join("fake-gpg");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nenv > \"$GNUPGHOME/env\"\ncat > /dev/null\nprintf -- '-----BEGIN PGP \
+             SIGNATURE-----\\nfake\\n-----END PGP SIGNATURE-----\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        env.add_env_var("GNUPGHOME", gnupghome.to_str().unwrap());
+        env.add_env_var("SSH_AUTH_SOCK", "/run/user/agent.sock");
+        env.add_config(format!(
+            "signing.behavior = 'own'\nsigning.backend = 'gpg'\nsigning.backends.gpg.program = {}",
+            toml_edit::Value::from(program.to_str().unwrap())
+        ));
+    }
+    // jj-daemon signs the commit as stock jj does: same output, same ids.
+    insta::assert_snapshot!(contract.run(&["describe", "-m", "signed"]), @"
+    ------- stderr -------
+    Working copy  (@) now at: rlvkpnrz 79beaa6c signed
+    Parent commit (@-)      : qpvuntsm 8466042f first
+    [EOF]
+    ");
+    // The program got the client's forwarded environment, and nothing of
+    // jj-daemon's own (the test process's, e.g. CARGO_*).
+    let seen = std::fs::read_to_string(contract.daemon_env.env_root().join("gnupg/env")).unwrap();
+    let keys: Vec<&str> = seen
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+        .collect();
+    assert!(
+        seen.contains("SSH_AUTH_SOCK=/run/user/agent.sock\n"),
+        "{seen}"
+    );
+    assert!(keys.contains(&"GNUPGHOME"), "{seen}");
+    for key in &keys {
+        // `sh` sets PWD, SHLVL and `_` itself.
+        assert!(
+            jj_daemon_api::environment_key_allowed(key) || ["PWD", "SHLVL", "_"].contains(key),
+            "{key} is not forwarded by jj: {seen}"
+        );
+    }
+}
+
+/// Serving jj-daemon isolates its process: a program that jj-lib starts
+/// outside a client's environment gets an empty one, never jj-daemon's own
+/// (here the test process's), which may hold jj-daemon's credentials.
+#[test]
+fn test_programs_outside_a_command_get_no_daemon_environment() {
+    let dir = tempfile::Builder::new()
+        .prefix("jjd-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let _daemon = Daemon::start(
+        &dir.path().join("run").join("daemon.sock"),
+        &dir.path().join("workspaces.toml"),
+        &dir.path().join("transactions"),
+    );
+    let mut command = std::process::Command::new("/usr/bin/env");
+    jj_lib::subprocess_env::apply(&mut command);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
 }
 
 fn last_lines(text: &str, count: usize) -> String {

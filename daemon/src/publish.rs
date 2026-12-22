@@ -321,6 +321,7 @@ mod tests {
             settings,
             at_operation: None,
             attributes: vec![],
+            environment: vec![],
             created: Instant::now(),
             vfs: false,
         };

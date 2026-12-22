@@ -270,6 +270,7 @@ const DAEMON_CAPABILITIES: &[&str] = &[
     capability::TRANSACTION_COMMIT,
     capability::DESCRIPTION_TRAILERS,
     capability::FILE_UNTRACK,
+    capability::ENVIRONMENT_PROGRAMS,
 ];
 
 #[tonic::async_trait]
@@ -410,7 +411,8 @@ impl QueryService for Services {
         let (notices, bytes) = blocking(&daemon.clone(), Some(root), move || {
             // The notices its snapshot handed it, which this request owns.
             let mut held = crate::vfs::HeldNotices::default();
-            let result = run_query(&daemon, &invocation, &query, &mut held);
+            let result =
+                invocation.with_environment(|| run_query(&daemon, &invocation, &query, &mut held));
             daemon.vfs.command_ended(held, result.is_ok());
             result
         })
@@ -921,14 +923,16 @@ fn run_transaction(
                 let mut held = crate::vfs::HeldNotices::default();
                 let result =
                     with_local_tz_offset(local_tz_offset_of(spec.report_render.as_ref()), || {
-                        execute(
-                            &daemon,
-                            &invocation,
-                            &spec,
-                            &progress,
-                            &mut interact,
-                            &mut held,
-                        )
+                        invocation.with_environment(|| {
+                            execute(
+                                &daemon,
+                                &invocation,
+                                &spec,
+                                &progress,
+                                &mut interact,
+                                &mut held,
+                            )
+                        })
                     });
                 daemon.vfs.command_ended(held, result.is_ok());
                 result

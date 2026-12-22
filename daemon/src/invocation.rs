@@ -56,10 +56,27 @@ pub struct Invocation {
     pub at_operation: Option<String>,
     /// Operation attributes (jj-cli's `args`).
     pub attributes: Vec<(String, String)>,
+    /// The client's allowlisted environment: the whole environment of the
+    /// programs the command starts (e.g. gpg or ssh-keygen to sign). Never
+    /// jj-daemon's own, and never kept past the lease.
+    pub environment: Vec<(String, String)>,
     /// When the lease was created.
     pub created: Instant,
     /// Whether jjfsd serves the workspace as a mount (`workspace add-vfs`).
     pub vfs: bool,
+}
+
+impl Invocation {
+    /// Runs `f` with the programs it starts on this thread given the
+    /// client's environment ([`Self::environment`]).
+    pub fn with_environment<T>(&self, f: impl FnOnce() -> T) -> T {
+        jj_lib::subprocess_env::with_env(
+            self.environment
+                .iter()
+                .map(|(key, value)| (key.into(), value.into())),
+            f,
+        )
+    }
 }
 
 fn native_path(path: Option<&v1alpha::NativePath>) -> Option<PathBuf> {
@@ -360,6 +377,11 @@ pub fn resolve(
             settings,
             at_operation,
             attributes,
+            environment: request
+                .environment
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
             created: Instant::now(),
             vfs: entry.kind == registry::Kind::Vfs,
         },

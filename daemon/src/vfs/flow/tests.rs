@@ -6391,6 +6391,29 @@ async fn test_a_failed_commands_warning_isnt_from_the_background() {
     assert_eq!(warnings(&notices), ["Warning: the command's"]);
 }
 
+/// A background snapshot signs the commit it writes as a command would:
+/// the signing program gets the environment of the latest client (here
+/// its `GNUPGHOME`), not an empty one nor jj-daemon's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_background_snapshot_signs_with_the_clients_environment() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let gnupghome = harness.sign_with_client_gnupghome();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+
+    let entry = written(&mut jjfsd, "b", b"b\n").await;
+    let background = harness.background_snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![entry]).await;
+    jjfsd.answer_checkouts_until(background).await.unwrap();
+    assert_eq!(harness.wc_files(), ["a", "b"]);
+    assert!(harness.wc_commit().is_signed(), "the snapshot is signed");
+    let seen = std::fs::read_to_string(gnupghome.join("env")).unwrap();
+    assert!(
+        seen.contains(&format!("GNUPGHOME={}\n", gnupghome.display())),
+        "{seen}"
+    );
+}
+
 /// As `test_settle_of_a_lost_snapshot_records_its_writes_again`, in a
 /// background snapshot, which then fails: jjfsd fails the checkout of a new
 /// write. The lost writes are recorded again in `@` by then, and that

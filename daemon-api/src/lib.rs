@@ -76,6 +76,10 @@ pub mod capability {
     /// the action with UNIMPLEMENTED, or, if it ran it as another action,
     /// would not keep the files on disk.
     pub const FILE_UNTRACK: &str = "file.untrack";
+    /// The forwarded environment is the whole environment of the programs a
+    /// command starts (e.g. gpg or ssh-keygen to sign), and it may hold
+    /// `GNUPGHOME`, which an older jj-daemon rejects.
+    pub const ENVIRONMENT_PROGRAMS: &str = "environment.programs";
 }
 
 /// `google.rpc.ErrorInfo.domain` of every error jj-daemon returns.
@@ -156,10 +160,17 @@ pub const ALLOWED_ENVIRONMENT: &[&str] = &[
     "PATH",
     "SSH_AUTH_SOCK",
     "GPG_TTY",
+    "GNUPGHOME",
     "NO_COLOR",
 ];
 
 /// Whether a client may forward the environment variable `key`.
 pub fn environment_key_allowed(key: &str) -> bool {
     ALLOWED_ENVIRONMENT.contains(&key) || key.starts_with("GIT_")
+}
+
+/// The capability jj-daemon must advertise before a client forwards the
+/// environment variable `key`, if any: an older jj-daemon rejects the key.
+pub fn environment_key_capability(key: &str) -> Option<&'static str> {
+    (key == "GNUPGHOME").then_some(capability::ENVIRONMENT_PROGRAMS)
 }
