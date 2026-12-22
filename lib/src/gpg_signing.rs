@@ -197,6 +197,7 @@ impl GpgBackend {
     fn create_command(&self) -> Command {
         let mut command = Command::new(&self.program);
         suppress_console_window(&mut command);
+        crate::subprocess_env::apply(&mut command);
 
         command
             .stdin(Stdio::piped())
@@ -277,6 +278,7 @@ impl GpgsmBackend {
     fn create_command(&self) -> Command {
         let mut command = Command::new(&self.program);
         suppress_console_window(&mut command);
+        crate::subprocess_env::apply(&mut command);
 
         command
             .stdin(Stdio::piped())
