@@ -189,12 +189,17 @@ fn daemon_error(err: ClientError, daemon_build: Option<&str>) -> CommandError {
             user_error(err).hinted(hint)
         }
         ClientError::Status(status) if request_unknown => {
-            let daemon = daemon_build.map_or_else(
-                || "this jj-daemon".to_owned(),
-                |build| format!("jj-daemon {build}"),
-            );
-            user_error(format!("Not supported by {daemon}: {}", status.message()))
-                .hinted(OLDER_DAEMON_HINT)
+            let daemon = daemon_build.map(jj_cli_lib::daemon_name);
+            // gRPC's own UNIMPLEMENTED says nothing: tonic answers a service
+            // the server doesn't have with an empty message, and a method it
+            // doesn't have with no message at all. Say what's missing.
+            let message = match (status.message(), daemon) {
+                ("", Some(daemon)) => format!("{daemon} doesn't have this request"),
+                ("", None) => "This jj-daemon doesn't have this request".to_owned(),
+                (message, Some(daemon)) => format!("Not supported by {daemon}: {message}"),
+                (message, None) => format!("Not supported by this jj-daemon: {message}"),
+            };
+            user_error(message).hinted(OLDER_DAEMON_HINT)
         }
         // The README's advice after an upgrade: jj-daemon runs in the
         // foreground, so it is restarted by whoever started it.

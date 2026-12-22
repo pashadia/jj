@@ -1843,8 +1843,8 @@ impl jj_daemon_api::v1alpha::transaction_service_server::TransactionService for 
         Result<jj_daemon_api::v1alpha::ExecuteTransactionResponse, tonic::Status>,
     >;
 
-    /// Records the transaction, then fails as a jj-daemon without the
-    /// service would.
+    /// Records the transaction, then fails with UNIMPLEMENTED. Unlike tonic,
+    /// which sends no message for a missing service, it says "not implemented".
     async fn execute_transaction(
         &self,
         request: tonic::Request<
@@ -2076,10 +2076,26 @@ fn test_jj_daemon_without_the_request() {
         transactions: Default::default(),
     };
 
-    let output = with_stub(&socket, stub, || client.run_jj(["new", "root()"]));
+    let output = with_stub(&socket, stub.clone(), || client.run_jj(["new", "root()"]));
     insta::assert_snapshot!(output, @r"
     ------- stderr -------
     Error: Not supported by jj-daemon 9.9.9: not implemented
+    Hint: jj-daemon is older than jj. Restart or upgrade it, or ask whoever runs it on this machine.
+    [EOF]
+    [exit status: 1]
+    ");
+
+    // Without `TransactionService` at all, tonic itself answers
+    // UNIMPLEMENTED with an empty message: the error still says what's
+    // missing.
+    use jj_daemon_api::v1alpha::invocation_service_server::InvocationServiceServer;
+    use jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleServiceServer;
+    let routes = tonic::service::Routes::new(LifecycleServiceServer::new(stub.clone()))
+        .add_service(InvocationServiceServer::new(stub));
+    let output = with_stub_routes(&socket, routes, || client.run_jj(["new", "root()"]));
+    insta::assert_snapshot!(output, @r"
+    ------- stderr -------
+    Error: jj-daemon 9.9.9 doesn't have this request
     Hint: jj-daemon is older than jj. Restart or upgrade it, or ask whoever runs it on this machine.
     [EOF]
     [exit status: 1]

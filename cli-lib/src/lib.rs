@@ -62,8 +62,8 @@ pub enum ClientError {
     },
     /// jj-daemon speaks a different major protocol version.
     #[error(
-        "jj {client_build} speaks protocol {client}, but jj-daemon {daemon_build} speaks protocol \
-         {daemon}"
+        "jj {client_build} speaks protocol {client}, but {} speaks protocol {daemon}",
+        daemon_name(.daemon_build)
     )]
     IncompatibleProtocol {
         /// The version this client speaks.
@@ -72,7 +72,8 @@ pub enum ClientError {
         daemon: String,
         /// This client's build (jj's version).
         client_build: String,
-        /// jj-daemon's build, as it answered `CheckCompatibility`.
+        /// jj-daemon's build, as it answered `CheckCompatibility`: empty if
+        /// it didn't say.
         daemon_build: String,
     },
     /// jj-daemon doesn't advertise a capability the request needs: it is
@@ -246,6 +247,16 @@ fn protocol_major(version: &str) -> &str {
 /// The number in `version`'s major part (`1` in `v1alpha`), if it has one.
 fn protocol_major_number(version: &str) -> Option<u64> {
     protocol_major(version).strip_prefix('v')?.parse().ok()
+}
+
+/// jj-daemon's name with its build (`jj_version` of its `CheckCompatibility`
+/// answer): plain "jj-daemon" if the build is empty.
+pub fn daemon_name(build: &str) -> String {
+    if build.is_empty() {
+        "jj-daemon".to_owned()
+    } else {
+        format!("jj-daemon {build}")
+    }
 }
 
 /// Checks jj-daemon's `CheckCompatibility` answer: only a different major
@@ -431,6 +442,19 @@ mod tests {
         // neither older nor newer.
         let none = check_compatibility_response(&response("")).unwrap_err();
         assert_eq!(none.daemon_is_older(), None);
+        // A daemon that doesn't say its build is named without one.
+        let unnamed = check_compatibility_response(&v1alpha::CheckCompatibilityResponse {
+            protocol_version: "v2".to_owned(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(
+            unnamed.to_string(),
+            format!(
+                "jj {} speaks protocol v1alpha, but jj-daemon speaks protocol v2",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
         assert_eq!(
             ClientError::Protocol("x".to_owned()).daemon_is_older(),
             None
