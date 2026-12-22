@@ -266,6 +266,37 @@ fn fetch_inner(
         ..DaemonError::precondition("VFS_NOT_SERVED", status.message())
     })?;
     let invocation = super::background_invocation(daemon, &entry)?;
+    // The programs the fetch starts (gpg or ssh-keygen to sign the commits
+    // it writes) get the latest client's environment, as its configuration
+    // does, never jj-daemon's own.
+    invocation.with_environment(|| {
+        fetch_as(
+            daemon,
+            key,
+            heads,
+            lock_wait,
+            &invocation,
+            notices,
+            warnings,
+            report,
+            held,
+        )
+    })
+}
+
+/// [`fetch_inner`] with the configuration of `invocation`.
+#[expect(clippy::too_many_arguments)]
+fn fetch_as(
+    daemon: &Daemon,
+    key: &WorkspaceKey,
+    heads: &dyn HeadSource,
+    lock_wait: Duration,
+    invocation: &Invocation,
+    notices: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+    report: &mut String,
+    held: &mut HeldNotices,
+) -> Result<Fetched, DaemonError> {
     // No command or snapshot meanwhile: they move the working copy and
     // jjfsd's tree too. A client that gave up must not find its fetch
     // applied much later, so the wait is bounded.
@@ -281,7 +312,7 @@ fn fetch_inner(
             ),
         )
     })?;
-    let cached = daemon.workspaces.get(&invocation)?;
+    let cached = daemon.workspaces.get(invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
 
     // Whether this fetch merged operation heads and published the merge
@@ -290,7 +321,7 @@ fn fetch_inner(
     let merged = std::cell::Cell::new(false);
     let heads_before = op_heads(&workspace)?;
     // The latest head, and the operation the working copy is at.
-    let head = heads.latest_operation(&workspace, &invocation, notices)?;
+    let head = heads.latest_operation(&workspace, invocation, notices)?;
     if merges(&workspace, &heads_before, &head)? {
         merged.set(true);
     }
@@ -324,7 +355,7 @@ fn fetch_inner(
         // snapshots kept for the next command are this fetch's. They are
         // taken once the repository is loaded: if that fails, they stay.
         if daemon.vfs.has_notices(key) {
-            let repo = engine::load_repo_reporting(&workspace, &invocation, &mut vec![])?;
+            let repo = engine::load_repo_reporting(&workspace, invocation, &mut vec![])?;
             let queued = flow::fresh(daemon.vfs.take_notices(key), &repo);
             notices.extend(queued.iter().map(|notice| notice.text.clone()));
             held.hold(key, queued);
@@ -334,12 +365,12 @@ fn fetch_inner(
 
     let (repo, checked_out) = if daemon.vfs.sessions.served_root(key).is_some() {
         let load_head = |workspace: &Workspace, notices: &mut Vec<String>| {
-            head_repo(workspace, &invocation, &head, notices, &merged)
+            head_repo(workspace, invocation, &head, notices, &merged)
         };
         let done = flow::snapshot_to(
             daemon,
             &mut workspace,
-            &invocation,
+            invocation,
             notices,
             &load_head,
             held,
@@ -376,7 +407,7 @@ fn fetch_inner(
         if pending {
             return Err(not_attached());
         }
-        let repo = head_repo(&workspace, &invocation, &head, notices, &merged)?;
+        let repo = head_repo(&workspace, invocation, &head, notices, &merged)?;
         let commit = wc_commit(&repo, &name)?;
         let mut locked = workspace
             .start_working_copy_mutation()
@@ -436,7 +467,7 @@ fn fetch_inner(
     // The working copy has moved already: a template that fails is replaced
     // with jj's default, with a warning, and the fetch succeeds.
     let render = |config: &StackedConfig, settings: &UserSettings| {
-        crate::engine::Revsets::new(&workspace, &invocation).and_then(|revsets| {
+        crate::engine::Revsets::new(&workspace, invocation).and_then(|revsets| {
             crate::query::render_wc_report(
                 &repo,
                 &revsets,
