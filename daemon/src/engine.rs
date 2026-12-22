@@ -613,12 +613,10 @@ impl Revsets {
         let Err(mut err) = check_first_immutable_hit(first_hit) else {
             return Ok(());
         };
-        // Without the hints if they fail (e.g. a broken summary template):
-        // the error itself matters more.
+        // As in stock jj, an error building the hints (e.g. a broken
+        // `templates.commit_summary`) is the command's error.
         if let Some(id) = hit_id {
-            err.hints = self
-                .immutable_commit_hints(repo, &immutable, &to_rewrite, &id)
-                .unwrap_or_default();
+            err.hints = self.immutable_commit_hints(repo, &immutable, &to_rewrite, &id)?;
         }
         Err(err)
     }

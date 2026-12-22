@@ -1392,6 +1392,29 @@ fn test_error_describe_immutable_with_descendants() {
 }
 
 #[test]
+fn test_error_describe_immutable_with_a_broken_summary_template() {
+    let contract = contract_with_history();
+    // Stock jj renders the immutable commit's summary for its hint, so a
+    // template that doesn't parse fails the command with its own error.
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    let template = r#"templates.commit_summary="nonexistent_keyword""#;
+    insta::assert_snapshot!(
+        contract.run(&["--config", immutable, "--config", template, "describe", "-m", "changed", "@-"]),
+        @"
+    ------- stderr -------
+    Error: Failed to parse template: Keyword `nonexistent_keyword` doesn't exist
+    Caused by:  --> 1:1
+      |
+    1 | nonexistent_keyword
+      | ^-----------------^
+      |
+      = Keyword `nonexistent_keyword` doesn't exist
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
 fn test_error_describe_editor_immutable() {
     let mut contract = contract_with_history();
     // As above, with the description from the editor. Stock jj checks the
