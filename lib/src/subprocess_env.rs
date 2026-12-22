@@ -124,6 +124,70 @@ mod tests {
         });
     }
 
+    /// gpg, gpgsm and ssh-keygen get exactly the scope's environment: a fake
+    /// program writes its environment down in `$ENV_OUT`, which only the
+    /// scope has.
+    #[cfg(unix)]
+    #[test]
+    fn test_signing_programs_get_the_scope() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::gpg_signing::GpgBackend;
+        use crate::gpg_signing::GpgsmBackend;
+        use crate::signing::SigningBackend;
+        use crate::ssh_signing::SshBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("fake-signer");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nenv > \"$ENV_OUT\"\ncat > /dev/null\necho signature\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = program.into_os_string();
+        let backends: [(&str, Box<dyn SigningBackend>); 3] = [
+            (
+                "gpg",
+                Box::new(GpgBackend::new(program.clone(), false, "key".to_owned())),
+            ),
+            (
+                "gpgsm",
+                Box::new(GpgsmBackend::new(program.clone(), false, "key".to_owned())),
+            ),
+            (
+                "ssh",
+                Box::new(SshBackend::new(
+                    program.clone(),
+                    None,
+                    None,
+                    Some("/key.pub".into()),
+                )),
+            ),
+        ];
+        let path = std::env::var_os("PATH").unwrap();
+        for (name, backend) in backends {
+            let out = dir.path().join(format!("{name}.env"));
+            let env = [
+                ("ENV_OUT".into(), out.clone().into_os_string()),
+                // For the fake program's `cat`.
+                ("PATH".into(), path.clone()),
+            ];
+            let signature = with_env(env, || backend.sign(b"data", None)).unwrap();
+            assert_eq!(signature, b"signature\n", "{name}");
+            let seen = std::fs::read_to_string(&out)
+                .unwrap_or_else(|err| panic!("{name} didn't get ENV_OUT: {err}"));
+            let mut keys: Vec<&str> = seen
+                .lines()
+                .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+                // `sh` sets these itself.
+                .filter(|key| !["PWD", "SHLVL", "_"].contains(key))
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["ENV_OUT", "PATH"], "{name}: {seen}");
+        }
+    }
+
     #[test]
     fn test_scope_is_per_thread() {
         with_env([("A".into(), "1".into())], || {
