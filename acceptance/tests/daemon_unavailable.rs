@@ -84,7 +84,6 @@ fn body() {
     );
     let sub = workspace.join("sub");
     std::fs::create_dir(&sub).unwrap();
-    let before = files_under(&ctx.root, &backing);
 
     let stopped = daemon.stop_with(libc::SIGINT, Duration::from_secs(10));
     check!(
@@ -97,6 +96,9 @@ fn body() {
         "jj-daemon left its socket {} after SIGINT",
         socket.display()
     );
+    // After the stop, which writes jj-daemon's own files (its content
+    // cache's clean mark).
+    let before = files_under(&ctx.root, &backing);
 
     let first_line = format!(
         "Error: jj-daemon is not running (nothing listens on {}/.jj/daemon.sock)",
