@@ -412,6 +412,46 @@ mod tests {
         );
     }
 
+    /// A workspace the registry doesn't list, also when the registry lists
+    /// another workspace of the repository, or doesn't exist yet.
+    #[test]
+    fn test_unregistered_workspace_is_not_served() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry_path = temp_dir.path().join("workspaces.toml");
+        let request = v1alpha::ResolveInvocationRequest {
+            workspace: Some(v1alpha::WorkspaceRef {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "b".to_owned(),
+            }),
+            ..Default::default()
+        };
+        for registry in [
+            None,
+            Some(
+                r#"
+                [[workspace]]
+                repository_id = "repo-1"
+                workspace_name = "a"
+                backing_root = "/srv/backing"
+                client_root = "/home/user/a"
+                "#,
+            ),
+        ] {
+            if let Some(registry) = registry {
+                std::fs::write(&registry_path, registry).unwrap();
+            }
+            let Err(err) = resolve(&request, "name".to_owned(), &registry_path) else {
+                panic!("resolved an unregistered workspace");
+            };
+            assert_eq!(err.code, tonic::Code::FailedPrecondition, "{err:?}");
+            assert_eq!(err.reason, reason::WORKSPACE_NOT_SERVED, "{err:?}");
+            assert_eq!(
+                err.message,
+                "This jj-daemon doesn't serve workspace b of repository repo-1"
+            );
+        }
+    }
+
     #[test]
     fn test_invalid_entry_is_not_served() {
         let temp_dir = tempfile::tempdir().unwrap();
