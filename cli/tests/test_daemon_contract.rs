@@ -1720,6 +1720,96 @@ async fn resolve(client_root: &Path, client: &jj_cli_lib::Client) -> jj_cli_lib:
 }
 
 #[test]
+fn test_error_workspace_not_served() {
+    let contract = Contract::new();
+    // The client's identity names a workspace this jj-daemon doesn't serve,
+    // as after the workspace was removed from jj-daemon's registry.
+    let client_root = contract.daemon_env.env_root().join("client");
+    std::fs::write(
+        client_root
+            .join(".jj")
+            .join("working_copy")
+            .join("workspace"),
+        "repository_id = \"repo-1\"\nworkspace_name = \"elsewhere\"\n",
+    )
+    .unwrap();
+    // A user error (exit code 1), not retried: jj answers at once, and
+    // nothing changes.
+    for args in [&["log"][..], &["describe", "-m", "changed"]] {
+        let start = Instant::now();
+        let output = run_refused(&contract, args);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{args:?} was retried"
+        );
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(output, @"
+            ------- stderr -------
+            Error: This jj-daemon doesn't serve workspace elsewhere of repository repo-1
+            [EOF]
+            [exit status: 1]
+            ");
+        }
+    }
+}
+
+#[test]
+fn test_error_workspace_mismatch() {
+    use jj_cli_lib::recipes;
+    use jj_daemon_api::v1alpha;
+
+    let contract = Contract::new();
+    let client_root = contract.daemon_env.env_root().join("client");
+    let backing = contract.daemon_env.work_dir("backing");
+    let before = backing.current_operation_id();
+    // An invocation resolved for one workspace, used for another: jj
+    // never does this, so only a client of its own can.
+    let (query, transaction) = block_on(async {
+        let client = connect(&client_root).await;
+        let mut context = resolve(&client_root, &client).await;
+        context.workspace = v1alpha::WorkspaceRef {
+            repository_id: "repo-1".to_owned(),
+            workspace_name: "other".to_owned(),
+        };
+        let query = client
+            .run_query(recipes::status(&context), |_| Ok(()))
+            .await
+            .unwrap_err();
+        let transaction = client
+            .execute_transaction(
+                recipes::describe(&context, &[], Some(&["changed".to_owned()])),
+                |_| panic!("asked for an interaction"),
+            )
+            .await
+            .unwrap_err();
+        (query, transaction)
+    });
+    for err in [query, transaction] {
+        let jj_cli_lib::ClientError::Status(status) = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert_eq!(
+            err.reason().as_deref(),
+            Some(jj_daemon_api::reason::WORKSPACE_MISMATCH)
+        );
+        assert!(
+            status
+                .message()
+                .starts_with("The request is not for the workspace of invocation "),
+            "{status:?}"
+        );
+        assert!(
+            status
+                .message()
+                .ends_with("(workspace default of repository repo-1)"),
+            "{status:?}"
+        );
+    }
+    assert_eq!(backing.current_operation_id(), before);
+}
+
+#[test]
 fn test_concurrent_transactions_are_accepted() {
     use jj_cli_lib::recipes;
     use jj_daemon_api::v1alpha;
