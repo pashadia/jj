@@ -39,7 +39,8 @@ use crate::service::Services;
 /// stays small.
 pub(crate) const MAX_FETCH_PATHS: usize = 10_000;
 
-/// The `VfsObjects` methods, as `vfs_requests` names them.
+/// The `VfsObjects` methods and the content socket's requests, as
+/// `vfs_requests` names them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum VfsRequest {
     Hello,
@@ -50,10 +51,14 @@ pub(crate) enum VfsRequest {
     WriteFile,
     ReadSymlink,
     WriteSymlink,
+    /// A request on the content socket, whatever its answer.
+    OpenContent,
+    /// Not a request: an `OpenContent` answered with a descriptor.
+    ContentHandoff,
 }
 
 impl VfsRequest {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Hello,
         Self::ListWorkspaces,
         Self::ReadTree,
@@ -62,6 +67,8 @@ impl VfsRequest {
         Self::WriteFile,
         Self::ReadSymlink,
         Self::WriteSymlink,
+        Self::OpenContent,
+        Self::ContentHandoff,
     ];
 
     fn name(self) -> &'static str {
@@ -74,6 +81,8 @@ impl VfsRequest {
             Self::WriteFile => "write_file",
             Self::ReadSymlink => "read_symlink",
             Self::WriteSymlink => "write_symlink",
+            Self::OpenContent => "open_content",
+            Self::ContentHandoff => "content_handoffs",
         }
     }
 }
@@ -394,6 +403,8 @@ mod tests {
                     "write_file": 0,
                     "read_symlink": 0,
                     "write_symlink": 0,
+                    "open_content": 0,
+                    "content_handoffs": 0,
                 },
             })
         );

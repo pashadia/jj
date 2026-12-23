@@ -638,6 +638,12 @@ impl ContentCache {
             .map(|slot| (slot.state, slot.pins, slot.transient))
     }
 
+    /// The bytes of the published files.
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.lock().used
+    }
+
     /// The cache's directory.
     #[cfg(test)]
     pub(crate) fn root(&self) -> &Path {
@@ -654,6 +660,11 @@ impl ContentCache {
             .join(&hex[..2])
             .join(format!("{hex}-{size}"))
     }
+
+    /// The message of the `UNAVAILABLE` from [`Self::ensure`] when the check
+    /// of a cached file could not open it: the file stays, unchecked, for a
+    /// later request to check.
+    pub(crate) const UNCHECKED: &str = "cannot open a file of the content cache to check it";
 
     /// A verified local file of `key`, pinned. If the cache has none, a
     /// download starts with `start`, which must call [`Download::finish`];
@@ -766,9 +777,7 @@ impl ContentCache {
                         slot.state == State::Ready && !slot.verified && !slot.checking
                     });
                     if unchecked {
-                        return Err(Status::unavailable(
-                            "cannot open a file of the content cache to check it",
-                        ));
+                        return Err(Status::unavailable(Self::UNCHECKED));
                     }
                     continue;
                 }

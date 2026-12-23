@@ -4243,6 +4243,7 @@ dependencies = [
  "pollster",
  "prost 0.14.6",
  "prost-types 0.14.6",
+ "rustix",
  "serde_json",
  "shlex",
  "tempfile",
@@ -4532,9 +4533,11 @@ dependencies = [
 [[package]]
 name = "jjfsd-proto"
 version = "0.1.0"
-source = "git+https://github.com/jj-vcs/jj-vfs?rev=0676e28719e407da9260df13fccd78d848ae7b03#0676e28719e407da9260df13fccd78d848ae7b03"
+source = "git+https://github.com/jj-vcs/jj-vfs?rev=304368b4c4749c97aefda3b0d581a35415ec099c#304368b4c4749c97aefda3b0d581a35415ec099c"
 dependencies = [
  "prost 0.14.6",
+ "rustix",
+ "tokio",
  "tonic 0.14.9",
  "tonic-prost",
 ]

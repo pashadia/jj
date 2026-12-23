@@ -2216,6 +2216,61 @@ async fn test_stats_count_fetches_and_requests_on_git() {
     assert_eq!(failed.vfs_requests["stat_file"], 2);
 }
 
+/// On the Git backend, a file under the content cache's `min_local_bytes`
+/// is not cached: the content socket answers `use_read_file`, with no
+/// descriptor, and counts the request but no handoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_answers_use_read_file_for_a_small_git_file() {
+    let harness = Harness::new_git().await;
+    harness.set_wc_files(&[("file", Content::File(b"small\n"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    let (reply, fds) = hand_over_file(&harness, file_id).await;
+    assert!(
+        matches!(
+            reply.reply,
+            Some(v1alpha::open_content_response::Reply::UseReadFile(_))
+        ),
+        "{reply:?}"
+    );
+    assert!(fds.is_empty());
+    let requests = stats(&harness).await.vfs_requests;
+    assert_eq!(requests["open_content"], 1);
+    assert_eq!(requests["content_handoffs"], 0);
+}
+
+/// The terminal reply of one content socket request for `file`.
+async fn hand_over_file(
+    harness: &Harness,
+    file_id: Vec<u8>,
+) -> (v1alpha::OpenContentResponse, Vec<std::os::fd::OwnedFd>) {
+    let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let request = v1alpha::OpenContentRequest {
+        workspace: Some(harness.workspace.clone()),
+        repo_path: "file".to_owned(),
+        file_id,
+    };
+    jjfsd_proto::content::write_frame(&jjfsd_end, &request, None)
+        .await
+        .unwrap();
+    crate::vfs::content_socket::handle(
+        &daemon_end,
+        harness.daemon().clone(),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    jjfsd_proto::content::read_frame::<v1alpha::OpenContentResponse>(
+        &jjfsd_end,
+        jjfsd_proto::content::MAX_RESPONSE_BYTES,
+        1,
+    )
+    .await
+    .unwrap()
+}
+
 /// A Git file over `min_local_bytes` that the content cache cannot store
 /// (here its temporary directory is a file) is read from Git.
 #[tokio::test(flavor = "multi_thread")]
@@ -2238,6 +2293,36 @@ async fn test_git_read_falls_back_when_the_cache_cannot_store() {
     assert_eq!(range.concat(), &content[10..30]);
     let read = stats(&harness).await;
     assert_eq!(read.cache_hits.get("file"), None);
+}
+
+/// The content socket answers `use_read_file` for a Git file the content
+/// cache cannot store, as for any failure on the Git path: `ReadFile`
+/// serves it from Git.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_answers_use_read_file_when_the_cache_cannot_store_a_git_file() {
+    let harness = Harness::new_git().await;
+    let content = incompressible(3 * jjfsd_proto::MAX_CHUNK_BYTES + 5);
+    harness.set_wc_files(&[("file", Content::File(&content))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    let cache = harness.daemon().vfs.content_cache().unwrap();
+    let tmp = cache.root().join("tmp");
+    std::fs::remove_dir(&tmp).unwrap();
+    std::fs::write(&tmp, b"").unwrap();
+
+    let (reply, fds) = hand_over_file(&harness, file_id.clone()).await;
+    assert!(
+        matches!(
+            reply.reply,
+            Some(v1alpha::open_content_response::Reply::UseReadFile(_))
+        ),
+        "{reply:?}"
+    );
+    assert!(fds.is_empty());
+    let chunks = read_file(&harness, &mut client, &file_id, 0, None).await;
+    assert_eq!(chunks.concat(), content);
 }
 
 /// On a backend without sizes, the first `StatFile` of a file reads it from

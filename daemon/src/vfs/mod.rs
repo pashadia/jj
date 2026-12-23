@@ -31,13 +31,15 @@
 //!   through the workspace's jj-lib `Store`. It never takes the workspace
 //!   lock, so jjfsd can call it while jj-daemon waits for jjfsd to answer a
 //!   snapshot or a checkout. It reads jj-server files, and large Git ones,
-//!   through the [`content_cache`].
+//!   through the [`content_cache`], and hands jjfsd a descriptor of a cached
+//!   file on the [`content_socket`].
 //!
 //! jjfsd never sees a conflict: the root tree jj-daemon hands out is the
 //! working-copy commit's tree with every conflict materialised as a file with
 //! conflict markers ([`flatten`]).
 
 pub(crate) mod content_cache;
+pub(crate) mod content_socket;
 pub(crate) mod control;
 pub(crate) mod fetch;
 pub(crate) mod flatten;
