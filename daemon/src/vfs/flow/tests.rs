@@ -1290,6 +1290,28 @@ async fn test_another_jjfsd_reporting_every_path_still_merges_the_snapshot() {
     jjfsd.expect_no_request().await;
 }
 
+/// Another jjfsd process (another instance id) that reports what O recorded,
+/// with the same content: it kept its changes over the restart. O is merged at
+/// the attach, and both sides agree, so there is no conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_another_jjfsd_reporting_the_same_changes_makes_no_conflict() {
+    let harness = Harness::new().await;
+    let (mut jjfsd, _stranded) = lose_checkout_and_reattach_as(&harness, ONE, TWO, false).await;
+    let entries = vec![
+        changed("a", Kind::Deleted(Default::default())),
+        written(&mut jjfsd, "b.txt", b"v1\n").await,
+    ];
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, entries).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    let tree = harness.wc_commit().tree();
+    assert!(!tree.has_conflict(), "{}", served_text(&tree, "b.txt"));
+    assert_eq!(wc_value(&harness, "a"), None, "the deletion of `a` is lost");
+    assert_eq!(served_text(&tree, "b.txt"), "v1\n");
+    until_recorded_at_head(&harness).await;
+    assert_eq!(jjfsd.root, root_of(&tree), "the mount shows @");
+    jjfsd.expect_no_request().await;
+}
+
 /// Without an instance id on either side (a jjfsd older than the field, or
 /// a record written before jj-daemon kept it), the entries decide: jjfsd
 /// still holds O's writes if they cover every path O changed.
