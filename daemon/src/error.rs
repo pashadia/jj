@@ -426,6 +426,138 @@ mod tests {
         assert!(err.hints[0].starts_with("If the token is the cause"));
     }
 
+    /// An error whose cause chain is `inner`, outermost first.
+    #[derive(Debug)]
+    struct Chain {
+        message: &'static str,
+        inner: Option<Box<Self>>,
+    }
+
+    impl fmt::Display for Chain {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for Chain {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.inner.as_deref().map(|inner| inner as _)
+        }
+    }
+
+    /// "outer", caused by "middle", caused by "inner".
+    fn three_errors() -> Chain {
+        let link = |message, inner| Chain { message, inner };
+        link(
+            "outer",
+            Some(Box::new(link(
+                "middle",
+                Some(Box::new(link("inner", None))),
+            ))),
+        )
+    }
+
+    /// The type names of `status`'s details, in their order.
+    fn detail_types(status: &tonic::Status) -> Vec<String> {
+        use jj_daemon_api::protos::google::rpc;
+        use prost::Message as _;
+        rpc::Status::decode(status.details())
+            .unwrap()
+            .details
+            .into_iter()
+            .map(|any| {
+                any.type_url
+                    .strip_prefix("type.googleapis.com/")
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// A command error keeps its message, its cause chain outermost first,
+    /// and its hints in order, plain and formatted (without the formatted
+    /// one's final newline).
+    #[test]
+    fn test_from_command_error() {
+        use jj_cli::command_error::user_error;
+        let mut command_error = user_error(three_errors()).hinted("First hint");
+        command_error.add_formatted_hint_with(|f| writeln!(f, "Second hint"));
+        let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        assert_eq!(err.code, tonic::Code::InvalidArgument);
+        assert_eq!(err.reason, "SOME_REASON");
+        assert_eq!(err.message, "outer");
+        assert_eq!(err.sources, ["middle", "inner"]);
+        assert_eq!(err.hints, ["First hint", "Second hint"]);
+
+        let err = DaemonError::from_command_error(
+            "SOME_REASON",
+            &jj_cli::command_error::internal_error(three_errors()),
+        );
+        assert_eq!(err.code, tonic::Code::Internal);
+        assert_eq!(err.sources, ["middle", "inner"]);
+        assert!(err.hints.is_empty());
+    }
+
+    /// The status carries `ErrorInfo` first, then `ErrorSources`, then
+    /// `Help`, and jj's decoder reads back what jj-daemon sent.
+    #[test]
+    fn test_status_details_round_trip() {
+        let mut command_error = jj_cli::command_error::user_error(three_errors());
+        command_error.add_hint("First hint");
+        command_error.add_hint("Second hint");
+        let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        let status = tonic::Status::from(err.clone());
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "outer");
+        assert_eq!(
+            detail_types(&status),
+            [
+                "google.rpc.ErrorInfo",
+                "jj.daemon.v1alpha.ErrorSources",
+                "google.rpc.Help",
+            ]
+        );
+        let client_error = jj_cli_lib::ClientError::from(status.clone());
+        assert_eq!(client_error.reason().as_deref(), Some("SOME_REASON"));
+        assert_eq!(jj_cli_lib::error_sources(&status), ["middle", "inner"]);
+        assert_eq!(
+            jj_cli_lib::error_hints(&status),
+            ["First hint", "Second hint"]
+        );
+
+        // A transaction's result carries the same `google.rpc.Status`.
+        let recorded = jj_cli_lib::transaction_error_status(err.to_rpc_status());
+        assert_eq!(recorded.code(), status.code());
+        assert_eq!(recorded.message(), status.message());
+        assert_eq!(recorded.details(), status.details());
+    }
+
+    /// Without a cause chain or hints, `ErrorInfo` is the only detail.
+    #[test]
+    fn test_status_details_without_sources_or_hints() {
+        let status = tonic::Status::from(DaemonError::not_found("NO_SUCH_THING", "gone"));
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert_eq!(detail_types(&status), ["google.rpc.ErrorInfo"]);
+        assert_eq!(
+            jj_cli_lib::ClientError::from(status.clone())
+                .reason()
+                .as_deref(),
+            Some("NO_SUCH_THING")
+        );
+        assert!(jj_cli_lib::error_sources(&status).is_empty());
+        assert!(jj_cli_lib::error_hints(&status).is_empty());
+
+        // Hints without a cause chain: `Help` follows `ErrorInfo` directly.
+        let status = tonic::Status::from(DaemonError {
+            hints: vec!["A hint".to_owned()],
+            ..DaemonError::invalid("SOME_REASON", "bad")
+        });
+        assert_eq!(
+            detail_types(&status),
+            ["google.rpc.ErrorInfo", "google.rpc.Help"]
+        );
+    }
+
     /// Any other store error stays internal, now with its cause chain.
     #[test]
     fn test_from_store_error_keeps_the_causes() {
