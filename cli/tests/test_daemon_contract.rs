@@ -1078,10 +1078,13 @@ fn test_records_stay_in_test_directory() {
     );
     contract.run(&["describe", "-m", "third"]);
 
-    // The test's records are in its own ledger...
+    // The test's records are in its own ledger... A record is a `.toml` file;
+    // the ledger's `lock` file is not one, and a jj-daemon the user runs has
+    // one of its own in the user's ledger.
     let records: Vec<_> = std::fs::read_dir(&contract.daemon.ledger)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
+        .filter(|name| Path::new(name).extension().is_some_and(|ext| ext == "toml"))
         .collect();
     assert!(
         records.len() >= 2,
