@@ -1491,6 +1491,8 @@ fn test_status_with_conflict() {
     ○  new empty commit
     [EOF]
     ");
+    // The full entry too: its command arguments, user and time.
+    contract.run(&["op", "log", "-n", "1"]);
 }
 
 // The checkout risk: with `--ignore-working-copy` or `--at-operation`,
@@ -1556,6 +1558,9 @@ fn test_at_operation_older_describe() {
     ○  snapshot working copy
     [EOF]
     ");
+    // The full entry of the reconcile too: its command arguments, user and
+    // time.
+    contract.run(&["op", "log", "-n", "1"]);
 }
 
 #[test]
