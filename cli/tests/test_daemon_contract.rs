@@ -99,9 +99,11 @@ impl Drop for Daemon {
 /// jj-daemon workspace backed by `backing` in the first, `repo` is a regular
 /// workspace in the second.
 struct Contract {
+    // First, so that jj-daemon stops before the environments delete their
+    // directories (fields drop in order).
+    daemon: Daemon,
     daemon_env: TestEnvironment,
     stock_env: TestEnvironment,
-    daemon: Daemon,
     // Short, so that the socket path fits in a sockaddr_un.
     _socket_dir: tempfile::TempDir,
 }
@@ -2472,13 +2474,20 @@ fn tree_contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 /// A jj that doesn't know jj-daemon workspaces (stock jj, or one built
 /// without jj-daemon) refuses the repository behind a jj-daemon workspace's
 /// `.jj`: its store type is `jj_daemon` (the guard), which no stock backend
-/// loads. It fails clearly and changes nothing, in the workspace or in
-/// jj-daemon's repository.
+/// loads. Every command that opens the repository fails clearly and changes
+/// nothing, in the workspace or in jj-daemon's repository.
+///
+/// Commands that don't open it still work, as they do outside any repository:
+/// help, `config path --user`, and `config set --repo`, which only gives the
+/// workspace a `.jj/repo/config-id` and writes the user's per-repository
+/// config. jj-daemon reads neither.
 #[test]
 fn test_stock_jj_refuses_the_daemon_repository() {
     use jj_lib::default_backend_factories::default_backend_factories;
     use jj_lib::default_backend_factories::default_working_copy_factories;
     use jj_lib::default_backend_factories::default_workspace_loader_factory;
+    use jj_lib::store_factories::StoreLoadError;
+    use jj_lib::workspace::WorkspaceLoadError;
 
     let contract = contract_with_history();
     let client_root = contract.daemon_env.env_root().join("client");
@@ -2500,13 +2509,26 @@ fn test_stock_jj_refuses_the_daemon_repository() {
         )
         .err()
         .expect("stock jj-lib loaded a jj-daemon workspace");
-    assert!(format!("{err:?}").contains("jj_daemon"), "{err:?}");
+    // The commit store refuses it, not the working copy (whose marker says
+    // `jj_daemon` too).
+    assert!(
+        matches!(
+            &err,
+            WorkspaceLoadError::StoreLoadError(StoreLoadError::UnsupportedType {
+                store: "commit",
+                store_type,
+            }) if store_type == "jj_daemon"
+        ),
+        "{err:?}"
+    );
 
     // jj itself on the stock path: without the marker (`working_copy/type`),
     // jj takes the workspace for a regular one, as a jj that doesn't know the
     // marker does.
     std::fs::remove_file(client_root.join(".jj/working_copy/type")).unwrap();
+    let backing_dot_jj = backing.root().join(".jj");
     let before = tree_contents(&client_root);
+    let backing_before = tree_contents(&backing_dot_jj);
     let client = contract.daemon_env.work_dir("client");
     for args in [
         &["log"][..],
@@ -2524,8 +2546,26 @@ fn test_stock_jj_refuses_the_daemon_repository() {
             [exit status: 255]
             ");
         }
+        assert_eq!(tree_contents(&client_root), before, "{args:?}");
+        assert_eq!(tree_contents(&backing_dot_jj), backing_before, "{args:?}");
     }
-    assert_eq!(tree_contents(&client_root), before);
+    assert_eq!(backing.current_operation_id(), operation);
+
+    // The exception: `config set --repo` needs only the repository's
+    // directory. It adds `.jj/repo/config-id` and nothing else to the
+    // workspace.
+    client
+        .run_jj(["config", "set", "--repo", "user.name", "x"])
+        .success();
+    let mut added = tree_contents(&client_root);
+    for (path, contents) in &before {
+        assert_eq!(added.remove(path).as_ref(), Some(contents), "{path:?}");
+    }
+    assert_eq!(
+        added.keys().collect::<Vec<_>>(),
+        [Path::new(".jj/repo/config-id")]
+    );
+    assert_eq!(tree_contents(&backing_dot_jj), backing_before);
     assert_eq!(backing.current_operation_id(), operation);
 }
 
