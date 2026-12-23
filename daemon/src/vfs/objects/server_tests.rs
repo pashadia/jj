@@ -612,6 +612,22 @@ fn count_files(dir: &std::path::Path) -> usize {
     })
 }
 
+/// The lengths of the files under `dir`, at any depth.
+fn file_lengths(dir: &std::path::Path) -> Vec<u64> {
+    std::fs::read_dir(dir).map_or(vec![], |entries| {
+        entries
+            .flat_map(|entry| {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    file_lengths(&entry.path())
+                } else {
+                    vec![entry.metadata().unwrap().len()]
+                }
+            })
+            .collect()
+    })
+}
+
 /// Starts a `ReadFile` of `source` as the handler does, and returns its
 /// messages as they come.
 async fn start_read(
@@ -2473,4 +2489,212 @@ async fn test_the_lookup_budget_starts_after_the_tree_read() {
         .map(|(_, content)| Some(content.len() as u64))
         .collect();
     assert_eq!(sizes_of(&entries), expected);
+}
+
+/// A fake jj-server with the files `contents`, and their ids.
+fn serving_all(contents: &[&[u8]]) -> (FakeServer, Vec<FileId>) {
+    let fake = FakeServer {
+        files: contents
+            .iter()
+            .map(|content| (git_blob_id(content), content.to_vec()))
+            .collect(),
+        ..FakeServer::default()
+    };
+    let ids = contents
+        .iter()
+        .map(|content| FileId::new(git_blob_id(content)))
+        .collect();
+    (fake, ids)
+}
+
+/// A download that finds the disk full removes the least recently used
+/// cached files, enough for the file's known size, and downloads it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_full_disk_evicts_the_least_recently_used_file() {
+    let (a, b, c) = (content_of(2000), content_of(1000), content_of(1500));
+    let (fake, ids) = serving_all(&[&a, &b, &c]);
+    let fixture = Fixture::new(fake).await;
+    for (id, content) in [(&ids[0], &a), (&ids[1], &b)] {
+        let read = read_through_daemon(&fixture.source(id), 0, None).await;
+        assert_eq!(read.unwrap(), *content);
+    }
+    fixture.cache.set_disk_bytes(4000);
+    let daemon = fixture.harness.daemon();
+    daemon.vfs.cache_size(ids[2].clone(), c.len() as u64);
+
+    let read = read_through_daemon(&fixture.source(&ids[2]), 0, None).await;
+
+    assert_eq!(read.unwrap(), c);
+    assert_eq!(fixture.cache.entry(&fixture.key(&ids[0])), None);
+    assert_eq!(
+        fixture.cache.entry(&fixture.key(&ids[1])),
+        Some((State::Ready, 0, false))
+    );
+    assert_eq!(fixture.calls(), 4);
+    assert_eq!(fixture.files_on_disk(), (vec![], 2));
+}
+
+/// Without the file's size, a full disk removes every cached file that no
+/// request reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_full_disk_evicts_every_file_for_an_unknown_size() {
+    let (a, b, c) = (content_of(2000), content_of(1000), content_of(1500));
+    let (fake, ids) = serving_all(&[&a, &b, &c]);
+    let fixture = Fixture::new(fake).await;
+    for (id, content) in [(&ids[0], &a), (&ids[1], &b)] {
+        let read = read_through_daemon(&fixture.source(id), 0, None).await;
+        assert_eq!(read.unwrap(), *content);
+    }
+    fixture.cache.set_disk_bytes(4000);
+
+    let read = read_through_daemon(&fixture.source(&ids[2]), 0, None).await;
+
+    assert_eq!(read.unwrap(), c);
+    assert_eq!(fixture.cache.entry(&fixture.key(&ids[0])), None);
+    assert_eq!(fixture.cache.entry(&fixture.key(&ids[1])), None);
+    assert_eq!(fixture.calls(), 4);
+    assert_eq!(fixture.files_on_disk(), (vec![], 1));
+}
+
+/// A full disk after some chunks were written: the retry starts the
+/// temporary file over, so the published file has the file's length, not
+/// the first try's bytes in front of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_full_disk_mid_file_retries_from_the_start() {
+    // 64 KiB chunks: the second chunk of `c` passes the disk, after the
+    // first was written; with `a` removed, the whole of `c` fits.
+    let (a, c) = (content_of(150 << 10), content_of(200 << 10));
+    let (fake, ids) = serving_all(&[&a, &c]);
+    let fixture = Fixture::new(fake).await;
+    let read = read_through_daemon(&fixture.source(&ids[0]), 0, None).await;
+    assert_eq!(read.unwrap(), a);
+    fixture.cache.set_disk_bytes(250 << 10);
+    let daemon = fixture.harness.daemon();
+    daemon.vfs.cache_size(ids[1].clone(), c.len() as u64);
+
+    let read = read_through_daemon(&fixture.source(&ids[1]), 0, None).await;
+
+    assert_eq!(read.unwrap(), c);
+    assert_eq!(fixture.cache.entry(&fixture.key(&ids[0])), None);
+    assert_eq!(fixture.calls(), 3);
+    assert_eq!(
+        file_lengths(&fixture.cache.root().join("files")),
+        [c.len() as u64]
+    );
+}
+
+/// With nothing to remove (the one cached file is being read), a full disk
+/// fails the read with `UNAVAILABLE` after one download, and leaves no
+/// temporary file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_full_disk_with_nothing_to_evict_fails_once() {
+    let (a, c) = (content_of(1000), content_of(1001));
+    let (fake, ids) = serving_all(&[&a, &c]);
+    let fixture = Fixture::new(fake).await;
+    let read = read_through_daemon(&fixture.source(&ids[0]), 0, None).await;
+    assert_eq!(read.unwrap(), a);
+    let pinned = fixture
+        .cache
+        .ensure(&fixture.key(&ids[0]), None, |_| unreachable!("cached"))
+        .await
+        .unwrap();
+    fixture.cache.set_disk_bytes(1500);
+
+    let err = read_through_daemon(&fixture.source(&ids[1]), 0, None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    assert!(err.message().contains("no cached file"), "{err}");
+    assert_eq!(fixture.calls(), 2);
+    assert_eq!(fixture.files_on_disk(), (vec![], 1));
+    drop(pinned);
+    let read = read_through_daemon(&fixture.source(&ids[0]), 0, None).await;
+    assert_eq!(read.unwrap(), a);
+    assert_eq!(fixture.calls(), 2);
+
+    // Once space frees, the file that failed downloads, and stays cached:
+    // the full disk didn't stick to it.
+    fixture.cache.set_disk_bytes(u64::MAX);
+    let read = read_through_daemon(&fixture.source(&ids[1]), 0, None).await;
+    assert_eq!(read.unwrap(), c);
+    let calls = fixture.calls();
+    let read = read_through_daemon(&fixture.source(&ids[1]), 0, None).await;
+    assert_eq!(read.unwrap(), c);
+    assert_eq!(fixture.calls(), calls);
+}
+
+/// A full disk quota is a full disk: the download removes cached files.
+#[test]
+fn test_a_full_quota_is_a_full_disk() {
+    assert!(super::disk_full(&std::io::ErrorKind::QuotaExceeded.into()));
+    assert!(super::disk_full(&std::io::ErrorKind::StorageFull.into()));
+    assert!(!super::disk_full(
+        &std::io::ErrorKind::PermissionDenied.into()
+    ));
+}
+
+/// With no cached file to remove but something in `trash/`, a full disk
+/// empties the trash and downloads once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_full_disk_retries_after_emptying_the_trash() {
+    let (a, c) = (content_of(1000), content_of(1001));
+    let (fake, ids) = serving_all(&[&a, &c]);
+    let fixture = Fixture::new(fake).await;
+    let read = read_through_daemon(&fixture.source(&ids[0]), 0, None).await;
+    assert_eq!(read.unwrap(), a);
+    let pinned = fixture
+        .cache
+        .ensure(&fixture.key(&ids[0]), None, |_| unreachable!("cached"))
+        .await
+        .unwrap();
+    let trash = fixture.cache.root().join("trash");
+    until("the start emptied the trash", || {
+        fixture.cache.trash_emptied_at_start()
+    })
+    .await;
+    std::fs::create_dir(trash.join("old")).unwrap();
+    fixture.cache.set_disk_bytes(1500);
+
+    let err = read_through_daemon(&fixture.source(&ids[1]), 0, None)
+        .await
+        .unwrap_err();
+
+    // The test's disk doesn't count the trash: the second try is full too.
+    assert!(err.message().contains("and the trash"), "{err}");
+    assert_eq!(fixture.calls(), 3);
+    drop(pinned);
+}
+
+/// jjfsd going away while the content cache opens ends its connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_ends_when_jjfsd_goes_away_during_the_open() {
+    let harness = Harness::new().await;
+    let daemon = harness.daemon().clone();
+    daemon.vfs.content_cache.send_replace(None);
+    let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let request = v1alpha::OpenContentRequest {
+        workspace: Some(harness.workspace.clone()),
+        repo_path: "file".to_owned(),
+        file_id: vec![1; 20],
+    };
+    jjfsd_proto::content::write_frame(&jjfsd_end, &request, None)
+        .await
+        .unwrap();
+    let handle = tokio::spawn(async move {
+        crate::vfs::content_socket::handle(&daemon_end, daemon, Duration::from_secs(10)).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!handle.is_finished());
+
+    drop(jjfsd_end);
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the connection ends when jjfsd goes away")
+        .unwrap();
+    assert_eq!(
+        ended.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionAborted
+    );
 }

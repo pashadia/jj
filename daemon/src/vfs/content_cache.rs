@@ -26,6 +26,9 @@
 //!   is the id's first byte.
 //! * `tmp/`: downloads in progress, and transient files. Emptied at every
 //!   start.
+//! * `trash/`: `files/` trees that a start dropped, which a thread removes
+//!   in the background: a start doesn't wait for them. Emptied at every
+//!   start.
 //!
 //! An entry is `Downloading` (owned by its download; requests join it),
 //! `Ready` (a file exists; requests pin it while they read it) or
@@ -61,6 +64,9 @@
 //! download removes the least recently used cached files that no request
 //! pins, then reserves the file's bytes until its rename ends. A file that
 //! cannot fit is transient. A start removes files over the budget.
+//!
+//! A download that finds the disk full removes cached files that no request
+//! pins, least recently used first, and starts over once.
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -357,6 +363,15 @@ pub(crate) struct ContentCache {
     /// The temporary directory `root` is in, for a fallback cache: removed
     /// with the cache.
     scratch: Option<tempfile::TempDir>,
+    /// Held while `trash/` is emptied; true once the start's thread has
+    /// emptied it.
+    emptying_trash: Arc<Mutex<bool>>,
+    /// Whether `trash/` is a directory the start made sure of.
+    has_trash: bool,
+    /// How many bytes the disk holds for the cached files and a download,
+    /// for tests of a full disk: see [`Download::test_disk`].
+    #[cfg(test)]
+    disk_bytes: AtomicU64,
 }
 
 /// A file ready to be read, pinned until this is dropped.
@@ -472,9 +487,22 @@ impl ContentCache {
         }
         let files = root.join("files");
         let clean = root.join("clean");
+        let trash = root.join("trash");
+        // Without a trash (say, no inodes left, or a symlink in its place
+        // that can't be removed), files are deleted in place, as before
+        // there was one, and nothing ever goes into or out of `trash`.
+        let has_trash = real_dir(&trash).is_ok();
         // Without `persistent`, earlier files are not used either.
         if !clean.try_exists()? || !options.persistent {
-            remove_dir_all(&files)?;
+            if has_trash {
+                drop_files(&files, &trash)?;
+            } else {
+                remove_dir_all(&files)?;
+            }
+        }
+        let emptying_trash = Arc::new(Mutex::new(false));
+        if has_trash {
+            empty_trash(trash, emptying_trash.clone());
         }
         // From now on, a jj-daemon that doesn't stop cleanly leaves no mark.
         match fs::remove_file(&clean) {
@@ -524,6 +552,10 @@ impl ContentCache {
             closed: watch::Sender::new(false),
             _lock: lock,
             scratch: None,
+            emptying_trash,
+            has_trash,
+            #[cfg(test)]
+            disk_bytes: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -583,6 +615,12 @@ impl ContentCache {
         self
     }
 
+    /// Whether [`Self::close`] ran.
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
     /// With another cap than [`MAX_UNKNOWN_SIZE`].
     #[cfg(test)]
     pub(crate) fn with_max_unknown_size(mut self, bytes: u64) -> Self {
@@ -595,6 +633,13 @@ impl ContentCache {
     pub(crate) fn with_setup_stall_timeout(mut self, timeout: Duration) -> Self {
         self.setup_stall_timeout = timeout;
         self
+    }
+
+    /// Makes the disk full once the cached files and a download's bytes
+    /// pass `bytes`.
+    #[cfg(test)]
+    pub(crate) fn set_disk_bytes(&self, bytes: u64) {
+        self.disk_bytes.store(bytes, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -644,6 +689,12 @@ impl ContentCache {
     #[cfg(test)]
     pub(crate) fn used_bytes(&self) -> u64 {
         self.lock().used
+    }
+
+    /// Whether the start's thread has emptied `trash/`.
+    #[cfg(test)]
+    pub(crate) fn trash_emptied_at_start(&self) -> bool {
+        *self.emptying_trash.lock().expect("trash lock")
     }
 
     /// The cache's directory.
@@ -754,6 +805,7 @@ impl ContentCache {
                             size: known_size,
                             tmp: None,
                             left: AtomicBool::new(false),
+                            evicted: false,
                             finished: false,
                         };
                         Step::Start(self.pin(key, &shared), download)
@@ -845,6 +897,70 @@ impl ContentCache {
         }
         inner.reserved += size;
         Ok(Some(Reservation { cache: self, size }))
+    }
+
+    /// Removes cached files that no request pins, least recently used first,
+    /// for a download that found the disk full: until `bytes` are freed, or
+    /// every one if `None`. Returns the bytes of the files deleted: one that
+    /// stays on disk stays counted, and one already gone frees nothing.
+    /// Then empties `trash/`, or waits for the start's thread to: returns
+    /// whether it held anything too. After [`Self::close`], removes nothing.
+    /// Blocks.
+    fn evict_for_full_disk(&self, bytes: Option<u64>) -> (u64, bool) {
+        let victims: Vec<_> = {
+            let mut inner = self.lock();
+            if inner.closing {
+                return (0, false);
+            }
+            let mut picked = 0;
+            let mut keys = Vec::new();
+            for (key, slot) in inner.entries.iter().rev() {
+                if bytes.is_some_and(|bytes| picked >= bytes) {
+                    break;
+                }
+                if slot.state == State::Ready && slot.pins == 0 && !slot.transient {
+                    picked += slot.cached_bytes();
+                    keys.push(key.clone());
+                }
+            }
+            keys.into_iter()
+                .map(|key| {
+                    let slot = inner.entries.peek_mut(&key).expect("just found");
+                    slot.state = State::Leaving;
+                    let bytes = slot.cached_bytes();
+                    (key, slot.shared.clone(), slot.path.clone(), bytes)
+                })
+                .collect()
+        };
+        let (mut files, mut freed) = (0, 0);
+        for (key, shared, path, bytes) in victims {
+            if self.delete_and_remove(&key, &shared, &path) {
+                files += 1;
+                freed += bytes;
+            }
+        }
+        if files > 0 {
+            eprintln!(
+                "jj-daemon: the disk is full; removed {files} files ({freed} bytes) from the \
+                 content cache"
+            );
+        }
+        let trash = self.root.join("trash");
+        // A trash that held anything may have freed space, whoever removed
+        // it, even if some of it stays: worth one more try.
+        let trashed = self.has_trash
+            && fs::read_dir(&trash).is_ok_and(|mut entries| entries.next().is_some());
+        if trashed {
+            let _emptying = self.emptying_trash.lock().expect("trash lock");
+            let removed = empty_trash_now(&trash);
+            if removed > 0 {
+                eprintln!(
+                    "jj-daemon: the disk is full; removed {removed} entries from the content \
+                     cache's trash"
+                );
+            }
+        }
+        (freed, trashed)
     }
 
     fn pin(self: &Arc<Self>, key: &Key, shared: &Arc<Shared>) -> Pin {
@@ -947,7 +1063,9 @@ impl ContentCache {
     /// waits for the file system.
     fn remove_leaving(self: &Arc<Self>, key: Key, shared: Arc<Shared>, path: PathBuf) {
         let cache = self.clone();
-        let remove = move || cache.delete_and_remove(&key, &shared, &path);
+        let remove = move || {
+            cache.delete_and_remove(&key, &shared, &path);
+        };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(remove)),
             Err(_) => remove(),
@@ -956,9 +1074,10 @@ impl ContentCache {
 
     /// Deletes `path`, the file of `key`'s leaving entry, then removes the
     /// entry. A file that stays on disk keeps its bytes in the budget until
-    /// the next start.
-    fn delete_and_remove(&self, key: &Key, shared: &Arc<Shared>, path: &Path) {
-        if let Err(err) = fs::remove_file(path)
+    /// the next start. Returns whether this call deleted the file.
+    fn delete_and_remove(&self, key: &Key, shared: &Arc<Shared>, path: &Path) -> bool {
+        let deleted = fs::remove_file(path);
+        if let Err(err) = &deleted
             && err.kind() != io::ErrorKind::NotFound
         {
             let mut inner = self.lock();
@@ -974,6 +1093,7 @@ impl ContentCache {
             }
         }
         self.remove(key, shared);
+        deleted.is_ok()
     }
 
     /// Removes the leaving entry of `key`, if it is still `shared`'s, and
@@ -1102,6 +1222,8 @@ pub(crate) struct Download {
     /// Whether the entry is `Leaving` and its waiters were told. Atomic, as
     /// [`Self::stopping`] sets it through a shared reference.
     left: AtomicBool,
+    /// Whether the download removed cached files for a full disk.
+    evicted: bool,
     finished: bool,
 }
 
@@ -1183,6 +1305,33 @@ impl Download {
     /// The error for a failed write to the temporary file.
     pub(crate) fn write_error(&self, err: &io::Error) -> Status {
         write_error(self.tmp.as_deref().unwrap_or(Path::new("")), err)
+    }
+
+    /// What removes cached files for this download, which found the disk
+    /// full (see [`ContentCache::evict_for_full_disk`]), to run on the
+    /// blocking pool: enough for the whole file if its size is known, else
+    /// every one. Only once per download: later, it removes nothing.
+    pub(crate) fn evict_for_full_disk(&mut self) -> impl FnOnce() -> (u64, bool) + Send + use<> {
+        let first = !std::mem::replace(&mut self.evicted, true);
+        let (cache, size) = (self.cache.clone(), self.size);
+        move || {
+            if first {
+                cache.evict_for_full_disk(size)
+            } else {
+                (0, false)
+            }
+        }
+    }
+
+    /// For tests: a full disk if the cached files and the download's
+    /// `written` bytes pass the bytes set with
+    /// [`ContentCache::set_disk_bytes`].
+    #[cfg(test)]
+    pub(crate) fn test_disk(&self, written: u64) -> io::Result<()> {
+        if self.cache.lock().used + written > self.cache.disk_bytes.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
     }
 
     /// Why the download must stop, if it must: the cache closes, or no
@@ -1375,6 +1524,60 @@ fn remove_dir_all(dir: &Path) -> io::Result<()> {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
         _ => Ok(()),
     }
+}
+
+/// Drops `files`: renames it into `trash`, under a new name, for
+/// [`empty_trash`] to remove. If the rename fails (`trash` is missing, say),
+/// removes it in place.
+fn drop_files(files: &Path, trash: &Path) -> io::Result<()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = trash.join(format!("{}-{nanos}", std::process::id()));
+    fs::rename(files, name).or_else(|_| remove_dir_all(files))
+}
+
+/// Removes what `trash` holds, never `trash` itself, on a thread of its own
+/// that holds `emptying` meanwhile: the trees that this start dropped, and
+/// those an earlier jj-daemon left when it stopped first.
+fn empty_trash(trash: PathBuf, emptying: Arc<Mutex<bool>>) {
+    let empty = move || {
+        let mut emptied = emptying.lock().expect("trash lock");
+        empty_trash_now(&trash);
+        *emptied = true;
+    };
+    // Without the thread, the next start tries again.
+    std::thread::Builder::new()
+        .name("content-cache-trash".to_owned())
+        .spawn(empty)
+        .ok();
+}
+
+/// Removes what `trash` holds, never `trash` itself. Blocks. Returns how
+/// many of its entries it removed.
+fn empty_trash_now(trash: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(trash) else {
+        return 0;
+    };
+    let mut removed_entries = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let removed = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => fs::remove_dir_all(&path),
+            _ => fs::remove_file(&path),
+        };
+        if let Err(err) = removed {
+            eprintln!(
+                "jj-daemon: cannot remove {} from the content cache's trash ({err}); the next \
+                 start tries again",
+                path.display()
+            );
+        } else {
+            removed_entries += 1;
+        }
+    }
+    removed_entries
 }
 
 /// The `Ready` entries of the files under `files`, without following

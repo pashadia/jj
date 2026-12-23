@@ -632,3 +632,65 @@ fn test_a_file_that_replaced_the_content_socket_stays() {
     assert!(status.success(), "jj-daemon exited with {status}: {stderr}");
     assert_eq!(std::fs::read_to_string(&content).unwrap(), "keep");
 }
+
+/// Holds the lock of the content cache that a jj-daemon with `registry`
+/// uses, as another jj-daemon would: its open waits two seconds for it.
+fn hold_content_cache(registry: &Path) -> std::fs::File {
+    let mut dir = registry.as_os_str().to_owned();
+    dir.push(".content-cache");
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = std::fs::File::create(dir.join("lock")).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+/// jj-daemon listens before its content cache is open: jj waits only one
+/// second for a starting jj-daemon, and opening a large cache takes longer.
+#[test]
+fn test_listens_before_the_cache_opens() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let registry = root.join("registry.toml");
+    let _lock = hold_content_cache(&registry);
+
+    let start = Instant::now();
+    let _serve = Serve::start(
+        &root.join("state"),
+        &root.join("run/daemon.sock"),
+        &[Path::new("--registry"), &registry],
+    );
+
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+}
+
+/// A stop while the content cache opens waits for the open, then stops
+/// cleanly: the cache is marked clean for the next start.
+#[test]
+fn test_a_stop_during_the_open_keeps_the_cache() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let registry = root.join("registry.toml");
+    let lock = hold_content_cache(&registry);
+    let serve = Serve::start(
+        &root.join("state"),
+        &root.join("run/daemon.sock"),
+        &[Path::new("--registry"), &registry],
+    );
+    let release = std::thread::spawn(move || {
+        // Well within the open's 2 s wait for the lock.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+    });
+
+    let (status, stderr) = serve.terminate();
+
+    release.join().unwrap();
+    assert!(status.success(), "jj-daemon exited with {status}: {stderr}");
+    assert!(
+        root.join("registry.toml.content-cache/clean").exists(),
+        "{stderr}"
+    );
+}

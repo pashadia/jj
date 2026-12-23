@@ -181,6 +181,13 @@ pub(super) async fn handle(
     )
     .await?;
     daemon.stats.vfs_request(VfsRequest::OpenContent);
+    // jjfsd may go away meanwhile: its connection then ends here.
+    tokio::select! {
+        () = daemon.vfs.content_cache_opened() => {}
+        () = peer_gone(stream) => {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "jjfsd went away"));
+        }
+    }
     let routed = blocking({
         let daemon = daemon.clone();
         move || {

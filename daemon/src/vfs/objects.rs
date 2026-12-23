@@ -648,6 +648,8 @@ enum Failure {
     Stopped(Status),
     /// Writing the file failed.
     Write(Status),
+    /// Writing the file failed: the disk, or the quota on it, is full.
+    Full(Status),
     /// jj-server sent another length than the size the download expects.
     Length(Status),
 }
@@ -661,7 +663,10 @@ impl Failure {
                 source.daemon.stats.backend_op_failed(BackendOp::FileStream);
                 status
             }
-            Self::Stopped(status) | Self::Write(status) | Self::Length(status) => status,
+            Self::Stopped(status)
+            | Self::Write(status)
+            | Self::Full(status)
+            | Self::Length(status) => status,
         }
     }
 }
@@ -693,7 +698,7 @@ pub(super) async fn ensure_on_demand(
     ready
 }
 
-/// [`server_download`], once more without the size if the download had one
+/// [`server_download_evicting`], once more without the size if the download had one
 /// that only a listing gave (not a learned length), and failed on a length
 /// that differs from it or on an error of the backend other than a missing
 /// file. jj-server-lib checks a whole read against the file's id with the
@@ -706,10 +711,8 @@ async fn server_download_retrying(
     file: std::fs::File,
     source: &Source,
 ) -> Result<u64, Status> {
-    use tokio::io::AsyncSeekExt as _;
-
     let mut file = tokio::fs::File::from_std(file);
-    let failure = match server_download(download, &mut file, source).await {
+    let failure = match server_download_evicting(download, &mut file, source).await {
         Ok(size) => return Ok(size),
         Err(failure) => failure,
     };
@@ -719,7 +722,9 @@ async fn server_download_retrying(
         && match &failure {
             Failure::Length(_) => true,
             Failure::Backend(status) => status.code() != tonic::Code::NotFound,
-            Failure::Stalled(_) | Failure::Stopped(_) | Failure::Write(_) => false,
+            Failure::Stalled(_) | Failure::Stopped(_) | Failure::Write(_) | Failure::Full(_) => {
+                false
+            }
         };
     let status = failure.counted(source);
     if !retry {
@@ -730,6 +735,17 @@ async fn server_download_retrying(
          without it",
         source.path.as_internal_file_string()
     );
+    restart(download, &mut file).await?;
+    download.forget_size();
+    server_download_evicting(download, &mut file, source)
+        .await
+        .map_err(|failure| failure.counted(source))
+}
+
+/// Empties `download`'s file, for a download that starts over.
+async fn restart(download: &Download, file: &mut tokio::fs::File) -> Result<(), Status> {
+    use tokio::io::AsyncSeekExt as _;
+
     // A failed try can leave its last write running. Through the same
     // `tokio::fs::File`, `set_len` waits for that write, so it can't land in
     // the retry's content.
@@ -739,10 +755,45 @@ async fn server_download_retrying(
     file.rewind()
         .await
         .map_err(|err| download.write_error(&err))?;
-    download.forget_size();
-    server_download(download, &mut file, source)
+    Ok(())
+}
+
+/// [`server_download`], once more from the start if the disk was full and
+/// removing cached files that no request pins freed some bytes: enough for
+/// the file if its size is known, else every such file. Only the first full
+/// disk of a download removes files.
+async fn server_download_evicting(
+    download: &mut Download,
+    file: &mut tokio::fs::File,
+    source: &Source,
+) -> Result<u64, Failure> {
+    let status = match server_download(download, file, source).await {
+        Err(Failure::Full(status)) => status,
+        result => return result,
+    };
+    if let Some(status) = download.stopping() {
+        return Err(Failure::Stopped(status));
+    }
+    let (freed, trashed) = tokio::task::spawn_blocking(download.evict_for_full_disk())
         .await
-        .map_err(|failure| failure.counted(source))
+        .unwrap_or((0, false));
+    if freed == 0 && !trashed {
+        return Err(Failure::Full(Status::unavailable(format!(
+            "{}; no cached file could be removed",
+            status.message()
+        ))));
+    }
+    restart(download, file).await.map_err(Failure::Write)?;
+    server_download(download, file, source)
+        .await
+        .map_err(|failure| match failure {
+            Failure::Full(status) => Failure::Full(Status::unavailable(format!(
+                "{} (after removing {freed} bytes of cached files{})",
+                status.message(),
+                if trashed { " and the trash" } else { "" }
+            ))),
+            failure => failure,
+        })
 }
 
 /// Waits at most `stall` for the download to have to stop; returns why.
@@ -830,16 +881,38 @@ async fn server_download(
                 ),
             })));
         }
+        #[cfg(test)]
+        download
+            .test_disk(written)
+            .map_err(|err| write_failure(download, &err))?;
         file.write_all(&chunk)
             .await
-            .map_err(|err| Failure::Write(download.write_error(&err)))?;
+            .map_err(|err| write_failure(download, &err))?;
         fetched.add_bytes(chunk.len() as u64);
         download.add_progress(chunk.len() as u64);
     }
     file.flush()
         .await
-        .map_err(|err| Failure::Write(download.write_error(&err)))?;
+        .map_err(|err| write_failure(download, &err))?;
     check_size(download, written).map_err(Failure::Length)
+}
+
+/// The failure of a write to `download`'s file.
+fn write_failure(download: &Download, err: &std::io::Error) -> Failure {
+    let status = download.write_error(err);
+    if disk_full(err) {
+        Failure::Full(status)
+    } else {
+        Failure::Write(status)
+    }
+}
+
+/// Whether `err` says the disk, or the user's quota on it, is full.
+fn disk_full(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
 }
 
 /// Downloads the file `source` from the store (the Git backend) into
@@ -1874,18 +1947,25 @@ impl VfsObjects for Services {
         self.0.stats.vfs_request(VfsRequest::StatFile);
         let request = request.into_inner();
         let daemon = self.0.clone();
-        let (source, lookup) = blocking(move || {
+        let source = blocking(move || {
             let path = parse_repo_path(&request.repo_path)?;
             let id = FileId::new(required_id(request.file_id, "file_id")?);
             let store = store_of(&daemon, request.workspace.as_ref())?;
-            let source = Source {
+            Ok(Source {
                 daemon,
                 store,
                 path,
                 id,
-            };
-            let lookup = stat_lookup(&source)?;
-            Ok((source, lookup))
+            })
+        })
+        .await?;
+        // Only a jj-server file's size may need the content cache.
+        if source.store.backend_impl::<JjServerBackend>().is_some() {
+            self.0.vfs.content_cache_opened().await;
+        }
+        let lookup = blocking({
+            let source = source.clone();
+            move || stat_lookup(&source)
         })
         .await?;
         let size = stat_size(&source, lookup).await?;
@@ -1897,6 +1977,7 @@ impl VfsObjects for Services {
         request: Request<v1alpha::ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
         self.0.stats.vfs_request(VfsRequest::ReadFile);
+        self.0.vfs.content_cache_opened().await;
         let request = request.into_inner();
         let daemon = self.0.clone();
         let (offset, length) = (request.offset, request.length);
