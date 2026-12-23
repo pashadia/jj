@@ -427,7 +427,8 @@ fn formatted_text(recorded: &jj_cli::formatter::FormatRecorder) -> Option<Format
 #[derive(Default)]
 struct SpanRecorder {
     labels: Vec<String>,
-    /// The length of `labels`, in bytes.
+    /// The length of `labels`, in bytes, plus one per label, so that empty
+    /// labels count too.
     label_bytes: usize,
     /// Text written under `labels` and not yet in `spans`.
     text: Vec<u8>,
@@ -507,14 +508,14 @@ impl Formatter for SpanRecorder {
 
     fn push_label(&mut self, label: &str) {
         self.end_text();
-        self.label_bytes += label.len();
+        self.label_bytes += label.len() + 1;
         self.labels.push(label.to_owned());
     }
 
     fn pop_label(&mut self) {
         self.end_text();
         if let Some(label) = self.labels.pop() {
-            self.label_bytes -= label.len();
+            self.label_bytes -= label.len() + 1;
         }
     }
 
@@ -1008,6 +1009,25 @@ mod tests {
         assert_eq!(err.formatted_hints.len(), 1);
         let status = tonic::Status::from(err);
         assert_eq!(jj_cli_lib::error_formatted_hints(&status).len(), 2);
+
+        // Where it stops: spans of exactly `MAX_FORMATTED_HINTS_BYTES` are
+        // recorded, and one byte more is not. A label counts one byte more
+        // than its length, so that empty labels count too.
+        let recorded = |label: &str, text_bytes: usize| {
+            let mut command_error = jj_cli::command_error::user_error("failed");
+            command_error.add_formatted_hint_with(|f| {
+                f.push_label(label);
+                write!(f, "{}", "x".repeat(text_bytes))?;
+                f.pop_label();
+                Ok(())
+            });
+            let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+            err.formatted_hints.len() == 1
+        };
+        assert!(recorded("commit", MAX_FORMATTED_HINTS_BYTES - 7));
+        assert!(!recorded("commit", MAX_FORMATTED_HINTS_BYTES - 6));
+        assert!(recorded("", MAX_FORMATTED_HINTS_BYTES - 1));
+        assert!(!recorded("", MAX_FORMATTED_HINTS_BYTES));
     }
 
     /// Without a formatted hint, there is no `FormattedHints`.
