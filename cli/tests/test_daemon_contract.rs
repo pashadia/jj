@@ -2371,6 +2371,9 @@ fn test_commands_without_a_repository() {
         &["util", "completion", "bash"],
         &["--no-pager", "util", "completion", "fish"],
         &["config", "path", "--user"],
+        // Malformed: stock jj's parser reports them.
+        &["util", "completion", "nosuchshell"],
+        &["config", "set", "--user", "test-table.key"],
     ];
     for running in [true, false] {
         for args in commands {
@@ -2436,6 +2439,27 @@ fn test_commands_without_a_repository_need_no_jj_daemon() {
             "{args:?}: {output}"
         );
     }
+
+    // In a jj-daemon workspace without its address, they still work; other
+    // commands report the broken workspace.
+    std::fs::remove_file(
+        contract
+            .daemon_env
+            .env_root()
+            .join("client/.jj/daemon.sock"),
+    )
+    .unwrap();
+    for args in [&["--help"][..], &["config", "path", "--user"][..]] {
+        let output = client.run_jj(args);
+        assert!(output.status.success(), "{args:?}: {output}");
+    }
+    let output = client.run_jj(["log"]);
+    assert!(
+        output.stderr.normalized().starts_with(
+            "Error: The jj-daemon workspace at $TEST_ENV/client has no jj-daemon address"
+        ),
+        "{output}"
+    );
 }
 
 #[test]
