@@ -1492,7 +1492,12 @@ fn test_status_with_conflict() {
     [EOF]
     ");
     // The full entry too: its command arguments, user and time.
-    contract.run(&["op", "log", "-n", "1"]);
+    insta::assert_snapshot!(contract.run(&["op", "log", "-n", "1"]), @r"
+    @  b7408777fee6 test-username@host.example.com default@ 2001-02-03 04:05:14.000 +07:00 - 2001-02-03 04:05:14.000 +07:00
+    │  new empty commit
+    │  args: jj new -m next
+    [EOF]
+    ");
 }
 
 // The checkout risk: with `--ignore-working-copy` or `--at-operation`,
@@ -1560,7 +1565,12 @@ fn test_at_operation_older_describe() {
     ");
     // The full entry of the reconcile too: its command arguments, user and
     // time.
-    contract.run(&["op", "log", "-n", "1"]);
+    insta::assert_snapshot!(contract.run(&["op", "log", "-n", "1"]), @r"
+    @    9e0a49fec4e2 test-username@host.example.com default@ 2001-02-03 04:05:11.000 +07:00 - 2001-02-03 04:05:11.000 +07:00
+    ├─╮  reconcile divergent operations
+    │ │  args: jj status
+    [EOF]
+    ");
 }
 
 #[test]
