@@ -498,6 +498,24 @@ mod tests {
         assert_eq!(err.hints, ["Internal hint"]);
     }
 
+    /// Config and CLI errors are user errors, as in stock jj: they get
+    /// `INVALID_ARGUMENT`, which the client reports with exit code 1.
+    #[test]
+    fn test_from_command_error_config_and_cli_kinds() {
+        use jj_cli::command_error::cli_error;
+        use jj_cli::command_error::config_error;
+        for command_error in [config_error(three_errors()), cli_error(three_errors())] {
+            let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+            assert_eq!(
+                err.code,
+                tonic::Code::InvalidArgument,
+                "{:?}",
+                command_error.kind
+            );
+            assert_eq!(err.sources, ["middle", "inner"]);
+        }
+    }
+
     /// The status carries `ErrorInfo`, `ErrorSources` and `Help`, in that
     /// order (the layout jj-daemon sends today; jj's decoder finds each by
     /// its type), and jj's decoder reads back what jj-daemon sent.
@@ -557,14 +575,15 @@ mod tests {
         assert_eq!(jj_cli_lib::error_hints(&status), ["A hint"]);
     }
 
-    /// Only a formatted hint's final newline goes: its trailing spaces and
-    /// a blank line before the end stay, as stock jj prints them.
+    /// A plain hint keeps its whitespace. Only a formatted hint's final
+    /// newline goes: its trailing spaces and a blank line before the end
+    /// stay, as stock jj prints them.
     #[test]
     fn test_formatted_hint_keeps_inner_whitespace() {
-        let mut command_error = jj_cli::command_error::user_error(three_errors());
+        let mut command_error = jj_cli::command_error::user_error(three_errors()).hinted("Plain  ");
         command_error.add_formatted_hint_with(|f| write!(f, "Hint  \n\n"));
         let err = DaemonError::from_command_error("SOME_REASON", &command_error);
-        assert_eq!(err.hints, ["Hint  \n"]);
+        assert_eq!(err.hints, ["Plain  ", "Hint  \n"]);
     }
 
     /// Without a cause chain or hints, `ErrorInfo` is the only detail.
