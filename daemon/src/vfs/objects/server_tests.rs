@@ -37,6 +37,7 @@ use jj_lib::backend::TreeId;
 use jj_lib::files::FileMergeHunkLevel;
 use jj_lib::files::MergeOptions;
 use jj_lib::merge::SameChange;
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::signing::Signer;
 use jj_lib::store::Store;
@@ -54,6 +55,7 @@ use tonic_jj_server::Streaming;
 
 use super::Sizes;
 use super::Source;
+use super::read_tree_entries;
 use super::tree_entries;
 use crate::stats::Stats;
 use crate::vfs::content_cache::ContentCache;
@@ -129,6 +131,8 @@ struct FakeServer {
     bytes_sent: AtomicUsize,
     /// How long each `ReadTree` takes.
     read_tree_delay: Duration,
+    /// Added to the first `ReadTree` only.
+    first_read_tree_delay: Duration,
     /// Holds each `ReadFile` until this many are running.
     read_file_barrier: Option<tokio::sync::Barrier>,
     /// How many `ReadFile` calls are running, and the most that ever were.
@@ -213,7 +217,9 @@ impl BackendService for FakeServer {
         &self,
         req: Request<ReadTreeRequest>,
     ) -> Result<Response<ReadTreeResponse>, ServerStatus> {
-        self.read_tree_calls.fetch_add(1, Ordering::SeqCst);
+        if self.read_tree_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::time::sleep(self.first_read_tree_delay).await;
+        }
         tokio::time::sleep(self.read_tree_delay).await;
         let req = req.into_inner();
         let entries = self
@@ -583,6 +589,12 @@ impl Fixture {
         };
         (counts(&stats.fetches), counts(&stats.cache_hits))
     }
+
+    /// The demand reads, as (hit, joined, miss).
+    fn demand_reads(&self) -> (u64, u64, u64) {
+        let reads = self.harness.daemon().stats.snapshot().demand_reads;
+        (reads["hit"], reads["joined"], reads["miss"])
+    }
 }
 
 fn count_files(dir: &std::path::Path) -> usize {
@@ -808,6 +820,16 @@ async fn test_a_wrong_digest_caches_nothing() {
         // Not remembered as broken: the next read asks again.
         read_through_daemon(&source, 0, Some(10)).await.unwrap_err();
         assert_eq!(fixture.calls(), 2);
+        // Two failed waits. With the size, jj-server-lib's check failed the
+        // streams; without, jj-daemon checked the downloaded files.
+        let stats = fixture.harness.daemon().stats.snapshot();
+        assert_eq!(fixture.demand_reads(), (0, 0, 0));
+        assert_eq!(stats.demand_reads["failed"], 2, "{known_size}");
+        let failed_streams = if known_size { 2 } else { 0 };
+        assert_eq!(
+            stats.backend_op_failures["file_streams"], failed_streams,
+            "{known_size}"
+        );
     }
 }
 
@@ -927,6 +949,12 @@ async fn test_concurrent_reads_share_one_download() {
     assert_eq!(fixture.calls(), 1);
     // Neither found the file ready: no hits.
     assert_eq!(fixture.fetches_and_hits().1, (0, 0));
+    assert_eq!(fixture.demand_reads(), (0, 1, 1));
+    read_through_daemon(&source, 0, Some(1)).await.unwrap();
+    assert_eq!(fixture.demand_reads(), (1, 1, 1));
+    let stats = fixture.harness.daemon().stats.snapshot();
+    assert_eq!(stats.backend_ops["file_streams"], 1);
+    assert_eq!(stats.backend_op_failures["file_streams"], 0);
 }
 
 /// A read that waits for a download that makes progress sends empty
@@ -1130,6 +1158,52 @@ async fn test_a_dropped_read_ends_while_jj_server_stalls() {
     .expect("the download still runs 3 s after jjfsd went away");
 }
 
+/// A reader that leaves while jj-server holds the setup stops the download:
+/// a cancelled wait, neither a stall nor a failed file stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_reader_leaving_during_setup_is_not_a_stall() {
+    let content = content_of(1000);
+    let (fake, id) = serving(&content);
+    let held = held();
+    let fixture = Fixture::with(
+        FakeServer {
+            held: Some(held.clone()),
+            ..fake
+        },
+        ContentCacheOptions::default(),
+        Duration::from_secs(5),
+        TICK,
+    )
+    .await;
+    // With the size known, a download stops when no reader is left.
+    fixture
+        .harness
+        .daemon()
+        .vfs
+        .cache_size(id.clone(), content.len() as u64);
+    let key = fixture.key(&id);
+    let rx = start_read(&fixture.source(&id), 0, None).await;
+    until("the call started", || fixture.calls() == 1).await;
+
+    drop(rx);
+
+    until("the download stopped", || {
+        fixture
+            .cache
+            .entry(&key)
+            .is_some_and(|(state, ..)| state == State::Leaving)
+    })
+    .await;
+    let stats = fixture.harness.daemon().stats.snapshot();
+    assert_eq!(stats.stalled_calls_running, 0);
+    assert_eq!(stats.demand_reads["cancelled"], 1);
+    held.add_permits(1);
+    until("the entry is gone", || fixture.cache.entry(&key).is_none()).await;
+    let stats = fixture.harness.daemon().stats.snapshot();
+    assert_eq!(stats.stalled_calls_abandoned, 0);
+    assert_eq!(stats.backend_op_failures["file_streams"], 0);
+}
+
 /// jj-server holds its answer past the stall timeout: the readers get the
 /// error then, but no second call for the file starts until the first one
 /// returns, or for one more stall timeout at most. A reader that comes
@@ -1159,6 +1233,11 @@ async fn test_a_stalled_setup_keeps_the_entry_one_more_stall_timeout() {
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
     assert!(err.message().contains("sent nothing"), "{err}");
     assert_eq!(fixture.cache.entry(&key), Some((State::Leaving, 0, false)));
+    let stalled = || {
+        let stats = fixture.harness.daemon().stats.snapshot();
+        (stats.stalled_calls_running, stats.stalled_calls_abandoned)
+    };
+    assert_eq!(stalled(), (1, 0));
 
     let err = read_through_daemon(&source, 0, None).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
@@ -1169,9 +1248,14 @@ async fn test_a_stalled_setup_keeps_the_entry_one_more_stall_timeout() {
     assert!(left.elapsed() >= stall - Duration::from_millis(100));
     let next = spawn_read(&source, 0, None);
     until("the second call started", || fixture.calls() == 2).await;
+    // The first call never returned: jj-daemon stopped waiting for it.
+    assert_eq!(stalled(), (0, 1));
     held.add_permits(2);
     assert_eq!(next.await.unwrap().unwrap(), content);
     assert_eq!(fixture.calls(), 2);
+    let stats = fixture.harness.daemon().stats.snapshot();
+    assert_eq!(stats.backend_ops["file_streams"], 2);
+    assert_eq!(stats.backend_op_failures["file_streams"], 1);
     assert_eq!(fixture.files_on_disk(), (vec![], 1));
 }
 
@@ -1210,6 +1294,11 @@ async fn test_stat_file_downloads_once_and_the_read_is_a_hit() {
         fixture.cache.entry(&key) == Some((State::Ready, 0, false))
     })
     .await;
+    // The download learned the length, though its requester went away.
+    assert_eq!(
+        fixture.harness.daemon().vfs.sizes.learned(&id),
+        Some(content.len() as u64)
+    );
 
     assert_eq!(
         read_through_daemon(&source, 0, None).await.unwrap(),
@@ -1357,13 +1446,11 @@ async fn test_a_clean_stop_keeps_the_cache() {
     fixture.reopen();
     (fixture.store, fixture.fake) = store_on(FakeServer::default()).await;
     assert!(!fixture.cache.root().join("clean").exists());
+    // The read learned the length; the next jj-daemon starts without it.
+    fixture.harness.daemon().vfs.sizes.forget_learned(&id);
     assert_eq!(fixture.harness.daemon().vfs.cached_size(&id), None);
     let source = fixture.source(&id);
 
-    assert_eq!(
-        read_through_daemon(&source, 0, None).await.unwrap(),
-        content
-    );
     let size = tokio::task::spawn_blocking({
         let source = source.clone();
         move || match super::stat_lookup(&source).unwrap() {
@@ -1374,6 +1461,10 @@ async fn test_a_clean_stop_keeps_the_cache() {
     .await
     .unwrap();
     assert_eq!(size, content.len() as u64);
+    assert_eq!(
+        read_through_daemon(&source, 0, None).await.unwrap(),
+        content
+    );
     assert_eq!(fixture.calls(), 0);
 }
 
@@ -1472,6 +1563,8 @@ async fn test_a_tree_without_server_sizes_is_asked_for_once() {
         after_fourth, after_first,
         "every listing asked jj-server again"
     );
+    let calls = harness.daemon().stats.snapshot().backend_ops;
+    assert_eq!(calls["tree_sizes"], 1);
 }
 
 /// A slow jj-server doesn't hold `ReadTree` past its lookup budget: the
@@ -2036,6 +2129,9 @@ async fn test_a_damaged_cached_file_is_downloaded_again() {
 
     assert_eq!(read_whole(&file, content.len()), content);
     assert_eq!(fixture.calls(), 2);
+    // The handoff found the damaged file, then downloaded it again: one
+    // wait, counted as it first ended.
+    assert_eq!(fixture.demand_reads(), (1, 0, 1));
 }
 
 /// A file evicted after the handoff stays readable through the descriptor,
@@ -2067,4 +2163,314 @@ async fn test_an_evicted_file_stays_readable_through_its_descriptor() {
     assert_eq!(fixture.cache.entry(&fixture.key(&first_id)), None);
     assert_eq!(fixture.cache.used_bytes(), 3000);
     assert_eq!(read_whole(&file, first.len()), first);
+}
+
+/// Every way jj-daemon gets a file's content records its length as
+/// learned: a `ReadFile` download, a descriptor handoff, a `StatFile`
+/// download, and a later hit of the cached file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_reads_record_learned_lengths() {
+    let contents = [content_of(1000), content_of(2000), content_of(3000)];
+    let ids: Vec<FileId> = contents
+        .iter()
+        .map(|content| FileId::new(git_blob_id(content)))
+        .collect();
+    let fixture = Fixture::new(FakeServer {
+        files: ids
+            .iter()
+            .zip(&contents)
+            .map(|(id, content)| (id.as_bytes().to_vec(), content.clone()))
+            .collect(),
+        ..FakeServer::default()
+    })
+    .await;
+    let sizes = &fixture.harness.daemon().vfs.sizes;
+    let learned = |n: usize| sizes.learned(&ids[n]);
+
+    read_through_daemon(&fixture.source(&ids[0]), 0, None)
+        .await
+        .unwrap();
+    assert_eq!(learned(0), Some(1000));
+    handed_file(hand_over(&fixture.source(&ids[1])).await, 2000);
+    assert_eq!(learned(1), Some(2000));
+    let source = fixture.source(&ids[2]);
+    let lookup = tokio::task::spawn_blocking({
+        let source = source.clone();
+        move || super::stat_lookup(&source)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    super::stat_size(&source, lookup).await.unwrap();
+    assert_eq!(learned(2), Some(3000));
+
+    // A hit learns the length again after the learned map lost it.
+    sizes.forget_learned(&ids[0]);
+    read_through_daemon(&fixture.source(&ids[0]), 0, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(learned(0), Some(1000));
+}
+
+/// A download that fails on a listed size while the write of its last chunk
+/// may still run is retried into a file that holds only the retry's bytes:
+/// the cached file has the file's length and content, and is not downloaded
+/// a third time. Repeated, as the failed write is not always still running.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_retry_caches_only_the_retried_bytes() {
+    for round in 0..20 {
+        let content = content_of(1000);
+        let (fake, id) = serving(&content);
+        let fixture = Fixture::new(fake).await;
+        let sizes = &fixture.harness.daemon().vfs.sizes;
+        sizes.insert_tree_sizes(TreeId::new(vec![9; 20]), [(id.clone(), 1007)]);
+
+        let read = read_through_daemon(&fixture.source(&id), 0, None).await;
+
+        assert_eq!(read.unwrap(), content, "round {round}");
+        let cached = walk_files(&fixture.cache.root().join("files"));
+        assert_eq!(cached.len(), 1, "round {round}");
+        assert_eq!(std::fs::read(&cached[0]).unwrap(), content, "round {round}");
+        assert_eq!(fixture.calls(), 2, "round {round}");
+    }
+}
+
+/// A wrong size from a listing doesn't make the file unreadable: the
+/// download fails on the length, runs once more without the size, and the
+/// real length is learned.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_wrong_listed_size_is_corrected_by_the_download() {
+    for listed in [1007, 993] {
+        let content = content_of(1000);
+        let (fake, id) = serving(&content);
+        let fixture = Fixture::new(fake).await;
+        let sizes = &fixture.harness.daemon().vfs.sizes;
+        sizes.insert_tree_sizes(TreeId::new(vec![9; 20]), [(id.clone(), listed)]);
+
+        let read = read_through_daemon(&fixture.source(&id), 0, None).await;
+
+        assert_eq!(read.unwrap(), content, "listed {listed}");
+        assert_eq!(fixture.calls(), 2, "listed {listed}");
+        assert_eq!(sizes.learned(&id), Some(1000));
+        assert_eq!(sizes.get(&id), Some(1000));
+    }
+}
+
+/// `ReadTree` of `tree_id` at `path` in `store`, through the cache of
+/// answers, after jj-lib's tree cache was cleared.
+async fn read_tree_at(
+    daemon: &Arc<crate::service::Daemon>,
+    store: &Arc<Store>,
+    path: &str,
+    tree_id: &[u8],
+) -> Arc<Vec<v1alpha::TreeEntry>> {
+    let (daemon, store, tree_id) = (daemon.clone(), store.clone(), TreeId::new(tree_id.to_vec()));
+    let path = RepoPathBuf::from_internal_string(path).unwrap();
+    tokio::task::spawn_blocking(move || {
+        store.clear_caches();
+        read_tree_entries(&daemon, &store, path, &tree_id, Duration::from_secs(10)).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// [`read_tree_at`] the root.
+async fn read_tree_uncached(
+    daemon: &Arc<crate::service::Daemon>,
+    store: &Arc<Store>,
+    tree_id: &[u8],
+) -> Arc<Vec<v1alpha::TreeEntry>> {
+    read_tree_at(daemon, store, "", tree_id).await
+}
+
+/// The file sizes of `entries`.
+fn sizes_of(entries: &[v1alpha::TreeEntry]) -> Vec<Option<u64>> {
+    entries
+        .iter()
+        .map(|entry| match &entry.kind {
+            Some(v1alpha::tree_entry::Kind::File(file)) => file.size,
+            other => panic!("not a file: {other:?}"),
+        })
+        .collect()
+}
+
+/// A directory listed again is answered from jj-daemon's cache: no tree
+/// read and no size call reach jj-server, even with jj-lib's cache empty,
+/// and with nothing learned since, the answer is the one kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_second_read_tree_makes_no_server_call() {
+    let harness = Harness::new().await;
+    let (entries, tree_id) = tree_of(&wide_tree(3));
+    let (store, fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let first = read_tree_uncached(&daemon, &store, &tree_id).await;
+    let calls = fake.read_tree_calls.load(Ordering::SeqCst);
+    assert!(calls > 0);
+    let second = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(second, first);
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), calls);
+    let answers = daemon.stats.snapshot().tree_answers;
+    assert_eq!((answers["hit"], answers["miss"]), (1, 1));
+    let third = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert!(Arc::ptr_eq(&second, &third), "a hit copied the answer");
+}
+
+/// The same tree at two paths is read from jj-server once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_same_tree_at_two_paths_is_read_once() {
+    let harness = Harness::new().await;
+    let (entries, tree_id) = tree_of(&wide_tree(3));
+    let (store, fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let first = read_tree_at(&daemon, &store, "a", &tree_id).await;
+    let calls = fake.read_tree_calls.load(Ordering::SeqCst);
+    let second = read_tree_at(&daemon, &store, "b/c", &tree_id).await;
+    assert_eq!(second, first);
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), calls);
+}
+
+/// The same tree id in two jj-server repositories is read from each, and
+/// each answer has the tree's sizes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_two_repositories_do_not_share_tree_answers() {
+    let harness = Harness::new().await;
+    let files = wide_tree(3);
+    let (entries, tree_id) = tree_of(&files);
+    let server = |entries| FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    };
+    let (store_1, fake_1) = store_of(server(entries.clone()), "proj-1", "repo-1").await;
+    let (store_2, fake_2) = store_of(server(entries), "proj-1", "repo-2").await;
+    let daemon = harness.daemon().clone();
+    let expected: Vec<Option<u64>> = files
+        .iter()
+        .map(|(_, content)| Some(content.len() as u64))
+        .collect();
+
+    let first = read_tree_uncached(&daemon, &store_1, &tree_id).await;
+    let second = read_tree_uncached(&daemon, &store_2, &tree_id).await;
+    assert!(fake_1.read_tree_calls.load(Ordering::SeqCst) > 0);
+    assert!(fake_2.read_tree_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(sizes_of(&first), expected);
+    assert_eq!(sizes_of(&second), expected);
+}
+
+/// A tree listing one file with a wrong size (its real size plus 7), the
+/// file's id and its real size.
+fn tree_with_a_wrong_size() -> (Vec<TreeEntry>, Vec<u8>, FileId, u64) {
+    let (mut entries, tree_id) = tree_of(&wide_tree(1));
+    let Some(tree_value::Value::File(file)) = entries[0]
+        .value
+        .as_mut()
+        .and_then(|value| value.value.as_mut())
+    else {
+        panic!("not a file");
+    };
+    let real = file.size_bytes.unwrap();
+    file.size_bytes = Some(real + 7);
+    let id = FileId::new(file.id.clone());
+    (entries, tree_id, id, real)
+}
+
+/// A length learned from content that contradicts a cached answer's listed
+/// size drops the answers: the next listing is made afresh, with the
+/// learned length, and a later hit keeps it after the size cache lost it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_contradicting_length_drops_the_tree_answers() {
+    let harness = Harness::new().await;
+    let (entries, tree_id, id, real) = tree_with_a_wrong_size();
+    let (store, _fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let listed = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(sizes_of(&listed), [Some(real + 7)]);
+    daemon.vfs.cache_size(id.clone(), real);
+    let relisted = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(sizes_of(&relisted), [Some(real)]);
+    assert_eq!(daemon.stats.snapshot().tree_answers["miss"], 2);
+
+    daemon.vfs.sizes.forget_learned(&id);
+    let cached = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(daemon.stats.snapshot().tree_answers["hit"], 1);
+    assert_eq!(sizes_of(&cached), [Some(real)]);
+}
+
+/// A cached answer reports a length learned from content over the size
+/// jj-server listed, also when the learned length agrees with no listed
+/// size the size cache still holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_cached_tree_answer_reports_a_learned_length() {
+    let harness = Harness::new().await;
+    let (entries, tree_id, id, real) = tree_with_a_wrong_size();
+    let (store, _fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let listed = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(sizes_of(&listed), [Some(real + 7)]);
+    // The listed size went from the size cache: no contradiction is seen,
+    // and the answer stays.
+    daemon
+        .vfs
+        .sizes
+        .insert_tree_sizes(TreeId::new(vec![9; 20]), [(id.clone(), real)]);
+    daemon.vfs.cache_size(id, real);
+    let cached = read_tree_uncached(&daemon, &store, &tree_id).await;
+    assert_eq!(daemon.stats.snapshot().tree_answers["hit"], 1);
+    assert_eq!(sizes_of(&cached), [Some(real)]);
+}
+
+/// The lookup budget starts once the tree is read: a slow tree read leaves
+/// the sizes in the answer, which is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_lookup_budget_starts_after_the_tree_read() {
+    let harness = Harness::new().await;
+    let files = wide_tree(3);
+    let (entries, tree_id) = tree_of(&files);
+    let (store, _fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        first_read_tree_delay: Duration::from_millis(600),
+        ..FakeServer::default()
+    })
+    .await;
+    let daemon = harness.daemon().clone();
+
+    let entries = tokio::task::spawn_blocking({
+        let daemon = daemon.clone();
+        move || {
+            read_tree_entries(
+                &daemon,
+                &store,
+                RepoPathBuf::root(),
+                &TreeId::new(tree_id),
+                Duration::from_millis(300),
+            )
+            .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let expected: Vec<Option<u64>> = files
+        .iter()
+        .map(|(_, content)| Some(content.len() as u64))
+        .collect();
+    assert_eq!(sizes_of(&entries), expected);
 }

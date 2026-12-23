@@ -41,6 +41,54 @@ pub struct GetStatsResponse {
     /// Hits of paths that came after `cache_hits` was full.
     #[prost(message, optional, tag = "6")]
     pub cache_hits_other: ::core::option::Option<FetchCounts>,
+    /// Operations jj-daemon asked of jj-server's client library for jjfsd, by
+    /// kind ("tree_sizes", "file_streams", "symlinks"), each counted once when
+    /// it starts. Every kind is present. These are not RPC counts: the library
+    /// answers staged objects without an RPC, and one size lookup may read
+    /// several pages. Tree reads are not counted: jj-lib's tree cache answers
+    /// some of them without asking the library.
+    #[prost(map = "string, uint64", tag = "7")]
+    pub backend_ops: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
+    /// Operations of `backend_ops` that ended with an error from the library or
+    /// jj-server, or a stall, by the same kinds. A file stream stopped because
+    /// no reader was left, or failed by a local error (writing the file, a
+    /// length jj-daemon checks), is not counted.
+    #[prost(map = "string, uint64", tag = "8")]
+    pub backend_op_failures: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        u64,
+    >,
+    /// Requests that waited for a file in the content cache (VfsObjects
+    /// ReadFile and StatFile, and the content socket's descriptor handoffs), once
+    /// per request, by how the wait ended: "hit" (already downloaded), "joined"
+    /// (a download was running), "miss" (the request started the download),
+    /// "failed" (the download failed), "cancelled" (the requester went away).
+    /// Every kind is present.
+    #[prost(map = "string, uint64", tag = "9")]
+    pub demand_reads: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
+    /// The time `demand_reads` waited, summed, in microseconds.
+    #[prost(uint64, tag = "10")]
+    pub demand_wait_micros: u64,
+    /// The longest single wait of `demand_reads` since jj-daemon started, in
+    /// microseconds. A lifetime maximum: the difference of two snapshots means
+    /// nothing.
+    #[prost(uint64, tag = "11")]
+    pub demand_wait_max_micros: u64,
+    /// jj-server file streams whose setup was still running when their
+    /// download stalled (jj-server sent nothing for the stall timeout):
+    /// jj-daemon waits up to one more stall timeout for them. Unlike the other
+    /// counters, this is the number now, not a total.
+    #[prost(uint64, tag = "12")]
+    pub stalled_calls_running: u64,
+    /// Such calls that were still running after that wait: jj-daemon stopped
+    /// waiting, but jj-server may still be serving them.
+    #[prost(uint64, tag = "13")]
+    pub stalled_calls_abandoned: u64,
+    /// jj-daemon's cache of ReadTree answers of jj-server trees: "hit" and
+    /// "miss" count ReadTree requests that looked an answer up, "evicted" the
+    /// answers that went to make room. Every kind is present.
+    #[prost(map = "string, uint64", tag = "14")]
+    pub tree_answers: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
 }
 /// Reads of file content from the backend.
 #[allow(clippy::all)]
@@ -147,8 +195,9 @@ pub mod debug_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /// jj-daemon's counters since it started. They only grow: a caller reads
-        /// them before and after some work and takes the difference.
+        /// jj-daemon's counters since it started. They only grow (except
+        /// `stalled_calls_running`): a caller reads them before and after some
+        /// work and takes the difference (except of `demand_wait_max_micros`).
         pub async fn get_stats(
             &mut self,
             request: impl tonic::IntoRequest<super::GetStatsRequest>,
@@ -190,8 +239,9 @@ pub mod debug_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with DebugServiceServer.
     #[async_trait]
     pub trait DebugService: std::marker::Send + std::marker::Sync + 'static {
-        /// jj-daemon's counters since it started. They only grow: a caller reads
-        /// them before and after some work and takes the difference.
+        /// jj-daemon's counters since it started. They only grow (except
+        /// `stalled_calls_running`): a caller reads them before and after some
+        /// work and takes the difference (except of `demand_wait_max_micros`).
         async fn get_stats(
             &self,
             request: tonic::Request<super::GetStatsRequest>,

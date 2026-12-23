@@ -13,10 +13,11 @@
 // limitations under the License.
 
 //! jj-daemon's counters: file content read from the backend for jjfsd,
-//! reads served from the content cache, and the `VfsObjects` requests that
-//! reached jj-daemon.
+//! reads served from the content cache, the `VfsObjects` requests that
+//! reached jj-daemon, and the calls it made to jj-server for them.
 //!
-//! The counters are always on and only grow. `DebugService.GetStats`
+//! The counters are always on and only grow, except
+//! `stalled_calls_running`. `DebugService.GetStats`
 //! (`jj-daemon debug stats`) reads them; a test reads them before and after
 //! some work in a mount and takes the difference.
 
@@ -26,6 +27,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use jj_daemon_api::debug_v1alpha as debug;
 use tonic::Request;
@@ -83,6 +86,88 @@ impl VfsRequest {
             Self::WriteSymlink => "write_symlink",
             Self::OpenContent => "open_content",
             Self::ContentHandoff => "content_handoffs",
+        }
+    }
+}
+
+/// Operations asked of jj-server's client library, as `backend_ops` names
+/// them. Not RPCs: the library answers staged objects itself, and a size
+/// lookup may read several pages.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BackendOp {
+    /// A tree's file sizes.
+    TreeSizes,
+    /// A stream of a file's content.
+    FileStream,
+    /// A symlink's target.
+    Symlink,
+}
+
+impl BackendOp {
+    const ALL: [Self; 3] = [Self::TreeSizes, Self::FileStream, Self::Symlink];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::TreeSizes => "tree_sizes",
+            Self::FileStream => "file_streams",
+            Self::Symlink => "symlinks",
+        }
+    }
+}
+
+/// How a request's wait for a file in the content cache ended, as
+/// `demand_reads` names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DemandRead {
+    /// Already downloaded.
+    Hit,
+    /// Its download was running.
+    Joined,
+    /// The request started its download.
+    Miss,
+    /// The download failed.
+    Failed,
+    /// The requester went away first.
+    Cancelled,
+}
+
+impl DemandRead {
+    const ALL: [Self; 5] = [
+        Self::Hit,
+        Self::Joined,
+        Self::Miss,
+        Self::Failed,
+        Self::Cancelled,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Joined => "joined",
+            Self::Miss => "miss",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// What happened in the cache of `ReadTree` answers, as `tree_answers`
+/// names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TreeAnswer {
+    Hit,
+    Miss,
+    Evicted,
+}
+
+impl TreeAnswer {
+    const ALL: [Self; 3] = [Self::Hit, Self::Miss, Self::Evicted];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Miss => "miss",
+            Self::Evicted => "evicted",
         }
     }
 }
@@ -164,6 +249,17 @@ pub(crate) struct Stats {
     cache_hits: PathCounters,
     /// By [`VfsRequest`], in the order of [`VfsRequest::ALL`].
     vfs_requests: [AtomicU64; VfsRequest::ALL.len()],
+    /// By [`BackendOp`], in the order of [`BackendOp::ALL`].
+    backend_ops: [AtomicU64; BackendOp::ALL.len()],
+    backend_op_failures: [AtomicU64; BackendOp::ALL.len()],
+    /// By [`DemandRead`], in the order of [`DemandRead::ALL`].
+    demand_reads: [AtomicU64; DemandRead::ALL.len()],
+    demand_wait_micros: AtomicU64,
+    demand_wait_max_micros: AtomicU64,
+    stalled_calls_running: AtomicU64,
+    stalled_calls_abandoned: AtomicU64,
+    /// By [`TreeAnswer`], in the order of [`TreeAnswer::ALL`].
+    tree_answers: [AtomicU64; TreeAnswer::ALL.len()],
 }
 
 impl Default for Stats {
@@ -180,12 +276,64 @@ impl Stats {
             fetches: PathCounters::new(max_paths),
             cache_hits: PathCounters::new(max_paths),
             vfs_requests: Default::default(),
+            backend_ops: Default::default(),
+            backend_op_failures: Default::default(),
+            demand_reads: Default::default(),
+            demand_wait_micros: AtomicU64::default(),
+            demand_wait_max_micros: AtomicU64::default(),
+            stalled_calls_running: AtomicU64::default(),
+            stalled_calls_abandoned: AtomicU64::default(),
+            tree_answers: Default::default(),
         }
     }
 
     /// Counts a `VfsObjects` request.
     pub(crate) fn vfs_request(&self, request: VfsRequest) {
         self.vfs_requests[request as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts `count` events of `what` in the cache of `ReadTree` answers.
+    pub(crate) fn tree_answers(&self, what: TreeAnswer, count: u64) {
+        self.tree_answers[what as usize].fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Counts an operation asked of jj-server's client library.
+    pub(crate) fn backend_op(&self, call: BackendOp) {
+        self.backend_ops[call as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts an operation of [`Self::backend_op`] that failed in the
+    /// library or jj-server, or stalled.
+    pub(crate) fn backend_op_failed(&self, call: BackendOp) {
+        self.backend_op_failures[call as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Starts timing a request's wait for a file in the content cache. It is
+    /// counted once, when it ends.
+    pub(crate) fn demand_wait(&self) -> DemandWait<'_> {
+        DemandWait {
+            stats: self,
+            started: Instant::now(),
+            ended: false,
+        }
+    }
+
+    /// Counts a wait for a file in the content cache that ended as `read`
+    /// says, after `wait`.
+    fn demand_read(&self, read: DemandRead, wait: Duration) {
+        self.demand_reads[read as usize].fetch_add(1, Ordering::Relaxed);
+        let micros = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX);
+        self.demand_wait_micros.fetch_add(micros, Ordering::Relaxed);
+        self.demand_wait_max_micros
+            .fetch_max(micros, Ordering::Relaxed);
+    }
+
+    /// Counts a jj-server call that is still running after its download
+    /// stalled, until the returned guard is dropped; [`StalledCall::abandon`]
+    /// counts it as abandoned too.
+    pub(crate) fn stalled_call(&self) -> StalledCall<'_> {
+        self.stalled_calls_running.fetch_add(1, Ordering::Relaxed);
+        StalledCall { stats: self }
     }
 
     /// Counts a read of the file at `repo_path` from the backend. The bytes
@@ -213,6 +361,7 @@ impl Stats {
                 )
             })
             .collect();
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         debug::GetStatsResponse {
             fetches,
             fetches_other: Some(self.fetches.other.counts()),
@@ -220,7 +369,75 @@ impl Stats {
             capped: fetches_capped || hits_capped,
             cache_hits,
             cache_hits_other: Some(self.cache_hits.other.counts()),
+            backend_ops: by_name(BackendOp::ALL.map(BackendOp::name), &self.backend_ops),
+            backend_op_failures: by_name(
+                BackendOp::ALL.map(BackendOp::name),
+                &self.backend_op_failures,
+            ),
+            demand_reads: by_name(DemandRead::ALL.map(DemandRead::name), &self.demand_reads),
+            demand_wait_micros: load(&self.demand_wait_micros),
+            demand_wait_max_micros: load(&self.demand_wait_max_micros),
+            stalled_calls_running: load(&self.stalled_calls_running),
+            stalled_calls_abandoned: load(&self.stalled_calls_abandoned),
+            tree_answers: by_name(TreeAnswer::ALL.map(TreeAnswer::name), &self.tree_answers),
         }
+    }
+}
+
+/// `counters` by `names`, in the same order.
+fn by_name<const N: usize>(names: [&str; N], counters: &[AtomicU64; N]) -> HashMap<String, u64> {
+    names
+        .into_iter()
+        .zip(counters)
+        .map(|(name, counter)| (name.to_owned(), counter.load(Ordering::Relaxed)))
+        .collect()
+}
+
+/// A request's wait for a file in the content cache, from
+/// [`Stats::demand_wait`]: counted as [`DemandWait::end`] says, or as
+/// cancelled if dropped first.
+pub(crate) struct DemandWait<'a> {
+    stats: &'a Stats,
+    started: Instant,
+    ended: bool,
+}
+
+impl DemandWait<'_> {
+    /// Counts the wait as ended as `read` says.
+    pub(crate) fn end(mut self, read: DemandRead) {
+        self.ended = true;
+        self.stats.demand_read(read, self.started.elapsed());
+    }
+}
+
+impl Drop for DemandWait<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.stats
+                .demand_read(DemandRead::Cancelled, self.started.elapsed());
+        }
+    }
+}
+
+/// A jj-server call counted in `stalled_calls_running` while this lives.
+pub(crate) struct StalledCall<'a> {
+    stats: &'a Stats,
+}
+
+impl StalledCall<'_> {
+    /// Counts the call as abandoned: jj-daemon stops waiting for it.
+    pub(crate) fn abandon(self) {
+        self.stats
+            .stalled_calls_abandoned
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for StalledCall<'_> {
+    fn drop(&mut self) {
+        self.stats
+            .stalled_calls_running
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -250,7 +467,15 @@ impl debug::debug_service_server::DebugService for Services {
 ///  "cache_hits": {"<path>": {"count": 3, "bytes": 393216}},
 ///  "cache_hits_other": {"count": 0, "bytes": 0},
 ///  "capped": false,
-///  "vfs_requests": {"hello": 1, "read_file": 1, ...}}
+///  "vfs_requests": {"hello": 1, "read_file": 1, ...},
+///  "backend_ops": {"file_streams": 1, "symlinks": 0, "tree_sizes": 1},
+///  "backend_op_failures": {"file_streams": 0, ...},
+///  "demand_reads": {"cancelled": 0, "failed": 0, "hit": 3, ...},
+///  "demand_wait_micros": 20125,
+///  "demand_wait_max_micros": 20000,
+///  "stalled_calls_running": 0,
+///  "stalled_calls_abandoned": 0,
+///  "tree_answers": {"evicted": 0, "hit": 5, "miss": 2}}
 /// ```
 pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
     let counts = |counts: &debug::FetchCounts| serde_json::json!({"count": counts.count, "bytes": counts.bytes});
@@ -259,14 +484,26 @@ pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
             .map(|(path, fetch)| (path.clone(), counts(fetch)))
             .collect::<std::collections::BTreeMap<_, _>>()
     };
-    let vfs_requests: std::collections::BTreeMap<_, _> = stats.vfs_requests.iter().collect();
+    let sorted = |map: &HashMap<String, u64>| {
+        map.clone()
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
     serde_json::json!({
         "fetches": by_path(&stats.fetches),
         "fetches_other": counts(&stats.fetches_other.unwrap_or_default()),
         "cache_hits": by_path(&stats.cache_hits),
         "cache_hits_other": counts(&stats.cache_hits_other.unwrap_or_default()),
         "capped": stats.capped,
-        "vfs_requests": vfs_requests,
+        "vfs_requests": sorted(&stats.vfs_requests),
+        "backend_ops": sorted(&stats.backend_ops),
+        "backend_op_failures": sorted(&stats.backend_op_failures),
+        "demand_reads": sorted(&stats.demand_reads),
+        "demand_wait_micros": stats.demand_wait_micros,
+        "demand_wait_max_micros": stats.demand_wait_max_micros,
+        "stalled_calls_running": stats.stalled_calls_running,
+        "stalled_calls_abandoned": stats.stalled_calls_abandoned,
+        "tree_answers": sorted(&stats.tree_answers),
     })
 }
 
@@ -385,6 +622,9 @@ mod tests {
         stats.fetch("dir/big").add_bytes(10_485_760);
         stats.cache_hit("dir/big").add_bytes(20);
         stats.vfs_request(VfsRequest::ReadFile);
+        stats.backend_op(BackendOp::FileStream);
+        stats.demand_read(DemandRead::Miss, Duration::from_micros(1500));
+        stats.tree_answers(TreeAnswer::Hit, 2);
         let json = stats_json(&stats.snapshot());
         assert_eq!(
             json,
@@ -406,7 +646,74 @@ mod tests {
                     "open_content": 0,
                     "content_handoffs": 0,
                 },
+                "backend_ops": {"file_streams": 1, "symlinks": 0, "tree_sizes": 0},
+                "backend_op_failures": {"file_streams": 0, "symlinks": 0, "tree_sizes": 0},
+                "demand_reads": {"cancelled": 0, "failed": 0, "hit": 0, "joined": 0, "miss": 1},
+                "demand_wait_micros": 1500,
+                "demand_wait_max_micros": 1500,
+                "stalled_calls_running": 0,
+                "stalled_calls_abandoned": 0,
+                "tree_answers": {"evicted": 0, "hit": 2, "miss": 0},
             })
         );
+    }
+
+    #[test]
+    fn test_backend_ops_and_failures_by_kind() {
+        let stats = Stats::default();
+        stats.backend_op(BackendOp::TreeSizes);
+        stats.backend_op(BackendOp::FileStream);
+        stats.backend_op(BackendOp::FileStream);
+        stats.backend_op_failed(BackendOp::FileStream);
+        stats.backend_op(BackendOp::Symlink);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.backend_ops.len(), BackendOp::ALL.len());
+        assert_eq!(snapshot.backend_ops["tree_sizes"], 1);
+        assert_eq!(snapshot.backend_ops["file_streams"], 2);
+        assert_eq!(snapshot.backend_ops["symlinks"], 1);
+        assert_eq!(snapshot.backend_op_failures["file_streams"], 1);
+        assert_eq!(snapshot.backend_op_failures["tree_sizes"], 0);
+        assert_eq!(snapshot.backend_op_failures["symlinks"], 0);
+    }
+
+    #[test]
+    fn test_demand_reads_sum_and_max_their_waits() {
+        let stats = Stats::default();
+        stats.demand_read(DemandRead::Hit, Duration::ZERO);
+        stats.demand_read(DemandRead::Joined, Duration::from_millis(30));
+        stats.demand_read(DemandRead::Miss, Duration::from_millis(20));
+        stats.demand_read(DemandRead::Miss, Duration::from_millis(5));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.demand_reads.len(), DemandRead::ALL.len());
+        assert_eq!(snapshot.demand_reads["hit"], 1);
+        assert_eq!(snapshot.demand_reads["joined"], 1);
+        assert_eq!(snapshot.demand_reads["miss"], 2);
+        assert_eq!(snapshot.demand_wait_micros, 55_000);
+        assert_eq!(snapshot.demand_wait_max_micros, 30_000);
+    }
+
+    /// A wait is counted once: as it ended, or as cancelled if dropped.
+    #[test]
+    fn test_a_dropped_demand_wait_is_cancelled() {
+        let stats = Stats::default();
+        stats.demand_wait().end(DemandRead::Failed);
+        drop(stats.demand_wait());
+        let reads = stats.snapshot().demand_reads;
+        assert_eq!(reads["failed"], 1);
+        assert_eq!(reads["cancelled"], 1);
+        assert_eq!(reads.values().sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn test_stalled_calls_run_until_dropped() {
+        let stats = Stats::default();
+        let returned = stats.stalled_call();
+        let abandoned = stats.stalled_call();
+        assert_eq!(stats.snapshot().stalled_calls_running, 2);
+        drop(returned);
+        abandoned.abandon();
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.stalled_calls_running, 0);
+        assert_eq!(snapshot.stalled_calls_abandoned, 1);
     }
 }

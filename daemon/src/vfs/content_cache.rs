@@ -367,6 +367,8 @@ pub(crate) struct Ready {
     /// Whether the request found the file ready, rather than waiting for its
     /// download.
     pub hit: bool,
+    /// Whether the request waited for a download that was already running.
+    pub joined: bool,
 }
 
 /// The bytes of a file being renamed into `files/`, counted in
@@ -758,6 +760,7 @@ impl ContentCache {
                     }
                 }
             };
+            let joined = matches!(step, Step::Join(_));
             let pin = match step {
                 Step::Check(pin, start) => {
                     if let Some((path, size)) = start {
@@ -787,6 +790,7 @@ impl ContentCache {
                         path,
                         size,
                         hit: true,
+                        joined: false,
                     });
                 }
                 Step::WaitGone(shared) => {
@@ -809,6 +813,7 @@ impl ContentCache {
                 path,
                 size,
                 hit: false,
+                joined,
             });
         }
     }
@@ -1104,6 +1109,15 @@ impl Download {
     /// The file's size, if known before the download.
     pub(crate) fn size(&self) -> Option<u64> {
         self.size
+    }
+
+    /// Forgets the size known before the download, for one more try without
+    /// it: the size was wrong.
+    pub(crate) fn forget_size(&mut self) {
+        self.size = None;
+        if let Some(slot) = self.cache.lock().slot_mut(&self.key, &self.shared) {
+            slot.size = None;
+        }
     }
 
     /// How long the download may wait for each chunk from the backend.
