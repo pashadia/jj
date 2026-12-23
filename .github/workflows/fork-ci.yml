@@ -192,6 +192,11 @@ jobs:
         run: >-
           cargo +1.97.1 nextest run --config .cargo/config-ci.toml --locked
           --profile server -p jj-daemon -p jj-cli --run-ignored only --no-run
+      # test_daemon_server_cli_needs_no_network runs jj in a network
+      # namespace of its own (`unshare -rn`); Ubuntu's AppArmor forbids
+      # unprivileged user namespaces by default.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # nextest runs every test in its own process.
       - name: Run the tests
         env:
