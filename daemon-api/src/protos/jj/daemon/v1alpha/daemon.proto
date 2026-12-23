@@ -197,8 +197,8 @@ message FormattedSpan {
   oneof content {
     // Text, written as is.
     string text = 2;
-    // A raw escape sequence (e.g. a hyperlink), written as is when the
-    // output is coloured.
+    // A raw escape sequence (e.g. a hyperlink), written as is, as stock jj
+    // writes it.
     bytes raw_escape = 3;
   }
 }

@@ -87,8 +87,8 @@ pub mod formatted_span {
         /// Text, written as is.
         #[prost(string, tag = "2")]
         Text(::prost::alloc::string::String),
-        /// A raw escape sequence (e.g. a hyperlink), written as is when the
-        /// output is coloured.
+        /// A raw escape sequence (e.g. a hyperlink), written as is, as stock jj
+        /// writes it.
         #[prost(bytes, tag = "3")]
         RawEscape(::prost::alloc::vec::Vec<u8>),
     }

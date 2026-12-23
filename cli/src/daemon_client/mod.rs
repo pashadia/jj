@@ -292,13 +292,30 @@ fn error_hints(status: &tonic::Status) -> Vec<ErrorHint> {
         .into_iter()
         .zip(formatted)
         .map(|(text, formatted)| {
-            if formatted.spans.is_empty() {
-                ErrorHint::PlainText(text)
-            } else {
+            // Only a formatted hint that says what the Help says: one with a
+            // span this jj can't read (a newer jj-daemon's) stays plain.
+            if !formatted.spans.is_empty() && formatted_plain_text(&formatted) == text {
                 ErrorHint::Formatted(format_recorder(&formatted))
+            } else {
+                ErrorHint::PlainText(text)
             }
         })
         .collect()
+}
+
+/// The text of `formatted` without labels or escapes, and without its final
+/// newline, as jj-daemon writes it in the hint's Help link.
+fn formatted_plain_text(formatted: &jj_daemon_api::v1alpha::FormattedText) -> String {
+    use jj_daemon_api::v1alpha::formatted_span::Content;
+    let text: String = formatted
+        .spans
+        .iter()
+        .filter_map(|span| match &span.content {
+            Some(Content::Text(text)) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    text.strip_suffix('\n').unwrap_or(&text).to_owned()
 }
 
 /// `text` recorded as jj-daemon's formatter wrote it: each span under its
@@ -310,12 +327,12 @@ fn format_recorder(text: &jj_daemon_api::v1alpha::FormattedText) -> FormatRecord
         for label in &span.labels {
             recorder.push_label(label);
         }
-        // Writes into memory don't fail.
-        match &span.content {
-            Some(Content::Text(text)) => recorder.write_all(text.as_bytes()).unwrap(),
-            Some(Content::RawEscape(raw)) => recorder.raw().unwrap().write_all(raw).unwrap(),
-            None => {}
-        }
+        let written = match &span.content {
+            Some(Content::Text(text)) => recorder.write_all(text.as_bytes()),
+            Some(Content::RawEscape(raw)) => recorder.raw().and_then(|mut out| out.write_all(raw)),
+            None => Ok(()),
+        };
+        written.expect("write() to FormatRecorder should never fail");
         for _ in &span.labels {
             recorder.pop_label();
         }
@@ -527,6 +544,24 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "Commit: <<commit change_id::abc>><<commit::<raw>>> end\n"
+        );
+
+        // A span this jj can't read (a newer jj-daemon's), or text that isn't
+        // the Help's: the hint stays plain text, not an empty one.
+        let unreadable = v1alpha::FormattedText {
+            spans: vec![v1alpha::FormattedSpan {
+                labels: vec!["commit".to_owned()],
+                content: None,
+            }],
+        };
+        let other_text = v1alpha::FormattedText {
+            spans: vec![span(&["commit"], Content::Text("Other text".to_owned()))],
+        };
+        let hints = error_hints(&status_with(vec![unreadable, other_text]));
+        assert!(
+            matches!(&hints[..], [ErrorHint::PlainText(a), ErrorHint::PlainText(b)]
+                if a == "Plain hint" && b == "Commit: abc end"),
+            "{hints:?}"
         );
 
         // One entry missing: the labels can't be matched to the hints.

@@ -347,24 +347,25 @@ impl DaemonError {
 }
 
 impl DaemonError {
-    /// `FormattedHints` for `hints`: for each hint, the formatted hint with
-    /// the same text, or no spans for a plain one. None if no hint is
-    /// formatted.
+    /// `FormattedHints` for `hints`: for each hint, the next formatted hint
+    /// with the same text, each taken once and in order, or no spans for a
+    /// plain one. None if no hint is formatted.
     fn formatted_hints_detail(&self) -> Option<jj_daemon_api::v1alpha::FormattedHints> {
-        let mut found = false;
-        let hints = self
+        let mut unused = self.formatted_hints.iter().peekable();
+        let hints: Vec<FormattedText> = self
             .hints
             .iter()
             .map(|hint| {
-                let formatted = self
-                    .formatted_hints
-                    .iter()
-                    .find(|formatted| plain_text(formatted) == *hint);
-                found |= formatted.is_some();
-                formatted.cloned().unwrap_or_default()
+                unused
+                    .next_if(|formatted| plain_text(formatted) == *hint)
+                    .cloned()
+                    .unwrap_or_default()
             })
             .collect();
-        found.then_some(jj_daemon_api::v1alpha::FormattedHints { hints })
+        hints
+            .iter()
+            .any(|formatted| !formatted.spans.is_empty())
+            .then_some(jj_daemon_api::v1alpha::FormattedHints { hints })
     }
 }
 
@@ -827,6 +828,15 @@ mod tests {
         assert!(moved[0].spans.is_empty());
         assert!(moved[1].spans.is_empty());
         assert_eq!(moved[2], formatted[1]);
+
+        // A formatted hint is used once: a later hint with the same text
+        // stays plain.
+        let mut err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        err.hints.push("Commit: abc end".to_owned());
+        let once = jj_cli_lib::error_formatted_hints(&tonic::Status::from(err));
+        assert_eq!(once.len(), 3);
+        assert_eq!(once[1], formatted[1]);
+        assert!(once[2].spans.is_empty());
     }
 
     /// Without a formatted hint, there is no `FormattedHints`.
