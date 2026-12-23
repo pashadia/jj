@@ -2354,6 +2354,91 @@ fn test_older_jj_daemon_new_with_a_description_template() {
 }
 
 #[test]
+fn test_commands_without_a_repository() {
+    let mut contract = Contract::new();
+    // Stock jj answers these without the repository, so jj does too, with
+    // jj-daemon running or not.
+    let commands: &[&[&str]] = &[
+        &["--help"],
+        &["-h"],
+        &["help"],
+        &["help", "log"],
+        &["help", "-k", "revsets"],
+        &["log", "--help"],
+        &["log", "-h"],
+        &["config", "--help"],
+        &["config", "list", "--help"],
+        &["util", "completion", "bash"],
+        &["--no-pager", "util", "completion", "fish"],
+        &["config", "path", "--user"],
+    ];
+    for running in [true, false] {
+        for args in commands {
+            contract.run(args);
+        }
+        // The user's config, changed while jj-daemon is down, applies once it
+        // runs again.
+        if !running {
+            let set = ["config", "set", "--user", "test-table.key", "down"];
+            contract.run(&set);
+            contract.run(&["config", "unset", "--user", "test-table.key"]);
+            contract.run(&set);
+        }
+        contract.daemon.stop();
+    }
+}
+
+#[test]
+fn test_commands_without_a_repository_need_no_jj_daemon() {
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    let client = contract.daemon_env.work_dir("client");
+    // Without jj-daemon, the user's config is the only one jj can change.
+    for (args, help) in [
+        (&["config", "set", "--user", "ui.color", "never"][..], false),
+        (&["--help"][..], true),
+        (&["help", "new"][..], true),
+    ] {
+        let output = client.run_jj(args);
+        assert!(output.status.success(), "{args:?}: {output}");
+        assert_eq!(
+            output.stdout.normalized().is_empty(),
+            !help,
+            "{args:?}: {output}"
+        );
+    }
+    let user_config = client.run_jj(["config", "path", "--user"]);
+    let path = user_config.stdout.normalized().trim().replace(
+        "$TEST_ENV",
+        contract.daemon_env.env_root().to_str().unwrap(),
+    );
+    // The tests' user config is a directory of files.
+    let written: String = std::fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(written.contains("color = \"never\""), "{path}: {written}");
+    // The repository's and the workspace's config are in jj-daemon's
+    // repository, and the user's config is listed with them: jj-daemon
+    // answers these.
+    for args in [
+        &["config", "set", "--repo", "ui.color", "never"][..],
+        &["config", "path", "--workspace"][..],
+        &["config", "list"][..],
+        &["config", "get", "ui.color"][..],
+    ] {
+        let output = client.run_jj(args);
+        assert!(
+            output
+                .stderr
+                .normalized()
+                .starts_with("Error: jj-daemon is not running"),
+            "{args:?}: {output}"
+        );
+    }
+}
+
+#[test]
 fn test_version_only_as_the_command() {
     // `version` elsewhere is an ordinary word, here a revision.
     let contract = Contract::new();
