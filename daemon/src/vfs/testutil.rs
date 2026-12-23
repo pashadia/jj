@@ -551,9 +551,11 @@ fn start_daemon(dir: &Path, socket: &Path) -> (Services, tokio::sync::oneshot::S
         ),
     ]));
     let registry = dir.join("workspaces.toml");
+    let options = super::content_cache::ContentCacheOptions::default();
+    daemon.vfs.set_min_local_bytes(options.min_local_bytes);
     let cache = super::content_cache::ContentCache::open(
         crate::ledger::content_cache_dir_for_registry(&registry),
-        super::content_cache::ContentCacheOptions::default(),
+        options,
     )
     .unwrap();
     daemon.vfs.set_content_cache(Ok(Arc::new(cache)));

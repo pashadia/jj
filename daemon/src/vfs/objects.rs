@@ -585,6 +585,39 @@ pub(super) fn cache_route(source: &Source) -> Result<Option<Route>, Status> {
     }))
 }
 
+/// The route of `source` ([`cache_route`]), or `None` if the request must
+/// first wait for the content cache to open. Once the cache is set, nothing
+/// waits. While it opens, a jj-server file waits, and so does a Git file
+/// unless the cache holds no Git file or the file is known to be under
+/// `min_local_bytes` (its size read from Git, without the cache); a file
+/// that doesn't wait is routed outside the cache.
+pub(super) fn route_now(source: &Source) -> Result<Option<Option<Route>>, Status> {
+    if source.daemon.vfs.content_cache_set() || !waits_for_cache(source) {
+        return cache_route(source).map(Some);
+    }
+    Ok(None)
+}
+
+fn waits_for_cache(source: &Source) -> bool {
+    if source.store.backend_impl::<JjServerBackend>().is_some() {
+        return true;
+    }
+    if source.store.backend_impl::<GitBackend>().is_none() {
+        return false;
+    }
+    match source.daemon.vfs.min_local_bytes() {
+        // Not known: wait, in case the cache holds the file.
+        None => true,
+        // The cache holds no Git file.
+        Some(None) => false,
+        Some(Some(min)) => !Sizes::new(&source.daemon, &source.store)
+            .known(&source.id)
+            .ok()
+            .flatten()
+            .is_some_and(|size| size < min),
+    }
+}
+
 /// What starts the download of `source` into the content cache.
 pub(super) fn start_download(source: &Source) -> impl Fn(Download) + use<> {
     let source = source.clone();
@@ -1977,7 +2010,6 @@ impl VfsObjects for Services {
         request: Request<v1alpha::ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
         self.0.stats.vfs_request(VfsRequest::ReadFile);
-        self.0.vfs.content_cache_opened().await;
         let request = request.into_inner();
         let daemon = self.0.clone();
         let (offset, length) = (request.offset, request.length);
@@ -1991,10 +2023,22 @@ impl VfsObjects for Services {
                 path,
                 id,
             };
-            let route = cache_route(&source)?;
+            let route = route_now(&source)?;
             Ok((source, route))
         })
         .await?;
+        let route = match route {
+            Some(route) => route,
+            // A read whose route may need the content cache, while it opens.
+            None => {
+                self.0.vfs.content_cache_opened().await;
+                blocking({
+                    let source = source.clone();
+                    move || cache_route(&source)
+                })
+                .await?
+            }
+        };
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         if let Some(route) = route {
             tokio::spawn(

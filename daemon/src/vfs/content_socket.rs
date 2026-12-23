@@ -181,14 +181,7 @@ pub(super) async fn handle(
     )
     .await?;
     daemon.stats.vfs_request(VfsRequest::OpenContent);
-    // jjfsd may go away meanwhile: its connection then ends here.
-    tokio::select! {
-        () = daemon.vfs.content_cache_opened() => {}
-        () = peer_gone(stream) => {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "jjfsd went away"));
-        }
-    }
-    let routed = blocking({
+    let first = blocking({
         let daemon = daemon.clone();
         move || {
             let path = objects::parse_repo_path(&request.repo_path)?;
@@ -200,11 +193,30 @@ pub(super) async fn handle(
                 path,
                 id,
             };
-            let route = objects::cache_route(&source)?;
+            let route = objects::route_now(&source)?;
             Ok((source, route))
         }
     })
     .await;
+    let routed = match first {
+        Ok((source, Some(route))) => Ok((source, route)),
+        // A file whose route may need the content cache, while it opens.
+        // jjfsd may go away meanwhile: its connection then ends here.
+        Ok((source, None)) => {
+            tokio::select! {
+                () = daemon.vfs.content_cache_opened() => {}
+                () = peer_gone(stream) => {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "jjfsd went away"));
+                }
+            }
+            blocking(move || {
+                let route = objects::cache_route(&source)?;
+                Ok((source, route))
+            })
+            .await
+        }
+        Err(status) => Err(status),
+    };
     let opened = match routed {
         Ok((source, Some(route))) => open(route, &source, stream, timeout).await?,
         _ => Ok(None),

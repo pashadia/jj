@@ -148,6 +148,9 @@ pub(crate) struct VfsState {
     /// cache is open.
     content_cache:
         tokio::sync::watch::Sender<Option<Result<Arc<content_cache::ContentCache>, String>>>,
+    /// The content cache's `min_local_bytes`, known before the cache opens:
+    /// `None` until set, `Some(None)` if the cache holds no Git file.
+    min_local_bytes: Mutex<Option<Option<u64>>>,
 }
 
 /// See [`VfsState::before_claim`].
@@ -314,6 +317,22 @@ impl VfsState {
         {
             cache.close();
         }
+    }
+
+    /// Sets the content cache's `min_local_bytes`, before the cache opens.
+    pub(crate) fn set_min_local_bytes(&self, min: Option<u64>) {
+        *self.min_local_bytes.lock().expect("min_local_bytes lock") = Some(min);
+    }
+
+    /// The content cache's `min_local_bytes` (`Some(None)`: the cache holds
+    /// no Git file), or `None` if not set.
+    pub(crate) fn min_local_bytes(&self) -> Option<Option<u64>> {
+        *self.min_local_bytes.lock().expect("min_local_bytes lock")
+    }
+
+    /// Whether the content cache is set: open, or failed to open.
+    pub(crate) fn content_cache_set(&self) -> bool {
+        self.content_cache.borrow().is_some()
     }
 
     /// Waits until the content cache is set, or jj-daemon stops: jj-daemon

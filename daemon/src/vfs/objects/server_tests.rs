@@ -2666,12 +2666,15 @@ async fn test_a_full_disk_retries_after_emptying_the_trash() {
     drop(pinned);
 }
 
-/// jjfsd going away while the content cache opens ends its connection.
+/// In jj-server: jjfsd going away while the content cache opens ends its
+/// connection.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_content_socket_ends_when_jjfsd_goes_away_during_the_open() {
-    let harness = Harness::new().await;
+    let harness = Harness::new_server().await;
     let daemon = harness.daemon().clone();
     daemon.vfs.content_cache.send_replace(None);
+    let waiting = daemon.vfs.content_cache.receiver_count();
     let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
     let request = v1alpha::OpenContentRequest {
         workspace: Some(harness.workspace.clone()),
@@ -2681,11 +2684,20 @@ async fn test_content_socket_ends_when_jjfsd_goes_away_during_the_open() {
     jjfsd_proto::content::write_frame(&jjfsd_end, &request, None)
         .await
         .unwrap();
-    let handle = tokio::spawn(async move {
-        crate::vfs::content_socket::handle(&daemon_end, daemon, Duration::from_secs(10)).await
+    let handle = tokio::spawn({
+        let daemon = daemon.clone();
+        async move {
+            crate::vfs::content_socket::handle(&daemon_end, daemon, Duration::from_secs(10)).await
+        }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!handle.is_finished());
+    until("the request waits for the cache", || {
+        handle.is_finished() || daemon.vfs.content_cache.receiver_count() > waiting
+    })
+    .await;
+    assert!(
+        !handle.is_finished(),
+        "the request didn't wait for the cache"
+    );
 
     drop(jjfsd_end);
 

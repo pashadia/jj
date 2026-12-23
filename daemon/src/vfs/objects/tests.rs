@@ -2539,19 +2539,19 @@ fn test_stalled_uploads_leave_threads_for_other_requests() {
     runtime.shutdown_timeout(Duration::from_secs(1));
 }
 
-/// A `ReadFile` that comes while the content cache is still opening waits
-/// for it, then reads.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_a_read_waits_for_the_cache_to_open() {
-    let harness = Harness::new().await;
-    harness.set_wc_files(&[("file", Content::File(b"12345"))]);
-    let mut client = harness.objects().await;
-    let root = root_tree(&mut client).await;
-    let entries = read_tree(&harness, &mut client, "", &root).await;
-    let file_id = file_of(&entries[0]).file_id.clone();
+/// Holds the content cache unopened, as at a start, and returns it.
+fn hold_the_cache(harness: &Harness) -> std::sync::Arc<crate::vfs::content_cache::ContentCache> {
     let cache = harness.daemon().vfs.content_cache().unwrap();
     harness.daemon().vfs.content_cache.send_replace(None);
+    cache
+}
 
+/// Starts a `ReadFile` of the whole file at "file".
+fn spawn_whole_read(
+    harness: &Harness,
+    mut client: VfsObjectsClient<Channel>,
+    file_id: Vec<u8>,
+) -> tokio::task::JoinHandle<Result<Vec<u8>, tonic::Status>> {
     let request = v1alpha::ReadFileRequest {
         workspace: Some(harness.workspace.clone()),
         repo_path: "file".to_owned(),
@@ -2559,19 +2559,174 @@ async fn test_a_read_waits_for_the_cache_to_open() {
         offset: 0,
         length: None,
     };
-    let read = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut stream = client.read_file(request).await?.into_inner();
         let mut content = vec![];
         while let Some(chunk) = stream.message().await? {
             content.extend(chunk.data);
         }
-        Ok::<_, tonic::Status>(content)
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(content)
+    })
+}
+
+/// Checks that `read` waits for the content cache to open: one more
+/// request waits on it, and `read` hasn't finished. Then opens the cache
+/// and returns what `read` gives.
+async fn waits_for_the_open(
+    harness: &Harness,
+    cache: std::sync::Arc<crate::vfs::content_cache::ContentCache>,
+    waiting_before: usize,
+    read: tokio::task::JoinHandle<Result<Vec<u8>, tonic::Status>>,
+) -> Vec<u8> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while harness.daemon().vfs.content_cache.receiver_count() <= waiting_before {
+        assert!(
+            tokio::time::Instant::now() < deadline && !read.is_finished(),
+            "the read didn't wait for the cache"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!read.is_finished(), "the read didn't wait for the cache");
     harness.daemon().vfs.set_content_cache(Ok(cache));
+    read.await.unwrap().unwrap()
+}
 
-    assert_eq!(read.await.unwrap().unwrap(), b"12345");
+/// A `ReadFile` of a Git file under `min_local_bytes`, which never goes
+/// through the content cache, doesn't wait for the cache to open.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_small_git_read_does_not_wait_for_the_cache_to_open() {
+    let harness = Harness::new_git().await;
+    harness.set_wc_files(&[("file", Content::File(b"12345"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    hold_the_cache(&harness);
+
+    let content = tokio::time::timeout(
+        Duration::from_secs(5),
+        spawn_whole_read(&harness, client, file_id),
+    )
+    .await
+    .expect("ReadFile waited for the cache");
+
+    assert_eq!(content.unwrap().unwrap(), b"12345");
+}
+
+/// A `ReadFile` of a Git file over `min_local_bytes`, which the content
+/// cache holds, waits for the cache to open, then reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_large_git_read_waits_for_the_cache_to_open() {
+    let harness = Harness::new_git().await;
+    let content = incompressible(3 * jjfsd_proto::MAX_CHUNK_BYTES + 5);
+    assert!(content.len() as u64 >= harness.daemon().vfs.min_local_bytes().unwrap().unwrap());
+    harness.set_wc_files(&[("file", Content::File(&content))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    let cache = hold_the_cache(&harness);
+    let waiting = harness.daemon().vfs.content_cache.receiver_count();
+
+    let read = spawn_whole_read(&harness, client, file_id);
+
+    assert_eq!(
+        waits_for_the_open(&harness, cache, waiting, read).await,
+        content
+    );
+}
+
+/// With Git caching off (no `min_local_bytes`), a `ReadFile` of a large Git
+/// file doesn't wait for the content cache to open.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_git_read_does_not_wait_for_the_cache_without_git_caching() {
+    let harness = Harness::new_git().await;
+    let content = incompressible(3 * jjfsd_proto::MAX_CHUNK_BYTES + 5);
+    harness.set_wc_files(&[("file", Content::File(&content))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    harness.daemon().vfs.set_min_local_bytes(None);
+    hold_the_cache(&harness);
+
+    let read = tokio::time::timeout(
+        Duration::from_secs(5),
+        spawn_whole_read(&harness, client, file_id),
+    )
+    .await
+    .expect("ReadFile waited for the cache");
+
+    assert_eq!(read.unwrap().unwrap(), content);
+}
+
+/// In jj-server: a `ReadFile` that comes while the content cache is still
+/// opening waits for it, then reads.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_read_waits_for_the_cache_to_open() {
+    let harness = Harness::new_server().await;
+    harness.set_wc_files(&[("file", Content::File(b"12345"))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    let cache = hold_the_cache(&harness);
+    let waiting = harness.daemon().vfs.content_cache.receiver_count();
+
+    let read = spawn_whole_read(&harness, client, file_id);
+
+    assert_eq!(
+        waits_for_the_open(&harness, cache, waiting, read).await,
+        b"12345"
+    );
+}
+
+/// The content socket answers a Git file that jjfsd would ask for (from
+/// 512 KiB) but under `min_local_bytes`, asked for while the content cache
+/// is still opening, with `use_read_file` at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_content_socket_answers_a_small_git_file_without_waiting_for_the_cache() {
+    let harness = Harness::new_git().await;
+    let content = incompressible(600 << 10);
+    harness.set_wc_files(&[("file", Content::File(&content))]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let file_id = file_of(&entries[0]).file_id.clone();
+    let daemon = harness.daemon().clone();
+    daemon.vfs.set_min_local_bytes(Some(1 << 20));
+    hold_the_cache(&harness);
+    let (daemon_end, jjfsd_end) = tokio::net::UnixStream::pair().unwrap();
+    let request = v1alpha::OpenContentRequest {
+        workspace: Some(harness.workspace.clone()),
+        repo_path: "file".to_owned(),
+        file_id,
+    };
+    jjfsd_proto::content::write_frame(&jjfsd_end, &request, None)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::vfs::content_socket::handle(&daemon_end, daemon, Duration::from_secs(10)),
+    )
+    .await
+    .expect("the content socket waited for the cache")
+    .unwrap();
+
+    let (reply, fds) = jjfsd_proto::content::read_frame::<v1alpha::OpenContentResponse>(
+        &jjfsd_end,
+        jjfsd_proto::content::MAX_RESPONSE_BYTES,
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reply.reply.unwrap(),
+        v1alpha::open_content_response::Reply::UseReadFile(_)
+    ));
+    assert!(fds.is_empty());
 }
 
 /// A stop while the content cache is still opening waits for the open at
