@@ -68,6 +68,13 @@ pub fn run_if_daemon_workspace(version: &'static str) -> Option<u8> {
     if matches!(detected, Ok(None)) && !scanned.vfs {
         return None;
     }
+    // Stock jj answers these without loading the workspace, so they work
+    // while jj-daemon is down, and in a jj-daemon workspace whose identity or
+    // address is broken. `--vfs` is jj-daemon's own flag: stock jj would
+    // refuse it.
+    if !scanned.vfs && needs_no_repository(&scanned.args) {
+        return None;
+    }
     // Tell crossterm to ignore NO_COLOR (Ui checks it), as stock jj does.
     crossterm::style::force_color_output(true);
     // jj's defaults until jj-daemon has resolved the user's config.
@@ -106,6 +113,55 @@ pub fn run_if_daemon_workspace(version: &'static str) -> Option<u8> {
     #[cfg(all(unix, feature = "otel"))]
     drop(spans);
     Some(exit_code)
+}
+
+/// Whether `args` (without the program name) is a command stock jj runs
+/// without a repository, as jj's parser reads it before any alias:
+/// - help: `--help`, `-h` and `help`, for jj or any of its commands;
+/// - `jj util completion`;
+/// - `jj config path`, `edit`, `set` and `unset` with `--user`: the user's
+///   config is a file on this machine. jj-daemon resolves the repository's
+///   and the workspace's config from the repository it serves.
+///
+/// A malformed command among these (`jj util completion nosuchshell`) is
+/// handed over too, so that stock jj reports it.
+///
+/// Anything else, an alias included, goes to jj-daemon as before. jj-daemon
+/// answers `--version` and `version` itself (see `thin::run`).
+fn needs_no_repository(args: &[std::ffi::OsString]) -> bool {
+    let words = || std::iter::once("jj".into()).chain(args.iter().cloned());
+    match crate::commands::default_app().try_get_matches_from(words()) {
+        Ok(matches) => is_repository_free(&matches),
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp
+                    | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) =>
+        {
+            true
+        }
+        // Which command it is, as far as the parser gets.
+        Err(_) => crate::commands::default_app()
+            .ignore_errors(true)
+            .try_get_matches_from(words())
+            .is_ok_and(|matches| is_repository_free(&matches)),
+    }
+}
+
+/// Whether the parsed command is one of [`needs_no_repository`]'s.
+fn is_repository_free(matches: &clap::ArgMatches) -> bool {
+    match matches.subcommand() {
+        Some(("help", _)) => true,
+        Some(("util", util)) => matches!(util.subcommand(), Some(("completion", _))),
+        Some(("config", config)) => match config.subcommand() {
+            Some(("path" | "edit" | "set" | "unset", sub)) => {
+                sub.try_get_one::<bool>("user").ok().flatten() == Some(&true)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Whether the command's span reports an error. This follows the exit code,
@@ -266,6 +322,51 @@ mod tests {
     use super::*;
     use crate::command_error::CommandErrorKind;
     use crate::command_error::ErrorHint;
+
+    #[test]
+    fn test_commands_that_need_no_repository() {
+        let needs_none =
+            |args: &[&str]| needs_no_repository(&args.iter().map(Into::into).collect::<Vec<_>>());
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["help"],
+            &["help", "-k", "config"],
+            &["log", "--help"],
+            &["--no-pager", "operation", "log", "-h"],
+            &["config"],
+            &["util", "completion", "zsh"],
+            &["config", "path", "--user"],
+            &["config", "edit", "--user"],
+            &["config", "set", "--user", "a.b", "c"],
+            &["config", "unset", "--user", "a.b"],
+            // Malformed: stock jj reports them.
+            &["util", "completion", "nosuchshell"],
+            &["config", "set", "--user", "a.b"],
+            &["config", "path", "--user", "extra"],
+        ] {
+            assert!(needs_none(args), "{args:?}");
+        }
+        for args in [
+            &[][..],
+            &["log"],
+            &["log", "-r", "help"],
+            // An alias: jj-daemon expands it, from the repository's config too.
+            &["l", "--help"],
+            &["config", "list"],
+            &["config", "get", "user.name"],
+            &["config", "path", "--repo"],
+            &["config", "set", "--workspace", "a.b", "c"],
+            &["config", "edit"],
+            &["util", "gc"],
+            &["--version"],
+            &["version"],
+            &["config", "list", "--bogus"],
+            &["l", "--bogus"],
+        ] {
+            assert!(!needs_none(args), "{args:?}");
+        }
+    }
 
     /// The command's span reports an error for a failed command, not for
     /// success (also `--help`) or a closed pipe.
