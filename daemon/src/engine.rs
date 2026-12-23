@@ -297,8 +297,17 @@ fn load_with(
             let op = jj_lib::op_walk::resolve_op_for_load(&loader, op_str)
                 .block_on()
                 .map_err(|err| {
-                    DaemonError::auth_refused(&err)
-                        .unwrap_or_else(|| DaemonError::invalid("OPERATION_RESOLUTION", err))
+                    DaemonError::auth_refused(&err).unwrap_or_else(|| match err {
+                        // With stock jj's hints, e.g. the operations that
+                        // `@-` resolved to after a merge.
+                        jj_lib::op_walk::OpsetEvaluationError::OpsetResolution(_) => {
+                            DaemonError::from_command_error(
+                                "OPERATION_RESOLUTION",
+                                &CommandError::from(err),
+                            )
+                        }
+                        _ => DaemonError::invalid("OPERATION_RESOLUTION", err),
+                    })
                 })?;
             loader
                 .load_at(&op)

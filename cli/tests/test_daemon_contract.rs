@@ -1457,6 +1457,28 @@ fn test_operation_on_older_head_is_merged_by_next_command() {
     ");
 }
 
+#[test]
+fn test_error_at_operation_resolves_to_more_than_one() {
+    let mut contract = Contract::new();
+    contract.write_and_run(&[("a.txt", "hello\n")], &["commit", "-m", "first"]);
+    contract.run(&["describe", "-m", "second"]).success();
+    contract
+        .run(&["--at-op", "@-", "describe", "-m", "concurrent"])
+        .success();
+    contract
+        .run(&["log", "-r", "@", "-T", "description"])
+        .success();
+    // The merge operation has two parents, so `@-` is two operations:
+    // jj-daemon fails with stock jj's hint, which names both.
+    insta::assert_snapshot!(contract.run(&["--at-op", "@-", "describe", "-m", "x"]), @r#"
+    ------- stderr -------
+    Error: The "@-" expression resolved to more than one operation
+    Hint: Try specifying one of the operations by ID: 0199b57a2da4, f53a03e6ec67
+    [EOF]
+    [exit status: 1]
+    "#);
+}
+
 /// Runs `future` on a runtime of its own. Dropping the runtime closes the
 /// client's connections, which jj-daemon's graceful shutdown waits for.
 fn block_on<F: Future>(future: F) -> F::Output {
