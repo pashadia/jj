@@ -150,7 +150,12 @@ impl<'a> Templates<'a> {
         let mut diagnostics = TemplateDiagnostics::new();
         let template = template_builder::parse(&language, &mut diagnostics, text, &self.aliases)
             .map_err(|err| {
-                DaemonError::invalid("TEMPLATE_PARSE", format!("Failed to parse template: {err}"))
+                // As stock jj reports it: the parse error's message, then the
+                // error itself as the cause.
+                DaemonError::from_command_error(
+                    "TEMPLATE_PARSE",
+                    &jj_cli::command_error::CommandError::from(err),
+                )
             })?;
         Ok(template.labeled(labels.iter().copied()))
     }

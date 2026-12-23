@@ -1358,6 +1358,94 @@ fn test_ignore_immutable_working_copy_stays() {
     ");
 }
 
+#[test]
+fn test_error_describe_immutable() {
+    let contract = contract_with_history();
+    // `first` is immutable: jj-daemon fails with stock jj's error and hints.
+    let config = r#"revset-aliases."immutable_heads()"="@-""#;
+    insta::assert_snapshot!(
+        contract.run(&["--config", config, "describe", "-m", "changed", "@-"]),
+        @r#"
+    ------- stderr -------
+    Error: Commit 8466042fe903 is immutable
+    Hint: Could not modify commit: qpvuntsm 8466042f first
+    Hint: Immutable commits are used to protect shared history.
+    Hint: For more information, see:
+          - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits
+          - `jj help -k config`, "Set of immutable commits"
+    Hint: This operation would rewrite 1 immutable commits.
+    [EOF]
+    [exit status: 1]
+    "#);
+}
+
+#[test]
+fn test_error_describe_immutable_with_descendants() {
+    let contract = contract_with_history();
+    // Rewriting `first` would also rewrite `second`, which is immutable too:
+    // the hint counts both, as stock jj's does.
+    let config = r#"revset-aliases."immutable_heads()"="@""#;
+    insta::assert_snapshot!(
+        last_lines(&contract.run(&["--config", config, "describe", "-m", "changed", "@-"]).to_string(), 3),
+        @"
+    Hint: This operation would rewrite 2 immutable commits.
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
+fn test_error_describe_immutable_with_a_broken_summary_template() {
+    let contract = contract_with_history();
+    // Stock jj renders the immutable commit's summary for its hint, so a
+    // template that doesn't parse fails the command with its own error.
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    let template = r#"templates.commit_summary="nonexistent_keyword""#;
+    insta::assert_snapshot!(
+        contract.run(&["--config", immutable, "--config", template, "describe", "-m", "changed", "@-"]),
+        @"
+    ------- stderr -------
+    Error: Failed to parse template: Keyword `nonexistent_keyword` doesn't exist
+    Caused by:  --> 1:1
+      |
+    1 | nonexistent_keyword
+      | ^-----------------^
+      |
+      = Keyword `nonexistent_keyword` doesn't exist
+    [EOF]
+    [exit status: 1]
+    ");
+}
+
+#[test]
+fn test_error_describe_editor_immutable() {
+    let mut contract = contract_with_history();
+    // As above, with the description from the editor. Stock jj checks the
+    // commit before it opens the editor, so the editor never runs.
+    let scripts = [
+        contract.daemon_env.set_up_fake_editor(),
+        contract.stock_env.set_up_fake_editor(),
+    ];
+    for script in scripts {
+        std::fs::write(script, "write\nchanged").unwrap();
+    }
+    let config = r#"revset-aliases."immutable_heads()"="@-""#;
+    insta::assert_snapshot!(
+        contract.run(&["--config", config, "describe", "@-"]),
+        @r#"
+    ------- stderr -------
+    Error: Commit 8466042fe903 is immutable
+    Hint: Could not modify commit: qpvuntsm 8466042f first
+    Hint: Immutable commits are used to protect shared history.
+    Hint: For more information, see:
+          - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits
+          - `jj help -k config`, "Set of immutable commits"
+    Hint: This operation would rewrite 1 immutable commits.
+    [EOF]
+    [exit status: 1]
+    "#);
+}
+
 fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<_> = text.lines().collect();
     lines[lines.len().saturating_sub(count)..].join("\n")
