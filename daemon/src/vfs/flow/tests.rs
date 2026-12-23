@@ -2290,6 +2290,9 @@ async fn test_background_snapshot_follows_a_moved_at() {
     assert_eq!(checkout.root_tree_id, root_of(&moved.tree()));
     assert_eq!(checkout.keep_entries_after_gen, None);
     until_recorded_at_head(&harness).await;
+    let snapshots = harness.daemon().stats.snapshot().background_snapshots;
+    assert!(snapshots["dirty"] >= 1, "{snapshots:?}");
+    assert_eq!(snapshots["follow"], 0, "{snapshots:?}");
 }
 
 /// A command's checkout reached jjfsd, but the working copy kept the record

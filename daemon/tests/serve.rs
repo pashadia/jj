@@ -373,6 +373,62 @@ fn test_debug_stats() {
     assert_eq!(after["vfs_requests"]["read_file"], 0);
 }
 
+/// `requests_in_flight` counts the requests that jj-daemon's own server is
+/// serving: the `debug stats` request itself, and a `RunQuery` that waits
+/// for its first message, until it goes away.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_stats_counts_requests_in_flight() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let socket = root.join("run/daemon.sock");
+    let registry = root.join("registry.toml");
+    let _serve = Serve::start(
+        &root.join("state"),
+        &socket,
+        &[Path::new("--registry"), &registry],
+    );
+    let in_flight = || debug_stats(&socket)["requests_in_flight"].as_u64().unwrap();
+    let in_flight_becomes = |count: u64| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while in_flight() != count {
+            assert!(Instant::now() < deadline, "never {count} in flight");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // The stats request is in flight while it is answered.
+    assert_eq!(in_flight(), 1);
+
+    let path = socket.clone();
+    let channel = tonic::transport::Endpoint::from_static("http://jj-daemon.invalid")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let path = path.clone();
+            async move {
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                    tokio::net::UnixStream::connect(path).await?,
+                ))
+            }
+        }))
+        .await
+        .unwrap();
+    let (open, rx) = tokio::sync::mpsc::channel(1);
+    let held = tokio::spawn(async move {
+        jj_daemon_api::v1alpha::query_service_client::QueryServiceClient::new(channel)
+            .run_query(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+    });
+    in_flight_becomes(2);
+
+    // Without a first message, jj-daemon answers the query with an error.
+    drop(open);
+    tokio::time::timeout(Duration::from_secs(10), held)
+        .await
+        .expect("the query didn't end without its first message")
+        .unwrap()
+        .unwrap_err();
+    in_flight_becomes(1);
+    assert_eq!(debug_stats(&socket)["requests_in_flight_peak"], 2);
+}
+
 /// SIGTERM stops jj-daemon as Ctrl-C does: it exits with 0 and removes its
 /// socket.
 #[test]

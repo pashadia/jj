@@ -312,6 +312,7 @@ fn poll(
     };
     #[cfg(test)]
     daemon.vfs.heads.hang.wait();
+    daemon.stats.head_poll();
     let mut heads = source
         .repo_loader
         .op_heads_store()

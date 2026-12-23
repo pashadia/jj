@@ -317,10 +317,12 @@ fn load_with(
         }
         None => {
             let name = workspace.workspace_name();
+            crate::stats::PROCESS.head_load();
             let op = jj_lib::op_heads_store::resolve_op_heads(
                 loader.op_heads_store().as_ref(),
                 loader.op_store(),
                 async |op_heads| -> Result<Operation, jj_lib::repo::RepoLoaderError> {
+                    crate::stats::PROCESS.head_merge();
                     notices.push(
                         "Concurrent modification detected, resolving automatically.".to_owned(),
                     );

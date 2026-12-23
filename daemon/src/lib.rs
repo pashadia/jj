@@ -245,6 +245,8 @@ pub async fn serve_with_options(
     tonic::transport::Server::builder()
         // Each request in a span, of the caller's trace if it sends one.
         .layer(telemetry::TraceLayer)
+        // Requests in flight, for `jj-daemon debug stats`.
+        .layer(stats::InFlightLayer(services.0.clone()))
         .add_service(LifecycleServiceServer::new(services.clone()))
         .add_service(InvocationServiceServer::new(services.clone()))
         .add_service(QueryServiceServer::new(services.clone()))

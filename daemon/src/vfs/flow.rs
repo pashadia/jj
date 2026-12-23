@@ -59,6 +59,7 @@ use crate::error::DaemonError;
 use crate::invocation::Invocation;
 use crate::publish::BeforePublishError;
 use crate::service::Daemon;
+use crate::stats::BackgroundSnapshot;
 
 /// Whether `workspace` is a VFS workspace.
 pub(crate) fn is_vfs(workspace: &Workspace) -> bool {
@@ -833,6 +834,7 @@ fn merge_after_move(
                 if keep_head_at {
                     operations.reverse();
                 }
+                crate::stats::PROCESS.head_merge();
                 let (merged, _) = repo_loader
                     .merge_operations(
                         operations,
@@ -1665,7 +1667,7 @@ pub(crate) fn reconcile_attach(
     let workspace_key = super::key_of(workspace);
     // Not during a command: a command may be about to publish.
     let lock = daemon.vfs.command_lock_of(&workspace_key);
-    let _command = super::lock_command(&lock);
+    let _command = daemon.stats.lock_command(&lock);
     let cached = daemon.workspaces.get(&invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
     // No command to tell: the next one gets the notices.
@@ -2508,6 +2510,7 @@ fn record_writes(
                     if !at {
                         operations.reverse();
                     }
+                    crate::stats::PROCESS.head_merge();
                     let (merged, _) = repo_loader
                         .merge_operations(
                             operations,
@@ -2695,6 +2698,7 @@ fn record_writes(
                     // The commit with the writes, named for a later settle.
                     let writes_attribute = writes_in_of(&written, &store)
                         .map(|(commit, place)| place.attribute(&commit));
+                    crate::stats::PROCESS.head_merge();
                     let (merged, _) = repo_loader
                         .merge_operations(
                             operations,
@@ -3567,7 +3571,7 @@ pub(crate) fn background_snapshot(
         .map_err(|status| DaemonError::precondition("VFS_NOT_SERVED", status.message()))?;
     let invocation = super::background_invocation(daemon, &entry)?;
     let lock = daemon.vfs.command_lock_of(key);
-    let _command = super::lock_command(&lock);
+    let _command = daemon.stats.lock_command(&lock);
     let cached = daemon.workspaces.get(&invocation)?;
     let mut locked = daemon.workspaces.lock(&cached)?;
     // An error in the check means "not settled": the snapshot runs, and
@@ -3575,9 +3579,17 @@ pub(crate) fn background_snapshot(
     if cause == Cause::Follow && settled_at_head(daemon, key, &mut locked).unwrap_or(false) {
         // The head watcher decides again at its next poll, rather than
         // trusting the heads it acted on, should this check ever be wrong.
+        // Counted first: a test that sees the skip sees the count.
+        daemon
+            .stats
+            .background_snapshot(BackgroundSnapshot::FollowSettled);
         daemon.vfs.follow_was_skipped(key);
         return Ok(());
     }
+    daemon.stats.background_snapshot(match cause {
+        Cause::Dirty => BackgroundSnapshot::Dirty,
+        Cause::Follow => BackgroundSnapshot::Follow,
+    });
     // No command to tell: the next one gets the notices. The queued ones
     // stay as they are, for that command: they aren't this snapshot's.
     let mut notices = vec![];

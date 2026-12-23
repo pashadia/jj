@@ -544,7 +544,9 @@ fn run_query(
     }
     // A VFS workspace runs one command or snapshot at a time.
     let command_lock = crate::vfs::command_lock(daemon, invocation);
-    let _command = command_lock.as_deref().map(crate::vfs::lock_command);
+    let _command = command_lock
+        .as_deref()
+        .map(|lock| daemon.stats.lock_command(lock));
     let (_entry, repo, name, revsets, mut notices) =
         phase_a(daemon, invocation, query.snapshot_policy(), held)?;
     // The snapshot and merge notices are status lines, which stock jj drops
@@ -1279,7 +1281,9 @@ fn execute(
     // A VFS workspace runs one command or snapshot at a time, from the
     // snapshot to the publish.
     let command_lock = crate::vfs::command_lock(daemon, invocation);
-    let _command = command_lock.as_deref().map(crate::vfs::lock_command);
+    let _command = command_lock
+        .as_deref()
+        .map(|lock| daemon.stats.lock_command(lock));
     // Phase A.
     let (entry, base, ws_name, revsets, notices) =
         phase_a(daemon, invocation, spec.snapshot_policy(), held)?;
@@ -3959,5 +3963,75 @@ mod tests {
         let info =
             jj_daemon_api::protos::google::rpc::ErrorInfo::decode(info.value.as_slice()).unwrap();
         assert_eq!(info.reason, reason::TRANSACTION_UNRESOLVED);
+    }
+
+    /// A query, a command and an attach that find a VFS workspace's command
+    /// lock held wait for it, and each wait is counted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_command_lock_waits_are_counted() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let daemon = harness.daemon().clone();
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        // Fails right after the lock, at the load: nothing reaches jjfsd.
+        let invocation = Arc::new(Invocation {
+            at_operation: Some("nonexistent".to_owned()),
+            ..crate::vfs::background_invocation(&daemon, &entry).unwrap()
+        });
+        let calls: [Box<dyn FnOnce() + Send>; 3] = [
+            Box::new({
+                let (daemon, invocation) = (daemon.clone(), invocation.clone());
+                move || {
+                    let query = v1alpha::Query {
+                        snapshot_policy: v1alpha::SnapshotPolicy::Skip.into(),
+                        ..Default::default()
+                    };
+                    run_query(&daemon, &invocation, &query, &mut Default::default()).unwrap_err();
+                }
+            }),
+            Box::new({
+                let (daemon, invocation) = (daemon.clone(), invocation.clone());
+                move || {
+                    let spec = v1alpha::TransactionSpec {
+                        snapshot_policy: v1alpha::SnapshotPolicy::Skip.into(),
+                        ..Default::default()
+                    };
+                    execute(
+                        &daemon,
+                        &invocation,
+                        &spec,
+                        &Mutex::default(),
+                        &mut |_| unreachable!(),
+                        &mut Default::default(),
+                    )
+                    .unwrap_err();
+                }
+            }),
+            Box::new({
+                let (daemon, workspace, root) = (
+                    daemon.clone(),
+                    harness.workspace.clone(),
+                    jjfsd.root.clone(),
+                );
+                move || {
+                    crate::vfs::flow::reconcile_attach(&daemon, &workspace, &root, "").unwrap();
+                }
+            }),
+        ];
+        let lock = daemon
+            .vfs
+            .command_lock_of(&crate::vfs::key_of(&harness.workspace));
+        tokio::task::spawn_blocking(move || {
+            for (waits, call) in (1..).zip(calls) {
+                let held = lock.lock().unwrap();
+                let waiter = std::thread::spawn(call);
+                crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, waits);
+                drop(held);
+                waiter.join().unwrap();
+                assert_eq!(daemon.stats.snapshot().command_lock_waits, waits);
+            }
+        })
+        .await
+        .unwrap();
     }
 }

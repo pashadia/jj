@@ -78,6 +78,8 @@ use jj_server_lib::workspace_publish::WorkspacePublish;
 use pollster::FutureExt as _;
 
 use crate::error::DaemonError;
+use crate::stats::ClaimEnd;
+use crate::stats::PROCESS;
 
 /// The reason of the error when jj-server's record of a workspace is at an
 /// operation the command didn't build on.
@@ -328,6 +330,7 @@ impl Claim {
             && from != operation.id()
             && !self.is_ancestor(from, operation)?
         {
+            PROCESS.publish(ClaimEnd::MovedAtCheck);
             return Err(self.moved());
         }
         Ok(Checked { from })
@@ -376,11 +379,20 @@ impl Claim {
             server_error(&*err, timed_out)
         })?;
         match published {
-            WorkspacePublish::Published { .. } => Ok(()),
+            WorkspacePublish::Published { .. } => {
+                PROCESS.publish(ClaimEnd::Published);
+                Ok(())
+            }
             // An earlier attempt whose answer was lost published it, and another client has
             // built on it since: it is published, which is what this call is for.
-            WorkspacePublish::PublishedRecordMoved => Ok(()),
-            WorkspacePublish::Moved => Err(self.moved()),
+            WorkspacePublish::PublishedRecordMoved => {
+                PROCESS.publish(ClaimEnd::PublishedEarlier);
+                Ok(())
+            }
+            WorkspacePublish::Moved => {
+                PROCESS.publish(ClaimEnd::MovedAtPublish);
+                Err(self.moved())
+            }
         }
     }
 
@@ -429,20 +441,23 @@ impl Claim {
         if ancestor == self.repo_loader.op_store().root_operation_id() {
             return Ok(true);
         }
-        async {
+        let mut read = 0;
+        let found = async {
             let mut ancestors = std::pin::pin!(
                 jj_lib::op_walk::walk_ancestors(std::slice::from_ref(operation))
                     .take(ANCESTRY_LIMIT)
             );
             while let Some(found) = ancestors.next().await {
+                read += 1;
                 if found?.id() == ancestor {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        .block_on()
-        .map_err(|err: jj_lib::op_store::OpStoreError| DaemonError::internal(err))
+        .block_on();
+        PROCESS.ancestry_check(read);
+        found.map_err(|err: jj_lib::op_store::OpStoreError| DaemonError::internal(err))
     }
 
     /// The record's state at `operation`: `@` and its tree there. None if
@@ -986,6 +1001,8 @@ mod tests {
         let ours = write("ours");
         let theirs = write("theirs");
 
+        // Counted for the process: other tests may claim too.
+        let before = crate::stats::tests::process_stats();
         let checked = claim.check(ours.operation()).unwrap();
         let their_check = claim.check(theirs.operation()).unwrap();
         claim.publish(&their_check, theirs.operation()).unwrap();
@@ -1004,6 +1021,13 @@ mod tests {
         // doesn't build on.
         let err = claim.check(ours.operation()).unwrap_err();
         assert_eq!(err.reason, WORKSPACE_MOVED_ON_SERVER, "{err:?}");
+        let after = crate::stats::tests::process_stats();
+        for outcome in ["published", "moved_at_publish", "moved_at_check"] {
+            let delta = after.publishes[outcome] - before.publishes[outcome];
+            assert!(delta >= 1, "{outcome}: {after:?}");
+        }
+        assert!(after.ancestry_checks - before.ancestry_checks >= 1);
+        assert!(after.ancestry_operations_read - before.ancestry_operations_read >= 1);
     }
 
     /// A publish whose answer was lost is retried after another client built on

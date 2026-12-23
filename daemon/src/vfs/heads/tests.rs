@@ -147,6 +147,9 @@ async fn test_idle_mount_follows_another_machine() {
     assert_eq!(checkout.keep_entries_after_gen, None, "a strict follow");
     // The working copy records the head: no loop.
     expect_quiet(&clock, &mut jjfsd, 10).await;
+    let stats = harness.daemon().stats.snapshot();
+    assert!(stats.head_polls >= 1, "{stats:?}");
+    assert_eq!(stats.background_snapshots["follow"], 1, "{stats:?}");
 }
 
 /// An idle mount with no new operations asks jjfsd for nothing.
@@ -548,6 +551,9 @@ async fn test_follow_woken_during_a_command_asks_nothing_after_it() {
     wait_until(|| harness.daemon().vfs.take_follow_skipped(&key)).await;
     expect_quiet(&clock, &mut jjfsd, 10).await;
     assert_eq!(heads.woke.load(Ordering::SeqCst), 1, "one wake");
+    let snapshots = harness.daemon().stats.snapshot().background_snapshots;
+    assert_eq!(snapshots["follow_settled"], 1, "{snapshots:?}");
+    assert_eq!(snapshots["follow"], 0, "{snapshots:?}");
 }
 
 /// Sends jjfsd's `WorkspaceDirty`.
