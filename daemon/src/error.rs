@@ -42,8 +42,9 @@ pub struct DaemonError {
     /// jj's hints, as jj would print them after "Hint: " (`google.rpc.Help`).
     pub hints: Vec<String>,
     /// The labels of those `hints` that stock jj formats (`FormattedHints`),
-    /// each matched to its hint by its text, so that adding or reordering
-    /// plain hints keeps them.
+    /// each matched to its hint by its text, so that adding plain hints
+    /// keeps them. They must stay in the order of their hints: replace them
+    /// together with [`Self::set_hints`], never remove or reorder one.
     pub formatted_hints: Vec<FormattedText>,
 }
 
@@ -349,8 +350,13 @@ impl DaemonError {
 impl DaemonError {
     /// `FormattedHints` for `hints`: for each hint, the next formatted hint
     /// with the same text, each taken once and in order, or no spans for a
-    /// plain one. None if no hint is formatted.
+    /// plain one. None if no hint is formatted, or if they are over
+    /// [`MAX_FORMATTED_HINTS_BYTES`]: the client then prints the plain text.
     fn formatted_hints_detail(&self) -> Option<jj_daemon_api::v1alpha::FormattedHints> {
+        let text_bytes: usize = self.hints.iter().map(String::len).sum();
+        if text_bytes > MAX_FORMATTED_HINTS_BYTES {
+            return None;
+        }
         let mut unused = self.formatted_hints.iter().peekable();
         let hints: Vec<FormattedText> = self
             .hints
@@ -368,6 +374,13 @@ impl DaemonError {
             .then_some(jj_daemon_api::v1alpha::FormattedHints { hints })
     }
 }
+
+/// The most hint text that jj-daemon also sends with its labels. The text
+/// then travels twice (in `Help` and `FormattedHints`), and a huge hint (a
+/// commit summary of megabytes) must not push the response over the
+/// client's message size limit, which would turn a refusal into a lost
+/// connection.
+const MAX_FORMATTED_HINTS_BYTES: usize = 64 * 1024;
 
 /// The text of `formatted` as [`hint_texts`] gives it: without labels or
 /// escapes, and without its final newline.
@@ -837,6 +850,44 @@ mod tests {
         assert_eq!(once.len(), 3);
         assert_eq!(once[1], formatted[1]);
         assert!(once[2].spans.is_empty());
+    }
+
+    /// Hints too large to send twice go only as plain text.
+    #[test]
+    fn test_no_formatted_hints_when_they_are_large() {
+        let summary = "x".repeat(MAX_FORMATTED_HINTS_BYTES + 1);
+        let mut command_error = jj_cli::command_error::user_error("failed");
+        command_error.add_formatted_hint_with(|f| {
+            f.push_label("commit");
+            writeln!(f, "{summary}")?;
+            f.pop_label();
+            Ok(())
+        });
+        let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        let status = tonic::Status::from(err.clone());
+        assert_eq!(
+            detail_types(&status),
+            ["google.rpc.ErrorInfo", "google.rpc.Help"]
+        );
+        assert_eq!(
+            jj_cli_lib::error_hints(&status),
+            std::slice::from_ref(&summary)
+        );
+
+        // Just under the limit, they go with their labels.
+        let mut err = err;
+        err.hints[0].pop();
+        err.formatted_hints = vec![FormattedText {
+            spans: vec![FormattedSpan {
+                labels: vec!["commit".to_owned()],
+                content: Some(formatted_span::Content::Text(format!(
+                    "{}\n",
+                    &summary[1..]
+                ))),
+            }],
+        }];
+        let status = tonic::Status::from(err);
+        assert_eq!(jj_cli_lib::error_formatted_hints(&status).len(), 1);
     }
 
     /// Without a formatted hint, there is no `FormattedHints`.

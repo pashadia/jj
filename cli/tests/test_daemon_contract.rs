@@ -1469,6 +1469,41 @@ fn test_error_describe_immutable_in_colour() {
     "#);
 }
 
+/// A hint with a huge commit summary (2.2 MB, over half the client's
+/// message size limit) is still refused as in stock jj: jj-daemon then sends
+/// it only as plain text, not twice.
+#[test]
+fn test_error_describe_immutable_with_a_huge_summary() {
+    let contract = contract_with_history();
+    let description = format!("{}\n", "x".repeat(2_200_000));
+    for (env, dir) in [
+        (&contract.daemon_env, "backing"),
+        (&contract.stock_env, "repo"),
+    ] {
+        env.work_dir(dir)
+            .run_jj_with(|cmd| {
+                cmd.args(["describe", "--stdin", "@-"])
+                    .write_stdin(description.clone())
+            })
+            .success();
+    }
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    let template = r#"templates.commit_summary="description""#;
+    let args = [
+        "--config", immutable, "--config", template, "describe", "-m", "changed", "@-",
+    ];
+    let daemon_output = contract.daemon_env.work_dir("client").run_jj(args);
+    let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+    assert_eq!(daemon_output.status.code(), Some(1));
+    assert_eq!(daemon_output.status.code(), stock_output.status.code());
+    assert!(
+        daemon_output.stderr.raw() == stock_output.stderr.raw(),
+        "stderr differs from stock jj: {} bytes, stock {} bytes",
+        daemon_output.stderr.raw().len(),
+        stock_output.stderr.raw().len()
+    );
+}
+
 fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<_> = text.lines().collect();
     lines[lines.len().saturating_sub(count)..].join("\n")
