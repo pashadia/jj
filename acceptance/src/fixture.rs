@@ -117,9 +117,14 @@ fn sources() -> BTreeMap<String, Source> {
 
 /// The 10 MiB file: splitmix64 from a fixed seed, little-endian.
 pub fn big_content() -> Vec<u8> {
-    let mut state: u64 = 0x6a6a_6163_6365_7074;
-    let mut bytes = Vec::with_capacity(BIG_SIZE);
-    while bytes.len() < BIG_SIZE {
+    seeded_bytes(0x6a6a_6163_6365_7074, BIG_SIZE)
+}
+
+/// `len` bytes of splitmix64 from `seed`, little-endian.
+pub fn seeded_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed;
+    let mut bytes = Vec::with_capacity(len + 8);
+    while bytes.len() < len {
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -127,7 +132,7 @@ pub fn big_content() -> Vec<u8> {
         z ^= z >> 31;
         bytes.extend_from_slice(&z.to_le_bytes());
     }
-    bytes.truncate(BIG_SIZE);
+    bytes.truncate(len);
     bytes
 }
 
