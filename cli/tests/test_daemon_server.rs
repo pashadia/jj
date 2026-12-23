@@ -586,7 +586,18 @@ fn test_daemon_server_cli_needs_no_network() {
 
     let log = run_jj_without_network(&repo.env, &client, &["log"]);
     assert!(log.contains('@'), "{log}");
+    // `jj new` makes a new `@` on top of the old one.
+    let change = |revision: &str| {
+        run_jj_without_network(
+            &repo.env,
+            &client,
+            &["log", "--no-graph", "-r", revision, "-T", "change_id"],
+        )
+    };
+    let before = change("@");
     run_jj_without_network(&repo.env, &client, &["new"]);
+    assert_ne!(change("@"), before);
+    assert_eq!(change("@-"), before);
     run_jj_without_network(&repo.env, &client, &["describe", "-m", "no network"]);
     let status = run_jj_without_network(&repo.env, &client, &["status"]);
     assert!(status.contains("no network"), "{status}");
