@@ -491,15 +491,16 @@ mod tests {
 
         let err = DaemonError::from_command_error(
             "SOME_REASON",
-            &jj_cli::command_error::internal_error(three_errors()),
+            &jj_cli::command_error::internal_error(three_errors()).hinted("Internal hint"),
         );
         assert_eq!(err.code, tonic::Code::Internal);
         assert_eq!(err.sources, ["middle", "inner"]);
-        assert!(err.hints.is_empty());
+        assert_eq!(err.hints, ["Internal hint"]);
     }
 
-    /// The status carries `ErrorInfo` first, then `ErrorSources`, then
-    /// `Help`, and jj's decoder reads back what jj-daemon sent.
+    /// The status carries `ErrorInfo`, `ErrorSources` and `Help`, in that
+    /// order (the layout jj-daemon sends today; jj's decoder finds each by
+    /// its type), and jj's decoder reads back what jj-daemon sent.
     #[test]
     fn test_status_details_round_trip() {
         let mut command_error = jj_cli::command_error::user_error(three_errors());
@@ -530,6 +531,40 @@ mod tests {
         assert_eq!(recorded.code(), status.code());
         assert_eq!(recorded.message(), status.message());
         assert_eq!(recorded.details(), status.details());
+    }
+
+    /// A cause chain without hints sends `ErrorSources` and no `Help`, so
+    /// the client still prints "Caused by:"; hints without a cause chain
+    /// still reach it.
+    #[test]
+    fn test_status_details_sources_without_hints() {
+        let err = DaemonError::from_command_error(
+            "SOME_REASON",
+            &jj_cli::command_error::user_error(three_errors()),
+        );
+        let status = tonic::Status::from(err);
+        assert_eq!(
+            detail_types(&status),
+            ["google.rpc.ErrorInfo", "jj.daemon.v1alpha.ErrorSources"]
+        );
+        assert_eq!(jj_cli_lib::error_sources(&status), ["middle", "inner"]);
+        assert!(jj_cli_lib::error_hints(&status).is_empty());
+
+        let status = tonic::Status::from(DaemonError {
+            hints: vec!["A hint".to_owned()],
+            ..DaemonError::invalid("SOME_REASON", "bad")
+        });
+        assert_eq!(jj_cli_lib::error_hints(&status), ["A hint"]);
+    }
+
+    /// Only a formatted hint's final newline goes: its trailing spaces and
+    /// a blank line before the end stay, as stock jj prints them.
+    #[test]
+    fn test_formatted_hint_keeps_inner_whitespace() {
+        let mut command_error = jj_cli::command_error::user_error(three_errors());
+        command_error.add_formatted_hint_with(|f| write!(f, "Hint  \n\n"));
+        let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        assert_eq!(err.hints, ["Hint  \n"]);
     }
 
     /// Without a cause chain or hints, `ErrorInfo` is the only detail.
