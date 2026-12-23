@@ -43,7 +43,7 @@ pub struct DaemonError {
     pub hints: Vec<String>,
     /// The labels of those `hints` that stock jj formats (`FormattedHints`),
     /// each matched to its hint by its text, so that adding plain hints
-    /// keeps them. They must stay in the order of their hints: replace them
+    /// with other text keeps them. They must stay in the order of their hints: replace them
     /// together with [`Self::set_hints`], never remove or reorder one.
     pub formatted_hints: Vec<FormattedText>,
 }
@@ -353,6 +353,9 @@ impl DaemonError {
     /// plain one. None if no hint is formatted, or if they are over
     /// [`MAX_FORMATTED_HINTS_BYTES`]: the client then prints the plain text.
     fn formatted_hints_detail(&self) -> Option<jj_daemon_api::v1alpha::FormattedHints> {
+        // Too much text alone is enough to send none. Otherwise the whole
+        // encoded detail is measured below, labels and raw escapes (a
+        // hyperlink's URL) included.
         let text_bytes: usize = self.hints.iter().map(String::len).sum();
         if text_bytes > MAX_FORMATTED_HINTS_BYTES {
             return None;
@@ -368,18 +371,27 @@ impl DaemonError {
                     .unwrap_or_default()
             })
             .collect();
-        hints
+        let detail = jj_daemon_api::v1alpha::FormattedHints { hints };
+        let any_formatted = detail
+            .hints
             .iter()
-            .any(|formatted| !formatted.spans.is_empty())
-            .then_some(jj_daemon_api::v1alpha::FormattedHints { hints })
+            .any(|formatted| !formatted.spans.is_empty());
+        (any_formatted && prost::Message::encoded_len(&detail) <= MAX_FORMATTED_HINTS_BYTES)
+            .then_some(detail)
     }
 }
 
-/// The most hint text that jj-daemon also sends with its labels. The text
-/// then travels twice (in `Help` and `FormattedHints`), and a huge hint (a
-/// commit summary of megabytes) must not push the response over the
-/// client's message size limit, which would turn a refusal into a lost
-/// connection.
+/// The largest `FormattedHints` jj-daemon sends, encoded. The hints' text
+/// then travels twice (in `Help` and `FormattedHints`), with labels and raw
+/// escapes besides, and a huge hint (a commit summary of megabytes) must not
+/// push the response over the client's 4 MiB message limit, which would
+/// turn a refusal into a lost connection. Over it, the hints go only as
+/// plain text.
+///
+/// This holds for errors in a response body, such as a transaction's. A
+/// direct RPC error carries its details in the `grpc-status-details-bin`
+/// header, whose limit is much lower (hyper's 16 KiB by default); no direct
+/// RPC error carries a formatted hint today.
 const MAX_FORMATTED_HINTS_BYTES: usize = 64 * 1024;
 
 /// The text of `formatted` as [`hint_texts`] gives it: without labels or
@@ -874,20 +886,59 @@ mod tests {
             std::slice::from_ref(&summary)
         );
 
-        // Just under the limit, they go with their labels.
+        // Under the limit, encoded, they go with their labels.
+        let fits = "x".repeat(MAX_FORMATTED_HINTS_BYTES - 64);
         let mut err = err;
-        err.hints[0].pop();
+        err.hints = vec![fits.clone()];
         err.formatted_hints = vec![FormattedText {
             spans: vec![FormattedSpan {
                 labels: vec!["commit".to_owned()],
-                content: Some(formatted_span::Content::Text(format!(
-                    "{}\n",
-                    &summary[1..]
-                ))),
+                content: Some(formatted_span::Content::Text(format!("{fits}\n"))),
             }],
         }];
         let status = tonic::Status::from(err);
         assert_eq!(jj_cli_lib::error_formatted_hints(&status).len(), 1);
+    }
+
+    /// Short text under large labels or raw escapes is too large too: the
+    /// cap measures the encoded detail, and it stays at 64 KiB.
+    #[test]
+    fn test_no_formatted_hints_when_their_labels_are_large() {
+        let label = "l".repeat(MAX_FORMATTED_HINTS_BYTES);
+        let mut command_error = jj_cli::command_error::user_error("failed");
+        command_error.add_formatted_hint_with(|f| {
+            f.push_label(&label);
+            write!(f, "abc")?;
+            f.pop_label();
+            Ok(())
+        });
+        let status = tonic::Status::from(DaemonError::from_command_error(
+            "SOME_REASON",
+            &command_error,
+        ));
+        assert_eq!(
+            detail_types(&status),
+            ["google.rpc.ErrorInfo", "google.rpc.Help"]
+        );
+        assert_eq!(jj_cli_lib::error_hints(&status), ["abc"]);
+
+        let url = "u".repeat(MAX_FORMATTED_HINTS_BYTES);
+        let mut command_error = jj_cli::command_error::user_error("failed");
+        command_error.add_formatted_hint_with(|f| {
+            f.push_label("commit");
+            f.raw()?.write_all(url.as_bytes())?;
+            write!(f, "abc")?;
+            f.pop_label();
+            Ok(())
+        });
+        let status = tonic::Status::from(DaemonError::from_command_error(
+            "SOME_REASON",
+            &command_error,
+        ));
+        assert!(jj_cli_lib::error_formatted_hints(&status).is_empty());
+
+        // The cap itself: 64 KiB, far under the client's 4 MiB.
+        assert_eq!(MAX_FORMATTED_HINTS_BYTES, 64 * 1024);
     }
 
     /// Without a formatted hint, there is no `FormattedHints`.

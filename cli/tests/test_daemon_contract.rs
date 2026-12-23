@@ -1504,6 +1504,42 @@ fn test_error_describe_immutable_with_a_huge_summary() {
     );
 }
 
+/// Little text under large labels: 30,000 summary lines, each in a long
+/// label. The labels would push the response over the client's limit, so
+/// jj-daemon sends the hint as plain text, and the refusal is stock jj's.
+#[test]
+fn test_error_describe_immutable_with_many_labelled_lines() {
+    let contract = contract_with_history();
+    let description = "x\n".repeat(30_000);
+    for (env, dir) in [
+        (&contract.daemon_env, "backing"),
+        (&contract.stock_env, "repo"),
+    ] {
+        env.work_dir(dir)
+            .run_jj_with(|cmd| {
+                cmd.args(["describe", "--stdin", "@-"])
+                    .write_stdin(description.clone())
+            })
+            .success();
+    }
+    let label = "l".repeat(150);
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    let template =
+        format!(r#"templates.commit_summary='description.lines().map(|l| label("{label}", l))'"#);
+    let args = [
+        "--config", immutable, "--config", &template, "describe", "-m", "changed", "@-",
+    ];
+    let daemon_output = contract.daemon_env.work_dir("client").run_jj(args);
+    let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+    assert_eq!(daemon_output.status.code(), Some(1));
+    assert!(
+        daemon_output.stderr.raw() == stock_output.stderr.raw(),
+        "stderr differs from stock jj: {} bytes, stock {} bytes",
+        daemon_output.stderr.raw().len(),
+        stock_output.stderr.raw().len()
+    );
+}
+
 fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<_> = text.lines().collect();
     lines[lines.len().saturating_sub(count)..].join("\n")
