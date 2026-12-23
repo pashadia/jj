@@ -74,20 +74,45 @@ pub fn default_dir() -> PathBuf {
 /// So jj-daemons with registries of their own keep records of their own,
 /// also with their registries in one directory.
 pub fn dir_for_registry(registry: &Path) -> PathBuf {
-    dir_for_registry_in(registry, &registry::default_path(), &default_dir())
+    dir_for_registry_in(
+        registry,
+        &registry::default_path(),
+        &default_dir(),
+        "transactions",
+    )
 }
 
-/// [`dir_for_registry`] with the given default registry and records
-/// directory. The registries are compared as the files they name (see
-/// [`canonical`]).
-fn dir_for_registry_in(registry: &Path, default_registry: &Path, default: &Path) -> PathBuf {
+/// The content cache's directory for a jj-daemon that serves the workspaces
+/// of `registry`, as [`dir_for_registry`] places the records: `content-cache`
+/// in the state directory for the default registry, else next to the
+/// registry (`registry.toml.content-cache`).
+pub(crate) fn content_cache_dir_for_registry(registry: &Path) -> PathBuf {
+    const NAME: &str = "content-cache";
+    dir_for_registry_in(
+        registry,
+        &registry::default_path(),
+        &registry::state_dir().join(NAME),
+        NAME,
+    )
+}
+
+/// The directory `name` for `registry`, with the given default registry and
+/// directory: `default` for the default registry, else `<registry>.<name>`.
+/// The registries are compared as the files they name (see [`canonical`]).
+fn dir_for_registry_in(
+    registry: &Path,
+    default_registry: &Path,
+    default: &Path,
+    name: &str,
+) -> PathBuf {
     if canonical(registry) == canonical(default_registry) {
         default.to_owned()
     } else {
         // Appended, so that no registry name gives the registry itself.
-        let mut name = registry.file_name().unwrap_or_default().to_owned();
-        name.push(".transactions");
-        registry.with_file_name(name)
+        let mut file_name = registry.file_name().unwrap_or_default().to_owned();
+        file_name.push(".");
+        file_name.push(name);
+        registry.with_file_name(file_name)
     }
 }
 
@@ -664,7 +689,7 @@ fn write(
 /// Creates `dir` and its missing parents, mode 0700, and syncs the directory
 /// that holds each directory it created, so that a record written in it
 /// doesn't vanish with its directory in a crash.
-fn create_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_dir(dir: &Path) -> io::Result<()> {
     if dir.is_dir() {
         return Ok(());
     }
@@ -925,7 +950,9 @@ mod tests {
         fs::write(&default_registry, "").unwrap();
         std::os::unix::fs::symlink(&state, temp_dir.path().join("link")).unwrap();
         let default = state.join("transactions");
-        let dir = |registry: &Path| dir_for_registry_in(registry, &default_registry, &default);
+        let dir = |registry: &Path| {
+            dir_for_registry_in(registry, &default_registry, &default, "transactions")
+        };
         // The default registry, also through a link or with `..`.
         assert_eq!(dir(&default_registry), default);
         assert_eq!(dir(&temp_dir.path().join("link/workspaces.toml")), default);

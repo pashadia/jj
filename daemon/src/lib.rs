@@ -60,6 +60,7 @@ use tokio_stream::wrappers::UnixListenerStream;
 
 use crate::service::Daemon;
 use crate::service::Services;
+pub use crate::vfs::content_cache::ContentCacheOptions;
 pub use crate::vfs::heads::HeadPoll;
 pub use crate::vfs::objects::UploadLimits;
 
@@ -73,6 +74,8 @@ pub struct ServeOptions {
     pub head_poll: HeadPoll,
     /// The limits on jjfsd's `WriteFile` uploads.
     pub uploads: UploadLimits,
+    /// How file content is cached for jjfsd's reads.
+    pub content_cache: ContentCacheOptions,
 }
 
 impl ServeOptions {
@@ -87,7 +90,20 @@ impl ServeOptions {
     pub fn with_uploads(self, uploads: UploadLimits) -> Self {
         Self { uploads, ..self }
     }
+
+    /// With how file content is cached.
+    #[must_use]
+    pub fn with_content_cache(self, content_cache: ContentCacheOptions) -> Self {
+        Self {
+            content_cache,
+            ..self
+        }
+    }
 }
+
+/// How long a stopping jj-daemon waits for downloads into the content cache
+/// to end before it gives up on marking the cache clean.
+const CONTENT_CACHE_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Serves requests on `socket_path` for the workspaces registered in
 /// `registry_path`, until `stop` completes or a client drains jj-daemon.
@@ -158,7 +174,16 @@ pub async fn serve_with_options(
             let socket_lock = endpoint::lock(&socket_path)?;
             // Before the socket: a jj-daemon that may not start mustn't
             // replace another one's socket.
+            let cache_dir = ledger::content_cache_dir_for_registry(&registry_path);
             let daemon = Daemon::new(shutdown, ledger_dir, registry_path)?;
+            // Without any cache, jj-daemon still serves everything but
+            // jj-server files' content.
+            let cache = vfs::content_cache::ContentCache::open_or_fallback(
+                cache_dir,
+                options.content_cache,
+            )
+            .map(Arc::new);
+            daemon.vfs.set_content_cache(cache);
             Ok((socket_lock, daemon))
         }
     })
@@ -167,6 +192,17 @@ pub async fn serve_with_options(
     daemon.vfs.set_upload_limits(options.uploads);
     endpoint::prepare(&socket_path)?;
     let listener = UnixListener::bind(&socket_path)?;
+    // Optional: without it, jjfsd reads every file with `ReadFile`.
+    let content_socket = vfs::content_socket::bind(&socket_path)
+        .await
+        .inspect_err(|err| {
+            eprintln!(
+                "jj-daemon: no content socket next to {} ({err}); jjfsd reads files through \
+                 ReadFile only",
+                socket_path.display()
+            );
+        })
+        .ok();
     // Only now: a jj-daemon that refused to start never says it listens.
     eprintln!("{listening}");
     // Owner-only: drop connections from other users.
@@ -175,7 +211,19 @@ pub async fn serve_with_options(
         Err(_) => true,
     });
     let services = Services(Arc::new(daemon));
+    // Ends when jj-daemon starts to stop (`vfs.stopping`).
+    let (content_task, content_endpoint) = match content_socket {
+        Some((listener, endpoint)) => (
+            Some(tokio::spawn(vfs::content_socket::serve(
+                listener,
+                services.0.clone(),
+            ))),
+            Some(endpoint),
+        ),
+        None => (None, None),
+    };
     let stopping = services.0.clone();
+    let stopped = services.0.clone();
     let stop = async move {
         tokio::select! {
             () = shutdown.notified() => {},
@@ -186,6 +234,10 @@ pub async fn serve_with_options(
         // and the next jj-daemon records the rest, but only if jjfsd doesn't
         // stop before that.
         vfs::throttle::final_snapshots(&stopping, vfs::throttle::FINAL_SNAPSHOT_TIMEOUT).await;
+        // Fail the reads that wait for downloads, so that they end.
+        if let Ok(cache) = stopping.vfs.content_cache() {
+            cache.close();
+        }
         // End jjfsd's long-lived `Control` streams, which a graceful
         // shutdown would otherwise wait for.
         stopping.vfs.stopping.send_replace(true);
@@ -205,6 +257,14 @@ pub async fn serve_with_options(
         .add_service(vfs::control::server(services))
         .serve_with_incoming_shutdown(incoming, stop)
         .await?;
+    if let Some(task) = content_task {
+        task.abort();
+    }
+    if let Ok(cache) = stopped.vfs.content_cache() {
+        cache.finish(CONTENT_CACHE_DRAIN).await;
+    }
+    // Removes the content socket, then lets its lock go.
+    drop(content_endpoint);
     std::fs::remove_file(&socket_path).ok();
     drop(socket_lock);
     Ok(())

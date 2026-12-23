@@ -326,6 +326,11 @@ fn test_debug_stats() {
         before["fetches_other"],
         serde_json::json!({"count": 0, "bytes": 0})
     );
+    assert_eq!(before["cache_hits"], serde_json::json!({}));
+    assert_eq!(
+        before["cache_hits_other"],
+        serde_json::json!({"count": 0, "bytes": 0})
+    );
     assert_eq!(before["capped"], false);
     for method in [
         "hello",
@@ -359,7 +364,7 @@ fn test_debug_stats() {
                 .await
                 .unwrap();
             jjfsd_proto::v1alpha::vfs_objects_client::VfsObjectsClient::new(channel)
-                .list_workspaces(jjfsd_proto::v1alpha::ListWorkspacesRequest {})
+                .list_workspaces(jjfsd_proto::v1alpha::ListWorkspacesRequest::default())
                 .await
                 .unwrap();
         });
@@ -449,4 +454,125 @@ async fn test_second_sigterm_stops_at_once() {
         exited(&mut serve, Duration::from_secs(5)),
         "a second SIGTERM didn't stop jj-daemon"
     );
+}
+
+fn is_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+}
+
+/// Whether a socket accepts connections at `path` within 10 s: jj-daemon
+/// binds its content socket after its gRPC socket listens.
+fn listens(path: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::os::unix::net::UnixStream::connect(path).is_err() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// A directory for sockets, owner-only as jj-daemon wants it.
+fn run_dir(root: &Path) -> std::path::PathBuf {
+    let run = root.join("run");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    run
+}
+
+/// Each jj-daemon has its content socket next to its own socket, even in a
+/// shared directory, and removes it when it stops.
+#[test]
+fn test_content_socket_next_to_each_socket() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let state_home = root.join("state");
+    let (socket_a, socket_b) = (root.join("run/a.sock"), root.join("run/b.sock"));
+    let (registry_a, registry_b) = (root.join("registry-a.toml"), root.join("registry-b.toml"));
+    let registry = Path::new("--registry");
+    let a = Serve::start(&state_home, &socket_a, &[registry, &registry_a]);
+    let _b = Serve::start(&state_home, &socket_b, &[registry, &registry_b]);
+    let (content_a, content_b) = (
+        root.join("run/a.sock.content"),
+        root.join("run/b.sock.content"),
+    );
+    assert!(listens(&content_a));
+    assert!(listens(&content_b));
+
+    let (status, stderr) = a.terminate();
+    assert!(status.success(), "jj-daemon exited with {status}: {stderr}");
+    assert!(
+        !content_a.exists(),
+        "jj-daemon left its content socket behind"
+    );
+    assert!(is_socket(&content_b));
+}
+
+/// A file that is not a socket where the content socket goes is left alone,
+/// and jj-daemon serves gRPC without a content socket.
+#[test]
+fn test_a_file_at_the_content_socket_path_is_left_alone() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let run = root.join("run");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let other = run.join("daemon.sock.content");
+    std::fs::write(&other, "keep").unwrap();
+    let socket = run.join("daemon.sock");
+    let serve = Serve::start(
+        &root.join("state"),
+        &socket,
+        &[Path::new("--registry"), &root.join("registry.toml")],
+    );
+
+    assert_eq!(debug_stats(&socket)["vfs_requests"]["open_content"], 0);
+    let (status, stderr) = serve.terminate();
+    assert!(status.success(), "jj-daemon exited with {status}: {stderr}");
+    assert!(stderr.contains("no content socket"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+}
+
+/// A socket left where the content socket goes, as a killed jj-daemon
+/// leaves it, is replaced.
+#[test]
+fn test_a_stale_content_socket_is_replaced() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let run = run_dir(root);
+    let content = run.join("daemon.sock.content");
+    drop(std::os::unix::net::UnixListener::bind(&content).unwrap());
+    let serve = Serve::start(
+        &root.join("state"),
+        &run.join("daemon.sock"),
+        &[Path::new("--registry"), &root.join("registry.toml")],
+    );
+
+    assert!(listens(&content));
+    let (status, stderr) = serve.terminate();
+    assert!(status.success(), "jj-daemon exited with {status}: {stderr}");
+}
+
+/// A file put where the content socket was while jj-daemon runs is not
+/// jj-daemon's: it stays when jj-daemon stops.
+#[test]
+fn test_a_file_that_replaced_the_content_socket_stays() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    let run = run_dir(root);
+    let content = run.join("daemon.sock.content");
+    let serve = Serve::start(
+        &root.join("state"),
+        &run.join("daemon.sock"),
+        &[Path::new("--registry"), &root.join("registry.toml")],
+    );
+    assert!(listens(&content));
+    std::fs::remove_file(&content).unwrap();
+    std::fs::write(&content, "keep").unwrap();
+
+    let (status, stderr) = serve.terminate();
+    assert!(status.success(), "jj-daemon exited with {status}: {stderr}");
+    assert_eq!(std::fs::read_to_string(&content).unwrap(), "keep");
 }

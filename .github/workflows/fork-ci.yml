@@ -197,7 +197,7 @@ jobs:
         env:
           JJ_SERVER_BIN: ${{ github.workspace }}/ext/jj-server/target/debug/jj-server
           # jj-server's CLI binary is also named jj.
-          JJ_SERVER_JJ: ${{ github.workspace }}/ext/jj-server/target/debug/jj
+          JJ_SERVER_CLI_BIN: ${{ github.workspace }}/ext/jj-server/target/debug/jj
         run: >-
           cargo +1.97.1 nextest run --config .cargo/config-ci.toml --locked
           --profile server -p jj-daemon -p jj-cli --run-ignored only

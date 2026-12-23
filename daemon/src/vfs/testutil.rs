@@ -100,7 +100,7 @@ impl Harness {
 
     /// Starts a jj-daemon with a backing workspace made by `jj server init`
     /// in a memory jj-server, as the workspace `default`. Needs
-    /// `JJ_SERVER_BIN` and `JJ_SERVER_JJ`, as `test_daemon_server` does.
+    /// `JJ_SERVER_BIN` and `JJ_SERVER_CLI_BIN`, as `test_daemon_server` does.
     pub async fn new_server() -> Self {
         Self::with_backend(Backend::Server).await
     }
@@ -550,6 +550,13 @@ fn start_daemon(dir: &Path, socket: &Path) -> (Services, tokio::sync::oneshot::S
             dir.join("config.toml").to_str().unwrap().to_owned(),
         ),
     ]));
+    let registry = dir.join("workspaces.toml");
+    let cache = super::content_cache::ContentCache::open(
+        crate::ledger::content_cache_dir_for_registry(&registry),
+        super::content_cache::ContentCacheOptions::default(),
+    )
+    .unwrap();
+    daemon.vfs.set_content_cache(Ok(Arc::new(cache)));
     // No head watcher unless a test starts one: it would race with the
     // requests a test expects.
     daemon.vfs.heads.set(super::heads::HeadPoll::Off);
@@ -602,6 +609,15 @@ pub(crate) struct TestServer {
 impl TestServer {
     pub fn start() -> Self {
         use std::io::BufRead as _;
+        // This process loads jj-server workspaces with jj-server-lib: keep it
+        // off jj-server-daemon, which would otherwise be the user's own one
+        // (in their real state directory) or one that outlives the test.
+        static DIRECT: std::sync::Once = std::sync::Once::new();
+        DIRECT.call_once(|| {
+            // SAFETY: set once, before this test starts jj-server or loads a
+            // workspace; nothing in the test harness reads it concurrently.
+            unsafe { std::env::set_var("JJ_SERVER_USE_DAEMON", "0") };
+        });
         let binary = std::env::var_os("JJ_SERVER_BIN").expect("JJ_SERVER_BIN");
         let mut child = std::process::Command::new(binary)
             .args(["--store-type", "memory", "--port", "0"])
@@ -638,16 +654,18 @@ impl TestServer {
     }
 
     /// Makes `dir/name` a workspace `workspace_name` of a new repository,
-    /// with jj-server's jj (`JJ_SERVER_JJ`), as the user in
+    /// with jj-server's `jj` (`JJ_SERVER_CLI_BIN`), as the user in
     /// `dir/config.toml`.
     pub fn init(&self, dir: &Path, name: &str, workspace_name: &str) {
-        let binary = std::env::var_os("JJ_SERVER_JJ").expect("JJ_SERVER_JJ");
+        let binary = std::env::var_os("JJ_SERVER_CLI_BIN").expect("JJ_SERVER_CLI_BIN is not set");
         let output = std::process::Command::new(binary)
             .args(["server", "init", "--server", &self.url, "--create"])
             .args(["--name", "test", "--workspace-name", workspace_name, name])
             .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            // jj-server-daemon would outlive the test.
+            .env("JJ_SERVER_USE_DAEMON", "0")
             .env("HOME", dir.join("home"))
             .env("JJ_CONFIG", dir.join("config.toml"))
             .output()
@@ -828,7 +846,7 @@ impl ScriptedJjfsd {
     pub async fn listed_root(harness: &Harness) -> Vec<u8> {
         let mut objects = harness.objects().await;
         objects
-            .list_workspaces(v1alpha::ListWorkspacesRequest {})
+            .list_workspaces(v1alpha::ListWorkspacesRequest::default())
             .await
             .unwrap()
             .into_inner()
@@ -1055,6 +1073,13 @@ impl ManualClock {
     }
 }
 
+/// Waits until the snapshot tasks have taken `count` reports from jjfsd in
+/// all, then moves the clock through the 0.5 s settle delay.
+pub(crate) async fn settle(harness: &Harness, clock: &ManualClock, count: u64) {
+    harness.daemon().vfs.throttle.settles_started(count).await;
+    clock.advance(std::time::Duration::from_millis(500));
+}
+
 impl super::throttle::Clock for ManualClock {
     fn now(&self) -> std::time::Instant {
         *self.now.borrow()
@@ -1111,6 +1136,51 @@ pub enum OpHeadsFault {
     Fail,
     /// These heads, as from a reader that lags behind the store.
     Stale(Vec<jj_lib::op_store::OperationId>),
+    /// The real heads, after this delay, as from a distant jj-server.
+    Slow(std::time::Duration),
+    /// The real heads, once the call has waited in `Overlap` for the others.
+    Overlap(Arc<Overlap>),
+    /// A panic.
+    Panic,
+}
+
+/// Holds `get_op_heads` calls until `target` of them are held at once, or
+/// for at most `wait`, and records how many were held at once.
+#[derive(Debug)]
+pub struct Overlap {
+    target: usize,
+    wait: std::time::Duration,
+    /// Calls held now, and the most held at once.
+    counts: std::sync::Mutex<(usize, usize)>,
+    changed: std::sync::Condvar,
+}
+
+impl Overlap {
+    pub fn new(target: usize, wait: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            wait,
+            counts: Default::default(),
+            changed: Default::default(),
+        })
+    }
+
+    /// The most calls held at once.
+    pub fn most(&self) -> usize {
+        self.counts.lock().unwrap().1
+    }
+
+    fn hold(&self) {
+        let mut counts = self.counts.lock().unwrap();
+        counts.0 += 1;
+        counts.1 = counts.1.max(counts.0);
+        self.changed.notify_all();
+        let (mut counts, _) = self
+            .changed
+            .wait_timeout_while(counts, self.wait, |counts| counts.1 < self.target)
+            .unwrap();
+        counts.0 -= 1;
+    }
 }
 
 /// A fault-injection hook: an operation-heads store that answers the next
@@ -1119,7 +1189,14 @@ pub enum OpHeadsFault {
 pub struct FaultyOpHeads {
     inner: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
     faults: std::sync::Mutex<std::collections::VecDeque<OpHeadsFault>>,
+    /// Whether `lock` locks nothing, as jj-server's.
+    unlocked: bool,
 }
+
+/// The lock of an operation-heads store that locks nothing.
+struct NoLock;
+
+impl jj_lib::op_heads_store::OpHeadsStoreLock for NoLock {}
 
 #[async_trait::async_trait]
 impl jj_lib::op_heads_store::OpHeadsStore for FaultyOpHeads {
@@ -1145,6 +1222,15 @@ impl jj_lib::op_heads_store::OpHeadsStore for FaultyOpHeads {
                 "test: injected failure reading the operation heads".into(),
             )),
             Some(OpHeadsFault::Stale(heads)) => Ok(heads),
+            Some(OpHeadsFault::Slow(delay)) => {
+                std::thread::sleep(delay);
+                self.inner.get_op_heads().await
+            }
+            Some(OpHeadsFault::Overlap(overlap)) => {
+                overlap.hold();
+                self.inner.get_op_heads().await
+            }
+            Some(OpHeadsFault::Panic) => panic!("test: injected panic reading the operation heads"),
         }
     }
 
@@ -1154,6 +1240,9 @@ impl jj_lib::op_heads_store::OpHeadsStore for FaultyOpHeads {
         Box<dyn jj_lib::op_heads_store::OpHeadsStoreLock + '_>,
         jj_lib::op_heads_store::OpHeadsStoreError,
     > {
+        if self.unlocked {
+            return Ok(Box::new(NoLock));
+        }
         self.inner.lock().await
     }
 }
@@ -1163,6 +1252,16 @@ impl Harness {
     /// answers the next `get_op_heads` calls with `faults` (see
     /// [`FaultyOpHeads`]).
     pub fn repo_loader_with_op_heads_faults(&self, faults: Vec<OpHeadsFault>) -> RepoLoader {
+        self.repo_loader_with_op_heads(faults, false)
+    }
+
+    /// As [`Self::repo_loader_with_op_heads_faults`], with an operation-heads
+    /// lock that locks nothing, as jj-server's.
+    pub fn repo_loader_with_unlocked_op_heads(&self, faults: Vec<OpHeadsFault>) -> RepoLoader {
+        self.repo_loader_with_op_heads(faults, true)
+    }
+
+    fn repo_loader_with_op_heads(&self, faults: Vec<OpHeadsFault>, unlocked: bool) -> RepoLoader {
         let loader = &self.repo_loader;
         RepoLoader::new(
             loader.settings().clone(),
@@ -1172,6 +1271,7 @@ impl Harness {
             Arc::new(FaultyOpHeads {
                 inner: loader.op_heads_store().clone(),
                 faults: std::sync::Mutex::new(faults.into()),
+                unlocked,
             }),
             loader.index_store().clone(),
             loader.submodule_store().clone(),

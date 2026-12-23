@@ -196,7 +196,8 @@ cmd_bins() {
       step "jj-server and its CLI"
       clean_if_moved /src/jj-server /target/server "$SERVER_REV"
       cargo build --locked --manifest-path /src/jj-server/Cargo.toml \
-        --target-dir /target/server -p jj-server --bin jj-server -p cli --bin jj
+        --target-dir /target/server -p jj-server --bin jj-server -p cli --bin jj \
+        -p jj-server-daemon --bin jj-server-daemon
       built_from /target/server "$SERVER_REV"
       step "jjfsd"
       clean_if_moved /src/jj-vfs /target/vfs "$VFS_REV"
@@ -213,6 +214,8 @@ cmd_bins() {
       install -m 0755 /target/server/debug/jj /bins/jj-server-cli
       install -m 0755 /target/vfs/debug/jjfsd /bins/jjfsd
       install -m 0755 /target/fork/debug/jj-daemon /bins/jj-daemon
+      # jj-daemon starts the jj-server-daemon next to it (jj-server-lib default).
+      install -m 0755 /target/server/debug/jj-server-daemon /bins/jj-server-daemon
       install -m 0755 /target/fork/debug/jj /bins/jj
       ls -l /bins
     '

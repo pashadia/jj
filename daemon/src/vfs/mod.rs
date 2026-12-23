@@ -30,12 +30,16 @@
 //! * `VfsObjects` ([`objects`]) reads and writes trees, files and symlinks
 //!   through the workspace's jj-lib `Store`. It never takes the workspace
 //!   lock, so jjfsd can call it while jj-daemon waits for jjfsd to answer a
-//!   snapshot or a checkout.
+//!   snapshot or a checkout. It reads jj-server files, and large Git ones,
+//!   through the [`content_cache`], and hands jjfsd a descriptor of a cached
+//!   file on the [`content_socket`].
 //!
 //! jjfsd never sees a conflict: the root tree jj-daemon hands out is the
 //! working-copy commit's tree with every conflict materialised as a file with
 //! conflict markers ([`flatten`]).
 
+pub(crate) mod content_cache;
+pub(crate) mod content_socket;
 pub(crate) mod control;
 pub(crate) mod fetch;
 pub(crate) mod flatten;
@@ -96,6 +100,12 @@ pub(crate) struct VfsState {
     /// the repository's own config). Set by tests, so that they do not
     /// depend on the developer's `~/.gitconfig`.
     pub(crate) isolate_git_config: std::sync::atomic::AtomicBool,
+    /// How long `ListWorkspaces` waits for every workspace to load, if not
+    /// `objects::LIST_WORKSPACES_TIMEOUT`. Set by tests.
+    pub(crate) list_workspaces_timeout: Mutex<Option<std::time::Duration>>,
+    /// The `ListWorkspaces` loads that may run at once, across calls. A load
+    /// holds its slot until it ends, also after its call has answered.
+    pub(crate) list_workspaces_slots: objects::LoadSlots,
     /// The environment jj-daemon resolves configuration with for its own
     /// work in VFS workspaces (loading stores; later, snapshots that jjfsd
     /// asks for). It starts as jj-daemon's own environment and follows the
@@ -131,6 +141,8 @@ pub(crate) struct VfsState {
     follow_skipped: Mutex<std::collections::HashSet<WorkspaceKey>>,
     /// The limits on `WriteFile` uploads, and their turns.
     uploads: Mutex<Arc<objects::Uploads>>,
+    /// The content cache, or why it can't be used. Set at start.
+    content_cache: Mutex<Option<Result<Arc<content_cache::ContentCache>, String>>>,
 }
 
 /// See [`VfsState::before_claim`].
@@ -281,6 +293,23 @@ impl VfsState {
     /// The limits on uploads, and their turns.
     pub(crate) fn uploads(&self) -> Arc<objects::Uploads> {
         self.uploads.lock().expect("uploads lock").clone()
+    }
+
+    /// Sets the content cache, or why it can't be used.
+    pub(crate) fn set_content_cache(
+        &self,
+        cache: Result<Arc<content_cache::ContentCache>, String>,
+    ) {
+        *self.content_cache.lock().expect("content cache lock") = Some(cache);
+    }
+
+    /// The content cache, or `UNAVAILABLE` with why there is none.
+    pub(crate) fn content_cache(&self) -> Result<Arc<content_cache::ContentCache>, Status> {
+        match &*self.content_cache.lock().expect("content cache lock") {
+            Some(Ok(cache)) => Ok(cache.clone()),
+            Some(Err(why)) => Err(Status::unavailable(why.clone())),
+            None => Err(Status::unavailable("jj-daemon has no content cache")),
+        }
     }
 
     /// The cached size of `id`.

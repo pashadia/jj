@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! jj-daemon's counters: file content read from the backend for jjfsd, and
-//! the `VfsObjects` requests that reached jj-daemon.
+//! jj-daemon's counters: file content read from the backend for jjfsd,
+//! reads served from the content cache, and the `VfsObjects` requests that
+//! reached jj-daemon.
 //!
 //! The counters are always on and only grow. `DebugService.GetStats`
 //! (`jj-daemon debug stats`) reads them; a test reads them before and after
@@ -33,11 +34,13 @@ use tonic::Status;
 
 use crate::service::Services;
 
-/// How many paths [`Stats`] counts fetches of one by one. Fetches of other
-/// paths go to one shared counter, so that the map stays small.
+/// How many paths [`Stats`] counts fetches (and, apart, cache hits) of one
+/// by one. Those of other paths go to one shared counter, so that the map
+/// stays small.
 pub(crate) const MAX_FETCH_PATHS: usize = 10_000;
 
-/// The `VfsObjects` methods, as `vfs_requests` names them.
+/// The `VfsObjects` methods and the content socket's requests, as
+/// `vfs_requests` names them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum VfsRequest {
     Hello,
@@ -48,10 +51,14 @@ pub(crate) enum VfsRequest {
     WriteFile,
     ReadSymlink,
     WriteSymlink,
+    /// A request on the content socket, whatever its answer.
+    OpenContent,
+    /// Not a request: an `OpenContent` answered with a descriptor.
+    ContentHandoff,
 }
 
 impl VfsRequest {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Hello,
         Self::ListWorkspaces,
         Self::ReadTree,
@@ -60,6 +67,8 @@ impl VfsRequest {
         Self::WriteFile,
         Self::ReadSymlink,
         Self::WriteSymlink,
+        Self::OpenContent,
+        Self::ContentHandoff,
     ];
 
     fn name(self) -> &'static str {
@@ -72,6 +81,8 @@ impl VfsRequest {
             Self::WriteFile => "write_file",
             Self::ReadSymlink => "read_symlink",
             Self::WriteSymlink => "write_symlink",
+            Self::OpenContent => "open_content",
+            Self::ContentHandoff => "content_handoffs",
         }
     }
 }
@@ -97,14 +108,60 @@ impl FetchCounter {
     }
 }
 
+/// Counters by repo path, for at most `max_paths` paths, and one for the
+/// paths beyond.
+#[derive(Debug)]
+struct PathCounters {
+    by_path: Mutex<HashMap<String, Arc<FetchCounter>>>,
+    max_paths: usize,
+    other: Arc<FetchCounter>,
+}
+
+impl PathCounters {
+    fn new(max_paths: usize) -> Self {
+        Self {
+            by_path: Mutex::default(),
+            max_paths,
+            other: Arc::default(),
+        }
+    }
+
+    /// Counts one more for `repo_path`, and returns its counter.
+    fn count(&self, repo_path: &str) -> Arc<FetchCounter> {
+        let counter = {
+            let mut by_path = self.by_path.lock().expect("path counters lock");
+            match by_path.get(repo_path) {
+                Some(counter) => counter.clone(),
+                None if by_path.len() < self.max_paths => {
+                    by_path.entry(repo_path.to_owned()).or_default().clone()
+                }
+                None => self.other.clone(),
+            }
+        };
+        counter.count.fetch_add(1, Ordering::Relaxed);
+        counter
+    }
+
+    /// The counts by path, and whether the map is full.
+    fn snapshot(&self) -> (HashMap<String, debug::FetchCounts>, bool) {
+        let by_path = self.by_path.lock().expect("path counters lock");
+        (
+            by_path
+                .iter()
+                .map(|(path, counter)| (path.clone(), counter.counts()))
+                .collect(),
+            by_path.len() >= self.max_paths,
+        )
+    }
+}
+
 /// jj-daemon's counters.
 #[derive(Debug)]
 pub(crate) struct Stats {
-    /// Fetches by repo path, for at most `max_paths` paths.
-    fetches: Mutex<HashMap<String, Arc<FetchCounter>>>,
-    max_paths: usize,
-    /// Fetches of paths beyond `max_paths`.
-    fetches_other: Arc<FetchCounter>,
+    /// Reads of file content from the backend.
+    fetches: PathCounters,
+    /// `ReadFile` requests served from a file already in the content cache.
+    cache_hits: PathCounters,
     /// By [`VfsRequest`], in the order of [`VfsRequest::ALL`].
     vfs_requests: [AtomicU64; VfsRequest::ALL.len()],
 }
@@ -116,12 +173,12 @@ impl Default for Stats {
 }
 
 impl Stats {
-    /// Counters that count fetches of at most `max_paths` paths one by one.
+    /// Counters that count fetches and cache hits of at most `max_paths`
+    /// paths one by one.
     pub(crate) fn with_max_paths(max_paths: usize) -> Self {
         Self {
-            fetches: Mutex::default(),
-            max_paths,
-            fetches_other: Arc::default(),
+            fetches: PathCounters::new(max_paths),
+            cache_hits: PathCounters::new(max_paths),
             vfs_requests: Default::default(),
         }
     }
@@ -134,32 +191,19 @@ impl Stats {
     /// Counts a read of the file at `repo_path` from the backend. The bytes
     /// go to the returned counter as they are read.
     pub(crate) fn fetch(&self, repo_path: &str) -> Arc<FetchCounter> {
-        let counter = {
-            let mut fetches = self.fetches.lock().expect("fetches lock");
-            match fetches.get(repo_path) {
-                Some(counter) => counter.clone(),
-                None if fetches.len() < self.max_paths => {
-                    fetches.entry(repo_path.to_owned()).or_default().clone()
-                }
-                None => self.fetches_other.clone(),
-            }
-        };
-        counter.count.fetch_add(1, Ordering::Relaxed);
-        counter
+        self.fetches.count(repo_path)
+    }
+
+    /// Counts a `ReadFile` of the file at `repo_path` served from the content
+    /// cache. The bytes sent go to the returned counter.
+    pub(crate) fn cache_hit(&self, repo_path: &str) -> Arc<FetchCounter> {
+        self.cache_hits.count(repo_path)
     }
 
     /// The counters now.
     pub(crate) fn snapshot(&self) -> debug::GetStatsResponse {
-        let (fetches, capped) = {
-            let fetches = self.fetches.lock().expect("fetches lock");
-            (
-                fetches
-                    .iter()
-                    .map(|(path, counter)| (path.clone(), counter.counts()))
-                    .collect(),
-                fetches.len() >= self.max_paths,
-            )
-        };
+        let (fetches, fetches_capped) = self.fetches.snapshot();
+        let (cache_hits, hits_capped) = self.cache_hits.snapshot();
         let vfs_requests = VfsRequest::ALL
             .iter()
             .map(|request| {
@@ -171,9 +215,11 @@ impl Stats {
             .collect();
         debug::GetStatsResponse {
             fetches,
-            fetches_other: Some(self.fetches_other.counts()),
+            fetches_other: Some(self.fetches.other.counts()),
             vfs_requests,
-            capped,
+            capped: fetches_capped || hits_capped,
+            cache_hits,
+            cache_hits_other: Some(self.cache_hits.other.counts()),
         }
     }
 }
@@ -201,20 +247,24 @@ impl debug::debug_service_server::DebugService for Services {
 /// ```json
 /// {"fetches": {"<path>": {"count": 1, "bytes": 10485760}},
 ///  "fetches_other": {"count": 0, "bytes": 0},
+///  "cache_hits": {"<path>": {"count": 3, "bytes": 393216}},
+///  "cache_hits_other": {"count": 0, "bytes": 0},
 ///  "capped": false,
 ///  "vfs_requests": {"hello": 1, "read_file": 1, ...}}
 /// ```
 pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
     let counts = |counts: &debug::FetchCounts| serde_json::json!({"count": counts.count, "bytes": counts.bytes});
-    let fetches: std::collections::BTreeMap<_, _> = stats
-        .fetches
-        .iter()
-        .map(|(path, fetch)| (path.clone(), counts(fetch)))
-        .collect();
+    let by_path = |map: &HashMap<String, debug::FetchCounts>| {
+        map.iter()
+            .map(|(path, fetch)| (path.clone(), counts(fetch)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
     let vfs_requests: std::collections::BTreeMap<_, _> = stats.vfs_requests.iter().collect();
     serde_json::json!({
-        "fetches": fetches,
+        "fetches": by_path(&stats.fetches),
         "fetches_other": counts(&stats.fetches_other.unwrap_or_default()),
+        "cache_hits": by_path(&stats.cache_hits),
+        "cache_hits_other": counts(&stats.cache_hits_other.unwrap_or_default()),
         "capped": stats.capped,
         "vfs_requests": vfs_requests,
     })
@@ -295,6 +345,27 @@ mod tests {
     }
 
     #[test]
+    fn test_cache_hits_beyond_the_path_limit_are_counted_together() {
+        let stats = Stats::with_max_paths(1);
+        stats.cache_hit("a").add_bytes(1);
+        stats.cache_hit("b").add_bytes(2);
+        stats.cache_hit("a").add_bytes(4);
+        let snapshot = stats.snapshot();
+        assert!(snapshot.capped);
+        assert_eq!(
+            snapshot.cache_hits["a"],
+            debug::FetchCounts { count: 2, bytes: 5 }
+        );
+        assert_eq!(
+            snapshot.cache_hits_other,
+            Some(debug::FetchCounts { count: 1, bytes: 2 })
+        );
+        // Hits don't fill the map of fetches.
+        assert!(snapshot.fetches.is_empty());
+        assert_eq!(snapshot.fetches_other, Some(debug::FetchCounts::default()));
+    }
+
+    #[test]
     fn test_vfs_requests_list_every_method() {
         let stats = Stats::default();
         stats.vfs_request(VfsRequest::ReadFile);
@@ -312,6 +383,7 @@ mod tests {
     fn test_stats_json() {
         let stats = Stats::default();
         stats.fetch("dir/big").add_bytes(10_485_760);
+        stats.cache_hit("dir/big").add_bytes(20);
         stats.vfs_request(VfsRequest::ReadFile);
         let json = stats_json(&stats.snapshot());
         assert_eq!(
@@ -319,6 +391,8 @@ mod tests {
             serde_json::json!({
                 "fetches": {"dir/big": {"count": 1, "bytes": 10_485_760}},
                 "fetches_other": {"count": 0, "bytes": 0},
+                "cache_hits": {"dir/big": {"count": 1, "bytes": 20}},
+                "cache_hits_other": {"count": 0, "bytes": 0},
                 "capped": false,
                 "vfs_requests": {
                     "hello": 0,
@@ -329,6 +403,8 @@ mod tests {
                     "write_file": 0,
                     "read_symlink": 0,
                     "write_symlink": 0,
+                    "open_content": 0,
+                    "content_handoffs": 0,
                 },
             })
         );

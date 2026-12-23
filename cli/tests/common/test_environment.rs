@@ -148,6 +148,9 @@ impl TestEnvironment {
         }
         // Prevent git.subprocess from reading outside git config
         cmd.env("GIT_CONFIG_SYSTEM", testutils::hermetic_git_config_path());
+        // jj and jj-daemon never start jj-server's caching daemon
+        // (jj-server-daemon) in tests: it would outlive them.
+        cmd.env("JJ_SERVER_USE_DAEMON", "0");
         cmd.env("GIT_CONFIG_GLOBAL", testutils::hermetic_git_config_path());
         for (i, (key, value)) in testutils::HERMETIC_GIT_CONFIGS.iter().enumerate() {
             cmd.env(format!("GIT_CONFIG_KEY_{i}"), key);
