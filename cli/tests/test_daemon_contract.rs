@@ -2443,6 +2443,92 @@ fn test_older_jj_daemon_new_with_a_description_template() {
     );
 }
 
+/// Every file under `root`, with its contents (a symlink's target), to tell
+/// whether anything changed.
+fn tree_contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            let contents = if metadata.is_symlink() {
+                std::fs::read_link(&path)
+                    .unwrap()
+                    .into_os_string()
+                    .into_encoded_bytes()
+            } else if metadata.is_dir() {
+                dirs.push(path.clone());
+                Vec::new()
+            } else {
+                std::fs::read(&path).unwrap()
+            };
+            files.insert(path.strip_prefix(root).unwrap().to_owned(), contents);
+        }
+    }
+    files
+}
+
+/// A jj that doesn't know jj-daemon workspaces (stock jj, or one built
+/// without jj-daemon) refuses the repository behind a jj-daemon workspace's
+/// `.jj`: its store type is `jj_daemon` (the guard), which no stock backend
+/// loads. It fails clearly and changes nothing, in the workspace or in
+/// jj-daemon's repository.
+#[test]
+fn test_stock_jj_refuses_the_daemon_repository() {
+    use jj_lib::default_backend_factories::default_backend_factories;
+    use jj_lib::default_backend_factories::default_working_copy_factories;
+    use jj_lib::default_backend_factories::default_workspace_loader_factory;
+
+    let contract = contract_with_history();
+    let client_root = contract.daemon_env.env_root().join("client");
+    let backing = contract.daemon_env.work_dir("backing");
+    let operation = backing.current_operation_id();
+    assert_eq!(
+        std::fs::read_to_string(client_root.join(".jj/repo/store/type")).unwrap(),
+        "jj_daemon"
+    );
+
+    // jj-lib, as any stock jj loads a workspace.
+    let err = default_workspace_loader_factory()
+        .create(&client_root)
+        .unwrap()
+        .load(
+            &testutils::user_settings(),
+            &default_backend_factories(),
+            &default_working_copy_factories(),
+        )
+        .err()
+        .expect("stock jj-lib loaded a jj-daemon workspace");
+    assert!(format!("{err:?}").contains("jj_daemon"), "{err:?}");
+
+    // jj itself on the stock path: without the marker (`working_copy/type`),
+    // jj takes the workspace for a regular one, as a jj that doesn't know the
+    // marker does.
+    std::fs::remove_file(client_root.join(".jj/working_copy/type")).unwrap();
+    let before = tree_contents(&client_root);
+    let client = contract.daemon_env.work_dir("client");
+    for args in [
+        &["log"][..],
+        &["status"],
+        &["describe", "-m", "changed"],
+        &["new"],
+        &["file", "show", "a.txt"],
+    ] {
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(client.run_jj(args), @"
+            ------- stderr -------
+            Internal error: This version of the jj binary doesn't support this type of repo
+            Caused by: Unsupported commit backend type 'jj_daemon'
+            [EOF]
+            [exit status: 255]
+            ");
+        }
+    }
+    assert_eq!(tree_contents(&client_root), before);
+    assert_eq!(backing.current_operation_id(), operation);
+}
+
 #[test]
 fn test_commands_without_a_repository() {
     let mut contract = Contract::new();
