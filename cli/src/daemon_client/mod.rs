@@ -564,12 +564,20 @@ mod tests {
             "{hints:?}"
         );
 
-        // One entry missing: the labels can't be matched to the hints.
+        // One entry missing: the labels can't be matched to the hints, and
+        // every hint is still printed, as plain text.
         let hints = error_hints(&status_with(vec![formatted]));
         assert!(
-            hints
-                .iter()
-                .all(|hint| matches!(hint, ErrorHint::PlainText(_))),
+            matches!(&hints[..], [ErrorHint::PlainText(a), ErrorHint::PlainText(b)]
+                if a == "Plain hint" && b == "Commit: abc end"),
+            "{hints:?}"
+        );
+        // An empty `FormattedHints` (what the client sees from a jj-daemon that
+        // sends none): the same.
+        let hints = error_hints(&status_with(vec![]));
+        assert!(
+            matches!(&hints[..], [ErrorHint::PlainText(a), ErrorHint::PlainText(b)]
+                if a == "Plain hint" && b == "Commit: abc end"),
             "{hints:?}"
         );
     }

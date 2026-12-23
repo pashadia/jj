@@ -85,14 +85,14 @@ impl DaemonError {
     }
 
     /// Replaces the error's hints with stock jj's `hints`, keeping the
-    /// labels of the formatted ones.
+    /// labels of the formatted ones that aren't too large to send.
     pub fn set_hints(&mut self, hints: &[ErrorHint]) {
         self.hints = hint_texts(hints);
         self.formatted_hints = hints
             .iter()
             .filter_map(|hint| match hint {
                 ErrorHint::PlainText(_) => None,
-                ErrorHint::Formatted(recorded) => Some(formatted_text(recorded)),
+                ErrorHint::Formatted(recorded) => formatted_text(recorded),
             })
             .collect();
     }
@@ -409,23 +409,34 @@ fn plain_text(formatted: &FormattedText) -> String {
 }
 
 /// `recorded` as spans of text under their labels, final newline included,
-/// as stock jj replays it after "Hint: ".
-fn formatted_text(recorded: &jj_cli::formatter::FormatRecorder) -> FormattedText {
+/// as stock jj replays it after "Hint: ". None if its spans would hold more
+/// than [`MAX_FORMATTED_HINTS_BYTES`] of labels and content: each span
+/// carries a copy of every label around it, so a few long labels around many
+/// short spans would otherwise take far more memory than the hint itself.
+fn formatted_text(recorded: &jj_cli::formatter::FormatRecorder) -> Option<FormattedText> {
     let mut spans = SpanRecorder::default();
     recorded
         .replay(&mut spans)
         .expect("replay() into memory should never fail");
     spans.end_text();
-    FormattedText { spans: spans.spans }
+    (!spans.too_large).then_some(FormattedText { spans: spans.spans })
 }
 
-/// A formatter that records what is written into it as `FormattedSpan`s.
+/// A formatter that records what is written into it as `FormattedSpan`s,
+/// until they are too large.
 #[derive(Default)]
 struct SpanRecorder {
     labels: Vec<String>,
+    /// The length of `labels`, in bytes.
+    label_bytes: usize,
     /// Text written under `labels` and not yet in `spans`.
     text: Vec<u8>,
     spans: Vec<FormattedSpan>,
+    /// The labels and content in `spans`, in bytes.
+    span_bytes: usize,
+    /// Set once the spans would be over [`MAX_FORMATTED_HINTS_BYTES`]: then
+    /// nothing more is recorded, and the spans are dropped.
+    too_large: bool,
 }
 
 impl SpanRecorder {
@@ -433,9 +444,26 @@ impl SpanRecorder {
     fn end_text(&mut self) {
         if !self.text.is_empty() {
             let text = String::from_utf8_lossy(&std::mem::take(&mut self.text)).into_owned();
+            self.push_span(formatted_span::Content::Text(text));
+        }
+    }
+
+    /// Adds a span of `content` under the current labels, unless that takes
+    /// the spans over [`MAX_FORMATTED_HINTS_BYTES`].
+    fn push_span(&mut self, content: formatted_span::Content) {
+        let content_bytes = match &content {
+            formatted_span::Content::Text(text) => text.len(),
+            formatted_span::Content::RawEscape(data) => data.len(),
+        };
+        self.span_bytes += self.label_bytes + content_bytes;
+        if self.span_bytes > MAX_FORMATTED_HINTS_BYTES {
+            self.too_large = true;
+            self.spans = vec![];
+        }
+        if !self.too_large {
             self.spans.push(FormattedSpan {
                 labels: self.labels.clone(),
-                content: Some(formatted_span::Content::Text(text)),
+                content: Some(content),
             });
         }
     }
@@ -443,7 +471,9 @@ impl SpanRecorder {
 
 impl std::io::Write for SpanRecorder {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.text.extend_from_slice(data);
+        if !self.too_large {
+            self.text.extend_from_slice(data);
+        }
         Ok(data.len())
     }
 
@@ -457,11 +487,10 @@ struct RawEscape<'a>(&'a mut SpanRecorder);
 
 impl std::io::Write for RawEscape<'_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let recorder = &mut *self.0;
-        recorder.spans.push(FormattedSpan {
-            labels: recorder.labels.clone(),
-            content: Some(formatted_span::Content::RawEscape(data.to_vec())),
-        });
+        if !self.0.too_large {
+            self.0
+                .push_span(formatted_span::Content::RawEscape(data.to_vec()));
+        }
         Ok(data.len())
     }
 
@@ -478,12 +507,15 @@ impl Formatter for SpanRecorder {
 
     fn push_label(&mut self, label: &str) {
         self.end_text();
+        self.label_bytes += label.len();
         self.labels.push(label.to_owned());
     }
 
     fn pop_label(&mut self) {
         self.end_text();
-        self.labels.pop();
+        if let Some(label) = self.labels.pop() {
+            self.label_bytes -= label.len();
+        }
     }
 
     fn maybe_color(&self) -> bool {
@@ -904,23 +936,25 @@ mod tests {
     /// cap measures the encoded detail, and it stays at 64 KiB.
     #[test]
     fn test_no_formatted_hints_when_their_labels_are_large() {
-        let label = "l".repeat(MAX_FORMATTED_HINTS_BYTES);
+        // Two hints, each small enough to record, too large together.
+        let label = "l".repeat(MAX_FORMATTED_HINTS_BYTES / 2);
         let mut command_error = jj_cli::command_error::user_error("failed");
-        command_error.add_formatted_hint_with(|f| {
-            f.push_label(&label);
-            write!(f, "abc")?;
-            f.pop_label();
-            Ok(())
-        });
-        let status = tonic::Status::from(DaemonError::from_command_error(
-            "SOME_REASON",
-            &command_error,
-        ));
+        for text in ["abc", "def"] {
+            command_error.add_formatted_hint_with(|f| {
+                f.push_label(&label);
+                write!(f, "{text}")?;
+                f.pop_label();
+                Ok(())
+            });
+        }
+        let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        assert_eq!(err.formatted_hints.len(), 2);
+        let status = tonic::Status::from(err);
         assert_eq!(
             detail_types(&status),
             ["google.rpc.ErrorInfo", "google.rpc.Help"]
         );
-        assert_eq!(jj_cli_lib::error_hints(&status), ["abc"]);
+        assert_eq!(jj_cli_lib::error_hints(&status), ["abc", "def"]);
 
         let url = "u".repeat(MAX_FORMATTED_HINTS_BYTES);
         let mut command_error = jj_cli::command_error::user_error("failed");
@@ -939,6 +973,41 @@ mod tests {
 
         // The cap itself: 64 KiB, far under the client's 4 MiB.
         assert_eq!(MAX_FORMATTED_HINTS_BYTES, 64 * 1024);
+    }
+
+    /// Recording a formatted hint stops once its spans are too large: each
+    /// span copies the labels around it, so a long label around many short
+    /// labelled spans would otherwise hold its copies many times over (here
+    /// about 100 MB, from 100 KB of hint). The hint's text is still sent.
+    #[test]
+    fn test_formatted_hint_recording_is_bounded() {
+        let label = "l".repeat(100 * 1024);
+        let mut command_error = jj_cli::command_error::user_error("failed");
+        command_error.add_formatted_hint_with(|f| {
+            f.push_label(&label);
+            for _ in 0..1000 {
+                f.push_label("x");
+                write!(f, "x")?;
+                f.pop_label();
+            }
+            f.pop_label();
+            Ok(())
+        });
+        let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        assert!(err.formatted_hints.is_empty());
+        assert_eq!(err.hints, ["x".repeat(1000)]);
+
+        // A small formatted hint after it keeps its labels.
+        command_error.add_formatted_hint_with(|f| {
+            f.push_label("commit");
+            write!(f, "abc")?;
+            f.pop_label();
+            Ok(())
+        });
+        let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        assert_eq!(err.formatted_hints.len(), 1);
+        let status = tonic::Status::from(err);
+        assert_eq!(jj_cli_lib::error_formatted_hints(&status).len(), 2);
     }
 
     /// Without a formatted hint, there is no `FormattedHints`.

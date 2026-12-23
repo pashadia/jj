@@ -1540,6 +1540,46 @@ fn test_error_describe_immutable_with_many_labelled_lines() {
     );
 }
 
+/// A commit summary with control characters, a hyperlink whose URL is
+/// repository data, and a multi-line summary, in every colour mode: the
+/// client's stderr is stock jj's, byte for byte.
+#[test]
+fn test_error_describe_immutable_hint_escapes_match_stock() {
+    let contract = contract_with_history();
+    let description = "evil \x1b]0;pwned\x07 \x1b[31mred\x1b[0m end  \nsecond line\n";
+    for (env, dir) in [
+        (&contract.daemon_env, "backing"),
+        (&contract.stock_env, "repo"),
+    ] {
+        env.work_dir(dir)
+            .run_jj_with(|cmd| {
+                cmd.args(["describe", "--stdin", "@-"])
+                    .write_stdin(description.to_owned())
+            })
+            .success();
+    }
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    for template in [
+        r#"templates.commit_summary='label("commit", description)'"#,
+        r#"templates.commit_summary='hyperlink(description.first_line(), label("commit_id", "link")) ++ " " ++ description'"#,
+    ] {
+        for color in ["--color=always", "--color=never", "--color=debug"] {
+            let args = [
+                color, "--config", immutable, "--config", template, "describe", "-m", "changed",
+                "@-",
+            ];
+            let daemon_output = contract.daemon_env.work_dir("client").run_jj(args);
+            let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+            assert_eq!(daemon_output.status.code(), Some(1));
+            assert_eq!(
+                daemon_output.stderr.raw(),
+                stock_output.stderr.raw(),
+                "{color} {template}"
+            );
+        }
+    }
+}
+
 fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<_> = text.lines().collect();
     lines[lines.len().saturating_sub(count)..].join("\n")
