@@ -354,7 +354,6 @@ impl Claim {
             .from
             .as_ref()
             .map_or_else(Vec::new, |id| id.as_bytes().to_vec());
-        let started = std::time::Instant::now();
         let published = jj_server_lib::workspace_publish::publish_operation_with_workspace(
             &self.config,
             operation,
@@ -363,18 +362,8 @@ impl Claim {
             self.timeout,
         )
         .block_on()
-        // The client library reports its own deadline as plain text, which
-        // `server_error` can't tell from its other plain-text errors (such
-        // as an outdated jj-server ignoring the workspace). An error that
-        // took the whole deadline and says that is the deadline. The
-        // library reads the operation's view before it starts its own
-        // deadline, so the elapsed time alone could mistake a slow read
-        // followed by another error for it.
-        .map_err(|err| {
-            let timed_out = started.elapsed() >= self.timeout
-                && err.to_string().contains("didn't finish within");
-            server_error(&*err, timed_out)
-        })?;
+        // The client library reports its deadline as `DEADLINE_EXCEEDED`.
+        .map_err(|err| server_error(&*err, false))?;
         match published {
             WorkspacePublish::Published { .. } => Ok(()),
             // An earlier attempt whose answer was lost published it, and another client has
@@ -684,7 +673,7 @@ pub(crate) static FLUSH_FAULTS: std::sync::Mutex<Vec<(String, FlushFault)>> =
 /// Makes the written `operation` an operation head, without a workspace
 /// record.
 pub fn publish_alone(repo_loader: &RepoLoader, operation: &Operation) -> Result<(), DaemonError> {
-    publish_locally(repo_loader, operation, false)
+    publish_locally(repo_loader, operation, false, CLAIM_TIMEOUT)
 }
 
 /// The reason [`publish_on_heads`] refuses with.
@@ -698,24 +687,60 @@ pub fn publish_on_heads(
     repo_loader: &RepoLoader,
     operation: &Operation,
 ) -> Result<(), DaemonError> {
-    publish_locally(repo_loader, operation, true)
+    publish_locally(repo_loader, operation, true, CLAIM_TIMEOUT)
 }
 
+/// Publishes `operation` (see [`publish_alone`] and [`publish_on_heads`]).
+///
+/// In jj-server, an update of the operation heads that fails may have
+/// happened all the same: jj-server's client library gives it a deadline,
+/// and an answer lost to that deadline, or to a broken connection, says
+/// nothing about whether jj-server moved the heads. So after an error this
+/// reads the heads again, and an operation that is published now (a head,
+/// or an ancestor of one, as another client may have built on it since) is
+/// published. A retry `on_heads` of an operation that an earlier attempt
+/// published is published too, without another update, rather than
+/// refused as moved.
+///
+/// In jj-server, each read of the heads here (the check before a publish
+/// `on_heads`, and the one after an error) ends within `timeout`
+/// ([`CLAIM_TIMEOUT`], jj-daemon's deadline for a call to jj-server); the
+/// update between them has the client library's own deadline (30 s, plus
+/// time for the objects it carries). So a publish to a jj-server that never
+/// answers ends within the update's deadline and twice `timeout`. A local
+/// store reads the disk, with no deadline.
 fn publish_locally(
     repo_loader: &RepoLoader,
     operation: &Operation,
     on_heads: bool,
+    timeout: Duration,
 ) -> Result<(), DaemonError> {
+    let on_server = repo_loader.op_heads_store().name() == JJ_SERVER;
     let moved = async {
         let op_heads_store = repo_loader.op_heads_store();
         let _lock = op_heads_store.lock().await?;
         if on_heads {
-            let heads = op_heads_store.get_op_heads().await?;
-            if heads
-                .iter()
-                .any(|head| !operation.parent_ids().contains(head))
-            {
-                return Ok(true);
+            // A deadline that runs out drops only these reads, before the
+            // update: nothing has changed then.
+            let refused = within(on_server, timeout, async {
+                let heads = op_heads_store.get_op_heads().await?;
+                if heads
+                    .iter()
+                    .all(|head| operation.parent_ids().contains(head))
+                {
+                    // No head is or descends from `operation`, as each is
+                    // one of its parents: it isn't published yet.
+                    return Ok(None);
+                }
+                // Published by an earlier attempt whose answer was lost, if
+                // a head is or descends from it; else another client
+                // published first.
+                let published = crate::vfs::flow::published(repo_loader, operation.id()).await?;
+                Ok(Some(!published))
+            })
+            .await?;
+            if let Some(moved) = refused {
+                return Ok(moved);
             }
         }
         op_heads_store
@@ -723,15 +748,14 @@ fn publish_locally(
             .await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(false)
     }
-    .block_on()
-    .map_err(|err| {
+    .block_on();
+    let moved = match moved {
+        Ok(moved) => moved,
         // A local store's I/O errors are the disk's, not jj-server's.
-        if repo_loader.op_heads_store().name() == JJ_SERVER {
-            server_error(&*err, false)
-        } else {
-            DaemonError::internal(err)
-        }
-    })?;
+        Err(err) if !on_server => return Err(DaemonError::internal(err)),
+        Err(_) if is_published_within(repo_loader, operation.id(), timeout) => false,
+        Err(err) => return Err(server_error(&*err, false)),
+    };
     if moved {
         return Err(DaemonError::precondition(
             HEAD_MOVED,
@@ -740,6 +764,47 @@ fn publish_locally(
     }
     Ok(())
 }
+
+/// Whether `id` is published in jj-server (one of `repo_loader`'s
+/// operation heads, or an ancestor of one), as read within `timeout`. False
+/// if that can't be read.
+fn is_published_within(repo_loader: &RepoLoader, id: &OperationId, timeout: Duration) -> bool {
+    within(true, timeout, crate::vfs::flow::published(repo_loader, id))
+        .block_on()
+        .unwrap_or(false)
+}
+
+/// Runs `read`, a read of jj-server, within `timeout` if `on_server`; a
+/// read of a local store runs as it is. A read that runs out of `timeout`
+/// fails with an I/O error of kind `TimedOut`, which [`server_error`] takes
+/// for a jj-server that can't be reached; it is dropped then, and changes
+/// nothing, as it only reads (an RPC that the client library started for it
+/// may run on until its own end).
+///
+/// `read` runs on the caller's thread; the timer runs on jj-server's client
+/// runtime, as the caller may have no Tokio runtime, and ends at `timeout`
+/// whatever `read` does.
+async fn within<T>(
+    on_server: bool,
+    timeout: Duration,
+    read: impl Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
+) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
+    if !on_server {
+        return read.await;
+    }
+    let deadline = jj_server_lib::util::run_on_tokio(async move {
+        tokio::time::sleep(timeout).await;
+        Ok(())
+    });
+    match futures::future::select(std::pin::pin!(read), std::pin::pin!(deadline)).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(_) => Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("jj-server didn't answer within {timeout:?}"),
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +882,18 @@ mod tests {
         assert_server_unavailable(&err);
     }
 
+    /// A jj-server that never answers the publish: it fails within the
+    /// claim's deadline, with `SERVER_UNAVAILABLE`, as jj-server's client
+    /// library reports its deadline as `DEADLINE_EXCEEDED`.
+    #[test]
+    fn test_claim_publish_has_a_deadline() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (claim, operation) = claim_at(hung_server(), temp_dir.path());
+        let err =
+            within_10s(move || claim.publish(&Checked { from: None }, &operation)).unwrap_err();
+        assert_server_unavailable(&err);
+    }
+
     /// A jj-server that refuses connections: `SERVER_UNAVAILABLE`, not an
     /// internal error.
     #[test]
@@ -887,7 +964,7 @@ mod tests {
         let err = server_error(&Status::internal("bug"), false);
         assert_eq!(err.code, tonic::Code::Internal);
         // An error that took the whole deadline and says nothing else, such
-        // as the client library's publish deadline, which it reports as text.
+        // as a claim's own deadline, which it reports as text.
         assert_server_unavailable(&server_error(&*boxed("no answer".into()), true));
         // jj-server's definite answer wins over the elapsed time.
         let err = server_error(&Status::failed_precondition("outdated"), true);
@@ -1060,5 +1137,252 @@ mod tests {
         claim.publish(&their_check, theirs.operation()).unwrap();
         // The retry of ours, with the check it was made with.
         claim.publish(&checked, ours.operation()).unwrap();
+    }
+
+    /// What [`ServerOpHeads`] does with an update of the operation heads.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Update {
+        /// Moves the heads.
+        Apply,
+        /// Moves the heads, then fails: the answer was lost.
+        LoseAnswer,
+        /// Fails, moving nothing.
+        Refuse,
+    }
+
+    /// A local operation-heads store that jj-daemon takes for jj-server's,
+    /// whose updates do as `update` says, and whose reads after the first
+    /// update never answer with `hang_reads`.
+    #[derive(Debug)]
+    struct ServerOpHeads {
+        inner: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+        update: Update,
+        hang_reads: bool,
+        updates: std::sync::atomic::AtomicUsize,
+        /// An operation that another client publishes on the new head right
+        /// after an update that moves the heads, once.
+        built_on: std::sync::Mutex<Option<OperationId>>,
+    }
+
+    #[async_trait::async_trait]
+    impl jj_lib::op_heads_store::OpHeadsStore for ServerOpHeads {
+        fn name(&self) -> &str {
+            JJ_SERVER
+        }
+
+        async fn update_op_heads(
+            &self,
+            old_ids: &[OperationId],
+            new_id: &OperationId,
+        ) -> Result<(), jj_lib::op_heads_store::OpHeadsStoreError> {
+            self.updates
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.update != Update::Refuse {
+                self.inner.update_op_heads(old_ids, new_id).await?;
+                let child = self.built_on.lock().unwrap().take();
+                if let Some(child) = child {
+                    self.inner
+                        .update_op_heads(std::slice::from_ref(new_id), &child)
+                        .await?;
+                }
+            }
+            if self.update == Update::Apply {
+                return Ok(());
+            }
+            Err(jj_lib::op_heads_store::OpHeadsStoreError::Write {
+                new_op_id: new_id.clone(),
+                source: Box::new(tonic_jj_server::Status::deadline_exceeded(
+                    "the publish didn't finish within 30s",
+                )),
+            })
+        }
+
+        async fn get_op_heads(
+            &self,
+        ) -> Result<Vec<OperationId>, jj_lib::op_heads_store::OpHeadsStoreError> {
+            if self.hang_reads && self.updates.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                std::future::pending::<()>().await;
+            }
+            self.inner.get_op_heads().await
+        }
+
+        async fn lock(
+            &self,
+        ) -> Result<
+            Box<dyn jj_lib::op_heads_store::OpHeadsStoreLock + '_>,
+            jj_lib::op_heads_store::OpHeadsStoreError,
+        > {
+            self.inner.lock().await
+        }
+    }
+
+    /// A new local repository whose operation heads are a [`ServerOpHeads`]
+    /// that does `update`, and an operation written on its head but not
+    /// published.
+    fn unpublished_on(
+        dir: &std::path::Path,
+        update: Update,
+        hang_reads: bool,
+    ) -> (RepoLoader, Arc<ServerOpHeads>, Operation) {
+        unpublished_with(dir, |inner| {
+            Arc::new(ServerOpHeads {
+                inner,
+                update,
+                hang_reads,
+                updates: Default::default(),
+                built_on: Default::default(),
+            })
+        })
+    }
+
+    /// A new local repository whose operation heads are `op_heads` of its
+    /// local ones, and an operation written on its head but not published.
+    fn unpublished_with<H: jj_lib::op_heads_store::OpHeadsStore + 'static>(
+        dir: &std::path::Path,
+        op_heads: impl FnOnce(Arc<dyn jj_lib::op_heads_store::OpHeadsStore>) -> Arc<H>,
+    ) -> (RepoLoader, Arc<H>, Operation) {
+        let (workspace, repo) = Workspace::init_simple(&settings(), dir, WorkspaceName::DEFAULT)
+            .block_on()
+            .unwrap();
+        let loader = workspace.repo_loader();
+        let op_heads = op_heads(loader.op_heads_store().clone());
+        let loader = RepoLoader::new(
+            loader.settings().clone(),
+            loader.store().clone(),
+            loader.workspace_store().clone(),
+            loader.op_store().clone(),
+            op_heads.clone(),
+            loader.index_store().clone(),
+            loader.submodule_store().clone(),
+        );
+        let written = repo
+            .start_transaction()
+            .write("unpublished")
+            .block_on()
+            .unwrap()
+            .leave_unpublished();
+        (loader, op_heads, written.operation().clone())
+    }
+
+    /// An operation that another client wrote on `operation`, unpublished.
+    fn child_of(loader: &RepoLoader, operation: &Operation) -> OperationId {
+        let mut child = operation.store_operation().clone();
+        child.parents = vec![operation.id().clone()];
+        child.metadata.description = "another client".to_owned();
+        loader
+            .op_store()
+            .write_operation(&child)
+            .block_on()
+            .unwrap()
+    }
+
+    fn heads(loader: &RepoLoader) -> Vec<OperationId> {
+        loader.op_heads_store().get_op_heads().block_on().unwrap()
+    }
+
+    /// The update moved the heads, but its answer was lost: the operation
+    /// is published, with or without a check of the heads first.
+    #[test]
+    fn test_publish_whose_answer_was_lost_is_published() {
+        for on_heads in [false, true] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let (loader, _, operation) = unpublished_on(temp_dir.path(), Update::LoseAnswer, false);
+            publish_locally(&loader, &operation, on_heads, CLAIM_TIMEOUT).unwrap();
+            assert_eq!(heads(&loader), vec![operation.id().clone()]);
+        }
+    }
+
+    /// The update moved the heads, another client built on the operation,
+    /// and then the update's answer was lost: the operation is published, as
+    /// an ancestor of the head, with or without a check of the heads first.
+    #[test]
+    fn test_publish_whose_answer_was_lost_after_a_child_is_published() {
+        for on_heads in [false, true] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let (loader, op_heads, operation) =
+                unpublished_on(temp_dir.path(), Update::LoseAnswer, false);
+            let child = child_of(&loader, &operation);
+            *op_heads.built_on.lock().unwrap() = Some(child.clone());
+            publish_locally(&loader, &operation, on_heads, CLAIM_TIMEOUT).unwrap();
+            assert_eq!(heads(&loader), vec![child]);
+        }
+    }
+
+    /// The update failed and moved nothing: `SERVER_UNAVAILABLE`, which a
+    /// client may retry.
+    #[test]
+    fn test_publish_that_failed_is_unavailable() {
+        for on_heads in [false, true] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let (loader, _, operation) = unpublished_on(temp_dir.path(), Update::Refuse, false);
+            let err = publish_locally(&loader, &operation, on_heads, CLAIM_TIMEOUT).unwrap_err();
+            assert_server_unavailable(&err);
+            assert_eq!(heads(&loader), operation.parent_ids());
+        }
+    }
+
+    /// The update failed, and jj-server doesn't answer the read of the heads
+    /// after it either: the publish still ends, within the read's deadline.
+    #[test]
+    fn test_publish_reads_the_heads_within_a_deadline() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (loader, _, operation) = unpublished_on(temp_dir.path(), Update::Refuse, true);
+        let err = within_10s(move || {
+            publish_locally(&loader, &operation, false, Duration::from_millis(200))
+        })
+        .unwrap_err();
+        assert_server_unavailable(&err);
+    }
+
+    /// A retry of an operation that an earlier attempt published, and that
+    /// another client has built on since: published, not refused as moved,
+    /// and without another update.
+    #[test]
+    fn test_publish_on_heads_again_after_a_child_is_published() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (loader, op_heads, operation) = unpublished_on(temp_dir.path(), Update::Apply, false);
+        let child = child_of(&loader, &operation);
+        *op_heads.built_on.lock().unwrap() = Some(child.clone());
+        publish_on_heads(&loader, &operation).unwrap();
+        publish_on_heads(&loader, &operation).unwrap();
+        assert_eq!(
+            op_heads.updates.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(heads(&loader), vec![child]);
+    }
+
+    /// A jj-server that never answers the read of the heads before a publish
+    /// on them: the publish still ends, within the deadlines of that read and
+    /// of the one after the error, with `SERVER_UNAVAILABLE`.
+    #[test]
+    fn test_publish_on_heads_reads_the_heads_within_a_deadline() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (loader, _, operation) = unpublished_with(temp_dir.path(), |_| {
+            Arc::new(JjServerOpHeadsStore::new(
+                "repo".to_owned(),
+                format!("http://{}", hung_server()),
+            ))
+        });
+        let err = within_10s(move || {
+            publish_locally(&loader, &operation, true, Duration::from_millis(200))
+        })
+        .unwrap_err();
+        assert_server_unavailable(&err);
+    }
+
+    /// A retry of an operation that an earlier attempt published: published,
+    /// not refused as moved, and without another update.
+    #[test]
+    fn test_publish_on_heads_again_is_published() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (loader, op_heads, operation) = unpublished_on(temp_dir.path(), Update::Apply, false);
+        publish_on_heads(&loader, &operation).unwrap();
+        publish_on_heads(&loader, &operation).unwrap();
+        assert_eq!(
+            op_heads.updates.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(heads(&loader), vec![operation.id().clone()]);
     }
 }

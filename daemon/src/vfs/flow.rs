@@ -1095,29 +1095,34 @@ fn is_published(
     repo_loader: &jj_lib::repo::RepoLoader,
     id: &OperationId,
 ) -> Result<bool, DaemonError> {
-    async {
-        match repo_loader.load_operation(id).await {
-            Err(OpStoreError::ObjectNotFound { .. }) => return Ok(false),
-            Err(err) => return Err(err.into()),
-            Ok(_) => {}
-        }
-        let heads = repo_loader.op_heads_store().get_op_heads().await?;
-        for head in heads {
-            let head = repo_loader.load_operation(&head).await?;
-            if super::fetch::descends_from(&head, id).await?.0 {
-                return Ok(true);
-            }
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(false)
-    }
-    .block_on()
-    .map_err(|err| {
+    published(repo_loader, id).block_on().map_err(|err| {
         DaemonError::internal(format!(
             "Cannot tell whether operation {} is published: {}",
             id.hex(),
             error_chain(err.as_ref())
         ))
     })
+}
+
+/// [`is_published`], as a future, with the store's error: for callers that
+/// bound the reads with a deadline of their own.
+pub(crate) async fn published(
+    repo_loader: &jj_lib::repo::RepoLoader,
+    id: &OperationId,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    match repo_loader.load_operation(id).await {
+        Err(OpStoreError::ObjectNotFound { .. }) => return Ok(false),
+        Err(err) => return Err(err.into()),
+        Ok(_) => {}
+    }
+    let heads = repo_loader.op_heads_store().get_op_heads().await?;
+    for head in heads {
+        let head = repo_loader.load_operation(&head).await?;
+        if super::fetch::descends_from(&head, id).await?.0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `err` and its sources, joined with ": ".
