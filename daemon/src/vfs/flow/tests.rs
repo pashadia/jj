@@ -1312,6 +1312,51 @@ async fn test_another_jjfsd_reporting_the_same_changes_makes_no_conflict() {
     jjfsd.expect_no_request().await;
 }
 
+/// A background snapshot O edits the tracked file `a`, and its checkout answer
+/// is lost. Another jjfsd process (another instance id) attaches on the old
+/// tree and reports `a` as deleted. Nothing tells whether the user deleted it
+/// knowing the edit, so `a` is a conflict that still has the edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_another_jjfsd_deleting_an_edited_file_keeps_the_edit_in_a_conflict() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let old_root = ScriptedJjfsd::listed_root(&harness).await;
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, old_root.clone(), ONE)
+        .await
+        .unwrap();
+    let snapshot = harness.snapshot();
+    let entries = vec![written(&mut jjfsd, "a", b"edited\n").await];
+    answer_snapshot(&mut jjfsd, 1, entries).await;
+    let ToJjfsd::CheckoutRequest(_) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(&harness, old_root, TWO)
+        .await
+        .expect("the attach was refused");
+    assert_eq!(
+        served_text(&harness.wc_commit().tree(), "a"),
+        "edited\n",
+        "O is merged at the attach"
+    );
+    let entries = vec![changed("a", Kind::Deleted(Default::default()))];
+    let result = snapshot_reporting_entries_once(&harness, &mut jjfsd, entries).await;
+    assert!(result.is_ok(), "{:?}", result.err());
+    let tree = harness.wc_commit().tree();
+    assert!(
+        tree.has_conflict(),
+        "the edit of `a` or its deletion is lost"
+    );
+    let text = served_text(&tree, "a");
+    assert!(text.contains("edited"), "O's edit is lost: {text}");
+    until_recorded_at_head(&harness).await;
+    assert_eq!(jjfsd.root, root_of(&tree), "the mount shows @");
+    jjfsd.expect_no_request().await;
+}
+
 /// Without an instance id on either side (a jjfsd older than the field, or
 /// a record written before jj-daemon kept it), the entries decide: jjfsd
 /// still holds O's writes if they cover every path O changed.
