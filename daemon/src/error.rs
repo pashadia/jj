@@ -410,9 +410,10 @@ fn plain_text(formatted: &FormattedText) -> String {
 
 /// `recorded` as spans of text under their labels, final newline included,
 /// as stock jj replays it after "Hint: ". None if its spans would hold more
-/// than [`MAX_FORMATTED_HINTS_BYTES`] of labels and content: each span
-/// carries a copy of every label around it, so a few long labels around many
-/// short spans would otherwise take far more memory than the hint itself.
+/// than [`MAX_FORMATTED_HINTS_BYTES`] of labels and content, each label
+/// counting one byte more than its length: each span carries a copy of every
+/// label around it, so a few long labels around many short spans would
+/// otherwise take far more memory than the hint itself.
 fn formatted_text(recorded: &jj_cli::formatter::FormatRecorder) -> Option<FormattedText> {
     let mut spans = SpanRecorder::default();
     recorded
@@ -433,7 +434,8 @@ struct SpanRecorder {
     /// Text written under `labels` and not yet in `spans`.
     text: Vec<u8>,
     spans: Vec<FormattedSpan>,
-    /// The labels and content in `spans`, in bytes.
+    /// The labels and content in `spans`, in bytes, each label counting one
+    /// byte more than its length.
     span_bytes: usize,
     /// Set once the spans would be over [`MAX_FORMATTED_HINTS_BYTES`]: then
     /// nothing more is recorded, and the spans are dropped.
@@ -1028,6 +1030,18 @@ mod tests {
         assert!(!recorded("commit", MAX_FORMATTED_HINTS_BYTES - 6));
         assert!(recorded("", MAX_FORMATTED_HINTS_BYTES - 1));
         assert!(!recorded("", MAX_FORMATTED_HINTS_BYTES));
+
+        // Closing a label gives back what opening it took: one byte under an
+        // empty label, then the rest with none, is exactly the limit.
+        let mut command_error = jj_cli::command_error::user_error("failed");
+        command_error.add_formatted_hint_with(|f| {
+            f.push_label("");
+            write!(f, "x")?;
+            f.pop_label();
+            write!(f, "{}", "x".repeat(MAX_FORMATTED_HINTS_BYTES - 2))
+        });
+        let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        assert_eq!(err.formatted_hints.len(), 1);
     }
 
     /// Without a formatted hint, there is no `FormattedHints`.
