@@ -152,14 +152,55 @@ fn run(
     ))
 }
 
+/// The hint for a jj-daemon that is older than jj.
+const OLDER_DAEMON_HINT: &str =
+    "jj-daemon is older than jj. Restart or upgrade it, or ask whoever runs it on this machine.";
+
 /// Maps a client error to jj's error categories.
 #[cfg_attr(not(unix), expect(dead_code))]
 fn client_error(err: ClientError) -> CommandError {
+    daemon_error(err, None)
+}
+
+/// [`client_error`], with jj-daemon's build (`jj_version` of its
+/// `CheckCompatibility` answer) if jj got that far.
+#[cfg_attr(not(unix), expect(dead_code))]
+fn daemon_error(err: ClientError, daemon_build: Option<&str>) -> CommandError {
+    // UNIMPLEMENTED that isn't jj-daemon's own error (it sends those with
+    // its `ErrorInfo`): gRPC's answer to a request that jj-daemon's build
+    // doesn't have, so it is older than jj.
+    let request_unknown = matches!(&err, ClientError::Status(status)
+        if status.code() == tonic::Code::Unimplemented)
+        && err.reason().is_none();
     match err {
         ClientError::Unavailable { .. } => user_error(err).hinted(
             "jj doesn't start jj-daemon. Start it, or ask whoever runs it on this machine.",
         ),
-        ClientError::Untrusted { .. } | ClientError::IncompatibleProtocol { .. } => user_error(err),
+        ClientError::Untrusted { .. } => user_error(err),
+        ClientError::IncompatibleProtocol { .. } => {
+            let hint = match err.daemon_is_older() {
+                Some(true) => OLDER_DAEMON_HINT,
+                Some(false) => {
+                    "jj is older than jj-daemon. Upgrade jj to the version of jj-daemon, or ask \
+                     whoever runs jj-daemon on this machine which jj to use."
+                }
+                None => "Use a jj and a jj-daemon of the same version.",
+            };
+            user_error(err).hinted(hint)
+        }
+        ClientError::Status(status) if request_unknown => {
+            let daemon = daemon_build.map(jj_cli_lib::daemon_name);
+            // gRPC's own UNIMPLEMENTED says nothing: tonic answers a service
+            // the server doesn't have with an empty message, and a method it
+            // doesn't have with no message at all. Say what's missing.
+            let message = match (status.message(), daemon) {
+                ("", Some(daemon)) => format!("{daemon} doesn't have this request"),
+                ("", None) => "This jj-daemon doesn't have this request".to_owned(),
+                (message, Some(daemon)) => format!("Not supported by {daemon}: {message}"),
+                (message, None) => format!("Not supported by this jj-daemon: {message}"),
+            };
+            user_error(message).hinted(OLDER_DAEMON_HINT)
+        }
         // The README's advice after an upgrade: jj-daemon runs in the
         // foreground, so it is restarted by whoever started it.
         ClientError::MissingCapability { .. } => user_error(err).hinted(

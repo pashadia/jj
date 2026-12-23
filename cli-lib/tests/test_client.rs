@@ -267,8 +267,12 @@ async fn test_different_major_version_refuses() {
     );
     assert_eq!(
         err.to_string(),
-        "jj speaks protocol v1alpha, but jj-daemon speaks protocol v2"
+        format!(
+            "jj {} speaks protocol v1alpha, but jj-daemon 0.47.1 speaks protocol v2",
+            env!("CARGO_PKG_VERSION")
+        )
     );
+    assert_eq!(err.daemon_is_older(), Some(false));
 }
 
 #[tokio::test]
