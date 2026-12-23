@@ -498,8 +498,9 @@ mod tests {
         assert_eq!(err.hints, ["Internal hint"]);
     }
 
-    /// Config and CLI errors are user errors, as in stock jj: they get
-    /// `INVALID_ARGUMENT`, which the client reports with exit code 1.
+    /// Config and CLI errors are not internal errors: they get
+    /// `INVALID_ARGUMENT`, which the client reports as a user error, not as
+    /// an internal one with exit code 255.
     #[test]
     fn test_from_command_error_config_and_cli_kinds() {
         use jj_cli::command_error::cli_error;
