@@ -1448,6 +1448,27 @@ fn test_error_describe_editor_immutable() {
     "#);
 }
 
+/// With colour on, the hint's commit summary is coloured as in stock jj:
+/// jj-daemon sends the hint with its labels, and jj colours them.
+#[test]
+fn test_error_describe_immutable_in_colour() {
+    let contract = contract_with_history();
+    let config = r#"revset-aliases."immutable_heads()"="@-""#;
+    insta::assert_snapshot!(
+        contract.run(&["--color=always", "--config", config, "describe", "-m", "changed", "@-"]), @r#"
+    ------- stderr -------
+    [1m[38;5;1mError: [39mCommit 8466042fe903 is immutable[0m
+    [1m[38;5;6mHint: [0m[39mCould not modify commit: [1m[38;5;5mq[0m[38;5;8mpvuntsm[39m [1m[38;5;4m8[0m[38;5;8m466042f[39m first[39m
+    [1m[38;5;6mHint: [0m[39mImmutable commits are used to protect shared history.[39m
+    [1m[38;5;6mHint: [0m[39mFor more information, see:[39m
+    [39m      - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits[39m
+    [39m      - `jj help -k config`, "Set of immutable commits"[39m
+    [1m[38;5;6mHint: [0m[39mThis operation would rewrite 1 immutable commits.[39m
+    [EOF]
+    [exit status: 1]
+    "#);
+}
+
 fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<_> = text.lines().collect();
     lines[lines.len().saturating_sub(count)..].join("\n")

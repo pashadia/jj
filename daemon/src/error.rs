@@ -21,6 +21,10 @@ use std::iter;
 use jj_cli::command_error::CommandError;
 use jj_cli::command_error::CommandErrorKind;
 use jj_cli::command_error::ErrorHint;
+use jj_cli::formatter::Formatter;
+use jj_daemon_api::v1alpha::FormattedSpan;
+use jj_daemon_api::v1alpha::FormattedText;
+use jj_daemon_api::v1alpha::formatted_span;
 use jj_lib::revset::RevsetParseError;
 
 /// An error with a gRPC code and an `ErrorInfo`-style reason.
@@ -37,6 +41,10 @@ pub struct DaemonError {
     pub sources: Vec<String>,
     /// jj's hints, as jj would print them after "Hint: " (`google.rpc.Help`).
     pub hints: Vec<String>,
+    /// The labels of those `hints` that stock jj formats (`FormattedHints`),
+    /// each matched to its hint by its text, so that adding or reordering
+    /// plain hints keeps them.
+    pub formatted_hints: Vec<FormattedText>,
 }
 
 impl DaemonError {
@@ -48,6 +56,7 @@ impl DaemonError {
             message: message.to_string(),
             sources: vec![],
             hints: vec![],
+            formatted_hints: vec![],
         }
     }
 
@@ -66,12 +75,25 @@ impl DaemonError {
         let sources = iter::successors(err.error.source(), |&err| err.source())
             .map(|err| err.to_string())
             .collect();
-        let hints = hint_texts(&err.hints);
-        Self {
+        let mut daemon_err = Self {
             sources,
-            hints,
             ..Self::new(code, reason, &err.error)
-        }
+        };
+        daemon_err.set_hints(&err.hints);
+        daemon_err
+    }
+
+    /// Replaces the error's hints with stock jj's `hints`, keeping the
+    /// labels of the formatted ones.
+    pub fn set_hints(&mut self, hints: &[ErrorHint]) {
+        self.hints = hint_texts(hints);
+        self.formatted_hints = hints
+            .iter()
+            .filter_map(|hint| match hint {
+                ErrorHint::PlainText(_) => None,
+                ErrorHint::Formatted(recorded) => Some(formatted_text(recorded)),
+            })
+            .collect();
     }
 
     /// A config value that can't be read (missing, or of the wrong type),
@@ -309,12 +331,137 @@ impl DaemonError {
                 type_url: "type.googleapis.com/google.rpc.Help".to_owned(),
                 value: help.encode_to_vec(),
             });
+            if let Some(formatted) = self.formatted_hints_detail() {
+                details.push(prost_types::Any {
+                    type_url: "type.googleapis.com/jj.daemon.v1alpha.FormattedHints".to_owned(),
+                    value: formatted.encode_to_vec(),
+                });
+            }
         }
         rpc::Status {
             code: self.code as i32,
             message: self.message.clone(),
             details,
         }
+    }
+}
+
+impl DaemonError {
+    /// `FormattedHints` for `hints`: for each hint, the formatted hint with
+    /// the same text, or no spans for a plain one. None if no hint is
+    /// formatted.
+    fn formatted_hints_detail(&self) -> Option<jj_daemon_api::v1alpha::FormattedHints> {
+        let mut found = false;
+        let hints = self
+            .hints
+            .iter()
+            .map(|hint| {
+                let formatted = self
+                    .formatted_hints
+                    .iter()
+                    .find(|formatted| plain_text(formatted) == *hint);
+                found |= formatted.is_some();
+                formatted.cloned().unwrap_or_default()
+            })
+            .collect();
+        found.then_some(jj_daemon_api::v1alpha::FormattedHints { hints })
+    }
+}
+
+/// The text of `formatted` as [`hint_texts`] gives it: without labels or
+/// escapes, and without its final newline.
+fn plain_text(formatted: &FormattedText) -> String {
+    let text: String = formatted
+        .spans
+        .iter()
+        .filter_map(|span| match &span.content {
+            Some(formatted_span::Content::Text(text)) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    text.strip_suffix('\n').unwrap_or(&text).to_owned()
+}
+
+/// `recorded` as spans of text under their labels, final newline included,
+/// as stock jj replays it after "Hint: ".
+fn formatted_text(recorded: &jj_cli::formatter::FormatRecorder) -> FormattedText {
+    let mut spans = SpanRecorder::default();
+    recorded
+        .replay(&mut spans)
+        .expect("replay() into memory should never fail");
+    spans.end_text();
+    FormattedText { spans: spans.spans }
+}
+
+/// A formatter that records what is written into it as `FormattedSpan`s.
+#[derive(Default)]
+struct SpanRecorder {
+    labels: Vec<String>,
+    /// Text written under `labels` and not yet in `spans`.
+    text: Vec<u8>,
+    spans: Vec<FormattedSpan>,
+}
+
+impl SpanRecorder {
+    /// Ends the text written under the current labels: a span.
+    fn end_text(&mut self) {
+        if !self.text.is_empty() {
+            let text = String::from_utf8_lossy(&std::mem::take(&mut self.text)).into_owned();
+            self.spans.push(FormattedSpan {
+                labels: self.labels.clone(),
+                content: Some(formatted_span::Content::Text(text)),
+            });
+        }
+    }
+}
+
+impl std::io::Write for SpanRecorder {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.text.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Where a [`SpanRecorder`]'s raw escape sequences go.
+struct RawEscape<'a>(&'a mut SpanRecorder);
+
+impl std::io::Write for RawEscape<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let recorder = &mut *self.0;
+        recorder.spans.push(FormattedSpan {
+            labels: recorder.labels.clone(),
+            content: Some(formatted_span::Content::RawEscape(data.to_vec())),
+        });
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Formatter for SpanRecorder {
+    fn raw(&mut self) -> std::io::Result<Box<dyn std::io::Write + '_>> {
+        self.end_text();
+        Ok(Box::new(RawEscape(self)))
+    }
+
+    fn push_label(&mut self, label: &str) {
+        self.end_text();
+        self.labels.push(label.to_owned());
+    }
+
+    fn pop_label(&mut self) {
+        self.end_text();
+        self.labels.pop();
+    }
+
+    fn maybe_color(&self) -> bool {
+        true
     }
 }
 
@@ -611,6 +758,91 @@ mod tests {
             detail_types(&status),
             ["google.rpc.ErrorInfo", "google.rpc.Help"]
         );
+    }
+
+    /// A formatted hint keeps its labels, text and final newline; a plain
+    /// hint among them has no spans. `FormattedHints` follows `Help`.
+    #[test]
+    fn test_formatted_hints() {
+        use std::io::Write as _;
+        let mut command_error = jj_cli::command_error::user_error("failed");
+        command_error.add_hint("Plain hint");
+        command_error.add_formatted_hint_with(|f| {
+            write!(f, "Commit: ")?;
+            f.push_label("commit");
+            f.push_label("change_id");
+            write!(f, "abc")?;
+            f.pop_label();
+            write!(f, " ")?;
+            f.raw()?.write_all(b"\x1b]8;;url\x1b\\")?;
+            f.pop_label();
+            writeln!(f, "end")
+        });
+        let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+        assert_eq!(err.hints, ["Plain hint", "Commit: abc end"]);
+        let status = tonic::Status::from(err.clone());
+        assert_eq!(
+            detail_types(&status),
+            [
+                "google.rpc.ErrorInfo",
+                "google.rpc.Help",
+                "jj.daemon.v1alpha.FormattedHints",
+            ]
+        );
+        let formatted = jj_cli_lib::error_formatted_hints(&status);
+        let text = |labels: &[&str], text: &str| FormattedSpan {
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+            content: Some(formatted_span::Content::Text(text.to_owned())),
+        };
+        assert_eq!(
+            formatted,
+            [
+                FormattedText { spans: vec![] },
+                FormattedText {
+                    spans: vec![
+                        text(&[], "Commit: "),
+                        text(&["commit", "change_id"], "abc"),
+                        text(&["commit"], " "),
+                        FormattedSpan {
+                            labels: vec!["commit".to_owned()],
+                            content: Some(formatted_span::Content::RawEscape(
+                                b"\x1b]8;;url\x1b\\".to_vec()
+                            )),
+                        },
+                        text(&[], "end\n"),
+                    ],
+                },
+            ]
+        );
+        // The same in a transaction's recorded error.
+        let recorded = jj_cli_lib::transaction_error_status(err.to_rpc_status());
+        assert_eq!(jj_cli_lib::error_formatted_hints(&recorded), formatted);
+
+        // A plain hint added later doesn't move the formatted one's labels
+        // to another hint.
+        let mut err = err;
+        err.hints.insert(0, "Added hint".to_owned());
+        let moved = jj_cli_lib::error_formatted_hints(&tonic::Status::from(err));
+        assert_eq!(moved.len(), 3);
+        assert!(moved[0].spans.is_empty());
+        assert!(moved[1].spans.is_empty());
+        assert_eq!(moved[2], formatted[1]);
+    }
+
+    /// Without a formatted hint, there is no `FormattedHints`.
+    #[test]
+    fn test_no_formatted_hints_without_a_formatted_hint() {
+        let mut command_error = jj_cli::command_error::user_error("failed");
+        command_error.add_hint("Plain hint");
+        let status = tonic::Status::from(DaemonError::from_command_error(
+            "SOME_REASON",
+            &command_error,
+        ));
+        assert_eq!(
+            detail_types(&status),
+            ["google.rpc.ErrorInfo", "google.rpc.Help"]
+        );
+        assert!(jj_cli_lib::error_formatted_hints(&status).is_empty());
     }
 
     /// Any other store error stays internal, now with its cause chain.

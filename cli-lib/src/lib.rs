@@ -192,6 +192,16 @@ pub fn error_hints(status: &tonic::Status) -> Vec<String> {
         .collect()
 }
 
+/// jj's hints for jj-daemon's error with their labels (its
+/// `FormattedHints`): one entry per hint of [`error_hints`], in the same
+/// order, with no spans for a hint that has no labels. Empty if jj-daemon
+/// sent none.
+pub fn error_formatted_hints(status: &tonic::Status) -> Vec<v1alpha::FormattedText> {
+    status_details::<v1alpha::FormattedHints>(status, "jj.daemon.v1alpha.FormattedHints")
+        .flat_map(|formatted| formatted.hints)
+        .collect()
+}
+
 /// The error that a failed transaction carries (`Transaction.error`), as a
 /// `tonic::Status` with its details, so that `error_sources` and
 /// `error_hints` read it like any other error.

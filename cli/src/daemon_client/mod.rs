@@ -26,6 +26,7 @@ mod telemetry;
 mod thin;
 
 use std::env;
+use std::io::Write as _;
 use std::path::Path;
 
 use jj_cli_lib::ClientError;
@@ -34,12 +35,15 @@ use jj_cli_lib::discovery::DaemonWorkspace;
 
 use crate::command_error::BROKEN_PIPE_EXIT_CODE;
 use crate::command_error::CommandError;
+use crate::command_error::ErrorHint;
 use crate::command_error::config_error;
 use crate::command_error::handle_command_result;
 use crate::command_error::internal_error;
 use crate::command_error::user_error;
 use crate::config::config_from_environment;
 use crate::config::default_config_layers;
+use crate::formatter::FormatRecorder;
+use crate::formatter::Formatter as _;
 use crate::ui::Ui;
 
 /// Runs the command if the workspace it is for is a jj-daemon workspace, and
@@ -271,8 +275,52 @@ pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
         }
         _ => internal_error(error),
     };
-    err.extend_hints(jj_cli_lib::error_hints(status));
+    err.hints.extend(error_hints(status));
     err
+}
+
+/// jj-daemon's hints in `status`, with their labels where jj-daemon sent
+/// them (`FormattedHints`), so that stock jj's printing colours them as it
+/// colours its own.
+fn error_hints(status: &tonic::Status) -> Vec<ErrorHint> {
+    let texts = jj_cli_lib::error_hints(status);
+    let formatted = jj_cli_lib::error_formatted_hints(status);
+    if formatted.len() != texts.len() {
+        return texts.into_iter().map(ErrorHint::PlainText).collect();
+    }
+    texts
+        .into_iter()
+        .zip(formatted)
+        .map(|(text, formatted)| {
+            if formatted.spans.is_empty() {
+                ErrorHint::PlainText(text)
+            } else {
+                ErrorHint::Formatted(format_recorder(&formatted))
+            }
+        })
+        .collect()
+}
+
+/// `text` recorded as jj-daemon's formatter wrote it: each span under its
+/// labels.
+fn format_recorder(text: &jj_daemon_api::v1alpha::FormattedText) -> FormatRecorder {
+    use jj_daemon_api::v1alpha::formatted_span::Content;
+    let mut recorder = FormatRecorder::new(true);
+    for span in &text.spans {
+        for label in &span.labels {
+            recorder.push_label(label);
+        }
+        // Writes into memory don't fail.
+        match &span.content {
+            Some(Content::Text(text)) => recorder.write_all(text.as_bytes()).unwrap(),
+            Some(Content::RawEscape(raw)) => recorder.raw().unwrap().write_all(raw).unwrap(),
+            None => {}
+        }
+        for _ in &span.labels {
+            recorder.pop_label();
+        }
+    }
+    recorder
 }
 
 /// jj-daemon's error in `status`, with its cause chain.
@@ -321,7 +369,6 @@ mod tests {
 
     use super::*;
     use crate::command_error::CommandErrorKind;
-    use crate::command_error::ErrorHint;
 
     #[test]
     fn test_commands_that_need_no_repository() {
@@ -413,6 +460,83 @@ mod tests {
                 ErrorHint::Formatted(_) => panic!("unexpected formatted hint"),
             })
             .collect()
+    }
+
+    /// jj-daemon's hints with their labels become formatted hints, which
+    /// stock jj's printing colours; a hint without spans stays plain text.
+    /// If the two lists don't match, every hint is plain text.
+    #[test]
+    fn test_formatted_hints_from_jj_daemon() {
+        use jj_daemon_api::v1alpha;
+        use jj_daemon_api::v1alpha::formatted_span::Content;
+        let span = |labels: &[&str], content| v1alpha::FormattedSpan {
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+            content: Some(content),
+        };
+        let formatted = v1alpha::FormattedText {
+            spans: vec![
+                span(&[], Content::Text("Commit: ".to_owned())),
+                span(&["commit", "change_id"], Content::Text("abc".to_owned())),
+                span(&["commit"], Content::RawEscape(b"<raw>".to_vec())),
+                span(&[], Content::Text(" end\n".to_owned())),
+            ],
+        };
+        let status_with = |formatted_hints: Vec<v1alpha::FormattedText>| {
+            let help = rpc::Help {
+                links: ["Plain hint", "Commit: abc end"]
+                    .map(|text| rpc::help::Link {
+                        description: text.to_owned(),
+                        url: String::new(),
+                    })
+                    .to_vec(),
+            };
+            let any = |type_name: &str, value: Vec<u8>| prost_types::Any {
+                type_url: format!("type.googleapis.com/{type_name}"),
+                value,
+            };
+            let formatted_hints = v1alpha::FormattedHints {
+                hints: formatted_hints,
+            };
+            jj_cli_lib::transaction_error_status(rpc::Status {
+                code: tonic::Code::InvalidArgument as i32,
+                message: "message".to_owned(),
+                details: vec![
+                    any("google.rpc.Help", help.encode_to_vec()),
+                    any(
+                        "jj.daemon.v1alpha.FormattedHints",
+                        formatted_hints.encode_to_vec(),
+                    ),
+                ],
+            })
+        };
+
+        let hints = error_hints(&status_with(vec![
+            v1alpha::FormattedText::default(),
+            formatted.clone(),
+        ]));
+        assert!(matches!(&hints[0], ErrorHint::PlainText(text) if text == "Plain hint"));
+        let ErrorHint::Formatted(recorded) = &hints[1] else {
+            panic!("{hints:?}");
+        };
+        // Replayed with colours in debug mode, which shows the labels.
+        let mut output = vec![];
+        let mut formatter =
+            crate::formatter::ColorFormatter::new(&mut output, Default::default(), true);
+        recorded.replay(&mut formatter).unwrap();
+        drop(formatter);
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Commit: <<commit change_id::abc>><<commit::<raw>>> end\n"
+        );
+
+        // One entry missing: the labels can't be matched to the hints.
+        let hints = error_hints(&status_with(vec![formatted]));
+        assert!(
+            hints
+                .iter()
+                .all(|hint| matches!(hint, ErrorHint::PlainText(_))),
+            "{hints:?}"
+        );
     }
 
     /// A checkout that jjfsd failed or whose answer was lost is the user's
