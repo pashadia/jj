@@ -2478,9 +2478,8 @@ fn tree_contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 /// nothing, in the workspace or in jj-daemon's repository.
 ///
 /// Commands that don't open it still work, as they do outside any repository:
-/// help, `config path --user`, and `config set --repo`, which only gives the
-/// workspace a `.jj/repo/config-id` and writes the user's per-repository
-/// config. jj-daemon reads neither.
+/// help, `config path --user`, and `config set --repo`, which adds only
+/// `.jj/repo/config-id` to the workspace. jj-daemon doesn't read it.
 #[test]
 fn test_stock_jj_refuses_the_daemon_repository() {
     use jj_lib::default_backend_factories::default_backend_factories;
