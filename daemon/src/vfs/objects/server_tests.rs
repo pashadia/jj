@@ -2509,6 +2509,8 @@ fn serving_all(contents: &[&[u8]]) -> (FakeServer, Vec<FileId>) {
 
 /// A download that finds the disk full removes the least recently used
 /// cached files, enough for the file's known size, and downloads it again.
+/// The real disk has room before the download, so nothing is removed then:
+/// as when another download takes the space first.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_full_disk_evicts_the_least_recently_used_file() {
     let (a, b, c) = (content_of(2000), content_of(1000), content_of(1500));
@@ -2531,6 +2533,37 @@ async fn test_a_full_disk_evicts_the_least_recently_used_file() {
         Some((State::Ready, 0, false))
     );
     assert_eq!(fixture.calls(), 4);
+    assert_eq!(fixture.files_on_disk(), (vec![], 2));
+}
+
+/// With the file's size known and less free space on the disk, the download
+/// removes the least recently used cached files before its first byte,
+/// enough for the difference, and downloads the file once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_nearly_full_disk_evicts_before_a_download_of_known_size() {
+    let (a, b, c) = (content_of(2000), content_of(1000), content_of(1500));
+    let (fake, ids) = serving_all(&[&a, &b, &c]);
+    let fixture = Fixture::new(fake).await;
+    for (id, content) in [(&ids[0], &a), (&ids[1], &b)] {
+        let read = read_through_daemon(&fixture.source(id), 0, None).await;
+        assert_eq!(read.unwrap(), *content);
+    }
+    // 1000 bytes free for a file of 1500.
+    fixture.cache.set_disk_bytes(4000);
+    fixture.cache.set_disk_reports_free();
+    let daemon = fixture.harness.daemon();
+    daemon.vfs.cache_size(ids[2].clone(), c.len() as u64);
+    let calls = fixture.calls();
+
+    let read = read_through_daemon(&fixture.source(&ids[2]), 0, None).await;
+
+    assert_eq!(read.unwrap(), c);
+    assert_eq!(fixture.calls() - calls, 1);
+    assert_eq!(fixture.cache.entry(&fixture.key(&ids[0])), None);
+    assert_eq!(
+        fixture.cache.entry(&fixture.key(&ids[1])),
+        Some((State::Ready, 0, false))
+    );
     assert_eq!(fixture.files_on_disk(), (vec![], 2));
 }
 

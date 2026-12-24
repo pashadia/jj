@@ -761,12 +761,18 @@ async fn restart(download: &Download, file: &mut tokio::fs::File) -> Result<(), 
 /// [`server_download`], once more from the start if the disk was full and
 /// removing cached files that no request pins freed some bytes: enough for
 /// the file if its size is known, else every such file. Only the first full
-/// disk of a download removes files.
+/// disk of a download removes files. With the size known, first removes
+/// cached files if the disk has less free space than the file needs.
 async fn server_download_evicting(
     download: &mut Download,
     file: &mut tokio::fs::File,
     source: &Source,
 ) -> Result<u64, Failure> {
+    if download.size().is_some() {
+        tokio::task::spawn_blocking(download.make_space())
+            .await
+            .ok();
+    }
     let status = match server_download(download, file, source).await {
         Err(Failure::Full(status)) => status,
         result => return result,
