@@ -66,7 +66,9 @@
 //! cannot fit is transient. A start removes files over the budget.
 //!
 //! A download that finds the disk full removes cached files that no request
-//! pins, least recently used first, and starts over once.
+//! pins, least recently used first, and starts over once. A download whose
+//! size is known removes them before its first byte, if the disk has less
+//! free space than the file needs.
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -372,6 +374,10 @@ pub(crate) struct ContentCache {
     /// for tests of a full disk: see [`Download::test_disk`].
     #[cfg(test)]
     disk_bytes: AtomicU64,
+    /// Whether [`Self::free_bytes`] gives the free bytes of the test's disk
+    /// (see `disk_bytes`) rather than of the real one.
+    #[cfg(test)]
+    disk_reports_free: AtomicBool,
 }
 
 /// A file ready to be read, pinned until this is dropped.
@@ -556,6 +562,8 @@ impl ContentCache {
             has_trash,
             #[cfg(test)]
             disk_bytes: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            disk_reports_free: AtomicBool::new(false),
         })
     }
 
@@ -640,6 +648,13 @@ impl ContentCache {
     #[cfg(test)]
     pub(crate) fn set_disk_bytes(&self, bytes: u64) {
         self.disk_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Makes the free space seen before a download that of the test's disk
+    /// (see [`Self::set_disk_bytes`]), not the real disk's.
+    #[cfg(test)]
+    pub(crate) fn set_disk_reports_free(&self) {
+        self.disk_reports_free.store(true, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -961,6 +976,32 @@ impl ContentCache {
             }
         }
         (freed, trashed)
+    }
+
+    /// The bytes free for this user on the disk of `tmp/`. Blocks.
+    fn free_bytes(&self) -> io::Result<u64> {
+        #[cfg(test)]
+        if self.disk_reports_free.load(Ordering::Relaxed) {
+            let disk = self.disk_bytes.load(Ordering::Relaxed);
+            return Ok(disk.saturating_sub(self.lock().used));
+        }
+        let stat = rustix::fs::statvfs(self.root.join("tmp"))?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+
+    /// Before a download of `size` bytes: if the disk has less free space,
+    /// removes cached files as for a full disk (see
+    /// [`Self::evict_for_full_disk`]), enough for the difference, so that the
+    /// download doesn't fail near its end and start over. If the free space
+    /// can't be read, removes nothing: a full disk is then found by the
+    /// download's writes, as for a file whose size is unknown. Blocks.
+    fn make_space(&self, size: u64) {
+        let Ok(free) = self.free_bytes() else {
+            return;
+        };
+        if free < size {
+            self.evict_for_full_disk(Some(size - free));
+        }
     }
 
     fn pin(self: &Arc<Self>, key: &Key, shared: &Arc<Shared>) -> Pin {
@@ -1319,6 +1360,20 @@ impl Download {
                 cache.evict_for_full_disk(size)
             } else {
                 (0, false)
+            }
+        }
+    }
+
+    /// What removes cached files before the download starts, if its size is
+    /// known and the disk has less free space (see
+    /// [`ContentCache::make_space`]), to run on the blocking pool. Another
+    /// download may take the space first: a full disk then still removes
+    /// files once (see [`Self::evict_for_full_disk`]).
+    pub(crate) fn make_space(&self) -> impl FnOnce() + Send + use<> {
+        let (cache, size) = (self.cache.clone(), self.size);
+        move || {
+            if let Some(size) = size {
+                cache.make_space(size);
             }
         }
     }
