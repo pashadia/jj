@@ -1448,6 +1448,138 @@ fn test_error_describe_editor_immutable() {
     "#);
 }
 
+/// With colour on, the hint's commit summary is coloured as in stock jj:
+/// jj-daemon sends the hint with its labels, and jj colours them.
+#[test]
+fn test_error_describe_immutable_in_colour() {
+    let contract = contract_with_history();
+    let config = r#"revset-aliases."immutable_heads()"="@-""#;
+    insta::assert_snapshot!(
+        contract.run(&["--color=always", "--config", config, "describe", "-m", "changed", "@-"]), @r#"
+    ------- stderr -------
+    [1m[38;5;1mError: [39mCommit 8466042fe903 is immutable[0m
+    [1m[38;5;6mHint: [0m[39mCould not modify commit: [1m[38;5;5mq[0m[38;5;8mpvuntsm[39m [1m[38;5;4m8[0m[38;5;8m466042f[39m first[39m
+    [1m[38;5;6mHint: [0m[39mImmutable commits are used to protect shared history.[39m
+    [1m[38;5;6mHint: [0m[39mFor more information, see:[39m
+    [39m      - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits[39m
+    [39m      - `jj help -k config`, "Set of immutable commits"[39m
+    [1m[38;5;6mHint: [0m[39mThis operation would rewrite 1 immutable commits.[39m
+    [EOF]
+    [exit status: 1]
+    "#);
+}
+
+/// A hint with a huge commit summary (2.2 MB, over half the client's
+/// message size limit) is still refused as in stock jj: jj-daemon then sends
+/// it only as plain text, not twice.
+#[test]
+fn test_error_describe_immutable_with_a_huge_summary() {
+    let contract = contract_with_history();
+    let description = format!("{}\n", "x".repeat(2_200_000));
+    for (env, dir) in [
+        (&contract.daemon_env, "backing"),
+        (&contract.stock_env, "repo"),
+    ] {
+        env.work_dir(dir)
+            .run_jj_with(|cmd| {
+                cmd.args(["describe", "--stdin", "@-"])
+                    .write_stdin(description.clone())
+            })
+            .success();
+    }
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    let template = r#"templates.commit_summary="description""#;
+    let args = [
+        "--config", immutable, "--config", template, "describe", "-m", "changed", "@-",
+    ];
+    let daemon_output = contract.daemon_env.work_dir("client").run_jj(args);
+    let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+    assert_eq!(daemon_output.status.code(), Some(1));
+    assert_eq!(daemon_output.status.code(), stock_output.status.code());
+    assert!(
+        daemon_output.stderr.raw() == stock_output.stderr.raw(),
+        "stderr differs from stock jj: {} bytes, stock {} bytes",
+        daemon_output.stderr.raw().len(),
+        stock_output.stderr.raw().len()
+    );
+}
+
+/// Little text under large labels: 30,000 summary lines, each in a long
+/// label. The labels would push the response over the client's limit, so
+/// jj-daemon sends the hint as plain text, and the refusal is stock jj's.
+#[test]
+fn test_error_describe_immutable_with_many_labelled_lines() {
+    let contract = contract_with_history();
+    let description = "x\n".repeat(30_000);
+    for (env, dir) in [
+        (&contract.daemon_env, "backing"),
+        (&contract.stock_env, "repo"),
+    ] {
+        env.work_dir(dir)
+            .run_jj_with(|cmd| {
+                cmd.args(["describe", "--stdin", "@-"])
+                    .write_stdin(description.clone())
+            })
+            .success();
+    }
+    let label = "l".repeat(150);
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    let template =
+        format!(r#"templates.commit_summary='description.lines().map(|l| label("{label}", l))'"#);
+    let args = [
+        "--config", immutable, "--config", &template, "describe", "-m", "changed", "@-",
+    ];
+    let daemon_output = contract.daemon_env.work_dir("client").run_jj(args);
+    let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+    assert_eq!(daemon_output.status.code(), Some(1));
+    assert!(
+        daemon_output.stderr.raw() == stock_output.stderr.raw(),
+        "stderr differs from stock jj: {} bytes, stock {} bytes",
+        daemon_output.stderr.raw().len(),
+        stock_output.stderr.raw().len()
+    );
+}
+
+/// A commit summary with control characters, a hyperlink whose URL is
+/// repository data, and a multi-line summary, in every colour mode: the
+/// client's stderr is stock jj's, byte for byte.
+#[test]
+fn test_error_describe_immutable_hint_escapes_match_stock() {
+    let contract = contract_with_history();
+    let description = "evil \x1b]0;pwned\x07 \x1b[31mred\x1b[0m end  \nsecond line\n";
+    for (env, dir) in [
+        (&contract.daemon_env, "backing"),
+        (&contract.stock_env, "repo"),
+    ] {
+        env.work_dir(dir)
+            .run_jj_with(|cmd| {
+                cmd.args(["describe", "--stdin", "@-"])
+                    .write_stdin(description.to_owned())
+            })
+            .success();
+    }
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    for template in [
+        r#"templates.commit_summary='label("commit", description)'"#,
+        r#"templates.commit_summary='hyperlink(description.first_line(), label("commit_id", "link")) ++ " " ++ description'"#,
+    ] {
+        for color in ["--color=always", "--color=never", "--color=debug"] {
+            let args = [
+                color, "--config", immutable, "--config", template, "describe", "-m", "changed",
+                "@-",
+            ];
+            let daemon_output = contract.daemon_env.work_dir("client").run_jj(args);
+            let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+            assert_eq!(daemon_output.status.code(), Some(1));
+            assert_eq!(
+                daemon_output.stderr.raw(),
+                stock_output.stderr.raw(),
+                "{color} {template}"
+            );
+        }
+    }
+}
+
 fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<_> = text.lines().collect();
     lines[lines.len().saturating_sub(count)..].join("\n")

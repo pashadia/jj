@@ -521,6 +521,7 @@ fn unresolved_result(name: &str) -> v1alpha::TransactionResult {
                         .to_owned(),
                     sources: vec![],
                     hints: vec![],
+                    formatted_hints: vec![],
                 }
                 .to_rpc_status(),
             ),
@@ -1296,6 +1297,7 @@ fn execute(
             message: "The repository changed since it was observed".to_owned(),
             sources: vec![],
             hints: vec![],
+            formatted_hints: vec![],
         });
     }
     let old_wc: Option<CommitId> = base.view().get_wc_commit_id(&ws_name).cloned();

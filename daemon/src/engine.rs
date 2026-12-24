@@ -247,6 +247,7 @@ impl WorkspaceCache {
                     .to_owned(),
                 sources: vec![],
                 hints: vec![],
+                formatted_hints: vec![],
             }
         })
     }
@@ -627,7 +628,8 @@ impl Revsets {
         // As in stock jj, an error building the hints (e.g. a broken
         // `templates.commit_summary`) is the command's error.
         if let Some(id) = hit_id {
-            err.hints = self.immutable_commit_hints(repo, &immutable, &to_rewrite, &id)?;
+            let hints = self.immutable_commit_hints(repo, &immutable, &to_rewrite, &id)?;
+            err.set_hints(&hints);
         }
         Err(err)
     }
@@ -641,7 +643,7 @@ impl Revsets {
         immutable: &Arc<revset::ResolvedRevsetExpression>,
         to_rewrite: &Arc<revset::ResolvedRevsetExpression>,
         id: &CommitId,
-    ) -> Result<Vec<String>, DaemonError> {
+    ) -> Result<Vec<jj_cli::command_error::ErrorHint>, DaemonError> {
         let commit = repo.store().get_commit(id).map_err(DaemonError::internal)?;
         let rewrite_count = immutable
             .intersection(&to_rewrite.descendants())
@@ -656,8 +658,11 @@ impl Revsets {
             .get_string("templates.commit_summary")
             .map_err(DaemonError::config)?;
         let template = templates.commit_template(&text, &["commit"])?;
-        let hints = jj_cli::cli_util::immutable_commit_hints(&commit, &template, rewrite_count);
-        Ok(crate::error::hint_texts(&hints))
+        Ok(jj_cli::cli_util::immutable_commit_hints(
+            &commit,
+            &template,
+            rewrite_count,
+        ))
     }
 }
 

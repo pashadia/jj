@@ -49,6 +49,50 @@ pub struct ErrorSources {
     #[prost(string, repeated, tag = "1")]
     pub sources: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+/// jj's hints with their formatting labels, in google.rpc.Status.details
+/// after the google.rpc.Help that carries the same hints as plain text: one
+/// entry per Help link, in the same order. A client prints these in place of
+/// the Help, applying the labels as stock jj does, so that the parts of a
+/// hint that stock jj colours (a commit summary, say) are coloured the same.
+/// Additive within v1alpha: clients that don't know it print the Help.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FormattedHints {
+    #[prost(message, repeated, tag = "1")]
+    pub hints: ::prost::alloc::vec::Vec<FormattedText>,
+}
+/// Text as jj's formatter records it: pieces written under labels.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FormattedText {
+    #[prost(message, repeated, tag = "1")]
+    pub spans: ::prost::alloc::vec::Vec<FormattedSpan>,
+}
+/// A piece of formatted text.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FormattedSpan {
+    /// The labels it was written under, outermost first (e.g. "commit",
+    /// "change_id"). The client's colour settings decide what they look like.
+    #[prost(string, repeated, tag = "1")]
+    pub labels: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(oneof = "formatted_span::Content", tags = "2, 3")]
+    pub content: ::core::option::Option<formatted_span::Content>,
+}
+/// Nested message and enum types in `FormattedSpan`.
+pub mod formatted_span {
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Content {
+        /// Text, written as is.
+        #[prost(string, tag = "2")]
+        Text(::prost::alloc::string::String),
+        /// A raw escape sequence (e.g. a hyperlink), written as is, as stock jj
+        /// writes it.
+        #[prost(bytes, tag = "3")]
+        RawEscape(::prost::alloc::vec::Vec<u8>),
+    }
+}
 /// Non-fatal message from jj (warnings, hints), rendered or structured.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

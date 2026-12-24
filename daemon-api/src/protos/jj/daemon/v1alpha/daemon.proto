@@ -174,6 +174,35 @@ message ErrorSources {
   repeated string sources = 1;
 }
 
+// jj's hints with their formatting labels, in google.rpc.Status.details
+// after the google.rpc.Help that carries the same hints as plain text: one
+// entry per Help link, in the same order. A client prints these in place of
+// the Help, applying the labels as stock jj does, so that the parts of a
+// hint that stock jj colours (a commit summary, say) are coloured the same.
+// Additive within v1alpha: clients that don't know it print the Help.
+message FormattedHints {
+  repeated FormattedText hints = 1;
+}
+
+// Text as jj's formatter records it: pieces written under labels.
+message FormattedText {
+  repeated FormattedSpan spans = 1;
+}
+
+// A piece of formatted text.
+message FormattedSpan {
+  // The labels it was written under, outermost first (e.g. "commit",
+  // "change_id"). The client's colour settings decide what they look like.
+  repeated string labels = 1;
+  oneof content {
+    // Text, written as is.
+    string text = 2;
+    // A raw escape sequence (e.g. a hyperlink), written as is, as stock jj
+    // writes it.
+    bytes raw_escape = 3;
+  }
+}
+
 // Non-fatal message from jj (warnings, hints), rendered or structured.
 message Diagnostic {
   // ErrorInfo-style reason, e.g. "DESCENDANTS_REBASED".
