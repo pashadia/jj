@@ -1605,6 +1605,31 @@ fn test_status_with_conflict() {
     a.txt    2-sided conflict
     [EOF]
     ");
+    // The next command builds on the conflicted merge, and both record the
+    // same operations.
+    insta::assert_snapshot!(contract.run(&["new", "-m", "next"]), @r"
+    ------- stderr -------
+    Working copy  (@) now at: vruxwmqv b576d840 (conflict) (empty) next
+    Parent commit (@-)      : royxmykx ce6bcfd8 (conflict) (empty) merge
+    Warning: There are unresolved conflicts at these paths:
+    a.txt    2-sided conflict
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["log", "-r", "@-", "--no-graph", "-T", "conflict"]), @"true[EOF]");
+    insta::assert_snapshot!(contract.run(&["op", "log", "-n", "4", "-T", "description ++ \"\\n\""]), @r"
+    @  new empty commit
+    ○  new empty commit
+    ○  snapshot working copy
+    ○  new empty commit
+    [EOF]
+    ");
+    // The full entry too: its command arguments, user and time.
+    insta::assert_snapshot!(contract.run(&["op", "log", "-n", "1"]), @r"
+    @  b7408777fee6 test-username@host.example.com default@ 2001-02-03 04:05:14.000 +07:00 - 2001-02-03 04:05:14.000 +07:00
+    │  new empty commit
+    │  args: jj new -m next
+    [EOF]
+    ");
 }
 
 // The checkout risk: with `--ignore-working-copy` or `--at-operation`,
@@ -1649,6 +1674,35 @@ fn test_at_operation_older_describe() {
     let contract = contract_with_history();
     insta::assert_snapshot!(
         contract.run(&["describe", "-m", "changed", "--at-op", "@-"]), @"");
+    // The next plain command sees both heads and merges them, as in stock
+    // jj, and both record the same operations.
+    insta::assert_snapshot!(contract.run(&["status"]), @r"
+    Working copy changes:
+    A b.txt
+    Working copy  (@) : rlvkpnrz/1 e7da1c3c (divergent) second
+    Parent commit (@-): qpvuntsm 8466042f first
+    [EOF]
+    ------- stderr -------
+    Concurrent modification detected, resolving automatically.
+    [EOF]
+    ");
+    insta::assert_snapshot!(contract.run(&["op", "log", "-n", "4", "-T", "description ++ \"\\n\""]), @r"
+    @    reconcile divergent operations
+    ├─╮
+    ○ │  describe commit d2e5bfbe0f03b7c43fdfbd3914f19a201af65813
+    │ ○  describe commit d2e5bfbe0f03b7c43fdfbd3914f19a201af65813
+    ├─╯
+    ○  snapshot working copy
+    [EOF]
+    ");
+    // The full entry of the reconcile too: its command arguments, user and
+    // time.
+    insta::assert_snapshot!(contract.run(&["op", "log", "-n", "1"]), @r"
+    @    9e0a49fec4e2 test-username@host.example.com default@ 2001-02-03 04:05:11.000 +07:00 - 2001-02-03 04:05:11.000 +07:00
+    ├─╮  reconcile divergent operations
+    │ │  args: jj status
+    [EOF]
+    ");
 }
 
 #[test]
