@@ -922,6 +922,11 @@ impl ContentCache {
     /// whether it held anything too. After [`Self::close`], removes nothing.
     /// Blocks.
     fn evict_for_full_disk(&self, bytes: Option<u64>) -> (u64, bool) {
+        self.evict(bytes, "the disk is full")
+    }
+
+    /// [`Self::evict_for_full_disk`], logging `why` it removes files.
+    fn evict(&self, bytes: Option<u64>, why: &str) -> (u64, bool) {
         let victims: Vec<_> = {
             let mut inner = self.lock();
             if inner.closing {
@@ -956,8 +961,7 @@ impl ContentCache {
         }
         if files > 0 {
             eprintln!(
-                "jj-daemon: the disk is full; removed {files} files ({freed} bytes) from the \
-                 content cache"
+                "jj-daemon: {why}; removed {files} files ({freed} bytes) from the content cache"
             );
         }
         let trash = self.root.join("trash");
@@ -970,8 +974,7 @@ impl ContentCache {
             let removed = empty_trash_now(&trash);
             if removed > 0 {
                 eprintln!(
-                    "jj-daemon: the disk is full; removed {removed} entries from the content \
-                     cache's trash"
+                    "jj-daemon: {why}; removed {removed} entries from the content cache's trash"
                 );
             }
         }
@@ -992,15 +995,33 @@ impl ContentCache {
     /// Before a download of `size` bytes: if the disk has less free space,
     /// removes cached files as for a full disk (see
     /// [`Self::evict_for_full_disk`]), enough for the difference, so that the
-    /// download doesn't fail near its end and start over. If the free space
-    /// can't be read, removes nothing: a full disk is then found by the
-    /// download's writes, as for a file whose size is unknown. Blocks.
+    /// download doesn't fail near its end and start over. Removes nothing if
+    /// the free space can't be read, or if removing every file it could
+    /// wouldn't be enough: the size may be a listing's, not checked against
+    /// the content, and a file that can't fit anyway shouldn't empty the
+    /// cache. A full disk is then found by the download's writes, as for a
+    /// file whose size is unknown. Two downloads that check at once may each
+    /// remove files for the same shortfall: a little more than needed, which
+    /// costs refills only. Blocks.
     fn make_space(&self, size: u64) {
         let Ok(free) = self.free_bytes() else {
             return;
         };
-        if free < size {
-            self.evict_for_full_disk(Some(size - free));
+        let Some(short) = size.checked_sub(free).filter(|&short| short > 0) else {
+            return;
+        };
+        let evictable: u64 = self
+            .lock()
+            .entries
+            .iter()
+            .filter(|(_, slot)| slot.state == State::Ready && slot.pins == 0 && !slot.transient)
+            .map(|(_, slot)| slot.cached_bytes())
+            .sum();
+        if short <= evictable {
+            self.evict(
+                Some(short),
+                &format!("not enough free space for a download of {size} bytes"),
+            );
         }
     }
 
