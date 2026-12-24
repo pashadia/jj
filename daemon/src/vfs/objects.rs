@@ -769,6 +769,9 @@ async fn server_download_evicting(
     source: &Source,
 ) -> Result<u64, Failure> {
     if download.size().is_some() {
+        // If the read is dropped here, the eviction runs to its end on the
+        // blocking pool: each file it removes is `Leaving` first, so that is
+        // harmless.
         tokio::task::spawn_blocking(download.make_space())
             .await
             .ok();
