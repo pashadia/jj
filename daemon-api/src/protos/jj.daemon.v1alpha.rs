@@ -336,6 +336,15 @@ pub struct Invocation {
     /// applies it to what it prints itself, such as hints.
     #[prost(bool, tag = "8")]
     pub quiet: bool,
+    /// The resolved `colors` table (jj's defaults, config files and --config),
+    /// as TOML text: a `\[colors\]` table, each value merged over the layers, and
+    /// the keys in the order jj reads them, since that order breaks ties
+    /// between rules. The client colours what it
+    /// prints itself (errors, hints, warnings) with it, as stock jj does. Empty
+    /// from a jj-daemon that doesn't send it: the client then uses jj's default
+    /// colours.
+    #[prost(string, tag = "9")]
+    pub colors_toml: ::prost::alloc::string::String,
 }
 /// Output of an earlier step in the same transaction, e.g. step 0's commit.
 #[allow(clippy::all)]
