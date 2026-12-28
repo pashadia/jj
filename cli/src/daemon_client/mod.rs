@@ -145,11 +145,30 @@ fn needs_no_repository(args: &[std::ffi::OsString]) -> bool {
         {
             true
         }
-        // Which command it is, as far as the parser gets.
+        // Which command it is, as far as the parser gets. It may stop
+        // before `--user` (`jj config path --bad-flag --user`): stock jj
+        // reports the bad flag whatever their order, without the repository.
         Err(_) => crate::commands::default_app()
             .ignore_errors(true)
             .try_get_matches_from(words())
-            .is_ok_and(|matches| is_repository_free(&matches)),
+            .is_ok_and(|matches| {
+                is_repository_free(&matches)
+                    || (is_user_config_command(&matches) && args.iter().any(|arg| arg == "--user"))
+            }),
+    }
+}
+
+/// Whether the parsed command is `jj config path`, `edit`, `set` or `unset`,
+/// which [`needs_no_repository`] hands over with `--user`.
+fn is_user_config_command(matches: &clap::ArgMatches) -> bool {
+    match matches.subcommand() {
+        Some(("config", config)) => {
+            matches!(
+                config.subcommand_name(),
+                Some("path" | "edit" | "set" | "unset")
+            )
+        }
+        _ => false,
     }
 }
 
@@ -475,6 +494,8 @@ mod tests {
             &["util", "completion", "nosuchshell"],
             &["config", "set", "--user", "a.b"],
             &["config", "path", "--user", "extra"],
+            &["config", "path", "--bad-flag", "--user"],
+            &["config", "set", "--bad-flag", "--user", "a.b", "c"],
         ] {
             assert!(needs_none(args), "{args:?}");
         }
@@ -493,6 +514,8 @@ mod tests {
             &["--version"],
             &["version"],
             &["config", "list", "--bogus"],
+            &["config", "path", "--bad-flag"],
+            &["config", "list", "--bad-flag", "--user"],
             &["l", "--bogus"],
         ] {
             assert!(!needs_none(args), "{args:?}");
