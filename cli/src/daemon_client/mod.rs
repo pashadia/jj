@@ -390,7 +390,10 @@ fn remote_error(status: &tonic::Status) -> RemoteError {
 }
 
 /// jj-daemon's error, rebuilt from its message and cause chain.
-#[derive(Debug)]
+///
+/// The chain is as long as jj-daemon sent it, so dropping and debugging it
+/// go along it in a loop: recursing would overflow the stack on a very long
+/// one, which only a broken jj-daemon sends.
 struct RemoteError {
     message: String,
     source: Option<Box<Self>>,
@@ -403,6 +406,29 @@ impl RemoteError {
             Some(Box::new(Self { message, source }))
         });
         Self { message, source }
+    }
+}
+
+impl Drop for RemoteError {
+    fn drop(&mut self) {
+        let mut source = self.source.take();
+        while let Some(mut error) = source {
+            // `error` drops here with no source left to drop.
+            source = error.source.take();
+        }
+    }
+}
+
+impl std::fmt::Debug for RemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sources: Vec<&str> =
+            std::iter::successors(self.source.as_deref(), |error| error.source.as_deref())
+                .map(|error| error.message.as_str())
+                .collect();
+        f.debug_struct("RemoteError")
+            .field("message", &self.message)
+            .field("sources", &sources)
+            .finish()
     }
 }
 
@@ -638,6 +664,26 @@ mod tests {
         assert_eq!(hints(&err), ["retry"]);
         let err = status_error(&status(tonic::Code::Unavailable, "OTHER", "hint"));
         assert!(matches!(err.kind, CommandErrorKind::Internal));
+    }
+
+    /// A very long cause chain, which only a broken jj-daemon sends, is
+    /// read, debugged and dropped without overflowing the stack: each of them
+    /// recursed before.
+    #[test]
+    fn test_a_long_cause_chain_does_not_overflow_the_stack() {
+        use std::error::Error as _;
+        let sources: Vec<String> = (0..500_000).map(|i| i.to_string()).collect();
+        let error = RemoteError::new("outer".to_owned(), sources);
+        let chain = std::iter::successors(error.source(), |&error| error.source());
+        assert_eq!(chain.count(), 500_000);
+        let debug = format!("{error:?}");
+        assert!(debug.starts_with(r#"RemoteError { message: "outer", sources: ["0", "1", "#));
+        assert!(
+            debug.ends_with(r#""499998", "499999"] }"#),
+            "{}",
+            &debug[debug.len() - 50..]
+        );
+        drop(error);
     }
 
     /// A token jj-server refuses is the user's to fix (exit code 1, with
