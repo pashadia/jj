@@ -2692,3 +2692,35 @@ async fn test_stat_file_off_jj_server_does_not_wait_for_the_cache() {
 
     assert_eq!(size.unwrap(), 5);
 }
+
+/// A workspace's info counts its load at the head, and a merge of divergent
+/// heads.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_workspace_info_counts_its_head_load_and_merge() {
+    use crate::stats::tests::thread_heads_of;
+    let harness = Harness::new().await;
+    let entry = crate::vfs::registry_entry(harness.daemon(), &harness.workspace).unwrap();
+    // Loaded first, so that the calls below count only their own loads.
+    crate::vfs::loaded(harness.daemon(), &harness.workspace).unwrap();
+    let loader = harness.repo_loader_with_op_heads_faults(vec![]);
+    let op_heads = || loader.op_heads_store().get_op_heads().block_on().unwrap();
+    assert_eq!(op_heads().len(), 1);
+    let (_, counted) = thread_heads_of(|| super::workspace_info(harness.daemon(), &entry).unwrap());
+    assert_eq!(counted, (1, 0));
+
+    // Two operations on the one head.
+    let base = harness.repo();
+    for side in ["one side", "other side"] {
+        base.start_transaction()
+            .commit(format!("test: {side}"))
+            .block_on()
+            .unwrap();
+    }
+    assert_eq!(op_heads().len(), 2);
+    let (info, counted) =
+        thread_heads_of(|| super::workspace_info(harness.daemon(), &entry).unwrap());
+    assert_eq!(counted, (1, 1));
+    let heads = op_heads();
+    assert_eq!(heads.len(), 1);
+    assert_eq!(info.operation_id, heads[0].to_bytes());
+}

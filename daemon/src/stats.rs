@@ -258,12 +258,14 @@ impl ProcessCounters {
             .fetch_add(operations, Ordering::Relaxed);
     }
 
-    /// Counts a repository load at the operation heads for a command, a
-    /// query or a snapshot. Reloads of the head during a command, the load
-    /// that records lost writes, and the load for a workspace's info don't
-    /// call this.
+    /// Counts a repository load at the operation heads: for a command, a
+    /// query or a snapshot, a reload of the head during a command, a snapshot
+    /// or an attach, the load that records lost writes, and the load for a
+    /// workspace's info.
     pub(crate) fn head_load(&self) {
         self.head_loads.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        THREAD_HEADS.with(|heads| heads.set((heads.get().0 + 1, heads.get().1)));
     }
 
     /// Counts a merge of divergent operations: at a load counted by
@@ -271,7 +273,18 @@ impl ProcessCounters {
     /// moved.
     pub(crate) fn head_merge(&self) {
         self.head_merges.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        THREAD_HEADS.with(|heads| heads.set((heads.get().0, heads.get().1 + 1)));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's calls of [`ProcessCounters::head_load`] and
+    /// [`ProcessCounters::head_merge`], for tests that count their own
+    /// loads exactly while other tests load too.
+    pub(crate) static THREAD_HEADS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Reads of file content from the backend: how many, and how many bytes.
@@ -1097,6 +1110,15 @@ pub(crate) mod tests {
     /// The counters of the whole process ([`PROCESS`]); the others are 0.
     pub(crate) fn process_stats() -> debug::GetStatsResponse {
         Stats::default().snapshot_with(&PROCESS)
+    }
+
+    /// What `load` returns, and the head loads and merges it counted on this
+    /// thread, from [`THREAD_HEADS`].
+    pub(crate) fn thread_heads_of<T>(load: impl FnOnce() -> T) -> (T, (u64, u64)) {
+        let (loads, merges) = THREAD_HEADS.with(std::cell::Cell::get);
+        let loaded = load();
+        let (loads_after, merges_after) = THREAD_HEADS.with(std::cell::Cell::get);
+        (loaded, (loads_after - loads, merges_after - merges))
     }
 
     /// Waits until `count` takes of a command lock found it held, as a

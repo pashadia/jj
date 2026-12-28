@@ -131,10 +131,7 @@ fn workspace_info(
     let repo = daemon
         .vfs
         .with_environment(|| {
-            loaded
-                .repo_loader
-                .load_at_head(Some(&loaded.workspace_name))
-                .block_on()
+            crate::engine::load_at_head(&loaded.repo_loader, &loaded.workspace_name)
         })
         .map_err(|err| Status::internal(err.to_string()))?;
     let wc_id = repo
