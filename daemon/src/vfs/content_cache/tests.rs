@@ -1212,6 +1212,279 @@ async fn test_making_space_that_gave_no_space_back_removes_no_more() {
     assert_eq!(bytes(&cache).0, 2000);
 }
 
+/// The sizes the downloads in flight count, and how many times making space
+/// looked at the entries.
+fn in_flight(cache: &ContentCache) -> (u64, usize) {
+    (
+        cache.in_flight.load(Ordering::Relaxed),
+        cache.scans.load(Ordering::Relaxed),
+    )
+}
+
+/// `download` writes `content` and finishes.
+fn write_and_finish(mut download: Download, content: &[u8]) {
+    download.create_file().unwrap().write_all(content).unwrap();
+    download.finish(Ok(content.len() as u64));
+}
+
+/// A download of known size counts its size until it ends, however it ends;
+/// one of unknown size counts nothing.
+/// A download that sees room clears what an earlier one that gave no space
+/// back left: once the disk fills up again, downloads make room again.
+#[tokio::test]
+async fn test_room_in_between_ends_the_stuck_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    for n in 0..4 {
+        drop(fetch(&cache, &key("a", n), &[b'x'; 1000]).await);
+    }
+    cache.set_disk_bytes(4000);
+    cache.set_disk_reports_free();
+    cache.set_disk_keeps_removed();
+    waiting_download(&cache, &key("a", 10), 1000)
+        .await
+        .make_space()();
+    assert_eq!(bytes(&cache).0, 3000);
+    // Plenty of room, and a download that sees it.
+    cache.add_disk_free(10_000);
+    waiting_download(&cache, &key("a", 11), 1000)
+        .await
+        .make_space()();
+    assert_eq!(bytes(&cache).0, 3000);
+    // The disk is full again: a download makes room again.
+    cache.disk_free_kept.store(0, Ordering::Relaxed);
+    waiting_download(&cache, &key("a", 12), 1000)
+        .await
+        .make_space()();
+    assert_eq!(bytes(&cache).0, 2000);
+}
+
+#[tokio::test]
+async fn test_the_downloads_in_flight_count_until_they_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open_within(dir.path(), 10);
+    let unknown = Arc::new(Mutex::new(None));
+    {
+        let k = key("a", 0);
+        let read = cache.ensure(&k, None, capture(&unknown));
+        let mut read = std::pin::pin!(read);
+        assert!(futures::poll!(read.as_mut()).is_pending());
+    }
+    assert_eq!(in_flight(&cache).0, 0);
+    drop(unknown);
+
+    // Published, and kept as a transient file (over the budget of 10).
+    let cached = waiting_download(&cache, &key("a", 1), 3).await;
+    let transient = waiting_download(&cache, &key("a", 2), 11).await;
+    assert_eq!(in_flight(&cache).0, 14);
+    write_and_finish(cached, b"xyz");
+    assert_eq!(in_flight(&cache).0, 11);
+    write_and_finish(transient, &[b'y'; 11]);
+    assert_eq!(
+        cache.entry(&key("a", 2)).map(|entry| entry.0),
+        Some(State::Ready)
+    );
+    assert_eq!(in_flight(&cache).0, 0);
+
+    // Failed, stopped for want of readers, dropped.
+    let failed = waiting_download(&cache, &key("a", 3), 5).await;
+    let stopped = waiting_download(&cache, &key("a", 4), 6).await;
+    let dropped = waiting_download(&cache, &key("a", 5), 7).await;
+    assert_eq!(in_flight(&cache).0, 18);
+    failed.finish(Err(Status::internal("failed")));
+    assert_eq!(in_flight(&cache).0, 13);
+    let status = stopped.stopping().expect("no pin left: stop");
+    assert_eq!(in_flight(&cache).0, 13);
+    stopped.finish(Err(status));
+    assert_eq!(in_flight(&cache).0, 7);
+    drop(dropped);
+    assert_eq!(in_flight(&cache).0, 0);
+
+    // The cache closed: counted until the download ends.
+    let closed = waiting_download(&cache, &key("a", 6), 4).await;
+    cache.close();
+    assert_eq!(in_flight(&cache).0, 4);
+    drop(closed);
+    assert_eq!(in_flight(&cache).0, 0);
+}
+
+/// A download that forgets its size (it was wrong) no longer counts it, then
+/// or when it ends.
+#[tokio::test]
+async fn test_a_forgotten_size_no_longer_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let first = waiting_download(&cache, &key("a", 1), 5).await;
+    let mut second = waiting_download(&cache, &key("a", 2), 3).await;
+    assert_eq!(in_flight(&cache).0, 8);
+    second.forget_size();
+    assert_eq!(in_flight(&cache).0, 5);
+    second.forget_size();
+    drop(second);
+    assert_eq!(in_flight(&cache).0, 5);
+    drop(first);
+    assert_eq!(in_flight(&cache).0, 0);
+}
+
+/// A download that fits in the free space with all the downloads in flight
+/// doesn't look at the entries; one byte less and it does.
+#[tokio::test]
+async fn test_making_space_with_room_skips_the_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    cache.set_disk_reports_free();
+    let download = waiting_download(&cache, &key("a", 1), 1000).await;
+
+    // Its own size counts twice: once in flight.
+    cache.set_disk_bytes(2000);
+    download.make_space()();
+    assert_eq!(in_flight(&cache), (1000, 0));
+    cache.set_disk_bytes(1999);
+    download.make_space()();
+    assert_eq!(in_flight(&cache), (1000, 1));
+}
+
+/// The other downloads count in full: with 2500 bytes free, room for twice
+/// this download of 1000 but not with another of 2000, it looks at the
+/// entries.
+#[tokio::test]
+async fn test_making_space_counts_the_other_downloads_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    cache.set_disk_bytes(2500);
+    cache.set_disk_reports_free();
+    let _other = waiting_download(&cache, &key("a", 1), 2000).await;
+    let download = waiting_download(&cache, &key("a", 2), 1000).await;
+
+    download.make_space()();
+
+    assert_eq!(in_flight(&cache).1, 1);
+}
+
+/// A download that ended, or forgot its size, no longer counts: with 3000
+/// bytes free, a download of 1000 after one of 2000 doesn't look at the
+/// entries.
+#[tokio::test]
+async fn test_making_space_skips_the_downloads_that_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    cache.set_disk_bytes(3000);
+    cache.set_disk_reports_free();
+    drop(waiting_download(&cache, &key("a", 1), 2000).await);
+    let mut forgot = waiting_download(&cache, &key("a", 2), 2000).await;
+    forgot.forget_size();
+
+    waiting_download(&cache, &key("a", 3), 1000)
+        .await
+        .make_space()();
+
+    assert_eq!(in_flight(&cache).1, 0);
+}
+
+/// Making space for a download that has ended since: it no longer counts,
+/// and the free space decides.
+#[tokio::test]
+async fn test_making_space_after_the_download_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    cache.set_disk_reports_free();
+    let download = waiting_download(&cache, &key("a", 1), 1000).await;
+    let (fits, short) = (download.make_space(), download.make_space());
+    drop(download);
+
+    cache.set_disk_bytes(1000);
+    fits();
+    assert_eq!(in_flight(&cache), (0, 0));
+    cache.set_disk_bytes(999);
+    short();
+    assert_eq!(in_flight(&cache), (0, 1));
+}
+
+/// Sizes that add up past `u64::MAX` (a listing's, not checked) leave
+/// out the one that overflows, and from then on making space always looks
+/// at the entries.
+#[tokio::test]
+async fn test_overflowing_sizes_turn_off_the_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    cache.set_disk_reports_free();
+    let huge = waiting_download(&cache, &key("a", 1), u64::MAX - 10).await;
+    let over = waiting_download(&cache, &key("a", 2), 100).await;
+    assert_eq!(in_flight(&cache).0, u64::MAX - 10);
+    drop(over);
+    assert_eq!(in_flight(&cache).0, u64::MAX - 10);
+    drop(huge);
+    assert_eq!(in_flight(&cache).0, 0);
+
+    // The whole disk is free.
+    cache.set_disk_bytes(u64::MAX);
+    let download = waiting_download(&cache, &key("a", 3), 1).await;
+    download.make_space()();
+
+    assert_eq!(in_flight(&cache), (1, 1));
+}
+
+/// A download whose `finish` panics keeps its size counted: its entry may
+/// still be `Downloading`.
+#[tokio::test]
+async fn test_a_panic_in_finish_keeps_the_size_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let download = waiting_download(&cache, &key("a", 1), 5).await;
+
+    // No file written: `publish` panics.
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        download.finish(Ok(5));
+    }));
+
+    assert!(finished.is_err());
+    assert_eq!(in_flight(&cache).0, 5);
+}
+
+/// A download dropped while other code panics (a bug in the download task,
+/// which tokio catches) still fails and removes its entry: its size no
+/// longer counts.
+#[tokio::test]
+async fn test_a_panic_in_the_download_task_releases_the_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let download = waiting_download(&cache, &key("a", 1), 1_000_000).await;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _download = download;
+        panic!("a bug in the download task");
+    }));
+    assert!(caught.is_err());
+    assert_eq!(cache.entry(&key("a", 1)), None, "the entry is gone");
+    assert_eq!(
+        in_flight(&cache).0,
+        0,
+        "the size of a removed entry still counts"
+    );
+}
+
+/// After a download task panicked, a download that fits in the free space
+/// doesn't look at the entries: with 10,000 bytes free, one of 1000 skips.
+#[tokio::test]
+async fn test_making_space_after_a_panicked_task_skips_the_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    cache.set_disk_reports_free();
+    cache.set_disk_bytes(10_000);
+    let download = waiting_download(&cache, &key("a", 1), 1_000_000).await;
+    let task = tokio::spawn(async move {
+        let _download = download;
+        panic!("a bug in the download task");
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    assert_eq!(cache.entry(&key("a", 1)), None);
+
+    waiting_download(&cache, &key("a", 2), 1000)
+        .await
+        .make_space()();
+
+    assert_eq!(in_flight(&cache), (0, 0), "no size left counted");
+}
+
 /// The entries of `dir`.
 fn names(dir: &Path) -> Vec<std::ffi::OsString> {
     fs::read_dir(dir)

@@ -378,6 +378,21 @@ pub(crate) struct ContentCache {
     /// keep their bytes): until the free space grows past it, the next
     /// downloads don't remove files for the same shortfall again.
     making_space: Mutex<Option<u64>>,
+    /// The sizes of the downloads of known size that haven't ended, which
+    /// [`Self::make_space`] compares with the free space before it takes
+    /// `making_space` and `inner`. Each size is added when its `Downloading`
+    /// entry is created, under `inner`, and taken back by its [`Download`]
+    /// once the entry no longer counts it (see [`Download::release_size`]),
+    /// so it is never less than the sizes of the `Downloading` entries. A
+    /// panic in [`Download::finish`] leaves its size counted for good.
+    in_flight: AtomicU64,
+    /// Set for good when a size could not be added to `in_flight` without
+    /// overflowing (that size is then not added): `make_space` then always
+    /// looks at the entries.
+    in_flight_overflowed: AtomicBool,
+    /// How many times [`Self::make_space`] went on to look at the entries.
+    #[cfg(test)]
+    scans: std::sync::atomic::AtomicUsize,
     /// How many bytes the disk holds for the cached files and a download,
     /// for tests of a full disk: see [`Download::test_disk`].
     #[cfg(test)]
@@ -573,6 +588,10 @@ impl ContentCache {
             emptying_trash,
             has_trash,
             making_space: Mutex::new(None),
+            in_flight: AtomicU64::new(0),
+            in_flight_overflowed: AtomicBool::new(false),
+            #[cfg(test)]
+            scans: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             disk_bytes: AtomicU64::new(u64::MAX),
             #[cfg(test)]
@@ -849,6 +868,7 @@ impl ContentCache {
                             key: key.clone(),
                             shared: shared.clone(),
                             size: known_size,
+                            counted: known_size.filter(|&size| self.count_in_flight(size)),
                             tmp: None,
                             left: AtomicBool::new(false),
                             evicted: false,
@@ -1016,6 +1036,21 @@ impl ContentCache {
         freed
     }
 
+    /// Adds a new download's `size` to `in_flight`; false if that would
+    /// overflow, which turns off the shortcut of [`Self::make_space`].
+    fn count_in_flight(&self, size: u64) -> bool {
+        let added = self
+            .in_flight
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(size)
+            })
+            .is_ok();
+        if !added {
+            self.in_flight_overflowed.store(true, Ordering::Relaxed);
+        }
+        added
+    }
+
     /// The bytes free for this user on the disk of `tmp/`. Blocks.
     fn free_bytes(&self) -> io::Result<u64> {
         #[cfg(test)]
@@ -1050,7 +1085,36 @@ impl ContentCache {
     /// waiting for the start's thread to, can take seconds, and every other
     /// download of known size would wait for it here; the full-disk retry
     /// still empties it. Blocks.
+    ///
+    /// If the free space covers this download and the full sizes of all the
+    /// downloads in flight (this one included, as it may have ended since),
+    /// none of the above would remove anything: it returns at once, without
+    /// waiting for `making_space` or taking `inner`. If `making_space` is
+    /// free and holds less than the free space, it clears it first, as the
+    /// look at the entries would. The free space is read before the sizes,
+    /// as before the look at the entries: a download that ends in between
+    /// no longer counts, and what it wrote after the read is in neither
+    /// number (the full-disk retry covers that); one that starts later is
+    /// seen by neither.
     fn make_space(&self, key: &Key, size: u64) {
+        let Ok(free) = self.free_bytes() else {
+            return;
+        };
+        let in_flight = self.in_flight.load(Ordering::Relaxed);
+        if !self.in_flight_overflowed.load(Ordering::Relaxed)
+            && size
+                .checked_add(in_flight)
+                .is_some_and(|needed| free >= needed)
+        {
+            if let Ok(mut stuck_at) = self.making_space.try_lock()
+                && stuck_at.is_some_and(|stuck| free > stuck)
+            {
+                *stuck_at = None;
+            }
+            return;
+        }
+        #[cfg(test)]
+        self.scans.fetch_add(1, Ordering::Relaxed);
         let mut stuck_at = self.making_space.lock().expect("making space lock");
         let Ok(free) = self.free_bytes() else {
             return;
@@ -1342,6 +1406,9 @@ pub(crate) struct Download {
     key: Key,
     shared: Arc<Shared>,
     size: Option<u64>,
+    /// The size this download added to [`ContentCache::in_flight`], until
+    /// [`Self::release_size`] takes it back.
+    counted: Option<u64>,
     /// The temporary file, once created, until the entry takes it.
     tmp: Option<PathBuf>,
     /// Whether the entry is `Leaving` and its waiters were told. Atomic, as
@@ -1364,6 +1431,15 @@ impl Download {
         self.size = None;
         if let Some(slot) = self.cache.lock().slot_mut(&self.key, &self.shared) {
             slot.size = None;
+        }
+        self.release_size();
+    }
+
+    /// Takes the size this download counted back from
+    /// [`ContentCache::in_flight`], once its entry no longer counts it.
+    fn release_size(&mut self) {
+        if let Some(size) = self.counted.take() {
+            self.cache.in_flight.fetch_sub(size, Ordering::Relaxed);
         }
     }
 
@@ -1634,6 +1710,13 @@ impl Drop for Download {
             self.fail(Status::internal(
                 "the download of the file ended unexpectedly",
             ));
+        }
+        // A panic in `finish` (in `publish`, say) may leave the entry
+        // `Downloading`: its size then stays counted, so that `make_space`
+        // looks at the entries rather than skip them. Unfinished, the entry
+        // was just removed, whatever panicked.
+        if !self.finished || !std::thread::panicking() {
+            self.release_size();
         }
     }
 }
