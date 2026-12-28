@@ -135,8 +135,9 @@ pub struct GetStatsResponse {
     pub head_polls: u64,
     /// Takes of a VFS workspace's command lock that had to wait for another
     /// holder, counted when the wait ends: a wait still in progress shows in
-    /// `command_lock_waiting`. A fetch's take, on a thread of its own with a
-    /// deadline, is not counted.
+    /// `command_lock_waiting`. A fetch's take counts too: it waits on a thread
+    /// of its own, which goes on waiting after fetch gave up at its deadline,
+    /// and then counts its whole wait.
     #[prost(uint64, tag = "22")]
     pub command_lock_waits: u64,
     /// The summed wait of `command_lock_waits`, in microseconds.

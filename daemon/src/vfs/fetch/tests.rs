@@ -915,9 +915,30 @@ async fn test_fetch_answer_lost_then_head_moves_again() {
 }
 
 /// Fetch waits for a command or snapshot that holds the workspace's
-/// command lock, and gives up after a while.
+/// command lock, and gives up after a while. Its take of the lock is
+/// counted: as waiting while it waits, also after fetch gave up, and as a
+/// wait once it has the lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_waits_for_the_command_lock() {
+    // Polls the counters until `condition` holds, for at most 10 s.
+    async fn until(
+        harness: &Harness,
+        condition: impl Fn(&jj_daemon_api::debug_v1alpha::GetStatsResponse) -> bool,
+    ) -> jj_daemon_api::debug_v1alpha::GetStatsResponse {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let stats = harness.daemon().stats.snapshot();
+            if condition(&stats) {
+                return stats;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the counters never matched: {stats:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     let harness = Harness::new().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
@@ -931,7 +952,8 @@ async fn test_fetch_waits_for_the_command_lock() {
         .sessions
         .set_checkout_timeout(Duration::from_secs(2));
 
-    // Held for longer than fetch waits.
+    // Held until the test lets go (or fails, dropping `release`), for
+    // longer than the first fetch waits.
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (held, is_held) = std::sync::mpsc::channel::<()>();
     let holder = {
@@ -939,11 +961,11 @@ async fn test_fetch_waits_for_the_command_lock() {
         std::thread::spawn(move || {
             let _guard = lock.lock().unwrap();
             held.send(()).unwrap();
-            // Released by the test, or after 5 s at the latest.
-            released.recv_timeout(Duration::from_secs(5)).ok();
+            released.recv().ok();
         })
     };
-    is_held.recv().unwrap();
+    is_held.recv_timeout(Duration::from_secs(10)).unwrap();
+    let before = harness.daemon().stats.snapshot();
     let err = fetch_report(&harness, Arc::new(LocalHeads), Duration::from_millis(200))
         .await
         .unwrap_err();
@@ -952,16 +974,24 @@ async fn test_fetch_waits_for_the_command_lock() {
     assert!(!err.message.contains("fetch again"), "{err:?}");
     assert_eq!(err.hints.len(), 1, "{err:?}");
     jjfsd.expect_no_request().await;
+    // Fetch gave up; its thread still waits.
+    until(&harness, |stats| stats.command_lock_waiting == 1).await;
 
     // Released while fetch waits: fetch goes on.
     let fetching = fetch_report(&harness, Arc::new(LocalHeads), Duration::from_secs(20));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let waiting = until(&harness, |stats| stats.command_lock_waiting == 2).await;
+    assert_eq!(waiting.command_lock_waits, before.command_lock_waits);
     release.send(()).ok();
     holder.join().unwrap();
     answer_snapshot(&mut jjfsd, vec![]).await;
     let request = answer_checkout(&mut jjfsd).await;
     assert_eq!(request.root_tree_id, root_of(&new_wc));
     fetching.await.unwrap();
+    // Both threads got the lock: the first let go of it at once.
+    until(&harness, |stats| {
+        stats.command_lock_waits == before.command_lock_waits + 2 && stats.command_lock_waiting == 0
+    })
+    .await;
 }
 
 /// The latest head has no working-copy commit for the workspace (another
