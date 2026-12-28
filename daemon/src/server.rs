@@ -710,19 +710,24 @@ pub fn publish_on_heads(
 /// In jj-server, an update of the operation heads that fails may have
 /// happened all the same: jj-server's client library gives it a deadline,
 /// and an answer lost to that deadline, or to a broken connection, says
-/// nothing about whether jj-server moved the heads. So after an error this
-/// reads the heads again, and an operation that is published now (a head,
-/// or an ancestor of one, as another client may have built on it since) is
-/// published. A retry `on_heads` of an operation that an earlier attempt
-/// published is published too, without another update, rather than
-/// refused as moved.
+/// nothing about whether jj-server moved the heads. So after an error of
+/// the update this reads the heads again, and an operation that is
+/// published now (a head, or an ancestor of one, as another client may have
+/// built on it since) is published. An error before the update was sent
+/// (the check of a publish `on_heads`) is not read again: nothing was sent,
+/// and that check has just asked. A retry `on_heads` of an operation that an
+/// earlier attempt published is published too, without another update,
+/// rather than refused as moved.
 ///
 /// In jj-server, each read of the heads here (the check before a publish
-/// `on_heads`, and the one after an error) ends within `timeout`
-/// ([`CLAIM_TIMEOUT`], jj-daemon's deadline for a call to jj-server); the
-/// update between them has the client library's own deadline (30 s, plus
-/// time for the objects it carries). So a publish to a jj-server that never
-/// answers ends within the update's deadline and twice `timeout`. A local
+/// `on_heads`, and the one after an error of the update) ends within
+/// `timeout` ([`CLAIM_TIMEOUT`], jj-daemon's deadline for a call to
+/// jj-server). The update between them connects (the client library's
+/// connect timeout, 10 s) and then has the library's deadline for a publish:
+/// a flat 30 s, as jj-daemon's operation heads store has no write batcher
+/// and the update carries no objects. So a publish to a jj-server that
+/// stops answering ends within `timeout` if the check finds it so, and
+/// within the connect timeout, 30 s and twice `timeout` at worst. A local
 /// store reads the disk, with no deadline.
 fn publish_locally(
     repo_loader: &RepoLoader,
@@ -731,6 +736,9 @@ fn publish_locally(
     timeout: Duration,
 ) -> Result<(), DaemonError> {
     let on_server = repo_loader.op_heads_store().name() == JJ_SERVER;
+    // Whether the update was sent: only then can jj-server have moved the
+    // heads without this learning of it.
+    let sent = std::cell::Cell::new(false);
     let moved = async {
         let op_heads_store = repo_loader.op_heads_store();
         let _lock = op_heads_store.lock().await?;
@@ -758,6 +766,7 @@ fn publish_locally(
                 return Ok(moved);
             }
         }
+        sent.set(true);
         op_heads_store
             .update_op_heads(operation.parent_ids(), operation.id())
             .await?;
@@ -768,7 +777,7 @@ fn publish_locally(
         Ok(moved) => moved,
         // A local store's I/O errors are the disk's, not jj-server's.
         Err(err) if !on_server => return Err(DaemonError::internal(err)),
-        Err(_) if is_published_within(repo_loader, operation.id(), timeout) => false,
+        Err(_) if sent.get() && is_published_within(repo_loader, operation.id(), timeout) => false,
         Err(err) => return Err(server_error(&*err, false)),
     };
     if moved {
@@ -1377,8 +1386,9 @@ mod tests {
     }
 
     /// A jj-server that never answers the read of the heads before a publish
-    /// on them: the publish still ends, within the deadlines of that read and
-    /// of the one after the error, with `SERVER_UNAVAILABLE`.
+    /// on them: the publish ends within the deadline of that read, with
+    /// `SERVER_UNAVAILABLE`. Nothing was sent, so the heads are not read a
+    /// second time, which would take as long again.
     #[test]
     fn test_publish_on_heads_reads_the_heads_within_a_deadline() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1388,11 +1398,14 @@ mod tests {
                 format!("http://{}", hung_server()),
             ))
         });
-        let err = within_10s(move || {
-            publish_locally(&loader, &operation, true, Duration::from_millis(200))
-        })
-        .unwrap_err();
+        let timeout = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let err =
+            within_10s(move || publish_locally(&loader, &operation, true, timeout)).unwrap_err();
+        let took = started.elapsed();
         assert_server_unavailable(&err);
+        assert!(took >= timeout, "{took:?}");
+        assert!(took < timeout * 7 / 4, "a second read: {took:?}");
     }
 
     /// A retry of an operation that an earlier attempt published: published,
