@@ -331,6 +331,12 @@ pub(crate) struct Sessions {
     /// How many jjfsds are attaching: their old session is closed, and the
     /// new one isn't in `sessions` yet.
     attaching: tokio::sync::watch::Sender<usize>,
+    /// The id of each workspace's latest attach still in progress. Only
+    /// that attach may reconcile and get the session: an older one was
+    /// superseded, and a given-up one has no entry. Lock order: a command
+    /// lock, then this, then `sessions`.
+    latest_attach: Mutex<HashMap<WorkspaceKey, u64>>,
+    next_attach: AtomicU64,
 }
 
 impl Default for Sessions {
@@ -341,29 +347,56 @@ impl Default for Sessions {
             next_request: AtomicU64::default(),
             checkout_timeout: Mutex::new(CHECKOUT_TIMEOUT),
             attaching: tokio::sync::watch::Sender::default(),
+            latest_attach: Mutex::default(),
+            next_attach: AtomicU64::default(),
         }
     }
 }
 
 /// See [`Sessions::attaching`].
-struct AttachingGuard<'a>(&'a tokio::sync::watch::Sender<usize>);
+struct AttachingGuard<'a> {
+    sessions: &'a Sessions,
+    key: WorkspaceKey,
+    id: u64,
+}
 
 impl Drop for AttachingGuard<'_> {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
+        // An attach that ends, done or given up, is no longer the latest.
+        // A poisoned lock is taken: panicking here, maybe while unwinding,
+        // would abort the process.
+        let mut latest = self
+            .sessions
+            .latest_attach
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if latest.get(&self.key) == Some(&self.id) {
+            latest.remove(&self.key);
+        }
+        drop(latest);
+        self.sessions.attaching.send_modify(|count| *count -= 1);
     }
 }
 
 impl Sessions {
+    /// Installs the session of the attach `attaching`, replacing the
+    /// workspace's old one, unless a newer attach superseded it: then
+    /// returns `None` and changes nothing.
     fn attach(
         &self,
-        key: WorkspaceKey,
+        attaching: &AttachingGuard<'_>,
         outbound: mpsc::Sender<Result<v1alpha::ControlFromDaemon, Status>>,
         root: Vec<u8>,
         instance_id: String,
         capabilities: Vec<String>,
         sent: super::settings::Sent,
-    ) -> Arc<Session> {
+    ) -> Option<Arc<Session>> {
+        // Held until the session is in: a newer attach cannot start in
+        // between.
+        let latest = self.latest_attach.lock().expect("attach lock");
+        if latest.get(&attaching.key) != Some(&attaching.id) {
+            return None;
+        }
         let session = Arc::new(Session {
             id: self.next_session.fetch_add(1, Ordering::SeqCst),
             outbound,
@@ -381,11 +414,12 @@ impl Sessions {
             .sessions
             .lock()
             .expect("sessions lock")
-            .insert(key, session.clone());
+            .insert(attaching.key.clone(), session.clone());
+        drop(latest);
         if let Some(old) = old {
             Self::close_session(&old);
         }
-        session
+        Some(session)
     }
 
     /// Drops the workspace's session, if any: its requests in flight fail,
@@ -414,10 +448,28 @@ impl Sessions {
         Self::close_session(session);
     }
 
-    /// Counts a jjfsd as attaching until the guard is dropped.
-    fn attaching(&self) -> AttachingGuard<'_> {
+    /// Counts a jjfsd as attaching to `key` until the guard is dropped, and
+    /// makes it the workspace's latest attach, superseding any other in
+    /// progress.
+    fn attaching(&self, key: &WorkspaceKey) -> AttachingGuard<'_> {
         self.attaching.send_modify(|count| *count += 1);
-        AttachingGuard(&self.attaching)
+        // Under the lock: the latest attach is also the one with the
+        // highest id.
+        let mut latest = self.latest_attach.lock().expect("attach lock");
+        let id = self.next_attach.fetch_add(1, Ordering::SeqCst);
+        latest.insert(key.clone(), id);
+        drop(latest);
+        AttachingGuard {
+            sessions: self,
+            key: key.clone(),
+            id,
+        }
+    }
+
+    /// Whether attach `id` is still the latest of the workspace `key`, and
+    /// still in progress.
+    fn is_latest_attach(&self, key: &WorkspaceKey, id: u64) -> bool {
+        self.latest_attach.lock().expect("attach lock").get(key) == Some(&id)
     }
 
     /// The number of jjfsds that are attaching, to wait for.
@@ -676,7 +728,7 @@ impl VfsControl for Services {
         let key = key_of(&workspace);
         // Before the old session closes, so that a stop always sees one of
         // the two sessions or this.
-        let attaching = daemon.vfs.sessions.attaching();
+        let attaching = daemon.vfs.sessions.attaching(&key);
         // The old stream's requests are void from now on, and no request
         // goes out until jjfsd's tree is reconciled with the working copy.
         daemon.vfs.sessions.close(&key);
@@ -688,9 +740,16 @@ impl VfsControl for Services {
             let workspace = workspace.clone();
             let root = attach.root_tree_id.clone();
             let instance_id = attach.instance_id.clone();
+            let key = key.clone();
+            let id = attaching.id;
+            // Given up here (the call dropped), the reconcile still runs on
+            // its blocking thread; the dropped guard makes it give up as it
+            // takes the command lock.
             blocking(move || {
-                super::flow::reconcile_attach(&daemon, &workspace, &root, &instance_id)
-                    .map_err(Status::from)
+                super::flow::reconcile_attach(&daemon, &workspace, &root, &instance_id, &|| {
+                    daemon.vfs.sessions.is_latest_attach(&key, id)
+                })
+                .map_err(Status::from)
             })
             .await?
         };
@@ -703,14 +762,21 @@ impl VfsControl for Services {
                 ..Default::default()
             }))
             .expect("a new channel has room");
-        let session = daemon.vfs.sessions.attach(
-            key.clone(),
+        let Some(session) = daemon.vfs.sessions.attach(
+            &attaching,
             outbound,
             attach.root_tree_id,
             attach.instance_id,
             attach.capabilities,
             sent,
-        );
+        ) else {
+            return Err(crate::error::DaemonError::new(
+                tonic::Code::Aborted,
+                "VFS_ATTACH_SUPERSEDED",
+                "a newer attach of the workspace superseded this one",
+            )
+            .into());
+        };
         drop(attaching);
         let mut reader_closed = session.closed.subscribe();
         let session_closed = session.closed.subscribe();

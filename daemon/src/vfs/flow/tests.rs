@@ -3840,15 +3840,16 @@ mod conflict_markers_cases {
     }
 }
 
-/// A command's strict checkout whose answer is lost: the command's
-/// operation is left unpublished and its result is uncertain (the publish
-/// started); the re-attach with the new tree publishes it.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_command_checkout_answer_lost_is_published_on_reattach() {
-    let harness = Harness::new().await;
+/// Runs a command whose strict checkout's answer is lost: the command's
+/// operation ("new empty commit", an empty tree) is left unpublished, and
+/// the working copy's pending record holds the checkout's root. Returns
+/// the root jjfsd served before (the working copy's tree) and the
+/// checkout's root.
+async fn lose_checkout_answer(harness: &Harness) -> (Vec<u8>, Vec<u8>) {
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let before = harness.repo().op_id().clone();
-    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let mut jjfsd = ScriptedJjfsd::attach(harness).await;
+    let old_root = jjfsd.root.clone();
     let daemon = harness.daemon().clone();
     let workspace_ref = harness.workspace.clone();
     let command = tokio::task::spawn_blocking(move || {
@@ -3898,9 +3899,18 @@ async fn test_command_checkout_answer_lost_is_published_on_reattach() {
         "an uncertain checkout makes the result unresolved"
     );
     assert_eq!(harness.repo().op_id(), &before);
-    assert_eq!(pending_root(&harness), Some(request.root_tree_id.clone()));
+    assert_eq!(pending_root(harness), Some(request.root_tree_id.clone()));
+    (old_root, request.root_tree_id)
+}
 
-    let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone())
+/// A command's strict checkout whose answer is lost: the command's
+/// operation is left unpublished and its result is uncertain (the publish
+/// started); the re-attach with the new tree publishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_command_checkout_answer_lost_is_published_on_reattach() {
+    let harness = Harness::new().await;
+    let (_, new_root) = lose_checkout_answer(&harness).await;
+    let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, new_root)
         .await
         .unwrap();
     let repo = harness.repo();
@@ -3914,6 +3924,128 @@ async fn test_command_checkout_answer_lost_is_published_on_reattach() {
             .operation_id(),
         repo.op_id()
     );
+}
+
+/// Takes the workspace's command lock, as a command does, and holds it
+/// until the returned sender is dropped.
+async fn hold_command_lock(
+    harness: &Harness,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let lock = harness
+        .daemon()
+        .vfs
+        .command_lock_of(&crate::vfs::key_of(&harness.workspace));
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _command = crate::vfs::lock_command(&lock);
+        locked_tx.send(()).unwrap();
+        release_rx.recv().ok();
+    });
+    locked_rx.await.unwrap();
+    (release_tx, holder)
+}
+
+/// How many takes of a command lock found it held so far.
+fn lock_waiters(harness: &Harness) -> u64 {
+    harness
+        .daemon()
+        .stats
+        .command_lock_waiters
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Waits until `count` takes of a command lock found it held.
+async fn wait_for_lock_waiters(harness: &Harness, count: u64) {
+    let daemon = harness.daemon().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, count);
+    })
+    .await
+    .unwrap();
+}
+
+/// An attach that a newer one superseded while its reconcile waited for
+/// the command lock changes nothing, whichever of the two takes the lock
+/// first: the newer attach publishes the command's operation and gets the
+/// session.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_superseded_attach_changes_nothing() {
+    let harness = Harness::new().await;
+    let (old_root, new_root) = lose_checkout_answer(&harness).await;
+    let waiters = lock_waiters(&harness);
+    let (release, holder) = hold_command_lock(&harness).await;
+    let mut stale = std::pin::pin!(ScriptedJjfsd::try_attach_at(&harness, old_root));
+    tokio::select! {
+        _ = &mut stale => panic!("the attach finished during a command"),
+        () = wait_for_lock_waiters(&harness, waiters + 1) => {}
+    }
+    let mut fresh = std::pin::pin!(ScriptedJjfsd::try_attach_at(&harness, new_root));
+    tokio::select! {
+        _ = &mut stale => panic!("the attach finished during a command"),
+        _ = &mut fresh => panic!("the attach finished during a command"),
+        () = wait_for_lock_waiters(&harness, waiters + 2) => {}
+    }
+    drop(release);
+    holder.join().unwrap();
+    let (stale, fresh) = tokio::join!(stale, fresh);
+    let Err(status) = stale else {
+        panic!("the superseded attach succeeded");
+    };
+    assert_eq!(status.code(), Code::Aborted, "{status:?}");
+    let mut fresh = fresh.unwrap();
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(
+        harness.repo().operation().metadata().description,
+        "new empty commit"
+    );
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut fresh, 1, vec![]).await;
+    snapshot.await.unwrap();
+}
+
+/// An attach that jjfsd gave up while its reconcile waited for the command
+/// lock changes nothing when the reconcile takes the lock later.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancelled_attach_changes_nothing() {
+    let harness = Harness::new().await;
+    let (old_root, new_root) = lose_checkout_answer(&harness).await;
+    let before = harness.repo().op_id().clone();
+    let waiters = lock_waiters(&harness);
+    let waits = harness.daemon().stats.snapshot().command_lock_waits;
+    let (release, holder) = hold_command_lock(&harness).await;
+    let mut stale = Box::pin(ScriptedJjfsd::try_attach_at(&harness, old_root));
+    tokio::select! {
+        _ = &mut stale => panic!("the attach finished during a command"),
+        () = wait_for_lock_waiters(&harness, waiters + 1) => {}
+    }
+    drop(stale);
+    let mut attaching = harness.daemon().vfs.sessions.subscribe_attaching();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        attaching.wait_for(|count| *count == 0),
+    )
+    .await
+    .expect("the server did not drop the given-up attach")
+    .unwrap();
+    drop(release);
+    holder.join().unwrap();
+    // The reconcile counts its wait once it holds the lock; the lock is
+    // free again once it is done.
+    let daemon = harness.daemon().clone();
+    let key = crate::vfs::key_of(&harness.workspace);
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while daemon.stats.snapshot().command_lock_waits == waits {
+            assert!(std::time::Instant::now() < deadline, "no reconcile ran");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(crate::vfs::lock_command(&daemon.vfs.command_lock_of(&key)));
+    })
+    .await
+    .unwrap();
+    assert_eq!(pending_root(&harness), Some(new_root));
+    assert_eq!(harness.repo().op_id(), &before);
 }
 
 /// In jj-server: a snapshot with writes publishes its operation together
@@ -9851,4 +9983,47 @@ async fn test_head_reloads_count_their_load_and_merge() {
     let (reloaded, counted) = thread_heads_of(|| super::reload_head(&failing, name));
     assert!(reloaded.is_err());
     assert_eq!(counted, (1, 0));
+}
+
+/// An older attach that jjfsd gives up while a newer one waits behind it
+/// for the command lock does not take the newer one down: the newer attach
+/// publishes the command's operation and gets the session. Deterministic,
+/// unlike the order in `test_superseded_attach_changes_nothing`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_given_up_older_attach_keeps_newer_one() {
+    let harness = Harness::new().await;
+    let (old_root, new_root) = lose_checkout_answer(&harness).await;
+    let waiters = lock_waiters(&harness);
+    let (release, holder) = hold_command_lock(&harness).await;
+    let mut stale = Box::pin(ScriptedJjfsd::try_attach_at(&harness, old_root));
+    tokio::select! {
+        _ = &mut stale => panic!("the attach finished during a command"),
+        () = wait_for_lock_waiters(&harness, waiters + 1) => {}
+    }
+    let mut fresh = Box::pin(ScriptedJjfsd::try_attach_at(&harness, new_root));
+    tokio::select! {
+        _ = &mut stale => panic!("the attach finished during a command"),
+        _ = &mut fresh => panic!("the attach finished during a command"),
+        () = wait_for_lock_waiters(&harness, waiters + 2) => {}
+    }
+    drop(stale);
+    let mut attaching = harness.daemon().vfs.sessions.subscribe_attaching();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        attaching.wait_for(|count| *count == 1),
+    )
+    .await
+    .expect("the server did not drop the given-up attach")
+    .unwrap();
+    drop(release);
+    holder.join().unwrap();
+    let mut fresh = fresh.await.expect("the newer attach is the latest");
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(
+        harness.repo().operation().metadata().description,
+        "new empty commit"
+    );
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut fresh, 1, vec![]).await;
+    snapshot.await.unwrap();
 }

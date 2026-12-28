@@ -1655,6 +1655,8 @@ fn log_merged_unsettled(key: &WorkspaceKey, id: &OperationId, merged: &Operation
 /// Any root is accepted: a view behind the working copy or `@` is not an
 /// error. Returns whether the view lags `@`, so that the caller brings it
 /// there with a snapshot (which never checks out over jjfsd's writes).
+/// Changes nothing and fails with `Aborted` if `still_latest`, asked once
+/// the command lock is held, says the attach was superseded or given up.
 ///
 /// Call from a blocking thread.
 pub(crate) fn reconcile_attach(
@@ -1662,6 +1664,7 @@ pub(crate) fn reconcile_attach(
     workspace: &jjfsd_proto::v1alpha::WorkspaceRef,
     root: &[u8],
     instance_id: &str,
+    still_latest: &dyn Fn() -> bool,
 ) -> Result<bool, DaemonError> {
     let entry = super::registry_entry(daemon, workspace)
         .map_err(|status| DaemonError::precondition("VFS_NOT_SERVED", status.message()))?;
@@ -1669,8 +1672,16 @@ pub(crate) fn reconcile_attach(
     // The programs the attach starts (gpg or ssh-keygen to sign the commit
     // that merging a lost snapshot's writes into `@` rewrites) get the
     // latest client's environment, as a background snapshot's do.
-    invocation
-        .with_environment(|| reconcile_attach_as(daemon, workspace, root, instance_id, &invocation))
+    invocation.with_environment(|| {
+        reconcile_attach_as(
+            daemon,
+            workspace,
+            root,
+            instance_id,
+            &invocation,
+            still_latest,
+        )
+    })
 }
 
 /// [`reconcile_attach`] with the configuration of `invocation`.
@@ -1680,11 +1691,26 @@ fn reconcile_attach_as(
     root: &[u8],
     instance_id: &str,
     invocation: &Invocation,
+    still_latest: &dyn Fn() -> bool,
 ) -> Result<bool, DaemonError> {
     let workspace_key = super::key_of(workspace);
     // Not during a command: a command may be about to publish.
     let lock = daemon.vfs.command_lock_of(&workspace_key);
     let _command = daemon.stats.lock_command(&lock);
+    // Checked under the lock: a newer attach reconciles only while holding
+    // it. An attach that a newer one superseded, or that jjfsd gave up,
+    // while it waited for the lock changes nothing: its root may no longer
+    // be what jjfsd serves. An attach given up after this check reconciles
+    // to the end and installs no session, as one whose stream broke right
+    // after it attached; its root was still served, since the workspace
+    // has had no session (so no checkout) since the attach began.
+    if !still_latest() {
+        return Err(DaemonError::new(
+            tonic::Code::Aborted,
+            "VFS_ATTACH_SUPERSEDED",
+            "a newer attach of the workspace superseded this one, or jjfsd gave it up",
+        ));
+    }
     let cached = daemon.workspaces.get(invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
     // No command to tell: the next one gets the notices.
