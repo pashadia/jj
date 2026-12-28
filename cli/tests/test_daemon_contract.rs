@@ -3507,6 +3507,55 @@ fn test_limit_zero() {
     ");
 }
 
+/// Config that jj-daemon reads or loads while it serves a command (a revset
+/// or template setting of the wrong type, a graph style that doesn't exist,
+/// aliases that aren't a table, a JJ_CONFIG file that doesn't parse) gives
+/// stock jj's config error: "Config error:", its causes and hints, exit
+/// code 1.
+#[test]
+fn test_config_errors_while_serving() {
+    let contract = contract_with_history();
+    // jj-daemon loads the client's workspace on its first command and keeps
+    // it: load it with plain settings first.
+    contract.run(&["log"]);
+    let commands: [&[&str]; 6] = [
+        &["--config", "revsets.log=1", "log"],
+        &["--config", "templates.log=1", "log"],
+        &["--config", "ui.graph.style=\"nosuch\"", "log"],
+        &["--config", "revset-aliases=1", "log"],
+        &["--config", "templates.op_log=1", "op", "log"],
+        &["--config", "templates.log_node=1", "log"],
+    ];
+    for args in commands {
+        let output = contract.run(args).to_string();
+        assert!(
+            output.contains("Config error: ") && output.ends_with("[exit status: 1]\n"),
+            "jj {args:?}:\n{output}"
+        );
+    }
+
+    // A JJ_CONFIG file that doesn't parse, named in the hint as stock jj
+    // names it.
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.toml");
+    std::fs::write(&bad, "a b").unwrap();
+    let output = contract
+        .run_in_configured(
+            "client",
+            "repo",
+            &["log"],
+            |cmd| cmd.env("JJ_CONFIG", &bad),
+            |text| text.replace(&*bad.to_string_lossy(), "$BAD"),
+        )
+        .to_string();
+    assert!(
+        output.contains("Config error: Configuration cannot be parsed as TOML document")
+            && output.contains("Hint: Check the config file: $BAD")
+            && output.ends_with("[exit status: 1]\n"),
+        "{output}"
+    );
+}
+
 #[test]
 fn test_malformed_config() {
     let contract = contract_with_history();

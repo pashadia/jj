@@ -164,11 +164,11 @@ fn load_request_user_config(
         if path.is_dir() {
             raw.as_mut()
                 .load_dir(ConfigSource::User, path)
-                .map_err(DaemonError::internal)?;
+                .map_err(DaemonError::config_load)?;
         } else {
             raw.as_mut()
                 .load_file(ConfigSource::User, path)
-                .map_err(DaemonError::internal)?;
+                .map_err(DaemonError::config_load)?;
         }
     }
     Ok(())
@@ -280,16 +280,16 @@ pub fn resolve(
     raw.as_mut().remove_layers(ConfigSource::EnvOverrides);
     config_env
         .reload_user_config(&mut raw)
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config_load)?;
     load_request_user_config(&mut raw, &request.environment)?;
     config_env.reset_repo_path(&repo_path);
     config_env
         .reload_repo_config(&ui, &mut raw)
-        .map_err(DaemonError::internal_debug)?;
+        .map_err(DaemonError::config_load)?;
     config_env.reset_workspace_path(&workspace_root);
     config_env
         .reload_workspace_config(&ui, &mut raw)
-        .map_err(DaemonError::internal_debug)?;
+        .map_err(DaemonError::config_load)?;
     raw.as_mut().add_layer(env_layer(&request.environment)?);
     let mut config_args: Vec<(ConfigArgKind, String)> = Vec::new();
     for override_ in &request.config_overrides {
@@ -314,9 +314,9 @@ pub fn resolve(
     }
     let config = config_env
         .resolve_config(&raw)
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config)?;
     let settings = UserSettings::from_config_and_home_dir(config.clone(), std::env::home_dir())
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config)?;
     let expanded_args = expand_args(&config, &request.args)?;
     let attributes: Vec<(String, String)> = request
         .operation_attributes

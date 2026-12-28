@@ -522,6 +522,7 @@ fn unresolved_result(name: &str) -> v1alpha::TransactionResult {
                     sources: vec![],
                     hints: vec![],
                     formatted_hints: vec![],
+                    kind: None,
                 }
                 .to_rpc_status(),
             ),
@@ -1291,14 +1292,11 @@ fn execute(
     if !spec.expected_operation_id.is_empty()
         && spec.expected_operation_id != base.op_id().as_bytes()
     {
-        return Err(DaemonError {
-            code: tonic::Code::Aborted,
-            reason: "HEAD_MOVED",
-            message: "The repository changed since it was observed".to_owned(),
-            sources: vec![],
-            hints: vec![],
-            formatted_hints: vec![],
-        });
+        return Err(DaemonError::new(
+            tonic::Code::Aborted,
+            "HEAD_MOVED",
+            "The repository changed since it was observed",
+        ));
     }
     let old_wc: Option<CommitId> = base.view().get_wc_commit_id(&ws_name).cloned();
     if kind == v1alpha::CommandKind::Commit && old_wc.is_none() {
@@ -3101,6 +3099,56 @@ mod tests {
             reports.push(String::from_utf8(result.report.unwrap_or_default().rendered).unwrap());
         }
         reports
+    }
+
+    /// A diff format that stock jj refuses with a CLI or a config error comes
+    /// back with that kind, as INVALID_ARGUMENT, not as an internal error.
+    #[tokio::test]
+    async fn test_diff_format_errors_keep_their_kind() {
+        use jj_daemon_api::error_kind;
+
+        use crate::error::ErrorKind;
+        for (config, kind) in [
+            // A tool that can't format diffs: a CLI error in stock jj.
+            (
+                "ui.diff-formatter = \"nodiff\"\nmerge-tools.nodiff.diff-args = []\n",
+                error_kind::CLI,
+            ),
+            // An unknown built-in format: a config error.
+            ("ui.diff-formatter = \":nosuch\"\n", error_kind::CONFIG),
+        ] {
+            let served = Served::new();
+            std::fs::write(served.temp_dir.path().join("config.toml"), config).unwrap();
+            let invocation = served.invocation().await;
+            let query = v1alpha::Query {
+                invocation: invocation_name(&served.services.0, &invocation),
+                workspace: Some(served.workspace.clone()),
+                kind: Some(v1alpha::query::Kind::Diff(v1alpha::DiffQuery {
+                    destination: Some(v1alpha::TreeRef {
+                        source: Some(v1alpha::tree_ref::Source::CommitTree(
+                            v1alpha::CommitSelector {
+                                selector: Some(v1alpha::commit_selector::Selector::Revset(
+                                    "@".to_owned(),
+                                )),
+                            },
+                        )),
+                    }),
+                    context_lines: -1,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let daemon = served.services.0.clone();
+            let err = tokio::task::spawn_blocking(move || {
+                let mut held = crate::vfs::HeldNotices::default();
+                run_query(&daemon, &invocation, &query, &mut held)
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(err.code, tonic::Code::InvalidArgument, "{err:?}");
+            assert_eq!(err.kind.map(ErrorKind::as_str), Some(kind), "{err:?}");
+        }
     }
 
     #[tokio::test]

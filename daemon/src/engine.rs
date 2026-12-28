@@ -239,16 +239,11 @@ impl WorkspaceCache {
     ) -> Result<std::sync::MutexGuard<'a, Workspace>, DaemonError> {
         entry.workspace.lock().map_err(|_| {
             self.evict_entry(entry);
-            DaemonError {
-                code: tonic::Code::Unavailable,
-                reason: "WORKSPACE_RESET",
-                message: "The daemon reset this workspace after an internal error; retry the \
-                          command"
-                    .to_owned(),
-                sources: vec![],
-                hints: vec![],
-                formatted_hints: vec![],
-            }
+            DaemonError::new(
+                tonic::Code::Unavailable,
+                "WORKSPACE_RESET",
+                "The daemon reset this workspace after an internal error; retry the command",
+            )
         })
     }
 
@@ -409,9 +404,9 @@ impl Revsets {
     pub fn new(workspace: &Workspace, invocation: &Invocation) -> Result<Self, DaemonError> {
         let ui = Ui::null();
         let revset_aliases =
-            load_revset_aliases(&ui, &invocation.config).map_err(DaemonError::internal_debug)?;
+            load_revset_aliases(&ui, &invocation.config).map_err(DaemonError::config_load)?;
         let fileset_aliases =
-            load_fileset_aliases(&ui, &invocation.config).map_err(DaemonError::internal_debug)?;
+            load_fileset_aliases(&ui, &invocation.config).map_err(DaemonError::config_load)?;
         let extensions = Arc::new(RevsetExtensions::new());
         let mut diagnostics = WorkspaceEnvironmentDiagnostics::new();
         let env = WorkspaceEnvironment::new(
@@ -422,7 +417,7 @@ impl Revsets {
             fileset_aliases,
             revset_aliases,
         )
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config_load)?;
         Ok(Self {
             env,
             extensions,

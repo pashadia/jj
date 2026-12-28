@@ -46,6 +46,29 @@ pub struct DaemonError {
     /// with other text keeps them. They must stay in the order of their hints: replace them
     /// together with [`Self::set_hints`], never remove or reorder one.
     pub formatted_hints: Vec<FormattedText>,
+    /// The kind of jj error, if stock jj reports it in its own way: sent in
+    /// `ErrorInfo.metadata`.
+    pub kind: Option<ErrorKind>,
+}
+
+/// A kind of jj error that stock jj reports in its own way
+/// ([`jj_daemon_api::error_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// A CLI error: exit code 2.
+    Cli,
+    /// A config error: "Config error:" and a hint about the config docs.
+    Config,
+}
+
+impl ErrorKind {
+    /// The kind's value in `ErrorInfo.metadata`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => jj_daemon_api::error_kind::CLI,
+            Self::Config => jj_daemon_api::error_kind::CONFIG,
+        }
+    }
 }
 
 impl DaemonError {
@@ -58,6 +81,7 @@ impl DaemonError {
             sources: vec![],
             hints: vec![],
             formatted_hints: vec![],
+            kind: None,
         }
     }
 
@@ -76,8 +100,16 @@ impl DaemonError {
         let sources = iter::successors(err.error.source(), |&err| err.source())
             .map(|err| err.to_string())
             .collect();
+        let kind = match err.kind {
+            CommandErrorKind::Cli => Some(ErrorKind::Cli),
+            CommandErrorKind::Config => Some(ErrorKind::Config),
+            CommandErrorKind::User | CommandErrorKind::BrokenPipe | CommandErrorKind::Internal => {
+                None
+            }
+        };
         let mut daemon_err = Self {
             sources,
+            kind,
             ..Self::new(code, reason, &err.error)
         };
         daemon_err.set_hints(&err.hints);
@@ -101,6 +133,15 @@ impl DaemonError {
     /// which stock jj reports as a config error with its hints.
     pub fn config(err: jj_lib::config::ConfigGetError) -> Self {
         Self::from_command_error(jj_daemon_api::reason::CONFIG, &CommandError::from(err))
+    }
+
+    /// An error loading config or what is built from it (a file that
+    /// doesn't parse, aliases or settings of the wrong type): stock jj
+    /// reports it as a config error, with its cause chain and hints, and the
+    /// kind tells the CLI so. Errors that jj-cli gives another kind (say, a
+    /// Git repository that can't be opened) keep it.
+    pub fn config_load(err: impl Into<CommandError>) -> Self {
+        Self::from_command_error("CONFIG_LOAD", &err.into())
     }
 
     /// The error of a call to a store: [`Self::auth_refused`] if jj-server
@@ -302,7 +343,16 @@ impl DaemonError {
         let info = rpc::ErrorInfo {
             reason: self.reason.to_owned(),
             domain: jj_daemon_api::ERROR_DOMAIN.to_owned(),
-            metadata: Default::default(),
+            metadata: self
+                .kind
+                .map(|kind| {
+                    (
+                        jj_daemon_api::error_kind::KEY.to_owned(),
+                        kind.as_str().to_owned(),
+                    )
+                })
+                .into_iter()
+                .collect(),
         };
         let mut details = vec![prost_types::Any {
             type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
@@ -707,21 +757,35 @@ mod tests {
     }
 
     /// Config and CLI errors are not internal errors: they get
-    /// `INVALID_ARGUMENT`, which the client reports as a user error, not as
-    /// an internal one with exit code 255.
+    /// `INVALID_ARGUMENT`, not INTERNAL (exit code 255), with their kind, so
+    /// that the client reports them as stock jj does.
     #[test]
     fn test_from_command_error_config_and_cli_kinds() {
         use jj_cli::command_error::cli_error;
         use jj_cli::command_error::config_error;
-        for command_error in [config_error(three_errors()), cli_error(three_errors())] {
+        use jj_daemon_api::error_kind;
+        for (command_error, kind) in [
+            (config_error(three_errors()), error_kind::CONFIG),
+            (cli_error(three_errors()), error_kind::CLI),
+        ] {
             let err = DaemonError::from_command_error("SOME_REASON", &command_error);
-            assert_eq!(
-                err.code,
-                tonic::Code::InvalidArgument,
-                "{:?}",
-                command_error.kind
-            );
-            assert_eq!(err.sources, ["middle", "inner"]);
+            assert_eq!(err.code, tonic::Code::InvalidArgument, "{kind}");
+            assert_eq!(err.sources, ["middle", "inner"], "{kind}");
+            assert_eq!(err.kind.map(ErrorKind::as_str), Some(kind));
+            // The kind goes in `ErrorInfo.metadata`, where jj reads it.
+            let client_error = jj_cli_lib::ClientError::from(tonic::Status::from(err));
+            assert_eq!(client_error.error_kind().as_deref(), Some(kind));
+            assert_eq!(client_error.reason().as_deref(), Some("SOME_REASON"));
+        }
+        // A user or internal error has no kind.
+        for command_error in [
+            jj_cli::command_error::user_error(three_errors()),
+            jj_cli::command_error::internal_error(three_errors()),
+        ] {
+            let err = DaemonError::from_command_error("SOME_REASON", &command_error);
+            assert_eq!(err.kind, None, "{:?}", command_error.kind);
+            let client_error = jj_cli_lib::ClientError::from(tonic::Status::from(err));
+            assert_eq!(client_error.error_kind(), None);
         }
     }
 
