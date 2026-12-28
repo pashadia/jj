@@ -134,14 +134,18 @@ pub struct GetStatsResponse {
     #[prost(uint64, tag = "21")]
     pub head_polls: u64,
     /// Takes of a VFS workspace's command lock that had to wait for another
-    /// holder, counted when the wait ends: a wait still in progress doesn't
-    /// show. A fetch's take, on a thread of its own with a deadline, is not
-    /// counted.
+    /// holder, counted when the wait ends: a wait still in progress shows in
+    /// `command_lock_waiting`. A fetch's take, on a thread of its own with a
+    /// deadline, is not counted.
     #[prost(uint64, tag = "22")]
     pub command_lock_waits: u64,
     /// The summed wait of `command_lock_waits`, in microseconds.
     #[prost(uint64, tag = "23")]
     pub command_lock_wait_micros: u64,
+    /// Takes of a VFS workspace's command lock that wait now for another
+    /// holder. Not a total.
+    #[prost(uint64, tag = "28")]
+    pub command_lock_waiting: u64,
     /// gRPC requests jj-daemon is serving now, until their answer starts: a
     /// streamed answer until its stream is set up, before its first message.
     /// `ExecuteTransaction` is not counted while its command runs: it returns
