@@ -369,6 +369,8 @@ pub(crate) struct Stats {
     command_lock_wait_micros: AtomicU64,
     requests_in_flight: AtomicU64,
     requests_in_flight_peak: AtomicU64,
+    transactions_running: AtomicU64,
+    transactions_running_peak: AtomicU64,
     /// Takes of a command lock that found it held and are about to wait for
     /// it, so that a test can wait for a waiter instead of sleeping.
     #[cfg(test)]
@@ -403,6 +405,8 @@ impl Stats {
             command_lock_wait_micros: AtomicU64::default(),
             requests_in_flight: AtomicU64::default(),
             requests_in_flight_peak: AtomicU64::default(),
+            transactions_running: AtomicU64::default(),
+            transactions_running_peak: AtomicU64::default(),
             #[cfg(test)]
             command_lock_waiters: AtomicU64::default(),
         }
@@ -453,7 +457,16 @@ impl Stats {
         let now = self.requests_in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         self.requests_in_flight_peak
             .fetch_max(now, Ordering::Relaxed);
-        InFlight { stats: self }
+        InFlight(&self.requests_in_flight)
+    }
+
+    /// Counts a running `ExecuteTransaction` command until the returned guard
+    /// is dropped.
+    pub(crate) fn transaction(&self) -> InFlight<'_> {
+        let now = self.transactions_running.fetch_add(1, Ordering::Relaxed) + 1;
+        self.transactions_running_peak
+            .fetch_max(now, Ordering::Relaxed);
+        InFlight(&self.transactions_running)
     }
 
     /// Counts `count` events of `what` in the cache of `ReadTree` answers.
@@ -563,6 +576,8 @@ impl Stats {
             command_lock_wait_micros: load(&self.command_lock_wait_micros),
             requests_in_flight: load(&self.requests_in_flight),
             requests_in_flight_peak: load(&self.requests_in_flight_peak),
+            transactions_running: load(&self.transactions_running),
+            transactions_running_peak: load(&self.transactions_running_peak),
         }
     }
 }
@@ -602,16 +617,12 @@ impl Drop for DemandWait<'_> {
     }
 }
 
-/// A request counted in `requests_in_flight` while this lives.
-pub(crate) struct InFlight<'a> {
-    stats: &'a Stats,
-}
+/// One counted in a gauge, such as `requests_in_flight`, while this lives.
+pub(crate) struct InFlight<'a>(&'a AtomicU64);
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        self.stats
-            .requests_in_flight
-            .fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -728,7 +739,8 @@ impl debug::debug_service_server::DebugService for Services {
 ///  "background_snapshots": {"dirty": 4, "follow": 1, "follow_settled": 0},
 ///  "head_polls": 30,
 ///  "command_lock_waits": 1, "command_lock_wait_micros": 5000,
-///  "requests_in_flight": 1, "requests_in_flight_peak": 6}
+///  "requests_in_flight": 1, "requests_in_flight_peak": 6,
+///  "transactions_running": 1, "transactions_running_peak": 2}
 /// ```
 ///
 /// `requests_in_flight` counts a request until its answer starts, the
@@ -736,7 +748,7 @@ impl debug::debug_service_server::DebugService for Services {
 /// its stream is set up, before its first message: a `ReadFile` stream that
 /// sends, or waits for a download, is not counted. Nor is a running
 /// `ExecuteTransaction`: it returns its stream after `Accepted`, and the
-/// command runs on a spawned task.
+/// command runs on a spawned task, counted in `transactions_running`.
 pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
     let counts = |counts: &debug::FetchCounts| serde_json::json!({"count": counts.count, "bytes": counts.bytes});
     let by_path = |map: &HashMap<String, debug::FetchCounts>| {
@@ -775,6 +787,8 @@ pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
         "command_lock_wait_micros": stats.command_lock_wait_micros,
         "requests_in_flight": stats.requests_in_flight,
         "requests_in_flight_peak": stats.requests_in_flight_peak,
+        "transactions_running": stats.transactions_running,
+        "transactions_running_peak": stats.transactions_running_peak,
     })
 }
 
@@ -941,6 +955,8 @@ pub(crate) mod tests {
                 "command_lock_wait_micros": 0,
                 "requests_in_flight": 0,
                 "requests_in_flight_peak": 0,
+                "transactions_running": 0,
+                "transactions_running_peak": 0,
             })
         );
     }
@@ -1075,6 +1091,26 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline, "no take waited for the lock");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// The peak keeps the most transactions that ran at once.
+    #[test]
+    fn test_transactions_running_and_their_peak() {
+        let stats = Stats::default();
+        let gauge = |stats: &Stats| {
+            let snapshot = stats.snapshot();
+            (
+                snapshot.transactions_running,
+                snapshot.transactions_running_peak,
+            )
+        };
+        let overlapping = (stats.transaction(), stats.transaction());
+        assert_eq!(gauge(&stats), (2, 2));
+        drop(overlapping);
+        let alone = stats.transaction();
+        assert_eq!(gauge(&stats), (1, 2));
+        drop(alone);
+        assert_eq!(gauge(&stats), (0, 2));
     }
 
     #[test]

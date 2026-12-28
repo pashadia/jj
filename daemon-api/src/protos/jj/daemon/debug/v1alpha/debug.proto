@@ -135,11 +135,17 @@ message GetStatsResponse {
   // gRPC requests jj-daemon is serving now, until their answer starts: a
   // streamed answer until its stream is set up, before its first message.
   // `ExecuteTransaction` is not counted while its command runs: it returns
-  // its stream after `Accepted`, and the command runs on a spawned task.
-  // Not a total.
+  // its stream after `Accepted`, and the command runs on a spawned task,
+  // counted in `transactions_running`. Not a total.
   uint64 requests_in_flight = 24;
   // The most `requests_in_flight` since jj-daemon started. Not a total.
   uint64 requests_in_flight_peak = 25;
+  // `ExecuteTransaction` commands running now, from their start until their
+  // result is recorded. A repeated begin answered from jj-daemon's record of
+  // the transaction is not one. Not a total.
+  uint64 transactions_running = 26;
+  // The most `transactions_running` since jj-daemon started. Not a total.
+  uint64 transactions_running_peak = 27;
 }
 
 // Reads of file content from the backend.
