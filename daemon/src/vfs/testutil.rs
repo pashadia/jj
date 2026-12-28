@@ -453,16 +453,20 @@ impl Harness {
             let _command = lock.as_deref().map(super::lock_command);
             let entry = super::registry_entry(&daemon, &workspace).unwrap();
             let invocation = super::background_invocation(&daemon, &entry)?;
-            let cached = daemon.workspaces.get(&invocation)?;
-            let mut locked = daemon.workspaces.lock(&cached)?;
-            let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
-            let mut held = super::HeldNotices::default();
-            let result =
-                crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets, &mut held)
-                    .map(|(repo, _)| repo);
-            // As the service does when a command ends.
-            daemon.vfs.command_ended(held, result.is_ok());
-            result
+            // As the service runs a command: the programs it starts get the
+            // client's environment.
+            invocation.with_environment(|| {
+                let cached = daemon.workspaces.get(&invocation)?;
+                let mut locked = daemon.workspaces.lock(&cached)?;
+                let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
+                let mut held = super::HeldNotices::default();
+                let result =
+                    crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets, &mut held)
+                        .map(|(repo, _)| repo);
+                // As the service does when a command ends.
+                daemon.vfs.command_ended(held, result.is_ok());
+                result
+            })
         });
         async move { handle.await.unwrap() }
     }
