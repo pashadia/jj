@@ -21,7 +21,10 @@
 //! operation-heads store). A poll reads only the operation heads and then
 //! the operation the working copy records (R's operation, from its state
 //! file, which is replaced atomically): it loads no repository and takes no
-//! lock, so a slow store never holds up a command.
+//! lock, so a slow store never holds up a command. With jj-server, the
+//! heads come from one read-only `GetOpHeads`: the poll neither asks
+//! jj-server to reconcile divergent heads nor sends the writes a command in
+//! this process has staged, and it doesn't wait for their flush.
 //!
 //! When the heads are not just R's operation, and one of them is not among
 //! the heads it last acted on, the watcher wakes the workspace's snapshot
@@ -45,10 +48,12 @@
 //! detaches (its session closes) or jj-daemon stops, without waiting for a
 //! poll in flight.
 //!
-//! The operation heads come from the repository's `OpHeadsStore`, whatever
-//! it is. With jj-server's, each poll is a call to the server (which
-//! reconciles the heads); a subscription from jj-server should replace the
-//! polling.
+//! Without jj-server, the operation heads come from the repository's
+//! `OpHeadsStore`. With jj-server, each poll is a call to the server, on the
+//! process's pooled connection; a subscription from jj-server should replace
+//! the polling. Divergent heads the poll sees are new heads, so it wakes the
+//! snapshot task, which reads the heads through the store and loads the
+//! repository at head, and so reconciles them as any command does.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -60,6 +65,8 @@ use std::time::Duration;
 
 use jj_lib::op_store::OperationId;
 use jj_lib::repo::RepoLoader;
+use jj_server_lib::op_heads_store::JjServerOpHeadsStore;
+use jj_server_lib::util::JjServerConfig;
 use pollster::FutureExt as _;
 
 use super::WorkspaceKey;
@@ -70,12 +77,21 @@ use crate::service::Daemon;
 pub(crate) const HEAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often it reads them from any other operation-heads store, where a
-/// read may be a call to a server (jj-server's reconciles the heads).
+/// read may be a call to a server.
 pub(crate) const REMOTE_HEAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How long a read of the operation heads may take before the watcher
 /// gives up on it, and backs off.
 pub(crate) const HEAD_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a read of jj-server's operation heads may run before it gives
+/// up on its own. The watcher stops waiting after [`HEAD_POLL_TIMEOUT`] and
+/// backs off, but the read holds the workspace's one reading slot until it
+/// ends; this bound frees the slot well before a frozen server's HTTP/2
+/// keepalive would. Twice the poll's timeout, since the read may make two
+/// attempts (the second directly, when jj-server-daemon's connection
+/// failed).
+pub(crate) const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(2 * HEAD_POLL_TIMEOUT.as_secs());
 
 /// How often the head watchers poll the operation heads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -252,6 +268,9 @@ struct Source {
     repo_loader: RepoLoader,
     /// The backing workspace's working-copy state directory.
     state_path: std::path::PathBuf,
+    /// The jj-server repository, if the operation heads are in one: they
+    /// are read from it directly, not through the operation-heads store.
+    server: Option<JjServerConfig>,
 }
 
 impl Source {
@@ -264,9 +283,26 @@ impl Source {
             .map_err(|status| status.message().to_owned())?;
         let loaded =
             super::loaded(daemon, &workspace).map_err(|status| status.message().to_owned())?;
+        Self::new(loaded.repo_loader.clone(), &entry.backing_root)
+    }
+
+    /// The source of the backing workspace at `backing_root`, whose
+    /// repository `repo_loader` loads.
+    fn new(repo_loader: RepoLoader, backing_root: &std::path::Path) -> Result<Self, String> {
+        let server = if repo_loader.op_heads_store().name() == JjServerOpHeadsStore::name() {
+            // Also in a workspace whose `.jj/repo` points to another one's.
+            let store = backing_root.join(".jj").join("repo").join("store");
+            let config = JjServerConfig::load_from_store(&store).map_err(|err| {
+                format!("cannot read the jj-server configuration of the repository: {err}")
+            })?;
+            Some(config)
+        } else {
+            None
+        };
         Ok(Self {
-            repo_loader: loaded.repo_loader.clone(),
-            state_path: entry.backing_root.join(".jj").join("working_copy"),
+            repo_loader,
+            state_path: backing_root.join(".jj").join("working_copy"),
+            server,
         })
     }
 }
@@ -313,12 +349,16 @@ fn poll(
     #[cfg(test)]
     daemon.vfs.heads.hang.wait();
     daemon.stats.head_poll();
-    let mut heads = source
-        .repo_loader
-        .op_heads_store()
-        .get_op_heads()
-        .block_on()
-        .map_err(|err| format!("cannot read the operation heads: {err}"))?;
+    let mut heads = match &source.server {
+        Some(config) => crate::server::read_op_heads(config, HEAD_READ_TIMEOUT),
+        None => source
+            .repo_loader
+            .op_heads_store()
+            .get_op_heads()
+            .block_on()
+            .map_err(Into::into),
+    }
+    .map_err(|err| format!("cannot read the operation heads: {err}"))?;
     heads.sort();
     let recorded = super::working_copy::recorded_operation_id(&source.state_path)
         .map_err(|err| format!("{}: {}", err.message, err.err))?;
@@ -437,3 +477,6 @@ async fn watch(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod server_tests;
