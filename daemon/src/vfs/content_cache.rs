@@ -370,6 +370,11 @@ pub(crate) struct ContentCache {
     emptying_trash: Arc<Mutex<bool>>,
     /// Whether `trash/` is a directory the start made sure of.
     has_trash: bool,
+    /// Held by [`Self::make_space`] from its look at the free space to the
+    /// end of its eviction, so that downloads that start together don't each
+    /// remove files for the same shortfall. Taken before `inner`, never
+    /// while it is held.
+    making_space: Mutex<()>,
     /// How many bytes the disk holds for the cached files and a download,
     /// for tests of a full disk: see [`Download::test_disk`].
     #[cfg(test)]
@@ -560,6 +565,7 @@ impl ContentCache {
             scratch: None,
             emptying_trash,
             has_trash,
+            making_space: Mutex::new(()),
             #[cfg(test)]
             disk_bytes: AtomicU64::new(u64::MAX),
             #[cfg(test)]
@@ -1004,10 +1010,10 @@ impl ContentCache {
     /// download: the size may be a listing's, not checked against the
     /// content, and a file that can't fit anyway shouldn't empty the cache.
     /// A full disk is then found by the download's writes, as for a file
-    /// whose size is unknown. Two downloads that check at once may each
-    /// remove files for the same shortfall: a little more than needed, which
-    /// costs refills only. Blocks.
+    /// whose size is unknown. One download at a time does this, so that the
+    /// next sees the space the previous one made. Blocks.
     fn make_space(&self, key: &Key, size: u64) {
+        let _one = self.making_space.lock().expect("making space lock");
         let Ok(free) = self.free_bytes() else {
             return;
         };

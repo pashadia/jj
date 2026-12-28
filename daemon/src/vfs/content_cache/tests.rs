@@ -1075,6 +1075,54 @@ async fn test_making_space_without_room_for_the_others_makes_room_for_one() {
     assert!(b.exists());
 }
 
+/// Downloads that make room at once remove the shortfall once: with no room
+/// and 8 downloads of 1000 bytes, 8 of the 64 cached files go.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_making_space_at_once_removes_the_shortfall_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    for n in 0..64 {
+        drop(fetch(&cache, &key("a", n), &[b'x'; 1000]).await);
+    }
+    cache.set_disk_bytes(64_000);
+    cache.set_disk_reports_free();
+    let mut downloads = vec![];
+    for n in 100..108 {
+        downloads.push(waiting_download(&cache, &key("a", n), 1000).await);
+    }
+    let start = std::sync::Barrier::new(downloads.len());
+    std::thread::scope(|scope| {
+        for download in &downloads {
+            let make_space = download.make_space();
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                make_space();
+            });
+        }
+    });
+    assert_eq!(bytes(&cache).0, 56_000);
+}
+
+/// A file in use doesn't count as one that can go: with 1000 bytes of it
+/// pinned, 200 bytes of another and no room, a download of 700 removes
+/// nothing, since the 200 bytes wouldn't be enough.
+#[tokio::test]
+async fn test_making_space_counts_out_files_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let _in_use = fetch(&cache, &key("a", 1), &[b'x'; 1000]).await;
+    let b = fetch(&cache, &key("a", 2), &[b'y'; 200]).await.path.clone();
+    cache.set_disk_bytes(1200);
+    cache.set_disk_reports_free();
+
+    waiting_download(&cache, &key("a", 3), 700)
+        .await
+        .make_space()();
+
+    assert!(b.exists());
+}
+
 /// A shortfall of exactly what the cached files hold removes them all.
 #[tokio::test]
 async fn test_making_space_for_exactly_the_cached_files() {
