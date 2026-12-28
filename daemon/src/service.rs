@@ -62,6 +62,7 @@ use crate::query;
 use crate::query::Render;
 use crate::vfs::command_lock::CommandGuard;
 use crate::vfs::command_lock::CommandLock;
+use crate::vfs::command_lock::NotTaken;
 use crate::vfs::command_lock::Wait;
 use crate::vfs::fetch::LOCK_WAIT;
 
@@ -424,11 +425,22 @@ impl QueryService for Services {
             .invocation(&query.invocation, query.workspace.as_ref())
             .map_err(Status::from)?;
         let root = invocation.workspace_root.clone();
+        // Nothing is sent on it. It is dropped with this future, which tonic
+        // drops when the client goes away: a query still waiting for its
+        // workspace's command lock then stops waiting. The end of the
+        // inbound stream says nothing, as jj sends only the query.
+        let (_client_waits, client) = std::sync::mpsc::channel::<()>();
         let (notices, bytes) = blocking(&daemon.clone(), Some(root), move || {
+            let gone = || {
+                matches!(
+                    client.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)
+                )
+            };
             // The notices its snapshot handed it, which this request owns.
             let mut held = crate::vfs::HeldNotices::default();
-            let result =
-                invocation.with_environment(|| run_query(&daemon, &invocation, &query, &mut held));
+            let result = invocation
+                .with_environment(|| run_query(&daemon, &invocation, &query, &mut held, &gone));
             daemon.vfs.command_ended(held, result.is_ok());
             result
         })
@@ -554,6 +566,7 @@ fn run_query(
     invocation: &Invocation,
     query: &v1alpha::Query,
     held: &mut crate::vfs::HeldNotices,
+    gone: &dyn Fn() -> bool,
 ) -> Result<(Vec<String>, Vec<u8>), DaemonError> {
     if query.snapshot_policy() == v1alpha::SnapshotPolicy::RecoverStale {
         // jj-daemon keeps the working copy current itself, so a jj-daemon
@@ -566,7 +579,7 @@ fn run_query(
     let command_lock = crate::vfs::command_lock(daemon, invocation);
     let _command = command_lock
         .as_deref()
-        .map(|lock| lock_for_command(daemon, invocation, lock))
+        .map(|lock| lock_for_command(daemon, invocation, lock, gone))
         .transpose()?;
     let (_entry, repo, name, revsets, mut notices) =
         phase_a(daemon, invocation, query.snapshot_policy(), held)?;
@@ -595,12 +608,14 @@ fn run_query(
 }
 
 /// Takes `lock`, the command lock of the invocation's workspace, waiting at
-/// most [`COMMAND_LOCK_WAIT`]. Before it is taken, nothing has changed, so a
-/// command that gives up can run again.
+/// most [`COMMAND_LOCK_WAIT`], and giving up when `gone` returns true (the
+/// client went away). Before it is taken, nothing has changed, so a command
+/// that gives up can run again.
 fn lock_for_command<'a>(
     daemon: &Daemon,
     invocation: &Invocation,
     lock: &'a CommandLock,
+    gone: &dyn Fn() -> bool,
 ) -> Result<CommandGuard<'a>, DaemonError> {
     let wait = daemon
         .vfs
@@ -611,14 +626,23 @@ fn lock_for_command<'a>(
     let started = Instant::now();
     daemon
         .stats
-        .lock_command_within(lock, wait, &|| false)
-        .map_err(|_| {
-            let waited = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            crate::vfs::busy(
-                &crate::vfs::flow::key_of_invocation(invocation),
-                Duration::from_millis(waited),
-                "Run the command again once they finish.",
-            )
+        .lock_command_within(lock, wait, gone)
+        .map_err(|not_taken| match not_taken {
+            NotTaken::Busy => {
+                let waited = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                crate::vfs::busy(
+                    &crate::vfs::flow::key_of_invocation(invocation),
+                    Duration::from_millis(waited),
+                    "Run the command again once they finish.",
+                )
+            }
+            // No one gets this answer.
+            NotTaken::Gone => DaemonError::new(
+                tonic::Code::Cancelled,
+                "CLIENT_GONE",
+                "The client went away while the command waited for the commands and snapshots \
+                 before it",
+            ),
         })
 }
 
@@ -1342,7 +1366,9 @@ fn execute(
     let command_lock = crate::vfs::command_lock(daemon, invocation);
     let command = command_lock
         .as_deref()
-        .map(|lock| lock_for_command(daemon, invocation, lock))
+        // A transaction outlives its client's connection: jj reconnects and
+        // asks for its result under the same id.
+        .map(|lock| lock_for_command(daemon, invocation, lock, &|| false))
         .transpose()?;
     // While the user edits a description, the commands waiting for the lock
     // don't count the time against their wait.
@@ -3212,7 +3238,7 @@ mod tests {
             let daemon = served.services.0.clone();
             let err = tokio::task::spawn_blocking(move || {
                 let mut held = crate::vfs::HeldNotices::default();
-                run_query(&daemon, &invocation, &query, &mut held)
+                run_query(&daemon, &invocation, &query, &mut held, &|| false)
             })
             .await
             .unwrap()
@@ -4160,7 +4186,14 @@ mod tests {
                         snapshot_policy: v1alpha::SnapshotPolicy::Skip.into(),
                         ..Default::default()
                     };
-                    run_query(&daemon, &invocation, &query, &mut Default::default()).unwrap_err();
+                    run_query(
+                        &daemon,
+                        &invocation,
+                        &query,
+                        &mut Default::default(),
+                        &|| false,
+                    )
+                    .unwrap_err();
                 }
             }),
             Box::new({
@@ -4240,7 +4273,13 @@ mod tests {
                     snapshot_policy: v1alpha::SnapshotPolicy::Auto.into(),
                     ..Default::default()
                 };
-                run_query(&daemon, &invocation, &query, &mut Default::default())
+                run_query(
+                    &daemon,
+                    &invocation,
+                    &query,
+                    &mut Default::default(),
+                    &|| false,
+                )
             }
         });
         let err = tokio::time::timeout(Duration::from_secs(10), query)
@@ -4362,8 +4401,14 @@ mod tests {
                                 snapshot_policy: v1alpha::SnapshotPolicy::Skip.into(),
                                 ..Default::default()
                             };
-                            run_query(&daemon, &invocation, &query, &mut Default::default())
-                                .unwrap_err()
+                            run_query(
+                                &daemon,
+                                &invocation,
+                                &query,
+                                &mut Default::default(),
+                                &|| false,
+                            )
+                            .unwrap_err()
                         }
                     }));
                     crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, 1);
@@ -4390,5 +4435,131 @@ mod tests {
         // It got the lock and failed at the load.
         let query = query.unwrap();
         assert_ne!(query.reason, "VFS_BUSY", "{query:?}");
+    }
+
+    /// A RunQuery request stream that sends `query` and ends, as jj's does.
+    fn query_request(query: v1alpha::Query) -> Request<Streaming<v1alpha::RunQueryRequest>> {
+        let messages = tokio_stream::iter([Ok(v1alpha::RunQueryRequest {
+            message: Some(v1alpha::run_query_request::Message::Query(query)),
+        })]);
+        let body = tonic::codec::EncodeBody::new_client(
+            tonic_prost::ProstEncoder::default(),
+            messages,
+            None,
+            None,
+        );
+        Request::new(Streaming::new_request(
+            tonic_prost::ProstDecoder::default(),
+            body,
+            None,
+            None,
+        ))
+    }
+
+    /// The command lock of the harness's VFS workspace.
+    fn workspace_command_lock(harness: &crate::vfs::testutil::Harness) -> Arc<CommandLock> {
+        harness
+            .daemon()
+            .vfs
+            .command_lock_of(&crate::vfs::key_of(&harness.workspace))
+    }
+
+    /// Starts a query in the harness's VFS workspace: its daemon and the
+    /// query's RunQuery handler (on a task of its own). `at_operation` is the
+    /// query's invocation's. Call with [`workspace_command_lock`] held, so
+    /// that the query waits for it whatever the handler's task does first.
+    async fn queued_query(
+        harness: &crate::vfs::testutil::Harness,
+        at_operation: Option<&str>,
+        snapshot_policy: v1alpha::SnapshotPolicy,
+    ) -> (Arc<Daemon>, tokio::task::JoinHandle<Result<(), Status>>) {
+        let daemon = harness.daemon().clone();
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        let invocation = Arc::new(Invocation {
+            at_operation: at_operation.map(str::to_owned),
+            ..crate::vfs::background_invocation(&daemon, &entry).unwrap()
+        });
+        daemon
+            .invocations
+            .lock()
+            .unwrap()
+            .insert("queued".to_owned(), invocation.clone());
+        let query = v1alpha::Query {
+            invocation: "queued".to_owned(),
+            workspace: Some(invocation.workspace.clone()),
+            snapshot_policy: snapshot_policy.into(),
+            ..Default::default()
+        };
+        let services = Services(daemon.clone());
+        let handler =
+            tokio::spawn(async move { services.run_query(query_request(query)).await.map(drop) });
+        (daemon, handler)
+    }
+
+    /// Waits until `count` takes of a command lock found it held.
+    async fn command_lock_waiters(daemon: &Arc<Daemon>, count: u64) {
+        let daemon = daemon.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, count);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A query waiting for the command lock stops waiting when its client
+    /// goes away (tonic drops the handler), before the holder lets go, and
+    /// never runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_queued_query_stops_when_its_client_goes_away() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let mut jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let lock = workspace_command_lock(&harness);
+        // Let go when the test ends, also when it fails.
+        let held = lock.lock();
+        let (daemon, handler) = queued_query(&harness, None, v1alpha::SnapshotPolicy::Auto).await;
+        command_lock_waiters(&daemon, 1).await;
+        assert_eq!(daemon.stats.snapshot().command_lock_waiting, 1);
+
+        handler.abort();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while daemon.stats.snapshot().command_lock_waiting != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the query still waits for the lock"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(daemon.stats.snapshot().command_lock_waits, 1);
+        drop(held);
+        // It never takes the lock, so it never snapshots.
+        jjfsd.expect_no_request().await;
+        assert!(lock.try_lock().is_some());
+    }
+
+    /// The end of a query's request stream, right after the query, doesn't
+    /// mean its client went away: the queued query runs once the lock is
+    /// let go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_queued_query_runs_after_its_stream_ended() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let _jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        // Fails right after the lock, at the load.
+        let lock = workspace_command_lock(&harness);
+        let held = lock.lock();
+        let (daemon, handler) =
+            queued_query(&harness, Some("nonexistent"), v1alpha::SnapshotPolicy::Skip).await;
+        command_lock_waiters(&daemon, 1).await;
+        // Longer than a waiting take takes to notice its client is gone.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(daemon.stats.snapshot().command_lock_waiting, 1);
+        drop(held);
+        let status = tokio::time::timeout(Duration::from_secs(10), handler)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(status.code(), tonic::Code::Cancelled, "{status:?}");
+        assert_ne!(reason_of(&status), "CLIENT_GONE", "{status:?}");
+        assert_ne!(reason_of(&status), "VFS_BUSY", "{status:?}");
     }
 }
