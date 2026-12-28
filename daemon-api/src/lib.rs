@@ -78,6 +78,13 @@ pub mod capability {
     pub const FILE_UNTRACK: &str = "file.untrack";
 }
 
+/// The largest gRPC message jj and jj-daemon decode from each other: no
+/// limit, instead of tonic's 4 MiB. Stock jj has none, and a message can be
+/// that large through repository data alone (a commit's description in a
+/// request, or in the hint of an error). Both ends are processes of the same
+/// user.
+pub const MAX_MESSAGE_SIZE: usize = usize::MAX;
+
 /// `google.rpc.ErrorInfo.domain` of every error jj-daemon returns.
 pub const ERROR_DOMAIN: &str = "daemon.jj-vcs.dev";
 

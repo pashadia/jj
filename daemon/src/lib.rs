@@ -257,10 +257,22 @@ pub async fn serve_with_options(
         .layer(telemetry::TraceLayer)
         // Requests in flight, for `jj-daemon debug stats`.
         .layer(stats::InFlightLayer(services.0.clone()))
-        .add_service(LifecycleServiceServer::new(services.clone()))
-        .add_service(InvocationServiceServer::new(services.clone()))
-        .add_service(QueryServiceServer::new(services.clone()))
-        .add_service(TransactionServiceServer::new(services.clone()))
+        .add_service(
+            LifecycleServiceServer::new(services.clone())
+                .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE),
+        )
+        .add_service(
+            InvocationServiceServer::new(services.clone())
+                .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE),
+        )
+        .add_service(
+            QueryServiceServer::new(services.clone())
+                .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE),
+        )
+        .add_service(
+            TransactionServiceServer::new(services.clone())
+                .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE),
+        )
         .add_service(vfs::fetch::server(services.clone()))
         // jj.daemon.debug.v1alpha, for `jj-daemon debug`.
         .add_service(stats::server(services.clone()))

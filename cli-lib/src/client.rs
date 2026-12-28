@@ -153,6 +153,10 @@ impl Client {
         let first = Arc::new(Mutex::new(Some(stream)));
         let channel = Endpoint::from_static("http://jj-daemon.invalid")
             .connect_timeout(ANSWER_TIMEOUT)
+            // An error of a call that isn't a stream comes in the trailers
+            // (`grpc-status-details-bin`), whose size hyper limits to 16 KiB:
+            // jj-daemon's error can be larger, as stock jj's can.
+            .http2_max_header_list_size(u32::MAX)
             .connect_with_connector(tower::service_fn(move |_| {
                 let first = first.lock().unwrap().take();
                 let target = target.clone();
@@ -209,8 +213,12 @@ impl Client {
             action_catalog_version: jj_daemon_api::ACTION_CATALOG_VERSION,
             client_capabilities: CLIENT_CAPABILITIES.iter().map(|&c| c.to_owned()).collect(),
         };
-        let response =
-            answer(LifecycleServiceClient::new(self.hooked()).check_compatibility(request)).await?;
+        let response = answer(
+            LifecycleServiceClient::new(self.hooked())
+                .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE)
+                .check_compatibility(request),
+        )
+        .await?;
         Ok(response)
     }
 
@@ -223,7 +231,12 @@ impl Client {
         &self,
         request: v1alpha::ResolveInvocationRequest,
     ) -> Result<v1alpha::Invocation, ClientError> {
-        answer(InvocationServiceClient::new(self.hooked()).resolve_invocation(request)).await
+        answer(
+            InvocationServiceClient::new(self.hooked())
+                .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE)
+                .resolve_invocation(request),
+        )
+        .await
     }
 
     /// `RunQuery`: runs a read-only query and passes each response payload
@@ -241,6 +254,7 @@ impl Client {
             message: Some(run_query_request::Message::Query(query)),
         };
         let mut responses = QueryServiceClient::new(self.hooked())
+            .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE)
             .run_query(tonic::codegen::tokio_stream::once(request))
             .await?
             .into_inner();
@@ -291,6 +305,7 @@ impl Client {
         };
         send(execute_transaction_request::Message::Begin(spec)).await?;
         let mut responses = TransactionServiceClient::new(self.hooked())
+            .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE)
             .execute_transaction(ReceiverStream(receiver))
             .await?
             .into_inner();
@@ -334,7 +349,12 @@ impl Client {
             name: format!("transactions/{transaction_id}"),
             workspace: Some(workspace.clone()),
         };
-        answer(TransactionServiceClient::new(self.hooked()).get_transaction(request)).await
+        answer(
+            TransactionServiceClient::new(self.hooked())
+                .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE)
+                .get_transaction(request),
+        )
+        .await
     }
 }
 
@@ -359,7 +379,9 @@ impl Client {
         };
         answer_within(
             FETCH_TIMEOUT,
-            WorkspaceServiceClient::new(self.hooked()).fetch_workspace(request),
+            WorkspaceServiceClient::new(self.hooked())
+                .max_decoding_message_size(jj_daemon_api::MAX_MESSAGE_SIZE)
+                .fetch_workspace(request),
         )
         .await
     }

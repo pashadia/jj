@@ -1504,6 +1504,41 @@ fn test_error_describe_immutable_with_a_huge_summary() {
     );
 }
 
+/// The same refusal with a 5 MB description: the response is over tonic's
+/// default 4 MiB message limit, which jj no longer applies to jj-daemon's
+/// responses, so jj prints stock jj's refusal, not a lost connection.
+#[test]
+fn test_error_describe_immutable_over_the_message_limit() {
+    let contract = contract_with_history();
+    let description = format!("{}\n", "x".repeat(5_000_000));
+    for (env, dir) in [
+        (&contract.daemon_env, "backing"),
+        (&contract.stock_env, "repo"),
+    ] {
+        env.work_dir(dir)
+            .run_jj_with(|cmd| {
+                cmd.args(["describe", "--stdin", "@-"])
+                    .write_stdin(description.clone())
+            })
+            .success();
+    }
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    let template = r#"templates.commit_summary="description""#;
+    let args = [
+        "--config", immutable, "--config", template, "describe", "-m", "changed", "@-",
+    ];
+    let daemon_output = contract.daemon_env.work_dir("client").run_jj(args);
+    let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+    assert_eq!(daemon_output.status.code(), Some(1));
+    assert_eq!(daemon_output.status.code(), stock_output.status.code());
+    assert!(
+        daemon_output.stderr.raw() == stock_output.stderr.raw(),
+        "stderr differs from stock jj: {} bytes, stock {} bytes",
+        daemon_output.stderr.raw().len(),
+        stock_output.stderr.raw().len()
+    );
+}
+
 /// Little text under large labels: 30,000 summary lines, each in a long
 /// label. The labels would push the response over the client's limit, so
 /// jj-daemon sends the hint as plain text, and the refusal is stock jj's.
@@ -3238,6 +3273,58 @@ fn test_describe_stdin() {
     Parent commit (@-)      : qpvuntsm 8466042f first
     [EOF]
     ");
+}
+
+/// A 5 MB description through `describe --stdin`: the request is over
+/// tonic's default 4 MiB message limit, which jj-daemon no longer applies to
+/// jj's requests, so the commit gets the description, as in stock jj.
+#[test]
+fn test_describe_stdin_over_the_message_limit() {
+    let contract = contract_with_history();
+    let description = format!("{}\n", "x".repeat(5_000_000));
+    let [daemon, stock] = [
+        (&contract.daemon_env, "client"),
+        (&contract.stock_env, "repo"),
+    ]
+    .map(|(env, dir)| {
+        let dir = env.work_dir(dir);
+        let output = dir.run_jj_with(|cmd| {
+            cmd.args(["describe", "--stdin"])
+                .write_stdin(description.clone())
+        });
+        let log = dir.run_jj(["log", "-r", "@", "--no-graph", "-T", "description"]);
+        (
+            output.status.code(),
+            output.stderr.raw().to_owned(),
+            log.stdout.raw() == description,
+        )
+    });
+    assert_eq!(daemon.0, Some(0), "{}", daemon.1);
+    assert_eq!(daemon, stock);
+    assert!(daemon.2);
+}
+
+/// A query's error comes in the trailers of the call, which hyper limits to
+/// 16 KiB, and here it is 10 MB: a revset alias of 5 MB that doesn't parse,
+/// printed twice. jj takes it, and prints stock jj's error.
+#[test]
+fn test_error_query_over_the_header_limit() {
+    let contract = contract_with_history();
+    let alias = format!("revset-aliases.big = '{})'", "x".repeat(5_000_000));
+    contract.daemon_env.add_config(&alias);
+    contract.stock_env.add_config(&alias);
+    let args = ["log", "-r", "big"];
+    let daemon_output = contract.daemon_env.work_dir("client").run_jj(args);
+    let stock_output = contract.stock_env.work_dir("repo").run_jj(args);
+    assert_eq!(daemon_output.status.code(), Some(1));
+    assert_eq!(daemon_output.status.code(), stock_output.status.code());
+    assert!(
+        daemon_output.stderr.raw() == stock_output.stderr.raw(),
+        "stderr differs from stock jj: {} bytes, stock {} bytes",
+        daemon_output.stderr.raw().len(),
+        stock_output.stderr.raw().len()
+    );
+    assert!(stock_output.stderr.raw().len() > 10_000_000);
 }
 
 #[test]
