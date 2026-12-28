@@ -1469,6 +1469,40 @@ fn test_error_describe_immutable_in_colour() {
     "#);
 }
 
+/// The user's `colors` reach what jj prints itself: an error's heading and
+/// its hints are coloured as in stock jj, whether the colours come from a
+/// config file or from `--config`, and a rule set in a file merges with
+/// jj's default for the same labels.
+#[test]
+fn test_error_describe_immutable_in_user_colours() {
+    let contract = contract_with_history();
+    for env in [&contract.daemon_env, &contract.stock_env] {
+        env.add_config(
+            r#"
+            colors."error heading" = { fg = "yellow", bold = false }
+            colors.hint = { underline = true }
+            "#,
+        );
+    }
+    let immutable = r#"revset-aliases."immutable_heads()"="@-""#;
+    let prefix = r#"colors."commit_id prefix"="green""#;
+    insta::assert_snapshot!(contract.run(&[
+        "--color=always", "--config", immutable, "--config", prefix, "describe", "-m", "changed",
+        "@-",
+    ]), @r#"
+    ------- stderr -------
+    [0m[38;5;3mError: [1m[39mCommit 8466042fe903 is immutable[0m
+    [1m[4m[38;5;6mHint: [0m[4m[39mCould not modify commit: [1m[38;5;5mq[0m[4m[38;5;8mpvuntsm[39m [1m[38;5;2m8[0m[4m[38;5;8m466042f[39m first[24m[39m
+    [1m[4m[38;5;6mHint: [0m[4m[39mImmutable commits are used to protect shared history.[24m[39m
+    [1m[4m[38;5;6mHint: [0m[4m[39mFor more information, see:[24m[39m
+    [4m[39m      - https://docs.jj-vcs.dev/latest/config/#set-of-immutable-commits[24m[39m
+    [4m[39m      - `jj help -k config`, "Set of immutable commits"[24m[39m
+    [1m[4m[38;5;6mHint: [0m[4m[39mThis operation would rewrite 1 immutable commits.[24m[39m
+    [EOF]
+    [exit status: 1]
+    "#);
+}
+
 /// A hint with a huge commit summary (2.2 MB, over half the client's
 /// message size limit) is still refused as in stock jj: jj-daemon then sends
 /// it only as plain text, not twice.

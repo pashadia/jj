@@ -349,6 +349,7 @@ pub fn resolve(
         client_settings,
         quiet: config.get::<bool>("ui.quiet").unwrap_or(false),
         warnings: Vec::new(),
+        colors_toml: colors_toml(&config),
     };
     let at_operation = (!request.at_operation.is_empty()).then(|| request.at_operation.clone());
     Ok((
@@ -365,6 +366,24 @@ pub fn resolve(
         },
         wire,
     ))
+}
+
+/// The resolved `colors` table of `config` as TOML text, for
+/// `Invocation.colors_toml`: each value merged over the layers, and the keys
+/// in the order jj reads them, which breaks ties between colour rules. Empty
+/// if `config` has no `colors` table.
+fn colors_toml(config: &StackedConfig) -> String {
+    let mut layer = ConfigLayer::empty(ConfigSource::Default);
+    for key in config.table_keys("colors") {
+        // A value jj can't read as a colour is sent as it is: jj then
+        // reports it when it reads the colours, as stock jj does.
+        if let Ok(value) = config.get_value(["colors", key]) {
+            layer
+                .set_value(["colors", key], value)
+                .expect("a key under the colors table should be settable");
+        }
+    }
+    layer.data.to_string()
 }
 
 #[cfg(test)]
@@ -481,5 +500,57 @@ mod tests {
         assert_eq!(err.code, tonic::Code::FailedPrecondition, "{err:?}");
         assert_eq!(err.reason, reason::WORKSPACE_NOT_SERVED, "{err:?}");
         assert!(err.message.contains("is unknown"), "{}", err.message);
+    }
+
+    /// The client, adding `colors_toml` as one layer above jj's defaults,
+    /// reads the same colour rules as jj-daemon: the same keys in the same
+    /// order, each value merged over the layers.
+    #[test]
+    fn test_colors_toml() {
+        let layer = |source, text| ConfigLayer::parse(source, text).unwrap();
+        let mut config = StackedConfig::empty();
+        config.add_layer(layer(
+            ConfigSource::Default,
+            r#"
+            colors.error = "red"
+            colors."commit_id prefix" = { fg = "blue", bold = true }
+            "#,
+        ));
+        config.add_layer(layer(
+            ConfigSource::User,
+            r#"
+            colors."commit_id prefix" = { bold = false }
+            colors."my label" = "green"
+            "#,
+        ));
+        let text = colors_toml(&config);
+
+        let mut client = StackedConfig::empty();
+        client.add_layer(layer(ConfigSource::Default, "colors.error = \"red\""));
+        client.add_layer(layer(ConfigSource::User, &text));
+        let rules = |config: &StackedConfig| -> Vec<(String, String)> {
+            config
+                .table_keys("colors")
+                .map(|key| {
+                    // Without whitespace, which differs between layers.
+                    let value = config.get_value(["colors", key]).unwrap().to_string();
+                    (key.to_owned(), value.split_whitespace().collect())
+                })
+                .collect()
+        };
+        assert_eq!(rules(&client), rules(&config));
+        assert_eq!(
+            rules(&client),
+            [
+                ("error".to_owned(), "\"red\"".to_owned()),
+                (
+                    "commit_id prefix".to_owned(),
+                    "{fg=\"blue\",bold=false}".to_owned()
+                ),
+                ("my label".to_owned(), "\"green\"".to_owned()),
+            ]
+        );
+
+        assert_eq!(colors_toml(&StackedConfig::empty()), "");
     }
 }

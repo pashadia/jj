@@ -574,14 +574,22 @@ fn translate_query(
 }
 
 /// Configures `ui` from jj's defaults, the client settings jj-daemon
-/// resolved (pager, colour, editor, `ui.quiet`) and the global flags, and
-/// returns that configuration.
+/// resolved (pager, colour, editor, `ui.quiet`, the `colors` table) and the
+/// global flags, and returns that configuration.
 fn reset_ui(
     ui: &mut Ui,
     invocation: &v1alpha::Invocation,
     globals: &Globals,
 ) -> Result<StackedConfig, CommandError> {
     let mut raw = config_from_environment(default_config_layers());
+    if !invocation.colors_toml.is_empty() {
+        // Already merged over the user's layers, jj's defaults included: one
+        // layer above the same defaults here gives the same rules, in the
+        // same order.
+        let colors = ConfigLayer::parse(ConfigSource::User, &invocation.colors_toml)
+            .map_err(internal_error)?;
+        raw.as_mut().add_layer(colors);
+    }
     let mut settings = ConfigLayer::empty(ConfigSource::User);
     for (key, value) in &invocation.client_settings {
         let name: ConfigNamePathBuf = key.parse().map_err(internal_error)?;
