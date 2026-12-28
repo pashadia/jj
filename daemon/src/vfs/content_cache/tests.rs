@@ -1001,6 +1001,96 @@ async fn test_a_full_disk_after_close_removes_nothing() {
     assert_eq!(cache.entry(&key("a", 1)), Some((State::Ready, 0, false)));
 }
 
+/// A download of known `size` of `key` that waits, its request dropped.
+async fn waiting_download(cache: &Arc<ContentCache>, key: &Key, size: u64) -> Download {
+    let slot = Arc::new(Mutex::new(None));
+    {
+        let read = cache.ensure(key, Some(size), capture(&slot));
+        let mut read = std::pin::pin!(read);
+        assert!(futures::poll!(read.as_mut()).is_pending());
+    }
+    slot.lock().unwrap().take().unwrap()
+}
+
+/// Before a download of known size, the free space counts out what the other
+/// downloads in flight have yet to write: with 2000 bytes free and two
+/// downloads of 1500, a cached file goes.
+#[tokio::test]
+async fn test_making_space_counts_the_other_downloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let a = fetch(&cache, &key("a", 1), &[b'x'; 1200])
+        .await
+        .path
+        .clone();
+    cache.set_disk_bytes(3200);
+    cache.set_disk_reports_free();
+    let first = waiting_download(&cache, &key("a", 2), 1500).await;
+    let _second = waiting_download(&cache, &key("a", 3), 1500).await;
+
+    first.make_space()();
+
+    assert!(!a.exists());
+    assert_eq!(cache.entry(&key("a", 1)), None);
+}
+
+/// The other downloads count only what they have yet to write: with 700
+/// bytes free and another download of 1500 that wrote 1400, a download of
+/// 1500 is short by 900, so both cached files (800, then 200) go.
+#[tokio::test]
+async fn test_making_space_counts_what_the_other_downloads_have_yet_to_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let a = fetch(&cache, &key("a", 1), &[b'x'; 800]).await.path.clone();
+    let b = fetch(&cache, &key("a", 2), &[b'y'; 200]).await.path.clone();
+    cache.set_disk_bytes(1700);
+    cache.set_disk_reports_free();
+    let first = waiting_download(&cache, &key("a", 3), 1500).await;
+    first.add_progress(1400);
+    let second = waiting_download(&cache, &key("a", 4), 1500).await;
+
+    second.make_space()();
+
+    assert!(!a.exists() && !b.exists());
+    drop(first);
+}
+
+/// If the cached files can't cover the other downloads too, they still make
+/// room for this one: with 700 bytes free and another download of 1500 yet
+/// to write, a download of 1500 removes the 800 bytes it is short by.
+#[tokio::test]
+async fn test_making_space_without_room_for_the_others_makes_room_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let a = fetch(&cache, &key("a", 1), &[b'x'; 800]).await.path.clone();
+    let b = fetch(&cache, &key("a", 2), &[b'y'; 200]).await.path.clone();
+    cache.set_disk_bytes(1700);
+    cache.set_disk_reports_free();
+    let _first = waiting_download(&cache, &key("a", 3), 1500).await;
+    let second = waiting_download(&cache, &key("a", 4), 1500).await;
+
+    second.make_space()();
+
+    assert!(!a.exists());
+    assert!(b.exists());
+}
+
+/// A shortfall of exactly what the cached files hold removes them all.
+#[tokio::test]
+async fn test_making_space_for_exactly_the_cached_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    drop(fetch(&cache, &key("a", 1), b"xx").await);
+    drop(fetch(&cache, &key("a", 2), b"yyy").await);
+    // 1 byte free for a file of 6: short by the 5 cached bytes.
+    cache.set_disk_bytes(6);
+    cache.set_disk_reports_free();
+
+    waiting_download(&cache, &key("a", 3), 6).await.make_space()();
+
+    assert_eq!(bytes(&cache), (0, 0));
+}
+
 /// The entries of `dir`.
 fn names(dir: &Path) -> Vec<std::ffi::OsString> {
     fs::read_dir(dir)

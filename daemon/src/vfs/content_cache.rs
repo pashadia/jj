@@ -995,29 +995,38 @@ impl ContentCache {
     /// Before a download of `size` bytes: if the disk has less free space,
     /// removes cached files as for a full disk (see
     /// [`Self::evict_for_full_disk`]), enough for the difference, so that the
-    /// download doesn't fail near its end and start over. Removes nothing if
-    /// the free space can't be read, or if removing every file it could
-    /// wouldn't be enough: the size may be a listing's, not checked against
-    /// the content, and a file that can't fit anyway shouldn't empty the
-    /// cache. A full disk is then found by the download's writes, as for a
-    /// file whose size is unknown. Two downloads that check at once may each
+    /// download doesn't fail near its end and start over. The free space
+    /// also counts out what the other downloads of known size have yet to
+    /// write (their size less their progress), which the disk doesn't show
+    /// yet; if the cached files can't cover that too, it removes enough for
+    /// this download alone. Removes nothing if the free space can't be read,
+    /// or if removing every file it could wouldn't be enough even for this
+    /// download: the size may be a listing's, not checked against the
+    /// content, and a file that can't fit anyway shouldn't empty the cache.
+    /// A full disk is then found by the download's writes, as for a file
+    /// whose size is unknown. Two downloads that check at once may each
     /// remove files for the same shortfall: a little more than needed, which
     /// costs refills only. Blocks.
-    fn make_space(&self, size: u64) {
+    fn make_space(&self, key: &Key, size: u64) {
         let Ok(free) = self.free_bytes() else {
             return;
         };
-        let Some(short) = size.checked_sub(free).filter(|&short| short > 0) else {
-            return;
+        let (mut evictable, mut others) = (0u64, 0u64);
+        for (other, slot) in &self.lock().entries {
+            if slot.state == State::Ready && slot.pins == 0 && !slot.transient {
+                evictable += slot.cached_bytes();
+            } else if slot.state == State::Downloading && other != key {
+                let written = slot.shared.progress.load(Ordering::Relaxed);
+                others = others.saturating_add(slot.size.unwrap_or(0).saturating_sub(written));
+            }
+        }
+        let with_others = size.saturating_add(others).saturating_sub(free);
+        let short = if with_others <= evictable {
+            with_others
+        } else {
+            size.saturating_sub(free)
         };
-        let evictable: u64 = self
-            .lock()
-            .entries
-            .iter()
-            .filter(|(_, slot)| slot.state == State::Ready && slot.pins == 0 && !slot.transient)
-            .map(|(_, slot)| slot.cached_bytes())
-            .sum();
-        if short <= evictable {
+        if short > 0 && short <= evictable {
             self.evict(
                 Some(short),
                 &format!("not enough free space for a download of {size} bytes"),
@@ -1391,10 +1400,10 @@ impl Download {
     /// download may take the space first: a full disk then still removes
     /// files once (see [`Self::evict_for_full_disk`]).
     pub(crate) fn make_space(&self) -> impl FnOnce() + Send + use<> {
-        let (cache, size) = (self.cache.clone(), self.size);
+        let (cache, key, size) = (self.cache.clone(), self.key.clone(), self.size);
         move || {
             if let Some(size) = size {
-                cache.make_space(size);
+                cache.make_space(&key, size);
             }
         }
     }
