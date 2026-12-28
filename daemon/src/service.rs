@@ -24,6 +24,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
+use std::time::Instant;
 
 use jj_cli::template_builder::with_local_tz_offset;
 use jj_daemon_api::capability;
@@ -59,9 +60,24 @@ use crate::ledger::Lookup;
 use crate::publish;
 use crate::query;
 use crate::query::Render;
+use crate::vfs::command_lock::CommandGuard;
+use crate::vfs::command_lock::CommandLock;
+use crate::vfs::command_lock::Wait;
+use crate::vfs::fetch::LOCK_WAIT;
 
 /// Interaction answers have this long before the transaction is cancelled.
 const INTERACTION_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// How long a query or transaction in a VFS workspace waits for the commands
+/// and snapshots before it: as long as fetch, not counting the time a command
+/// before it waits on the user's editor, and at most that editor's
+/// [`INTERACTION_TIMEOUT`] more. jj sets no deadline on `RunQuery` and
+/// `ExecuteTransaction`, so this bounds a command queued behind one that
+/// hangs (on jj-server, jjfsd or a signing program).
+const COMMAND_LOCK_WAIT: Wait = Wait {
+    budget: LOCK_WAIT,
+    ceiling: Duration::from_secs(INTERACTION_TIMEOUT.as_secs() + LOCK_WAIT.as_secs()),
+};
 
 /// The client's answer to an interaction request, or why there is none.
 type InteractionReply = Result<v1alpha::InteractionResult, DaemonError>;
@@ -550,7 +566,8 @@ fn run_query(
     let command_lock = crate::vfs::command_lock(daemon, invocation);
     let _command = command_lock
         .as_deref()
-        .map(|lock| daemon.stats.lock_command(lock));
+        .map(|lock| lock_for_command(daemon, invocation, lock))
+        .transpose()?;
     let (_entry, repo, name, revsets, mut notices) =
         phase_a(daemon, invocation, query.snapshot_policy(), held)?;
     // The snapshot and merge notices are status lines, which stock jj drops
@@ -575,6 +592,34 @@ fn run_query(
         render_query(&repo, &name, &revsets, invocation, query)
     })
     .map(|bytes| (notices, bytes))
+}
+
+/// Takes `lock`, the command lock of the invocation's workspace, waiting at
+/// most [`COMMAND_LOCK_WAIT`]. Before it is taken, nothing has changed, so a
+/// command that gives up can run again.
+fn lock_for_command<'a>(
+    daemon: &Daemon,
+    invocation: &Invocation,
+    lock: &'a CommandLock,
+) -> Result<CommandGuard<'a>, DaemonError> {
+    let wait = daemon
+        .vfs
+        .command_lock_wait
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(COMMAND_LOCK_WAIT);
+    let started = Instant::now();
+    daemon
+        .stats
+        .lock_command_within(lock, wait, &|| false)
+        .map_err(|_| {
+            let waited = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            crate::vfs::busy(
+                &crate::vfs::flow::key_of_invocation(invocation),
+                Duration::from_millis(waited),
+                "Run the command again once they finish.",
+            )
+        })
 }
 
 /// jj's diff format flags for a `DiffQuery` (parsed daemon-side by jj's own
@@ -1292,11 +1337,26 @@ fn execute(
         ));
     }
     // A VFS workspace runs one command or snapshot at a time, from the
-    // snapshot to the publish.
+    // snapshot to the publish. A command that gives up waiting returns
+    // before phase A, with nothing published.
     let command_lock = crate::vfs::command_lock(daemon, invocation);
-    let _command = command_lock
+    let command = command_lock
         .as_deref()
-        .map(|lock| daemon.stats.lock_command(lock));
+        .map(|lock| lock_for_command(daemon, invocation, lock))
+        .transpose()?;
+    // While the user edits a description, the commands waiting for the lock
+    // don't count the time against their wait.
+    let mut interact_marked = |request: v1alpha::InteractionRequest| {
+        let _interacting = matches!(
+            request.kind,
+            Some(v1alpha::interaction_request::Kind::EditText(_))
+        )
+        .then(|| command.as_ref().map(CommandGuard::interacting))
+        .flatten();
+        interact(request)
+    };
+    let interact: &mut dyn FnMut(v1alpha::InteractionRequest) -> InteractionReply =
+        &mut interact_marked;
     // Phase A.
     let (entry, base, ws_name, revsets, notices) =
         phase_a(daemon, invocation, spec.snapshot_policy(), held)?;
@@ -4147,5 +4207,188 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A query and a transaction that find a VFS workspace's command lock
+    /// held for longer than they wait give up with VFS_BUSY, before their
+    /// snapshot. The transaction's failure is recorded: a retry under the
+    /// same id gets it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_commands_give_up_waiting_for_the_lock() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let mut jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let daemon = harness.daemon().clone();
+        *daemon.vfs.command_lock_wait.lock().unwrap() =
+            Some(Wait::fixed(Duration::from_millis(200)));
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        let invocation = Arc::new(crate::vfs::background_invocation(&daemon, &entry).unwrap());
+        let lock = daemon
+            .vfs
+            .command_lock_of(&crate::vfs::key_of(&harness.workspace));
+        // Let go when the test ends, also when it fails.
+        let held = lock.lock();
+        let is_busy = |err: &DaemonError| {
+            err.reason == "VFS_BUSY"
+                && err.code == tonic::Code::FailedPrecondition
+                && err.hints == ["Run the command again once they finish."]
+        };
+
+        let query = tokio::task::spawn_blocking({
+            let (daemon, invocation) = (daemon.clone(), invocation.clone());
+            move || {
+                let query = v1alpha::Query {
+                    snapshot_policy: v1alpha::SnapshotPolicy::Auto.into(),
+                    ..Default::default()
+                };
+                run_query(&daemon, &invocation, &query, &mut Default::default())
+            }
+        });
+        let err = tokio::time::timeout(Duration::from_secs(10), query)
+            .await
+            .expect("the query waits for the lock without a bound")
+            .unwrap()
+            .unwrap_err();
+        assert!(is_busy(&err), "{err:?}");
+
+        let spec = v1alpha::TransactionSpec {
+            transaction_id: "busy".to_owned(),
+            snapshot_policy: v1alpha::SnapshotPolicy::Auto.into(),
+            ..Default::default()
+        };
+        let workspace = v1alpha::WorkspaceRef {
+            repository_id: harness.workspace.repository_id.clone(),
+            workspace_name: harness.workspace.workspace_name.clone(),
+        };
+        assert_eq!(
+            daemon.ledger.begin("busy", &workspace).unwrap(),
+            Lookup::Unknown
+        );
+        let (out, _out_rx) = tokio::sync::mpsc::channel(16);
+        let (_answer_tx, answers) = mpsc::channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_transaction(
+                daemon.clone(),
+                invocation,
+                spec,
+                workspace.clone(),
+                out,
+                answers,
+            ),
+        )
+        .await
+        .expect("the transaction waits for the lock without a bound");
+        let transaction = result.transaction.clone().unwrap();
+        assert_eq!(transaction.state(), v1alpha::TransactionState::Failed);
+        let error = transaction.error.unwrap();
+        assert_eq!(error.code, tonic::Code::FailedPrecondition as i32);
+        let info = error
+            .details
+            .iter()
+            .find(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+            .unwrap();
+        let info = <jj_daemon_api::protos::google::rpc::ErrorInfo as prost::Message>::decode(
+            info.value.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(info.reason, "VFS_BUSY");
+        let Lookup::Done(_, recorded) = daemon.ledger.begin("busy", &workspace).unwrap() else {
+            panic!("the transaction's result is not recorded");
+        };
+        assert_eq!(*recorded, result);
+        jjfsd.expect_no_request().await;
+        drop(held);
+    }
+
+    /// While a transaction waits on the user's editor, a query waiting for
+    /// the lock doesn't count that time: it waits longer than its budget and
+    /// runs once the transaction ends. The edit's end (here an error) ends
+    /// the mark.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_editor_time_is_not_counted_against_waiters() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let _jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let daemon = harness.daemon().clone();
+        let budget = Duration::from_millis(200);
+        *daemon.vfs.command_lock_wait.lock().unwrap() = Some(Wait {
+            budget,
+            ceiling: Duration::from_secs(30),
+        });
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        let invocation = Arc::new(crate::vfs::background_invocation(&daemon, &entry).unwrap());
+        // The query fails right after the lock, at the load.
+        let query_invocation = Arc::new(Invocation {
+            at_operation: Some("nonexistent".to_owned()),
+            ..crate::vfs::background_invocation(&daemon, &entry).unwrap()
+        });
+        let lock = daemon
+            .vfs
+            .command_lock_of(&crate::vfs::key_of(&harness.workspace));
+        let spec = v1alpha::TransactionSpec {
+            command: v1alpha::CommandKind::New.into(),
+            snapshot_policy: v1alpha::SnapshotPolicy::Skip.into(),
+            steps: vec![v1alpha::Step {
+                label: String::new(),
+                action: Some(v1alpha::Action {
+                    action: Some(v1alpha::action::Action::NewCommit(
+                        v1alpha::NewCommitAction {
+                            description: Some(v1alpha::DescriptionSpec {
+                                source: Some(v1alpha::description_spec::Source::Editor(
+                                    Default::default(),
+                                )),
+                                add_trailers: false,
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+            }],
+            ..Default::default()
+        };
+        let work = tokio::task::spawn_blocking(move || {
+            let mut query = None;
+            let mut interacting = None;
+            let err = execute(
+                &daemon,
+                &invocation,
+                &spec,
+                &Mutex::default(),
+                &mut |_| {
+                    interacting = Some(lock.is_interacting());
+                    query = Some(std::thread::spawn({
+                        let (daemon, invocation) = (daemon.clone(), query_invocation.clone());
+                        move || {
+                            let query = v1alpha::Query {
+                                snapshot_policy: v1alpha::SnapshotPolicy::Skip.into(),
+                                ..Default::default()
+                            };
+                            run_query(&daemon, &invocation, &query, &mut Default::default())
+                                .unwrap_err()
+                        }
+                    }));
+                    crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, 1);
+                    std::thread::sleep(3 * budget);
+                    Err(DaemonError::precondition(
+                        "INTERACTION_CANCELLED",
+                        "editor was aborted",
+                    ))
+                },
+                &mut Default::default(),
+            )
+            .unwrap_err();
+            let query = query.map(|query| query.join().unwrap());
+            (err, interacting, lock.is_interacting(), query)
+        });
+        let (err, interacting, interacting_after, query) =
+            tokio::time::timeout(Duration::from_secs(20), work)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(err.reason, "INTERACTION_CANCELLED", "{err:?}");
+        assert_eq!(interacting, Some(true));
+        assert!(!interacting_after);
+        // It got the lock and failed at the load.
+        let query = query.unwrap();
+        assert_ne!(query.reason, "VFS_BUSY", "{query:?}");
     }
 }

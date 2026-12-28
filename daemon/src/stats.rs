@@ -39,6 +39,7 @@ use crate::service::Services;
 use crate::vfs::command_lock::CommandGuard;
 use crate::vfs::command_lock::CommandLock;
 use crate::vfs::command_lock::NotTaken;
+use crate::vfs::command_lock::Wait;
 
 /// How many paths [`Stats`] counts fetches (and, apart, cache hits) of one
 /// by one. Those of other paths go to one shared counter, so that the map
@@ -464,7 +465,7 @@ impl Stats {
     pub(crate) fn lock_command_within<'a>(
         &self,
         lock: &'a CommandLock,
-        wait: Duration,
+        wait: Wait,
         gone: &dyn Fn() -> bool,
     ) -> Result<CommandGuard<'a>, NotTaken> {
         if gone() {
@@ -1155,7 +1156,8 @@ pub(crate) mod tests {
         let stats = Stats::default();
         let lock = CommandLock::default();
         let _held = lock.lock();
-        let taken = stats.lock_command_within(&lock, Duration::from_millis(50), &|| false);
+        let taken =
+            stats.lock_command_within(&lock, Wait::fixed(Duration::from_millis(50)), &|| false);
         assert_eq!(taken.err(), Some(NotTaken::Busy));
         let snapshot = stats.snapshot();
         assert_eq!(
