@@ -92,7 +92,7 @@ pub fn ui_for(config: &StackedConfig, render: &Render) -> Result<Ui, DaemonError
             .map_err(DaemonError::internal)?;
     }
     config.add_layer(layer);
-    let mut ui = Ui::with_config(&config).map_err(DaemonError::internal_debug)?;
+    let mut ui = Ui::with_config(&config).map_err(DaemonError::config_load)?;
     if let Ok(width @ 1..) = usize::try_from(render.width) {
         ui.set_term_width(width);
     }
@@ -115,7 +115,7 @@ impl<'a> Templates<'a> {
         config: &StackedConfig,
     ) -> Result<Self, DaemonError> {
         let aliases =
-            load_template_aliases(&Ui::null(), config).map_err(DaemonError::internal_debug)?;
+            load_template_aliases(&Ui::null(), config).map_err(DaemonError::config_load)?;
         let id_prefix_context = revsets.env().new_id_prefix_context();
         Ok(Self {
             repo,
@@ -202,7 +202,7 @@ pub fn render_log(
         revsets.parse(
             &settings
                 .get_string("revsets.log")
-                .map_err(DaemonError::internal)?,
+                .map_err(DaemonError::config)?,
         )?
     } else {
         revsets.parse_union(&args.revisions)?
@@ -213,7 +213,7 @@ pub fn render_log(
         Some(text) => text.clone(),
         None => settings
             .get_string("templates.log")
-            .map_err(DaemonError::internal)?,
+            .map_err(DaemonError::config)?,
     };
     let template = templates.commit_template(&template_text, &["log", "commit"])?;
     let store = repo.store();
@@ -244,9 +244,9 @@ pub fn render_log(
     let node_template = templates.node_template(
         &settings
             .get_string("templates.log_node")
-            .map_err(DaemonError::internal)?,
+            .map_err(DaemonError::config)?,
     )?;
-    let graph_style = GraphStyle::from_settings(settings).map_err(DaemonError::internal)?;
+    let graph_style = GraphStyle::from_settings(settings).map_err(DaemonError::config)?;
     let use_elided_nodes = settings
         .get_bool("ui.log-synthetic-elided-nodes")
         .unwrap_or(true);
@@ -264,7 +264,7 @@ pub fn render_log(
     let revset = resolved.evaluate().map_err(DaemonError::internal)?;
     let prio_text = settings
         .get_string("revsets.log-graph-prioritize")
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config)?;
     let prio_ids = revsets.evaluate_expression(
         repo.as_ref(),
         revsets.parse(&prio_text)?.intersection(&expression),
@@ -402,7 +402,7 @@ pub fn render_wc_report(
     let templates = Templates::new(repo, revsets, config)?;
     let text = settings
         .get_string("templates.commit_summary")
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config)?;
     let template = templates.commit_template(&text, &["commit"])?;
     let new_wc = repo
         .store()
@@ -487,7 +487,7 @@ pub fn render_report_lines(
     let commit_text = invocation
         .settings
         .get_string("templates.commit_summary")
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config)?;
     let commit_template = templates.commit_template(&commit_text, &["commit"])?;
     let op_language = jj_cli::operation_templater::OperationTemplateLanguage::new(
         repo.loader(),
@@ -498,7 +498,7 @@ pub fn render_report_lines(
     let op_text = invocation
         .settings
         .get_string("templates.op_summary")
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config)?;
     let mut diagnostics = TemplateDiagnostics::new();
     let op_template =
         template_builder::parse(&op_language, &mut diagnostics, &op_text, &templates.aliases)
@@ -560,7 +560,7 @@ pub fn render_status(
     let templates = Templates::new(repo, revsets, config)?;
     let text = settings
         .get_string("templates.commit_summary")
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config)?;
     let template = templates.commit_template(&text, &["commit"])?;
     let mut formatter = ui.new_formatter(&mut out);
     let mut diff_output: Vec<u8> = Vec::new();
@@ -634,8 +634,8 @@ pub fn render_op_log(
 
     let settings = &invocation.settings;
     let ui = ui_for(&invocation.config, render)?;
-    let aliases = load_template_aliases(&Ui::null(), &invocation.config)
-        .map_err(DaemonError::internal_debug)?;
+    let aliases =
+        load_template_aliases(&Ui::null(), &invocation.config).map_err(DaemonError::config_load)?;
     let language = OperationTemplateLanguage::new(
         repo.loader(),
         Some(repo.op_id()),
@@ -660,12 +660,12 @@ pub fn render_op_log(
         Some(text) => text.to_owned(),
         None => settings
             .get_string("templates.op_log")
-            .map_err(DaemonError::internal)?,
+            .map_err(DaemonError::config)?,
     };
     let template = parse(&text, &["op_log", "operation"])?;
     let node_text = settings
         .get_string("templates.op_log_node")
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config)?;
     let node_template = parse(&node_text, &["op_log", "operation", "node"])?;
     let with_content_format =
         LogContentFormat::new(&ui, settings).map_err(DaemonError::internal)?;
@@ -687,7 +687,7 @@ pub fn render_op_log(
         drop(formatter);
         return Ok(out);
     }
-    let graph_style = GraphStyle::from_settings(settings).map_err(DaemonError::internal)?;
+    let graph_style = GraphStyle::from_settings(settings).map_err(DaemonError::config)?;
     let mut graph = get_graphlog(&ui, graph_style, formatter.as_mut());
     for op in &ops {
         let edges: Vec<GraphEdge<jj_lib::op_store::OperationId>> = op
@@ -800,7 +800,7 @@ pub fn render_conflict_report(
     let summary_text = invocation
         .settings
         .get_string("templates.commit_summary")
-        .map_err(DaemonError::internal)?;
+        .map_err(DaemonError::config)?;
     let summary = templates.commit_template(&summary_text, &["commit"])?;
     if !resolved_by.is_empty() {
         let n: usize = resolved_by.values().map(Vec::len).sum();
@@ -892,8 +892,10 @@ fn diff_renderer<'a>(
         .map_err(|err| DaemonError::invalid("DIFF_FORMAT", err))?;
     let args = DiffFormatArgs::from_arg_matches(&matches)
         .map_err(|err| DaemonError::invalid("DIFF_FORMAT", err))?;
+    // As stock jj reports it: a tool that can't format diffs is a CLI error,
+    // a bad `ui.diff-formatter` a config error.
     let formats = jj_cli::diff_util::diff_formats_for(&invocation.settings, &args)
-        .map_err(DaemonError::internal_debug)?;
+        .map_err(|err| DaemonError::from_command_error("DIFF_FORMAT", &err))?;
     if formats.iter().any(|f| matches!(f, DiffFormat::Tool(_))) {
         return Err(DaemonError::unimplemented(
             "external diff formatters (`--tool`, `ui.diff-formatter`) run client-side; not in the \
@@ -928,7 +930,7 @@ pub fn render_show(
         None => invocation
             .settings
             .get_string("templates.show")
-            .map_err(DaemonError::internal)?,
+            .map_err(DaemonError::config)?,
     };
     let template = templates.commit_template(&text, &["show", "commit"])?;
     let renderer = format_flags

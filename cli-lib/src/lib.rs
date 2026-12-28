@@ -107,6 +107,16 @@ impl ClientError {
         error_info(status).map(|info| info.reason)
     }
 
+    /// The kind of jj error that jj-daemon's error is
+    /// ([`jj_daemon_api::error_kind`]), if it sent one.
+    pub fn error_kind(&self) -> Option<String> {
+        let Self::Status(status) = self else {
+            return None;
+        };
+        let mut info = error_info(status)?;
+        info.metadata.remove(jj_daemon_api::error_kind::KEY)
+    }
+
     /// Whether running the request again may succeed, because jj-daemon may
     /// be restarting:
     ///

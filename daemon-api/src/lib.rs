@@ -143,6 +143,20 @@ pub mod reason {
     pub const VFS_HEAD_MOVED: &str = "VFS_HEAD_MOVED";
 }
 
+/// The `google.rpc.ErrorInfo.metadata` entry that says which kind of jj error
+/// an `INVALID_ARGUMENT` is, when stock jj reports that kind in its own way.
+/// Without it, the CLI reports the error as a user error (exit code 1).
+pub mod error_kind {
+    /// The metadata key.
+    pub const KEY: &str = "errorKind";
+    /// A CLI error that isn't one of clap's: stock jj prints it after
+    /// "Error: " and exits with code 2.
+    pub const CLI: &str = "CLI";
+    /// A config error: stock jj prints it after "Config error: ", with a
+    /// hint about the config docs, and exits with code 1.
+    pub const CONFIG: &str = "CONFIG";
+}
+
 /// Environment variables a client may forward in `ResolveInvocation`, plus
 /// any `GIT_*`. jj-daemon rejects every other key, so a client must filter
 /// its environment to this list.

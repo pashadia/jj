@@ -36,6 +36,7 @@ use jj_cli_lib::discovery::DaemonWorkspace;
 use crate::command_error::BROKEN_PIPE_EXIT_CODE;
 use crate::command_error::CommandError;
 use crate::command_error::ErrorHint;
+use crate::command_error::cli_error;
 use crate::command_error::config_error;
 use crate::command_error::handle_command_result;
 use crate::command_error::internal_error;
@@ -296,21 +297,29 @@ fn daemon_error(err: ClientError, daemon_build: Option<&str>) -> CommandError {
 /// (exit code 1) comes as INVALID_ARGUMENT, FAILED_PRECONDITION, NOT_FOUND
 /// or UNIMPLEMENTED, or with `SERVER_AUTH_FAILED` or a jjfsd reason
 /// (`VFS_CONTROL_FAILED`, `VFS_CHECKOUT_UNCERTAIN`, `VFS_FILES_CHANGED`);
-/// anything else is internal (exit code 255).
+/// anything else is internal (exit code 255). A config or CLI error comes
+/// with its kind (`errorKind`), and is reported as stock jj reports it:
+/// "Config error:" and exit code 1, or exit code 2.
 /// The error's cause chain (`ErrorSources`) and hints (`google.rpc.Help`)
 /// come back as stock jj prints them ("Caused by:", "Hint:").
 pub(crate) fn status_error(status: &tonic::Status) -> CommandError {
     let error = remote_error(status);
-    let reason = jj_cli_lib::ClientError::from(status.clone()).reason();
+    let client_error = jj_cli_lib::ClientError::from(status.clone());
+    let reason = client_error.reason();
+    let kind = client_error.error_kind();
     let mut err = match status.code() {
-        // A config error in stock jj, which prints it as one.
-        _ if matches!(
-            reason.as_deref(),
-            Some("INVALID_IMMUTABLE_HEADS" | jj_daemon_api::reason::CONFIG)
-        ) =>
+        // A config error in stock jj, which prints it as one. jj-daemon
+        // sends its kind; one from before that, only these reasons.
+        _ if kind.as_deref() == Some(jj_daemon_api::error_kind::CONFIG)
+            || matches!(
+                reason.as_deref(),
+                Some("INVALID_IMMUTABLE_HEADS" | jj_daemon_api::reason::CONFIG)
+            ) =>
         {
             config_error(error)
         }
+        // A CLI error in stock jj, which exits with code 2 for it.
+        _ if kind.as_deref() == Some(jj_daemon_api::error_kind::CLI) => cli_error(error),
         // jjfsd failed a request, its answer was lost, or files changed
         // during the command: jj-daemon sends UNAVAILABLE or ABORTED, but
         // the user can act on it, with jj-daemon's hint.
@@ -534,10 +543,23 @@ mod tests {
 
     /// jj-daemon's error with `code`, `reason` and the hint `hint`.
     fn status(code: tonic::Code, reason: &str, hint: &str) -> tonic::Status {
+        status_of_kind(code, reason, None, hint)
+    }
+
+    /// [`status`], with the error's `kind` in its `ErrorInfo.metadata`.
+    fn status_of_kind(
+        code: tonic::Code,
+        reason: &str,
+        kind: Option<&str>,
+        hint: &str,
+    ) -> tonic::Status {
         let info = rpc::ErrorInfo {
             reason: reason.to_owned(),
             domain: jj_daemon_api::ERROR_DOMAIN.to_owned(),
-            metadata: Default::default(),
+            metadata: kind
+                .map(|kind| (jj_daemon_api::error_kind::KEY.to_owned(), kind.to_owned()))
+                .into_iter()
+                .collect(),
         };
         let help = rpc::Help {
             links: vec![rpc::help::Link {
@@ -707,6 +729,40 @@ mod tests {
             &debug[debug.len() - 50..]
         );
         drop(error);
+    }
+
+    /// A CLI or config error keeps its kind, whatever jj-daemon's reason:
+    /// stock jj exits with code 2 for the first and prints "Config error:"
+    /// for the second. Without a kind, the error is a user error, unless its
+    /// reason is one of the config reasons from before jj-daemon sent kinds.
+    #[test]
+    fn test_cli_and_config_errors_keep_their_kind() {
+        use jj_daemon_api::error_kind;
+        let invalid = tonic::Code::InvalidArgument;
+        let err = status_error(&status_of_kind(
+            invalid,
+            "DIFF_FORMAT",
+            Some(error_kind::CLI),
+            "h",
+        ));
+        assert!(matches!(err.kind, CommandErrorKind::Cli));
+        assert_eq!(hints(&err), ["h"]);
+        let err = status_error(&status_of_kind(
+            invalid,
+            "DIFF_FORMAT",
+            Some(error_kind::CONFIG),
+            "h",
+        ));
+        assert!(matches!(err.kind, CommandErrorKind::Config));
+        assert_eq!(hints(&err), ["h"]);
+        let err = status_error(&status(invalid, "DIFF_FORMAT", "h"));
+        assert!(matches!(err.kind, CommandErrorKind::User));
+        let err = status_error(&status_of_kind(invalid, "DIFF_FORMAT", Some("OTHER"), "h"));
+        assert!(matches!(err.kind, CommandErrorKind::User));
+        for reason in ["INVALID_IMMUTABLE_HEADS", jj_daemon_api::reason::CONFIG] {
+            let err = status_error(&status(invalid, reason, "h"));
+            assert!(matches!(err.kind, CommandErrorKind::Config), "{reason}");
+        }
     }
 
     /// A token jj-server refuses is the user's to fix (exit code 1, with
