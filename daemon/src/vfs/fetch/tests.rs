@@ -915,9 +915,8 @@ async fn test_fetch_answer_lost_then_head_moves_again() {
 }
 
 /// Fetch waits for a command or snapshot that holds the workspace's
-/// command lock, and gives up after a while. Its take of the lock is
-/// counted: as waiting while it waits, also after fetch gave up, and as a
-/// wait once it has the lock.
+/// command lock, and gives up after a while. Each wait is counted: as
+/// waiting while it lasts, and as a wait once fetch has the lock or gave up.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_waits_for_the_command_lock() {
     // Polls the counters until `condition` holds, for at most 10 s.
@@ -959,7 +958,7 @@ async fn test_fetch_waits_for_the_command_lock() {
     let holder = {
         let lock = lock.clone();
         std::thread::spawn(move || {
-            let _guard = lock.lock().unwrap();
+            let _guard = lock.lock();
             held.send(()).unwrap();
             released.recv().ok();
         })
@@ -974,20 +973,24 @@ async fn test_fetch_waits_for_the_command_lock() {
     assert!(!err.message.contains("fetch again"), "{err:?}");
     assert_eq!(err.hints.len(), 1, "{err:?}");
     jjfsd.expect_no_request().await;
-    // Fetch gave up; its thread still waits.
-    until(&harness, |stats| stats.command_lock_waiting == 1).await;
+    // Fetch gave up, and stopped waiting at once.
+    let given_up = harness.daemon().stats.snapshot();
+    assert_eq!(
+        (given_up.command_lock_waiting, given_up.command_lock_waits),
+        (0, before.command_lock_waits + 1)
+    );
 
     // Released while fetch waits: fetch goes on.
     let fetching = fetch_report(&harness, Arc::new(LocalHeads), Duration::from_secs(20));
-    let waiting = until(&harness, |stats| stats.command_lock_waiting == 2).await;
-    assert_eq!(waiting.command_lock_waits, before.command_lock_waits);
+    let waiting = until(&harness, |stats| stats.command_lock_waiting == 1).await;
+    assert_eq!(waiting.command_lock_waits, before.command_lock_waits + 1);
     release.send(()).ok();
     holder.join().unwrap();
     answer_snapshot(&mut jjfsd, vec![]).await;
     let request = answer_checkout(&mut jjfsd).await;
     assert_eq!(request.root_tree_id, root_of(&new_wc));
     fetching.await.unwrap();
-    // Both threads got the lock: the first let go of it at once.
+    // The second wait ended with the lock.
     until(&harness, |stats| {
         stats.command_lock_waits == before.command_lock_waits + 2 && stats.command_lock_waiting == 0
     })

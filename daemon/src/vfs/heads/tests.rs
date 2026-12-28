@@ -332,7 +332,7 @@ async fn test_hung_head_read_does_not_block_commands() {
         .daemon()
         .vfs
         .command_lock_of(&crate::vfs::key_of(&harness.workspace));
-    wait_until(|| lock.try_lock().is_ok()).await;
+    wait_until(|| lock.try_lock().is_some()).await;
 }
 
 /// A read of the operation heads that hangs times out: the watcher goes on

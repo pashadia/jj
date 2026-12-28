@@ -4137,7 +4137,7 @@ mod tests {
             .command_lock_of(&crate::vfs::key_of(&harness.workspace));
         tokio::task::spawn_blocking(move || {
             for (waits, call) in (1..).zip(calls) {
-                let held = lock.lock().unwrap();
+                let held = lock.lock();
                 let waiter = std::thread::spawn(call);
                 crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, waits);
                 drop(held);
