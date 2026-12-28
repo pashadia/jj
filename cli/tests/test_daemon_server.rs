@@ -554,8 +554,9 @@ fn run_jj_without_network(env: &TestEnvironment, dir: &Path, args: &[&str]) -> S
     String::from_utf8(output.stdout).unwrap() + &stderr
 }
 
-/// The jj CLI works through jj-daemon with no network at all: every command
-/// succeeds, and its result is in jj-server.
+/// The jj CLI works through jj-daemon with no network at all: `jj log`,
+/// `jj new`, `jj describe -m` and `jj status` succeed, and their result is in
+/// jj-server.
 #[test]
 #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see the module docs)"]
 fn test_daemon_server_cli_needs_no_network() {

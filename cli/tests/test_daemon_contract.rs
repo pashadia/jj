@@ -2750,6 +2750,21 @@ fn test_stock_jj_refuses_the_daemon_repository() {
         added.keys().collect::<Vec<_>>(),
         [Path::new(".jj/repo/config-id")]
     );
+    // The value is in the user's per-repository config, the one that
+    // `config-id` names.
+    let config_id = std::str::from_utf8(&added[Path::new(".jj/repo/config-id")])
+        .unwrap()
+        .trim()
+        .to_owned();
+    let repo_configs: Vec<_> = tree_contents(contract.daemon_env.home_dir())
+        .into_iter()
+        .filter(|(path, _)| path.ends_with(Path::new(&config_id).join("config.toml")))
+        .collect();
+    let [(_, repo_config)] = repo_configs.as_slice() else {
+        panic!("one per-repository config for {config_id}: {repo_configs:?}");
+    };
+    let repo_config = std::str::from_utf8(repo_config).unwrap();
+    assert!(repo_config.contains(r#"name = "x""#), "{repo_config}");
     assert_eq!(tree_contents(&backing_dot_jj), backing_before);
     assert_eq!(backing.current_operation_id(), operation);
 }
@@ -2772,9 +2787,14 @@ fn test_commands_without_a_repository() {
         &["util", "completion", "bash"],
         &["--no-pager", "util", "completion", "fish"],
         &["config", "path", "--user"],
-        // Malformed: stock jj's parser reports them.
+        // `jj config` alone prints its help.
+        &["config"],
+        // Malformed: stock jj's parser reports them, whatever the order of
+        // `--user` and the bad flag.
         &["util", "completion", "nosuchshell"],
         &["config", "set", "--user", "test-table.key"],
+        &["config", "path", "--user", "--bad-flag"],
+        &["config", "path", "--bad-flag", "--user"],
     ];
     for running in [true, false] {
         for args in commands {
@@ -2788,6 +2808,39 @@ fn test_commands_without_a_repository() {
             contract.run(&["config", "unset", "--user", "test-table.key"]);
             contract.run(&set);
         }
+        contract.daemon.stop();
+    }
+}
+
+/// `jj config edit --user` opens the user's config in the editor, as stock jj
+/// does, with jj-daemon running or not.
+#[test]
+fn test_config_edit_user() {
+    let mut contract = Contract::new();
+    let scripts = [
+        contract.daemon_env.set_up_fake_editor(),
+        contract.stock_env.set_up_fake_editor(),
+    ];
+    for running in [true, false] {
+        for (script, env) in scripts
+            .iter()
+            .zip([&contract.daemon_env, &contract.stock_env])
+        {
+            let dump = env.env_root().join("editor0");
+            std::fs::write(script, format!("dump {}", dump.display())).unwrap();
+        }
+        contract.run(&["config", "edit", "--user"]);
+        let seen = |env: &TestEnvironment| {
+            let path = env.env_root().join("editor0");
+            let seen = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            seen
+        };
+        assert_eq!(
+            seen(&contract.daemon_env),
+            seen(&contract.stock_env),
+            "running: {running}"
+        );
         contract.daemon.stop();
     }
 }
