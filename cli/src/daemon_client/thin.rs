@@ -822,6 +822,8 @@ async fn fetch_with_retries(
     // Until jj reaches jj-daemon, it may be starting up, but only briefly.
     let mut deadline = start + STARTUP_BUDGET;
     let mut backoff = FIRST_BACKOFF;
+    // jj-daemon's build, once its `CheckCompatibility` answer came.
+    let mut daemon_build = None;
     loop {
         // Whether `FetchWorkspace` went out: connecting or the handshake may
         // time out too, before any fetch.
@@ -831,6 +833,7 @@ async fn fetch_with_retries(
             let client = Client::connect(&workspace.socket).await?;
             reached = true;
             let compatibility = client.check_compatibility().await?;
+            daemon_build = Some(compatibility.jj_version.clone());
             jj_cli_lib::require_capability(&compatibility, capability::WORKSPACE_FETCH)?;
             sent = true;
             let fetch = client.fetch_workspace(&workspace.workspace, allowed_environment());
@@ -861,7 +864,7 @@ async fn fetch_with_retries(
         }
         let now = Instant::now();
         if !err.is_retryable() || now >= deadline {
-            return Err(super::client_error(err));
+            return Err(super::daemon_error(err, daemon_build.as_deref()));
         }
         tokio::time::sleep(backoff.min(deadline - now)).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -979,7 +982,7 @@ fn after_failure(
     {
         outcome_unknown(err)
     } else {
-        super::client_error(err)
+        super::daemon_error(err, state.daemon_build.as_deref())
     };
     Err(keep_edited(err, state.edited.as_deref()))
 }
@@ -1058,6 +1061,9 @@ struct AttemptState {
     /// The text to open the editor on when the command runs again under a
     /// new id, because the earlier attempt applied nothing.
     rerun_text: Option<String>,
+    /// jj-daemon's build, from its `CheckCompatibility` answer, for errors
+    /// that say jj-daemon is older than jj.
+    daemon_build: Option<String>,
 }
 
 impl AttemptState {
@@ -1138,6 +1144,7 @@ async fn attempt(
     let client = Client::connect(&workspace.socket).await?;
     state.reached();
     let compatibility = client.check_compatibility().await?;
+    state.daemon_build = Some(compatibility.jj_version.clone());
     let (globals, rest) = split_globals(args);
     let cwd = env::current_dir().map_err(internal_error)?;
     let invocation = client
