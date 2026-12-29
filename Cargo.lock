@@ -4456,7 +4456,7 @@ dependencies = [
 [[package]]
 name = "jj-server-common"
 version = "0.1.0"
-source = "git+https://github.com/jj-vcs/jj-server?rev=3e98c49f472cdcba6364b3010245058d6ff6a688#3e98c49f472cdcba6364b3010245058d6ff6a688"
+source = "git+https://github.com/jj-vcs/jj-server?rev=9210c18c65ee37e98d39f0bd65116298eb22a473#9210c18c65ee37e98d39f0bd65116298eb22a473"
 dependencies = [
  "http",
  "opentelemetry",
@@ -4474,7 +4474,7 @@ dependencies = [
 [[package]]
 name = "jj-server-lib"
 version = "0.1.0"
-source = "git+https://github.com/jj-vcs/jj-server?rev=3e98c49f472cdcba6364b3010245058d6ff6a688#3e98c49f472cdcba6364b3010245058d6ff6a688"
+source = "git+https://github.com/jj-vcs/jj-server?rev=9210c18c65ee37e98d39f0bd65116298eb22a473#9210c18c65ee37e98d39f0bd65116298eb22a473"
 dependencies = [
  "async-trait",
  "bytes",
