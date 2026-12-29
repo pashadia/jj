@@ -113,6 +113,8 @@ The rule for the protocol: every new request variant (an RPC, a oneof case, an a
 
 Other commands fail with "not supported in jj-daemon workspaces yet". They never fall back to stock jj.
 
+The programs a command starts in jj-daemon (so far gpg, gpgsm or ssh-keygen, when `signing.behavior` signs the commits it writes) get the environment the client forwarded with that command as their whole environment: the allowlisted variables, such as `SSH_AUTH_SOCK`, `GPG_TTY`, `GNUPGHOME`, `HOME` and `PATH`. Never another command's, and never a variable of jj-daemon's own that a client may not forward, such as `JJ_SERVER_CLIENT_AUTH_TOKEN`. jj-daemon's own work in a VFS workspace (a background snapshot, `jj workspace fetch`, an attach of jjfsd, the list of workspaces a starting jjfsd asks for) gives its programs the environment of the latest client's command, the one its configuration comes from too. Before the first command after jj-daemon starts, that is jj-daemon's own environment, cut down to the variables a client may forward. Any other signing program jj-daemon starts gets an empty environment. jj forwards `GNUPGHOME` only to a jj-daemon that advertises `environment.programs`, as an older one rejects it.
+
 jj-daemon never scans the client's directory, and `jj workspace update-stale` is refused as unnecessary (a jj-daemon workspace is never stale). In a workspace made with `workspace add` (Demo 2), the directory holds only `.jj` and there are no snapshots. In a VFS workspace (Demo 3), jjfsd reports the writes in the mount when jj-daemon asks for a snapshot (see "The VFS protocol").
 
 ## The VFS protocol (Demo 3)

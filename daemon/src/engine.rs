@@ -964,6 +964,7 @@ mod tests {
             settings,
             at_operation: None,
             attributes: vec![],
+            environment: vec![],
             created: std::time::Instant::now(),
             vfs: false,
         };

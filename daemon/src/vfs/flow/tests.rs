@@ -5847,6 +5847,48 @@ async fn test_reattach_after_another_mount_published_keeps_one_at() {
     assert_eq!(harness.wc_files(), ["a", "b", "x"]);
 }
 
+/// As above, with signing: the attach rewrites the other mount's `@` with
+/// the writes, and signs it as a command would. The signing program gets
+/// the environment of the latest client (here its `GNUPGHOME`), not an
+/// empty one nor jj-daemon's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reattach_that_merges_writes_signs_with_the_clients_environment() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    // Before the workspace is first loaded, which reads the configuration.
+    let gnupghome = harness.sign_with_client_gnupghome();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let entry = written(&mut jjfsd, "b", b"b\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    let store = harness.repo().store().clone();
+    harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("a", Content::File(b"a\n")), ("x", Content::File(b"x\n"))],
+    ));
+    // The snapshot signed its commit too: only the attach counts below.
+    std::fs::remove_file(gnupghome.join("env")).unwrap();
+
+    let attached = ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone()).await;
+    assert!(attached.is_ok(), "{:?}", attached.err());
+    assert_eq!(harness.wc_files(), ["a", "b", "x"]);
+    assert!(
+        harness.wc_commit().is_signed(),
+        "the merged commit is signed"
+    );
+    let seen = std::fs::read_to_string(gnupghome.join("env")).unwrap();
+    assert!(
+        seen.contains(&format!("GNUPGHOME={}\n", gnupghome.display())),
+        "{seen}"
+    );
+}
+
 /// With the local stores: a snapshot's operation is left unpublished with
 /// its checkout applied (as after other mounts kept publishing during the
 /// snapshot), and another mount publishes again. The next snapshot settles
@@ -6392,6 +6434,29 @@ async fn test_a_failed_commands_warning_isnt_from_the_background() {
     answer_snapshot(&mut jjfsd, 3, vec![]).await;
     let (_, notices) = snapshot.await.unwrap();
     assert_eq!(warnings(&notices), ["Warning: the command's"]);
+}
+
+/// A background snapshot signs the commit it writes as a command would:
+/// the signing program gets the environment of the latest client (here
+/// its `GNUPGHOME`), not an empty one nor jj-daemon's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_background_snapshot_signs_with_the_clients_environment() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let gnupghome = harness.sign_with_client_gnupghome();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+
+    let entry = written(&mut jjfsd, "b", b"b\n").await;
+    let background = harness.background_snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![entry]).await;
+    jjfsd.answer_checkouts_until(background).await.unwrap();
+    assert_eq!(harness.wc_files(), ["a", "b"]);
+    assert!(harness.wc_commit().is_signed(), "the snapshot is signed");
+    let seen = std::fs::read_to_string(gnupghome.join("env")).unwrap();
+    assert!(
+        seen.contains(&format!("GNUPGHOME={}\n", gnupghome.display())),
+        "{seen}"
+    );
 }
 
 /// As `test_settle_of_a_lost_snapshot_records_its_writes_again`, in a

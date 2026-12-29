@@ -195,6 +195,54 @@ impl Harness {
         ]));
     }
 
+    /// Makes jj-daemon's own work in the workspace sign the commits it
+    /// writes with a fake gpg, as after a command from a client whose
+    /// environment has `GNUPGHOME`. The fake gpg fails unless it gets that
+    /// `GNUPGHOME`, and writes down its environment in `$GNUPGHOME/env`.
+    /// Returns that `GNUPGHOME`.
+    pub fn sign_with_client_gnupghome(&self) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = self.temp_dir.path();
+        let gnupghome = dir.join("client-gnupg");
+        std::fs::create_dir(&gnupghome).unwrap();
+        let program = dir.join("fake-gpg");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n[ \"$GNUPGHOME\" = '{}' ] || exit 2\nenv > \"$GNUPGHOME/env\"\ncat > \
+                 /dev/null\nprintf -- '-----BEGIN PGP SIGNATURE-----\\nfake\\n-----END PGP \
+                 SIGNATURE-----\\n'\n",
+                gnupghome.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = dir.join("config-signing.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "{USER_CONFIG}\nsigning.behavior = 'own'\nsigning.backend = \
+                 'gpg'\nsigning.backends.gpg.program = {}\n",
+                toml_edit::Value::from(program.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        self.daemon().vfs.set_environment(HashMap::from([
+            (
+                "HOME".to_owned(),
+                dir.join("home").to_str().unwrap().to_owned(),
+            ),
+            ("JJ_CONFIG".to_owned(), config.to_str().unwrap().to_owned()),
+            (
+                "GNUPGHOME".to_owned(),
+                gnupghome.to_str().unwrap().to_owned(),
+            ),
+            // For the fake gpg's `cat`.
+            ("PATH".to_owned(), std::env::var("PATH").unwrap()),
+        ]));
+        gnupghome
+    }
+
     /// Stops jj-daemon and starts a new one on the same registry, backing
     /// workspace and socket, as after jj-daemon died and was started again:
     /// the new one has none of the old one's memory. (The jj-server client
@@ -405,16 +453,20 @@ impl Harness {
             let _command = lock.as_deref().map(super::lock_command);
             let entry = super::registry_entry(&daemon, &workspace).unwrap();
             let invocation = super::background_invocation(&daemon, &entry)?;
-            let cached = daemon.workspaces.get(&invocation)?;
-            let mut locked = daemon.workspaces.lock(&cached)?;
-            let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
-            let mut held = super::HeldNotices::default();
-            let result =
-                crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets, &mut held)
-                    .map(|(repo, _)| repo);
-            // As the service does when a command ends.
-            daemon.vfs.command_ended(held, result.is_ok());
-            result
+            // As the service runs a command: the programs it starts get the
+            // client's environment.
+            invocation.with_environment(|| {
+                let cached = daemon.workspaces.get(&invocation)?;
+                let mut locked = daemon.workspaces.lock(&cached)?;
+                let revsets = crate::engine::Revsets::new(&locked, &invocation)?;
+                let mut held = super::HeldNotices::default();
+                let result =
+                    crate::engine::snapshot(&daemon, &mut locked, &invocation, &revsets, &mut held)
+                        .map(|(repo, _)| repo);
+                // As the service does when a command ends.
+                daemon.vfs.command_ended(held, result.is_ok());
+                result
+            })
         });
         async move { handle.await.unwrap() }
     }
@@ -1011,6 +1063,29 @@ impl ScriptedJjfsd {
             () = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
                 panic!("not done within 20 seconds")
             }
+        }
+    }
+
+    /// Answers jj-daemon's checkout requests with `CheckoutDone` until
+    /// `done` ends, and returns its output: an error of `done` before or
+    /// between its checkouts shows as itself, not as a missing request.
+    pub async fn answer_checkouts_until<T>(&mut self, done: impl Future<Output = T>) -> T {
+        let mut done = std::pin::pin!(done);
+        loop {
+            let request = match self.race(&mut done).await {
+                Ok(output) => return output,
+                Err(request) => request,
+            };
+            let v1alpha::control_from_daemon::Msg::CheckoutRequest(request) = request else {
+                panic!("expected a checkout request: {request:?}");
+            };
+            self.send(v1alpha::control_from_jjfsd::Msg::CheckoutDone(
+                v1alpha::CheckoutDone {
+                    request_id: request.request_id,
+                },
+            ))
+            .await;
+            self.root = request.root_tree_id;
         }
     }
 
