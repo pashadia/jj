@@ -169,6 +169,70 @@ async fn test_list_workspaces() {
     );
 }
 
+/// jjfsd starts while the repository has two operation heads, as after two
+/// commands in another workspace that ran at once. Loading at head merges
+/// them and rebases a commit, which is signed: with the client's
+/// environment, or the fake gpg fails and jjfsd can't start.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_signs_a_merge_of_heads_with_the_clients_environment() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    // Before the workspace is first loaded, which reads the configuration.
+    let gnupghome = harness.sign_with_client_gnupghome();
+    let repo = harness.repo();
+    let wc = harness.wc_commit();
+    // One head describes `@`, the other adds a commit on it.
+    let mut described = repo.start_transaction();
+    async {
+        described
+            .repo_mut()
+            .rewrite_commit(&wc)
+            .await
+            .set_description("described")
+            .write()
+            .await
+    }
+    .block_on()
+    .unwrap();
+    described
+        .repo_mut()
+        .rebase_descendants()
+        .block_on()
+        .unwrap();
+    described.commit("test: describe @").block_on().unwrap();
+    let mut added = repo.start_transaction();
+    let child = added
+        .repo_mut()
+        .new_commit(vec![wc.id().clone()], wc.tree())
+        .write()
+        .block_on()
+        .unwrap();
+    added.commit("test: add a commit on @").block_on().unwrap();
+    assert!(!gnupghome.join("env").exists(), "nothing was signed yet");
+
+    let mut client = harness.objects().await;
+    // A workspace that can't be loaded is left out of the list.
+    assert_eq!(root_tree(&mut client).await, {
+        let tree = wc.tree();
+        tree.tree_ids().as_resolved().unwrap().to_bytes()
+    });
+    let repo = harness.repo();
+    let rebased = repo
+        .view()
+        .heads()
+        .iter()
+        .map(|id| repo.store().get_commit(id).unwrap())
+        .find(|commit| commit.change_id() == child.change_id())
+        .expect("the added commit is a head");
+    assert_ne!(rebased.id(), child.id(), "the merge rebased it");
+    assert!(rebased.is_signed(), "the rebased commit is signed");
+    let seen = std::fs::read_to_string(gnupghome.join("env")).unwrap();
+    assert!(
+        seen.contains(&format!("GNUPGHOME={}\n", gnupghome.display())),
+        "{seen}"
+    );
+}
+
 /// Registers VFS workspace `name` of repository `repository` (beside the
 /// harness's own) and has jj-daemon load it with `repo_loader`, as the
 /// harness's jj workspace `backing_name`.

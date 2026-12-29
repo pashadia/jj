@@ -219,6 +219,19 @@ impl VfsState {
             })
     }
 
+    /// Runs `f` with the programs it starts on this thread given
+    /// [`Self::environment`], as [`Invocation::with_environment`] does for a
+    /// [`background_invocation`]. For work that needs no configuration, and
+    /// so no invocation.
+    pub(crate) fn with_environment<T>(&self, f: impl FnOnce() -> T) -> T {
+        jj_lib::subprocess_env::with_env(
+            self.environment()
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into())),
+            f,
+        )
+    }
+
     /// jjfsd reports that the workspace has changes no snapshot has seen.
     pub(crate) fn workspace_dirty(&self, daemon: &std::sync::Arc<Daemon>, key: &WorkspaceKey) {
         self.throttle.workspace_dirty(daemon, key);

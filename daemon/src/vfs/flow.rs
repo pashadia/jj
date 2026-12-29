@@ -3587,7 +3587,7 @@ pub(crate) fn background_snapshot(
     let invocation = super::background_invocation(daemon, &entry)?;
     // The programs the snapshot starts (gpg or ssh-keygen to sign the
     // commit it writes) get the latest client's environment, as its
-    // configuration does, never jj-daemon's own.
+    // configuration does.
     invocation.with_environment(|| background_snapshot_as(daemon, key, cause, &invocation))
 }
 

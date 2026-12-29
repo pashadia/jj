@@ -125,10 +125,17 @@ fn workspace_info(
         workspace_name: entry.workspace_name.clone(),
     };
     let loaded = loaded(daemon, &workspace)?;
-    let repo = loaded
-        .repo_loader
-        .load_at_head(Some(&loaded.workspace_name))
-        .block_on()
+    // Loading at head merges operation heads that diverged, and a commit that
+    // the merge rebases is signed: with the client's environment, as in a
+    // command.
+    let repo = daemon
+        .vfs
+        .with_environment(|| {
+            loaded
+                .repo_loader
+                .load_at_head(Some(&loaded.workspace_name))
+                .block_on()
+        })
         .map_err(|err| Status::internal(err.to_string()))?;
     let wc_id = repo
         .view()

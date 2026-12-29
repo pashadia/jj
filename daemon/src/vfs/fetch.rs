@@ -268,7 +268,7 @@ fn fetch_inner(
     let invocation = super::background_invocation(daemon, &entry)?;
     // The programs the fetch starts (gpg or ssh-keygen to sign the commits
     // it writes) get the latest client's environment, as its configuration
-    // does, never jj-daemon's own.
+    // does.
     invocation.with_environment(|| {
         fetch_as(
             daemon,
