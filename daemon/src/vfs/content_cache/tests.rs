@@ -1139,6 +1139,79 @@ async fn test_making_space_for_exactly_the_cached_files() {
     assert_eq!(bytes(&cache), (0, 0));
 }
 
+/// Making room before a download leaves `trash/` alone: it doesn't wait for
+/// the start's thread to empty it, which can take seconds while every other
+/// download of known size waits for this one.
+#[tokio::test]
+async fn test_making_space_does_not_wait_for_the_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let trash = dir.path().join("trash");
+    let cache = open(dir.path());
+    until("the start emptied the trash", || {
+        cache.trash_emptied_at_start()
+    })
+    .await;
+    let a = fetch(&cache, &key("a", 1), &[b'x'; 1000])
+        .await
+        .path
+        .clone();
+    fs::create_dir_all(trash.join("old")).unwrap();
+    fs::write(trash.join("old/x"), b"x").unwrap();
+    // 500 bytes free for a download of 1000.
+    cache.set_disk_bytes(1500);
+    cache.set_disk_reports_free();
+    let make_space = waiting_download(&cache, &key("a", 2), 1000)
+        .await
+        .make_space();
+    // Stands in for the start's thread, still emptying the trash.
+    let emptying = cache.emptying_trash.clone();
+    let held = emptying.lock().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        make_space();
+        done_tx.send(()).unwrap();
+    });
+
+    let done = done_rx.recv_timeout(Duration::from_secs(5));
+
+    drop(held);
+    thread.join().unwrap();
+    assert!(done.is_ok(), "making space waited for the trash");
+    assert!(!a.exists());
+    assert!(trash.join("old/x").exists());
+}
+
+/// If removing files gave no space back (they are still open), the next
+/// download removes none for the same shortfall; once the space grows, a
+/// download makes room again.
+#[tokio::test]
+async fn test_making_space_that_gave_no_space_back_removes_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    for n in 0..4 {
+        drop(fetch(&cache, &key("a", n), &[b'x'; 1000]).await);
+    }
+    // No room, and removed files keep their bytes.
+    cache.set_disk_bytes(4000);
+    cache.set_disk_reports_free();
+    cache.set_disk_keeps_removed();
+
+    waiting_download(&cache, &key("a", 10), 1000)
+        .await
+        .make_space()();
+    assert_eq!(bytes(&cache).0, 3000);
+    waiting_download(&cache, &key("a", 11), 1000)
+        .await
+        .make_space()();
+    assert_eq!(bytes(&cache).0, 3000);
+
+    cache.add_disk_free(500);
+    waiting_download(&cache, &key("a", 12), 1000)
+        .await
+        .make_space()();
+    assert_eq!(bytes(&cache).0, 2000);
+}
+
 /// The entries of `dir`.
 fn names(dir: &Path) -> Vec<std::ffi::OsString> {
     fs::read_dir(dir)
