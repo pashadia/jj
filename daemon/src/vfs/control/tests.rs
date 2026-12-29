@@ -292,3 +292,118 @@ fn test_attaches_of_other_workspaces_are_independent() {
     drop(second);
     assert!(sessions.is_latest_attach(&one, first.id));
 }
+
+/// Attaches a session to `key`, as an attach that got through does.
+fn attach_session(sessions: &Sessions, key: &super::WorkspaceKey) -> std::sync::Arc<Session> {
+    let attaching = sessions.attaching(key);
+    let (outbound, _rx) = mpsc::channel(1);
+    sessions
+        .attach(
+            &attaching,
+            outbound,
+            vec![],
+            String::new(),
+            vec![],
+            Default::default(),
+        )
+        .expect("the latest attach gets the session")
+}
+
+/// Sessions of a jj-daemon that started long ago.
+fn sessions_started_long_ago() -> Sessions {
+    let sessions = Sessions::default();
+    sessions.set_session_wait(Duration::from_secs(60));
+    sessions.set_started(std::time::Instant::now() - Duration::from_secs(600));
+    sessions
+}
+
+/// Each way a session leaves with none in its place starts the wait for
+/// jjfsd's next attach; a workspace that never had one, long after
+/// jj-daemon started, has none.
+#[test]
+fn test_every_session_end_starts_the_wait() {
+    let key = ("repo".to_owned(), "default".to_owned());
+    for end in ["close", "detach", "uncertain"] {
+        let sessions = sessions_started_long_ago();
+        assert!(!sessions.reattaching(&key));
+        let session = attach_session(&sessions, &key);
+        assert!(!sessions.reattaching(&key));
+        match end {
+            "close" => sessions.close(&key),
+            "detach" => sessions.detach(&key, &session),
+            _ => super::close_if_uncertain(
+                &sessions,
+                &key,
+                &session,
+                &Err::<(), _>(ControlFailure::Broken),
+            ),
+        }
+        assert_eq!(sessions.session_id(&key), None, "{end}");
+        assert!(sessions.reattaching(&key), "{end}");
+        // Ended longer ago than the wait: nothing to wait for.
+        sessions.set_session_wait(Duration::ZERO);
+        assert!(!sessions.reattaching(&key), "{end}");
+    }
+}
+
+/// Right after jj-daemon started, a workspace with no session may get one
+/// soon: its jjfsd attaches to the new jj-daemon by itself.
+#[test]
+fn test_start_starts_the_wait() {
+    let sessions = Sessions::default();
+    sessions.set_session_wait(Duration::from_secs(60));
+    assert!(sessions.reattaching(&("repo".to_owned(), "default".to_owned())));
+}
+
+/// A session whose jjfsd reported that it is stopping (an unmount) ends
+/// without a wait: that jjfsd doesn't attach again.
+#[test]
+fn test_unmount_does_not_start_the_wait() {
+    let sessions = sessions_started_long_ago();
+    let key = ("repo".to_owned(), "default".to_owned());
+    let session = attach_session(&sessions, &key);
+    session.stopping_reported();
+    sessions.detach(&key, &session);
+    assert_eq!(sessions.session_id(&key), None);
+    assert!(!sessions.reattaching(&key));
+}
+
+/// A new session drops the workspace's record of the old one's end.
+#[test]
+fn test_new_session_drops_the_end() {
+    let sessions = Sessions::default();
+    let key = ("repo".to_owned(), "default".to_owned());
+    attach_session(&sessions, &key);
+    sessions.close(&key);
+    assert!(sessions.ended.lock().unwrap().contains_key(&key));
+    attach_session(&sessions, &key);
+    assert!(!sessions.ended.lock().unwrap().contains_key(&key));
+}
+
+/// A command waiting for one workspace's session goes on when that
+/// workspace's jjfsd attaches, not when another workspace's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_wait_for_session_ends_on_its_own_workspace() {
+    let sessions = std::sync::Arc::new(Sessions::default());
+    sessions.set_session_wait(Duration::from_secs(30));
+    let key = ("repo".to_owned(), "default".to_owned());
+    let other = ("repo".to_owned(), "other".to_owned());
+    attach_session(&sessions, &key);
+    sessions.close(&key);
+    let waiter = tokio::task::spawn_blocking({
+        let sessions = sessions.clone();
+        let key = key.clone();
+        move || sessions.wait_for_session(&key, sessions.session_deadline(), &|| false)
+    });
+    attach_session(&sessions, &other);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiter.is_finished(),
+        "another workspace's attach ended the wait"
+    );
+    attach_session(&sessions, &key);
+    tokio::time::timeout(FAST, waiter)
+        .await
+        .expect("the attach didn't end the wait")
+        .unwrap();
+}

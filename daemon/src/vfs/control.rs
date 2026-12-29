@@ -30,6 +30,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::control_from_daemon::Msg as ToJjfsd;
@@ -59,6 +60,19 @@ pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long jj-daemon waits for `CheckoutDone`.
 pub(crate) const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a command waits in all for jjfsd's session while jjfsd attaches
+/// again ([`Sessions::wait_for_session`]), and how long after a session ended
+/// (or jj-daemon started) it does: longer than jjfsd's longest pause between
+/// attempts (2 s) plus a reconcile. The jj CLI sets no deadline on a query or
+/// transaction it sent, so this is the most the waits for jjfsd add to a
+/// command, on top of its wait for the command lock; they end early when the
+/// client goes away.
+pub(crate) const SESSION_WAIT: Duration = Duration::from_secs(3);
+
+/// How often [`Sessions::wait_for_session`] checks whether its client went
+/// away, as the command lock's timed take does.
+const GONE_POLL: Duration = Duration::from_millis(100);
 
 /// The `VfsControl` server, with the protocol's message size limit.
 pub(crate) fn server(services: Services) -> VfsControlServer<Services> {
@@ -172,6 +186,12 @@ impl Session {
     pub(crate) fn stopping_covered(&self, received: u64) {
         self.stopping_reports
             .send_modify(|reports| reports.covered = reports.covered.max(received));
+    }
+
+    /// Whether jjfsd reported on this session that it is stopping (an
+    /// unmount).
+    fn reported_stopping(&self) -> bool {
+        self.stopping_reports.borrow().received > 0
     }
 
     fn owes_stopping_snapshot(&self) -> bool {
@@ -334,10 +354,40 @@ pub(crate) struct Sessions {
     /// The id of each workspace's latest attach still in progress. Only
     /// that attach may reconcile and get the session: an older one was
     /// superseded, and a given-up one has no entry. Lock order: a command
-    /// lock, then this, then `sessions`.
+    /// lock, then this, then `sessions`, then `ended`.
     latest_attach: Mutex<HashMap<WorkspaceKey, u64>>,
     next_attach: AtomicU64,
+    /// When each workspace's session last left `sessions` with none in its
+    /// place: until [`SESSION_WAIT`] after that, a command waits for jjfsd
+    /// to attach again. Written under the `sessions` lock, so that a command
+    /// that finds no session finds this.
+    ended: Mutex<HashMap<WorkspaceKey, Instant>>,
+    /// When jj-daemon started: a workspace with no entry in `ended` counts
+    /// as ended then, since its jjfsd attaches to the new jj-daemon by
+    /// itself. A `Mutex` only so that tests can move it.
+    started: Mutex<Instant>,
+    /// [`SESSION_WAIT`], unless a test changed it.
+    session_wait: Mutex<Duration>,
+    /// Runs on an attach's blocking thread at each [`AttachPoint`]: a test
+    /// holds the attach there.
+    #[cfg(test)]
+    pub(crate) attach_pause: Mutex<Option<AttachPause>>,
 }
+
+/// Where an attach runs [`Sessions::attach_pause`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachPoint {
+    /// The old session is closed; the reconcile hasn't taken the command
+    /// lock.
+    BeforeReconcile,
+    /// The reconcile released the command lock; the session isn't in yet.
+    BeforeInstall,
+}
+
+/// See [`Sessions::attach_pause`].
+#[cfg(test)]
+pub(crate) type AttachPause = Box<dyn FnMut(AttachPoint) + Send>;
 
 impl Default for Sessions {
     fn default() -> Self {
@@ -349,6 +399,11 @@ impl Default for Sessions {
             attaching: tokio::sync::watch::Sender::default(),
             latest_attach: Mutex::default(),
             next_attach: AtomicU64::default(),
+            ended: Mutex::default(),
+            started: Mutex::new(Instant::now()),
+            session_wait: Mutex::new(SESSION_WAIT),
+            #[cfg(test)]
+            attach_pause: Mutex::default(),
         }
     }
 }
@@ -410,11 +465,13 @@ impl Sessions {
             stopping_reports: tokio::sync::watch::Sender::default(),
         });
         // A new attach replaces the old stream.
-        let old = self
-            .sessions
+        let mut sessions = self.sessions.lock().expect("sessions lock");
+        let old = sessions.insert(attaching.key.clone(), session.clone());
+        self.ended
             .lock()
-            .expect("sessions lock")
-            .insert(attaching.key.clone(), session.clone());
+            .expect("ended lock")
+            .remove(&attaching.key);
+        drop(sessions);
         drop(latest);
         if let Some(old) = old {
             Self::close_session(&old);
@@ -425,10 +482,24 @@ impl Sessions {
     /// Drops the workspace's session, if any: its requests in flight fail,
     /// and its stream ends.
     fn close(&self, key: &WorkspaceKey) {
-        let old = self.sessions.lock().expect("sessions lock").remove(key);
+        let mut sessions = self.sessions.lock().expect("sessions lock");
+        let old = sessions.remove(key);
+        if old.is_some() {
+            self.record_end(key);
+        }
+        drop(sessions);
         if let Some(old) = old {
             Self::close_session(&old);
         }
+    }
+
+    /// Records that the workspace's session left `sessions`. Call with the
+    /// `sessions` lock held.
+    fn record_end(&self, key: &WorkspaceKey) {
+        self.ended
+            .lock()
+            .expect("ended lock")
+            .insert(key.clone(), Instant::now());
     }
 
     fn close_session(session: &Session) {
@@ -443,6 +514,13 @@ impl Sessions {
             .is_some_and(|current| current.id == session.id)
         {
             sessions.remove(key);
+            // After an unmount, jjfsd doesn't attach again. jjfsd reports
+            // stopping only in a dirty message, when writes are left to
+            // snapshot, so a clean unmount still records an end: commands
+            // within the next 3 s wait for nothing.
+            if !session.reported_stopping() {
+                self.record_end(key);
+            }
         }
         drop(sessions);
         Self::close_session(session);
@@ -470,6 +548,84 @@ impl Sessions {
     /// still in progress.
     fn is_latest_attach(&self, key: &WorkspaceKey, id: u64) -> bool {
         self.latest_attach.lock().expect("attach lock").get(key) == Some(&id)
+    }
+
+    /// The deadline of a command's wait for jjfsd's session, starting now.
+    #[cfg(test)]
+    pub(crate) fn session_deadline(&self) -> Instant {
+        Instant::now() + self.session_wait()
+    }
+
+    /// Waits for the session of `key` while [`Self::reattaching`] says it
+    /// may come soon. Returns when the session is in, when it may no longer
+    /// come soon, or at `deadline`; the caller then goes on as before, and
+    /// fails if there is still no session.
+    ///
+    /// Also returns once `gone` returns true (the client went away; checked
+    /// every [`GONE_POLL`]). Holds no lock while it waits and changes
+    /// nothing, so a caller that goes away leaves only this wait, which ends
+    /// by `deadline`. Call from a blocking thread of jj-daemon's runtime (the
+    /// wait runs on its handle), without the command lock: the attach needs
+    /// it.
+    pub(crate) fn wait_for_session(
+        &self,
+        key: &WorkspaceKey,
+        deadline: Instant,
+        gone: &dyn Fn() -> bool,
+    ) {
+        // Subscribed before the check: an attach that starts or ends after
+        // it wakes the wait.
+        let mut attaching = self.attaching.subscribe();
+        // Checked before entering the runtime: most commands find their
+        // session, or none to wait for.
+        if gone() || !self.reattaching(key) {
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        block_on(tokio::time::timeout(left, async {
+            let mut poll = tokio::time::interval(GONE_POLL);
+            loop {
+                tokio::select! {
+                    changed = attaching.changed() => {
+                        if changed.is_err() || !self.reattaching(key) {
+                            break;
+                        }
+                    }
+                    _ = poll.tick() => {
+                        if gone() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }))
+        .ok();
+    }
+
+    /// Whether `key` has no session but may get one soon: an attach is in
+    /// progress, or the session ended (or, if it never had one, jj-daemon
+    /// started) less than [`SESSION_WAIT`] ago. Takes one lock at a time;
+    /// `ended` after `sessions`, which it is written under.
+    pub(crate) fn reattaching(&self, key: &WorkspaceKey) -> bool {
+        if self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .contains_key(key)
+        {
+            return false;
+        }
+        if self
+            .latest_attach
+            .lock()
+            .expect("attach lock")
+            .contains_key(key)
+        {
+            return true;
+        }
+        let ended = self.ended.lock().expect("ended lock").get(key).copied();
+        let ended = ended.unwrap_or_else(|| *self.started.lock().expect("started lock"));
+        ended.elapsed() < self.session_wait()
     }
 
     /// The number of jjfsds that are attaching, to wait for.
@@ -541,6 +697,31 @@ impl Sessions {
     #[cfg(test)]
     pub(crate) fn set_checkout_timeout(&self, timeout: Duration) {
         *self.checkout_timeout.lock().expect("timeout lock") = timeout;
+    }
+
+    /// Shortens or lengthens [`SESSION_WAIT`], for tests.
+    #[cfg(test)]
+    pub(crate) fn set_session_wait(&self, wait: Duration) {
+        *self.session_wait.lock().expect("wait lock") = wait;
+    }
+
+    /// Moves jj-daemon's start, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_started(&self, started: Instant) {
+        *self.started.lock().expect("started lock") = started;
+    }
+
+    /// How long a command waits in all for jjfsd's session:
+    /// [`SESSION_WAIT`], unless a test changed it.
+    pub(crate) fn session_wait(&self) -> Duration {
+        *self.session_wait.lock().expect("wait lock")
+    }
+
+    #[cfg(test)]
+    fn pause(&self, point: AttachPoint) {
+        if let Some(hook) = self.attach_pause.lock().expect("hook lock").as_mut() {
+            hook(point);
+        }
     }
 
     fn checkout_timeout(&self) -> Duration {
@@ -682,6 +863,7 @@ fn close_if_uncertain<T>(
             .is_some_and(|current| current.id == session.id)
         {
             current.remove(key);
+            sessions.record_end(key);
         }
         drop(current);
         Sessions::close_session(session);
@@ -746,10 +928,19 @@ impl VfsControl for Services {
             // its blocking thread; the dropped guard makes it give up as it
             // takes the command lock.
             blocking(move || {
-                super::flow::reconcile_attach(&daemon, &workspace, &root, &instance_id, &|| {
-                    daemon.vfs.sessions.is_latest_attach(&key, id)
-                })
-                .map_err(Status::from)
+                #[cfg(test)]
+                daemon.vfs.sessions.pause(AttachPoint::BeforeReconcile);
+                let lags = super::flow::reconcile_attach(
+                    &daemon,
+                    &workspace,
+                    &root,
+                    &instance_id,
+                    &|| daemon.vfs.sessions.is_latest_attach(&key, id),
+                )
+                .map_err(Status::from);
+                #[cfg(test)]
+                daemon.vfs.sessions.pause(AttachPoint::BeforeInstall);
+                lags
             })
             .await?
         };

@@ -91,7 +91,11 @@ pub(crate) fn control_error(err: ControlFailure) -> DaemonError {
     // About the failed snapshot or checkout only: the operation log may
     // have changed before it (say, operation heads were merged).
     let hint = match err {
-        ControlFailure::NotAttached => None,
+        // jj-daemon already waited a moment for jjfsd to attach again.
+        ControlFailure::NotAttached => Some(
+            "If its mount is running, jjfsd reconnects by itself: wait a moment and run the \
+             command again.",
+        ),
         // Before the snapshot request, which was not sent.
         ControlFailure::Settings(_) => Some(
             "The ignore settings for jjfsd could not be read (an ignore file, the git \

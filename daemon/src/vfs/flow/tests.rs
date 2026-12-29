@@ -5201,7 +5201,9 @@ fn test_control_error_hints() {
     let dirty = hints(ControlFailure::Dirty("a.txt".to_owned()));
     assert_eq!(dirty.len(), 1);
     assert!(dirty[0].contains("again"), "{dirty:?}");
-    assert!(hints(ControlFailure::NotAttached).is_empty());
+    let not_attached = hints(ControlFailure::NotAttached);
+    assert_eq!(not_attached.len(), 1);
+    assert!(not_attached[0].contains("reconnects"), "{not_attached:?}");
 }
 
 /// A write lands in the mount between a follow's snapshot and its checkout.
