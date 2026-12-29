@@ -723,12 +723,14 @@ pub fn publish_on_heads(
 /// `on_heads`, and the one after an error of the update) ends within
 /// `timeout` ([`CLAIM_TIMEOUT`], jj-daemon's deadline for a call to
 /// jj-server). The update between them connects (the client library's
-/// connect timeout, 10 s) and then has the library's deadline for a publish:
-/// a flat 30 s, as jj-daemon's operation heads store has no write batcher
-/// and the update carries no objects. So a publish to a jj-server that
-/// stops answering ends within `timeout` if the check finds it so, and
-/// within the connect timeout, 30 s and twice `timeout` at worst. A local
-/// store reads the disk, with no deadline.
+/// connect timeout, 10 s) and then has the library's deadline for a publish.
+/// That is 30 s for an update that only moves the heads. An operation that
+/// the stores' write batcher still holds is sent with the update, in one
+/// request: that one has at least 60 s, and a second more for each 128 KiB
+/// of it. So a publish to a jj-server that stops answering ends within
+/// `timeout` if the check finds it so, and at worst within the connect
+/// timeout, the library's deadline and twice `timeout`. A local store reads
+/// the disk, with no deadline.
 fn publish_locally(
     repo_loader: &RepoLoader,
     operation: &Operation,
