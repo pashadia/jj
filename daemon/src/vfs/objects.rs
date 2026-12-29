@@ -1824,6 +1824,13 @@ impl VfsObjects for Services {
             .lock()
             .expect("timeout lock")
             .unwrap_or(LIST_WORKSPACES_TIMEOUT);
+        let first_load_head_start = self
+            .0
+            .vfs
+            .first_load_head_start
+            .lock()
+            .expect("head start lock")
+            .unwrap_or(FIRST_LOAD_HEAD_START);
         let deadline = tokio::time::Instant::now() + timeout;
         // The deadline drops only the wait: a load already on the blocking
         // pool runs on, holding its thread and its slot, and may still write
@@ -1875,7 +1882,7 @@ impl VfsObjects for Services {
                 // for a slot.
                 let head_start = async {
                     started.notified().await;
-                    tokio::time::sleep(FIRST_LOAD_HEAD_START).await;
+                    tokio::time::sleep(first_load_head_start).await;
                 };
                 let others = workspaces.map(|workspace| load(workspace, None));
                 let (first, mut infos) = tokio::select! {

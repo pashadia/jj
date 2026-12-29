@@ -104,6 +104,9 @@ pub(crate) struct VfsState {
     /// How long `ListWorkspaces` waits for every workspace to load, if not
     /// `objects::LIST_WORKSPACES_TIMEOUT`. Set by tests.
     pub(crate) list_workspaces_timeout: Mutex<Option<std::time::Duration>>,
+    /// How long the other workspaces of a repository wait for its first one
+    /// to load, if not `objects::FIRST_LOAD_HEAD_START`. Set by tests.
+    pub(crate) first_load_head_start: Mutex<Option<std::time::Duration>>,
     /// The `ListWorkspaces` loads that may run at once, across calls. A load
     /// holds its slot until it ends, also after its call has answered.
     pub(crate) list_workspaces_slots: objects::LoadSlots,
