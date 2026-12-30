@@ -281,6 +281,76 @@ pub fn config_of(workspace: &Workspace) -> Result<Option<JjServerConfig>, Daemon
         .map_err(DaemonError::internal)
 }
 
+/// The operation heads of the jj-server repository `config`, from one
+/// `GetOpHeads`, for the head watcher. Unlike the operation-heads store's
+/// `get_op_heads`, it doesn't flush the writes this process staged for the
+/// repository (a command's half-built batch), and doesn't ask jj-server to
+/// reconcile divergent heads, which can make jj-server lock, load and write
+/// the repository; a read-only token needs no second call. The heads may
+/// be divergent: a command, or the snapshot the watcher wakes, loads the
+/// repository at head, and that reconciles.
+///
+/// Retried once directly when the read through jj-server-daemon lost its
+/// connection, as the store's reads are. Gives up after `timeout`, both
+/// attempts included, so that a frozen jj-server doesn't hold the caller's
+/// thread until HTTP/2 keepalive drops the connection (about 320 s).
+/// Call from a blocking thread.
+pub fn read_op_heads(
+    config: &JjServerConfig,
+    timeout: Duration,
+) -> Result<Vec<OperationId>, Box<dyn std::error::Error + Send + Sync>> {
+    let server_url = config.server_url.clone();
+    let repo_id = config.repo_id.clone();
+    let read = jj_server_lib::util::read_with_direct_retry(move || {
+        let server_url = server_url.clone();
+        let repo_id = repo_id.clone();
+        async move {
+            let mut client = jj_server_lib::util::connect_op_store_client(server_url).await?;
+            let heads = client
+                .get_op_heads(jj_server_common::op_store::GetOpHeadsRequest { repo_id })
+                .await?
+                .into_inner()
+                .op_head_ids;
+            op_heads_of(heads)
+        }
+    });
+    // On jj-server-lib's runtime, where the read runs, so the timer has a
+    // runtime even though the caller is a plain blocking thread. A timeout
+    // drops the read, and with it the request; nothing is left half done.
+    jj_server_lib::util::run_on_tokio(async move {
+        tokio::time::timeout(timeout, read)
+            .await
+            .map_err(|_| format!("jj-server didn't answer within {timeout:?}"))?
+    })
+    .block_on()
+}
+
+/// The operation ids of a `GetOpHeadsResponse`'s `op_head_ids`, checked as
+/// the operation-heads store checks them: at least one, each of jj-server's
+/// operation id length.
+fn op_heads_of(
+    heads: Vec<Vec<u8>>,
+) -> Result<Vec<OperationId>, Box<dyn std::error::Error + Send + Sync>> {
+    if heads.is_empty() {
+        return Err("jj-server returned no operation heads".into());
+    }
+    heads
+        .into_iter()
+        .map(|head| {
+            if head.len() == jj_server_common::OPERATION_ID_LENGTH {
+                Ok(OperationId::new(head))
+            } else {
+                Err(format!(
+                    "jj-server returned an operation head of {} bytes, not {}",
+                    head.len(),
+                    jj_server_common::OPERATION_ID_LENGTH
+                )
+                .into())
+            }
+        })
+        .collect()
+}
+
 /// The compare-and-swap of a workspace's record on jj-server, for an operation
 /// that moves the workspace's `@`: [`Claim::check`] before anything changes
 /// (before jjfsd checks the new tree out), then [`Claim::publish`], which
@@ -835,6 +905,24 @@ async fn within<T>(
 mod tests {
     use super::*;
     use crate::vfs::testutil::TestServer;
+
+    /// An empty `op_head_ids` is an error, not "no heads": the watcher would
+    /// otherwise see heads that are not R's and wake the snapshot.
+    #[test]
+    fn test_op_heads_of_rejects_no_heads() {
+        assert!(op_heads_of(vec![]).is_err());
+    }
+
+    /// An id of another length than jj-server's is an error.
+    #[test]
+    fn test_op_heads_of_rejects_an_id_of_another_length() {
+        let good = vec![0x11; jj_server_common::OPERATION_ID_LENGTH];
+        assert!(op_heads_of(vec![good.clone(), vec![0x22; 20]]).is_err());
+        assert_eq!(
+            op_heads_of(vec![good.clone()]).unwrap(),
+            vec![OperationId::new(good)]
+        );
+    }
     use crate::vfs::testutil::USER_CONFIG;
     use crate::vfs::testutil::settings;
 
