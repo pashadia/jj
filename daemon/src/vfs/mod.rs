@@ -618,6 +618,7 @@ pub(crate) fn command_lock(daemon: &Daemon, invocation: &Invocation) -> Option<A
 
 /// Takes a command lock. A command that panicked while holding it left
 /// nothing half-done that the lock protects, so a poisoned lock is taken.
+#[cfg(test)]
 pub(crate) fn lock_command(lock: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
     lock.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

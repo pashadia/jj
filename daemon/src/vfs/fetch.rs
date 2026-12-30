@@ -197,7 +197,7 @@ pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Fetches the VFS workspace `key`: brings its working copy to the latest
 /// head that `heads` gives. Call from a blocking thread.
 pub(crate) fn fetch(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     key: &WorkspaceKey,
     heads: &dyn HeadSource,
 ) -> Result<FetchReport, DaemonError> {
@@ -206,7 +206,7 @@ pub(crate) fn fetch(
 
 /// [`fetch`], waiting at most `lock_wait` for the workspace's command lock.
 pub(crate) fn fetch_within(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     key: &WorkspaceKey,
     heads: &dyn HeadSource,
     lock_wait: Duration,
@@ -248,7 +248,7 @@ pub(crate) fn fetch_within(
 
 #[expect(clippy::too_many_arguments)]
 fn fetch_inner(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     key: &WorkspaceKey,
     heads: &dyn HeadSource,
     lock_wait: Duration,
@@ -287,7 +287,7 @@ fn fetch_inner(
 /// [`fetch_inner`] with the configuration of `invocation`.
 #[expect(clippy::too_many_arguments)]
 fn fetch_as(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     key: &WorkspaceKey,
     heads: &dyn HeadSource,
     lock_wait: Duration,
@@ -301,7 +301,7 @@ fn fetch_as(
     // jjfsd's tree too. A client that gave up must not find its fetch
     // applied much later, so the wait is bounded.
     let lock = daemon.vfs.command_lock_of(key);
-    let _command = lock_within(lock, lock_wait)?.ok_or_else(|| DaemonError {
+    let _command = lock_within(daemon.clone(), lock, lock_wait)?.ok_or_else(|| DaemonError {
         hints: vec!["Run `jj workspace fetch` again once they finish.".to_owned()],
         ..DaemonError::precondition(
             "VFS_BUSY",
@@ -789,14 +789,20 @@ impl Drop for HeldLock {
 /// is released (not strictly in FIFO order: std's `Mutex` isn't fair). A
 /// thread of its own takes and holds it, as std's `Mutex` has no timed lock;
 /// if the wait ends first, the thread releases the lock as soon as it gets
-/// it. A poisoned lock is taken, as in [`super::lock_command`].
-fn lock_within(lock: Arc<Mutex<()>>, wait: Duration) -> Result<Option<HeldLock>, DaemonError> {
+/// it. The thread's wait is counted in `daemon`'s stats, as another take's
+/// ([`crate::stats::Stats::lock_command`]), also after the wait here ended.
+/// A poisoned lock is taken.
+fn lock_within(
+    daemon: Arc<Daemon>,
+    lock: Arc<Mutex<()>>,
+    wait: Duration,
+) -> Result<Option<HeldLock>, DaemonError> {
     let (acquired, is_acquired) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let holder = std::thread::Builder::new()
         .name("fetch-lock".to_owned())
         .spawn(move || {
-            let _guard = super::lock_command(&lock);
+            let _guard = daemon.stats.lock_command(&lock);
             if acquired.send(()).is_ok() {
                 // Until fetch drops its `HeldLock`.
                 released.recv().ok();
