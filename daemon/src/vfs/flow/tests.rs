@@ -748,6 +748,52 @@ async fn test_snapshot_refuses_a_git_directory() {
     }
 }
 
+/// A snapshot that would remove a path which nothing in the mount removed
+/// is refused, names the path and records nothing. The mount keeps the
+/// writes, and once the one in question is gone, the others are recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_refuses_to_remove_what_the_mount_did_not() {
+    let harness = Harness::new_git().await;
+    let store = harness.repo().store().clone();
+    let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(
+        crate::vfs::testutil::write_tree(&store, &[("a", Content::File(b"a\n"))]),
+    );
+    let submodule = RepoPath::from_internal_string("module").unwrap();
+    let id = jj_lib::backend::CommitId::new(vec![1; 20]);
+    builder.set_or_remove(submodule.to_owned(), Some(TreeValue::GitSubmodule(id)));
+    harness.set_wc_tree(builder.write_tree().block_on().unwrap());
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let b = written(&mut jjfsd, "b", b"b\n").await;
+    let below = written(&mut jjfsd, "module/n", b"n\n").await;
+
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![b.clone(), below]).await;
+    // A snapshot that is not refused asks for a checkout and waits for the
+    // answer: fail on the request instead of waiting too.
+    jjfsd.expect_no_request().await;
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), snapshot)
+        .await
+        .expect("the snapshot was neither refused nor finished")
+        .unwrap_err();
+    assert_eq!(err.reason, "VFS_INVALID_SNAPSHOT", "{err:?}");
+    assert!(err.message.contains("\"module\""), "{err:?}");
+    assert!(err.hints[0].contains("safe in the mount"), "{err:?}");
+    assert!(err.hints[0].contains("module/n"), "{err:?}");
+    assert_eq!(harness.repo().op_id(), &before);
+
+    let gone = changed("module/n", Kind::Deleted(Default::default()));
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![b, gone]).await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    assert!(wc_value(&harness, "b").is_some());
+    assert!(matches!(
+        wc_value(&harness, "module"),
+        Some(TreeValue::GitSubmodule(_))
+    ));
+}
+
 /// Once the user deletes the `.git` directory that a snapshot refused,
 /// jjfsd reports the deletion, and the next snapshot records the other
 /// writes.
