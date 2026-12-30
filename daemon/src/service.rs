@@ -575,11 +575,20 @@ fn run_query(
             "jj-daemon workspaces are never stale; `jj workspace update-stale` is not needed",
         ));
     }
-    // A VFS workspace runs one command or snapshot at a time.
+    // A VFS workspace runs one command or snapshot at a time. Only a
+    // snapshot needs jjfsd.
     let command_lock = crate::vfs::command_lock(daemon, invocation);
     let _command = command_lock
         .as_deref()
-        .map(|lock| lock_for_command(daemon, invocation, lock, gone))
+        .map(|lock| {
+            lock_for_command(
+                daemon,
+                invocation,
+                lock,
+                query.snapshot_policy() != v1alpha::SnapshotPolicy::Skip,
+                gone,
+            )
+        })
         .transpose()?;
     let (_entry, repo, name, revsets, mut notices) =
         phase_a(daemon, invocation, query.snapshot_policy(), held)?;
@@ -608,13 +617,20 @@ fn run_query(
 }
 
 /// Takes `lock`, the command lock of the invocation's workspace, waiting at
-/// most [`COMMAND_LOCK_WAIT`], and giving up when `gone` returns true (the
-/// client went away). Before it is taken, nothing has changed, so a command
-/// that gives up can run again.
+/// most [`COMMAND_LOCK_WAIT`] for it in all, and giving up when `gone`
+/// returns true (the client went away). A command that `snapshots` first
+/// waits briefly for jjfsd's session while jjfsd attaches again
+/// ([`crate::vfs::control::Sessions::wait_for_session`]), without the lock,
+/// which the attach needs; and again if the session left while it waited
+/// for the lock: [`crate::vfs::control::SESSION_WAIT`] in all, not counting
+/// the time on the lock. Before the
+/// lock is taken, nothing has changed, so a command that gives up can run
+/// again. Call from a blocking thread of jj-daemon's runtime.
 fn lock_for_command<'a>(
     daemon: &Daemon,
     invocation: &Invocation,
     lock: &'a CommandLock,
+    snapshots: bool,
     gone: &dyn Fn() -> bool,
 ) -> Result<CommandGuard<'a>, DaemonError> {
     let wait = daemon
@@ -623,27 +639,60 @@ fn lock_for_command<'a>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .unwrap_or(COMMAND_LOCK_WAIT);
+    let key = crate::vfs::flow::key_of_invocation(invocation);
     let started = Instant::now();
-    daemon
-        .stats
-        .lock_command_within(lock, wait, gone)
-        .map_err(|not_taken| match not_taken {
-            NotTaken::Busy => {
-                let waited = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                crate::vfs::busy(
-                    &crate::vfs::flow::key_of_invocation(invocation),
-                    Duration::from_millis(waited),
-                    "Run the command again once they finish.",
-                )
-            }
-            // No one gets this answer.
-            NotTaken::Gone => DaemonError::new(
-                tonic::Code::Cancelled,
-                "CLIENT_GONE",
-                "The client went away while the command waited for the commands and snapshots \
-                 before it",
-            ),
-        })
+    let not_taken = |not_taken| match not_taken {
+        NotTaken::Busy => {
+            let waited = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            crate::vfs::busy(
+                &key,
+                Duration::from_millis(waited),
+                "Run the command again once they finish.",
+            )
+        }
+        // No one gets this answer.
+        NotTaken::Gone => DaemonError::new(
+            tonic::Code::Cancelled,
+            "CLIENT_GONE",
+            "The client went away while the command waited for the commands and snapshots before \
+             it",
+        ),
+    };
+    if !snapshots {
+        return daemon
+            .stats
+            .lock_command_within(lock, wait, gone)
+            .map_err(not_taken);
+    }
+    let sessions = &daemon.vfs.sessions;
+    // Only the waits for jjfsd count against the session wait, and only the
+    // takes of the lock against `wait`: a command queued behind a long one
+    // still waits for jjfsd when it gets the lock.
+    let mut session_left = sessions.session_wait();
+    let mut locked = Duration::ZERO;
+    loop {
+        let waiting = Instant::now();
+        sessions.wait_for_session(&key, waiting + session_left, gone);
+        session_left = session_left.saturating_sub(waiting.elapsed());
+        let taking = Instant::now();
+        let rest = Wait {
+            budget: wait.budget.saturating_sub(locked),
+            ceiling: wait.ceiling.saturating_sub(locked),
+        };
+        let guard = daemon
+            .stats
+            .lock_command_within(lock, rest, gone)
+            .map_err(&not_taken)?;
+        locked += taking.elapsed();
+        // Checked under the command lock, which comes before the session
+        // maps in the lock order.
+        if session_left.is_zero() || !sessions.reattaching(&key) {
+            return Ok(guard);
+        }
+        // The session left while the command waited for the lock: the
+        // attach that brings the new one needs it.
+        drop(guard);
+    }
 }
 
 /// jj's diff format flags for a `DiffQuery` (parsed daemon-side by jj's own
@@ -1361,14 +1410,23 @@ fn execute(
         ));
     }
     // A VFS workspace runs one command or snapshot at a time, from the
-    // snapshot to the publish. A command that gives up waiting returns
-    // before phase A, with nothing published.
+    // snapshot to the publish. Only a command that snapshots needs jjfsd;
+    // one that doesn't never checks out either. A command that gives up
+    // waiting returns before phase A, with nothing published.
     let command_lock = crate::vfs::command_lock(daemon, invocation);
     let command = command_lock
         .as_deref()
         // A transaction outlives its client's connection: jj reconnects and
         // asks for its result under the same id.
-        .map(|lock| lock_for_command(daemon, invocation, lock, &|| false))
+        .map(|lock| {
+            lock_for_command(
+                daemon,
+                invocation,
+                lock,
+                spec.snapshot_policy() != v1alpha::SnapshotPolicy::Skip,
+                &|| false,
+            )
+        })
         .transpose()?;
     // While the user edits a description, the commands waiting for the lock
     // don't count the time against their wait.
@@ -4562,5 +4620,564 @@ mod tests {
         assert_ne!(status.code(), tonic::Code::Cancelled, "{status:?}");
         assert_ne!(reason_of(&status), "CLIENT_GONE", "{status:?}");
         assert_ne!(reason_of(&status), "VFS_BUSY", "{status:?}");
+    }
+
+    /// Runs `jj status` (a query that snapshots) in the harness's VFS
+    /// workspace, on a blocking thread.
+    fn vfs_status(
+        harness: &crate::vfs::testutil::Harness,
+    ) -> tokio::task::JoinHandle<Result<(), DaemonError>> {
+        vfs_status_with(harness, v1alpha::SnapshotPolicy::Auto)
+    }
+
+    /// [`vfs_status`] with the snapshot policy `policy`.
+    fn vfs_status_with(
+        harness: &crate::vfs::testutil::Harness,
+        policy: v1alpha::SnapshotPolicy,
+    ) -> tokio::task::JoinHandle<Result<(), DaemonError>> {
+        let daemon = harness.daemon().clone();
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let query = v1alpha::Query {
+                kind: Some(v1alpha::query::Kind::Status(Default::default())),
+                snapshot_policy: policy.into(),
+                ..Default::default()
+            };
+            let mut held = crate::vfs::HeldNotices::default();
+            let result = run_query(&daemon, &invocation, &query, &mut held, &|| false).map(drop);
+            daemon.vfs.command_ended(held, result.is_ok());
+            result
+        })
+    }
+
+    /// Runs a transaction with an empty spec in the harness's VFS workspace,
+    /// on a blocking thread: it snapshots, then fails as not implemented.
+    fn vfs_transaction(
+        harness: &crate::vfs::testutil::Harness,
+    ) -> tokio::task::JoinHandle<Result<(), DaemonError>> {
+        let daemon = harness.daemon().clone();
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let spec = v1alpha::TransactionSpec {
+                snapshot_policy: v1alpha::SnapshotPolicy::Auto.into(),
+                ..Default::default()
+            };
+            let mut held = crate::vfs::HeldNotices::default();
+            let result = execute(
+                &daemon,
+                &invocation,
+                &spec,
+                &Mutex::default(),
+                &mut |_| unreachable!(),
+                &mut held,
+            )
+            .map(drop);
+            daemon.vfs.command_ended(held, result.is_ok());
+            result
+        })
+    }
+
+    /// Checks that `query` is still running a while after it started:
+    /// waiting for jjfsd's session, not failed.
+    async fn expect_waiting(query: &mut tokio::task::JoinHandle<Result<(), DaemonError>>) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if query.is_finished() {
+            panic!(
+                "the query didn't wait for jjfsd: {:?}",
+                query.await.unwrap()
+            );
+        }
+    }
+
+    /// Answers the next request, which must be a snapshot request, with no
+    /// changes on top of `jjfsd`'s root.
+    async fn answer_snapshot(jjfsd: &mut crate::vfs::testutil::ScriptedJjfsd) {
+        let jjfsd_proto::v1alpha::control_from_daemon::Msg::SnapshotRequest(request) =
+            jjfsd.next_request().await
+        else {
+            panic!("expected a snapshot request");
+        };
+        jjfsd
+            .send(
+                jjfsd_proto::v1alpha::control_from_jjfsd::Msg::SnapshotResult(
+                    jjfsd_proto::v1alpha::SnapshotResult {
+                        request_id: request.request_id,
+                        snapshot_gen: 1,
+                        entries: vec![],
+                        base_root_tree_id: jjfsd.root.clone(),
+                    },
+                ),
+            )
+            .await;
+    }
+
+    /// Drops `jjfsd`, as when its stream breaks, and waits until jj-daemon
+    /// has dropped its session.
+    async fn break_stream(
+        harness: &crate::vfs::testutil::Harness,
+        jjfsd: crate::vfs::testutil::ScriptedJjfsd,
+    ) {
+        drop(jjfsd);
+        let key = crate::vfs::key_of(&harness.workspace);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while harness.daemon().vfs.sessions.session_id(&key).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session outlived its stream");
+    }
+
+    /// A command that starts after jjfsd's stream broke, before jjfsd
+    /// attaches again, waits for the new session instead of failing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_command_waits_for_reattach_after_a_broken_stream() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let root = jjfsd.root.clone();
+        break_stream(&harness, jjfsd).await;
+        let mut query = vfs_status(&harness);
+        expect_waiting(&mut query).await;
+        let mut jjfsd = crate::vfs::testutil::ScriptedJjfsd::try_attach_at(&harness, root)
+            .await
+            .unwrap();
+        answer_snapshot(&mut jjfsd).await;
+        query.await.unwrap().unwrap();
+    }
+
+    /// The same for a transaction.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_transaction_waits_for_reattach_after_a_broken_stream() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let root = jjfsd.root.clone();
+        break_stream(&harness, jjfsd).await;
+        let mut transaction = vfs_transaction(&harness);
+        expect_waiting(&mut transaction).await;
+        let mut jjfsd = crate::vfs::testutil::ScriptedJjfsd::try_attach_at(&harness, root)
+            .await
+            .unwrap();
+        answer_snapshot(&mut jjfsd).await;
+        // Past the snapshot, the empty spec's command kind is refused.
+        let err = transaction.await.unwrap().unwrap_err();
+        assert_eq!(err.reason, "ACTION_NOT_IMPLEMENTED", "{err:?}");
+    }
+
+    /// A command that starts while jjfsd attaches again, held at `point`
+    /// (the old session closed, the new one not in), waits for the new
+    /// session instead of failing.
+    /// Without `old_session`, the attach is jjfsd's first one.
+    async fn command_during_attach(point: crate::vfs::control::AttachPoint, old_session: bool) {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let old = if old_session {
+            Some(crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await)
+        } else {
+            None
+        };
+        let root = crate::vfs::testutil::ScriptedJjfsd::listed_root(&harness).await;
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let mut reached_tx = Some(reached_tx);
+        *harness.daemon().vfs.sessions.attach_pause.lock().unwrap() = Some(Box::new(move |at| {
+            if at == point
+                && let Some(tx) = reached_tx.take()
+            {
+                tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }
+        }));
+        let mut attach = std::pin::pin!(crate::vfs::testutil::ScriptedJjfsd::try_attach_at(
+            &harness,
+            root.clone()
+        ));
+        tokio::select! {
+            _ = &mut attach => panic!("the attach wasn't held"),
+            reached = reached => reached.unwrap(),
+        }
+        let key = crate::vfs::key_of(&harness.workspace);
+        assert_eq!(harness.daemon().vfs.sessions.session_id(&key), None);
+        let mut query = vfs_status(&harness);
+        tokio::select! {
+            _ = &mut attach => panic!("the attach wasn't held"),
+            () = expect_waiting(&mut query) => {}
+        }
+        release.send(()).unwrap();
+        let mut jjfsd = tokio::time::timeout(Duration::from_secs(20), attach)
+            .await
+            .expect("the attach didn't end")
+            .unwrap();
+        answer_snapshot(&mut jjfsd).await;
+        query.await.unwrap().unwrap();
+        drop(old);
+    }
+
+    /// Window: the attach closed the old session and waits for the command
+    /// lock for its reconcile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_command_waits_for_attach_before_its_reconcile() {
+        command_during_attach(crate::vfs::control::AttachPoint::BeforeReconcile, true).await;
+    }
+
+    /// The same for jjfsd's first attach (say, after jj-daemon restarted):
+    /// no session ended, but an attach is in progress.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_command_waits_for_a_first_attach() {
+        command_during_attach(crate::vfs::control::AttachPoint::BeforeReconcile, false).await;
+    }
+
+    /// Window: the reconcile released the command lock, and the new session
+    /// isn't in yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_command_waits_for_attach_after_its_reconcile() {
+        command_during_attach(crate::vfs::control::AttachPoint::BeforeInstall, true).await;
+    }
+
+    /// jjfsd doesn't come back: the command waits as long as the bound, no
+    /// longer, then fails with `VFS_NOT_ATTACHED` and says what to do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_command_wait_for_session_is_bounded() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let wait = Duration::from_millis(800);
+        harness.daemon().vfs.sessions.set_session_wait(wait);
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        break_stream(&harness, jjfsd).await;
+        let start = std::time::Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(20), vfs_status(&harness))
+            .await
+            .expect("the wait isn't bounded")
+            .unwrap()
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err.reason, "VFS_NOT_ATTACHED", "{err:?}");
+        assert!(
+            err.hints.iter().any(|hint| hint.contains("reconnects")),
+            "{err:?}"
+        );
+        assert!(
+            elapsed >= wait,
+            "failed after {elapsed:?}, before the bound"
+        );
+        assert!(elapsed < wait + Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    /// A workspace jjfsd never attached to, long after jj-daemon started,
+    /// fails at once, as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_command_without_any_session_fails_at_once() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let sessions = &harness.daemon().vfs.sessions;
+        sessions.set_session_wait(Duration::from_secs(30));
+        sessions.set_started(std::time::Instant::now() - Duration::from_secs(60));
+        let start = std::time::Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(20), vfs_status(&harness))
+            .await
+            .expect("the command waited")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.reason, "VFS_NOT_ATTACHED", "{err:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A command that found the session, then queued on the command lock
+    /// while jjfsd's stream broke, waits for the new session too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_queued_command_waits_for_reattach() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let root = jjfsd.root.clone();
+        let daemon = harness.daemon().clone();
+        let lock = daemon
+            .vfs
+            .command_lock_of(&crate::vfs::key_of(&harness.workspace));
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _held = lock.lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.await.unwrap();
+        let mut query = vfs_status(&harness);
+        {
+            let daemon = daemon.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, 1);
+            })
+            .await
+            .unwrap();
+        }
+        break_stream(&harness, jjfsd).await;
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        expect_waiting(&mut query).await;
+        let mut jjfsd = crate::vfs::testutil::ScriptedJjfsd::try_attach_at(&harness, root)
+            .await
+            .unwrap();
+        answer_snapshot(&mut jjfsd).await;
+        query.await.unwrap().unwrap();
+    }
+
+    /// The first command after jj-daemon restarted, before jjfsd attached to
+    /// the new jj-daemon, waits for that attach.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_command_after_a_restart_waits_for_the_attach() {
+        let mut harness = crate::vfs::testutil::Harness::new().await;
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let root = jjfsd.root.clone();
+        drop(jjfsd);
+        harness.restart_daemon().await;
+        let mut query = vfs_status(&harness);
+        expect_waiting(&mut query).await;
+        let mut jjfsd = crate::vfs::testutil::ScriptedJjfsd::try_attach_at(&harness, root)
+            .await
+            .unwrap();
+        answer_snapshot(&mut jjfsd).await;
+        query.await.unwrap().unwrap();
+    }
+
+    /// A query that doesn't snapshot doesn't wait for jjfsd.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_query_without_snapshot_does_not_wait() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        harness
+            .daemon()
+            .vfs
+            .sessions
+            .set_session_wait(Duration::from_secs(30));
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        break_stream(&harness, jjfsd).await;
+        let start = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            vfs_status_with(&harness, v1alpha::SnapshotPolicy::Skip),
+        )
+        .await
+        .expect("the query waited")
+        .unwrap()
+        .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A command that queued on the lock and waits again after getting it
+    /// waits for the rest of its one session wait, not for a new one; the
+    /// time on the lock doesn't count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_wait_budget_is_per_command() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let wait = Duration::from_secs(2);
+        let daemon = harness.daemon().clone();
+        daemon.vfs.sessions.set_session_wait(wait);
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let lock = daemon
+            .vfs
+            .command_lock_of(&crate::vfs::key_of(&harness.workspace));
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _held = lock.lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.await.unwrap();
+        let start = std::time::Instant::now();
+        let query = vfs_status(&harness);
+        {
+            let daemon = daemon.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, 1);
+            })
+            .await
+            .unwrap();
+        }
+        break_stream(&harness, jjfsd).await;
+        // Released after 1.2 s on the lock: the command waits for jjfsd, for
+        // the rest of the same 2 s (all of it, as it found the session at
+        // first).
+        let locked = Duration::from_millis(1200);
+        tokio::time::sleep_until((start + locked).into()).await;
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(20), query)
+            .await
+            .expect("the wait isn't bounded")
+            .unwrap()
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err.reason, "VFS_NOT_ATTACHED", "{err:?}");
+        assert!(
+            elapsed >= locked + wait,
+            "failed after {elapsed:?}, before the session wait ended"
+        );
+        assert!(
+            elapsed < locked + wait + Duration::from_millis(800),
+            "waited {elapsed:?}: more than one session wait"
+        );
+    }
+
+    /// [`vfs_status`], with a client that goes away once `gone` is set.
+    fn vfs_status_until_gone(
+        harness: &crate::vfs::testutil::Harness,
+        gone: Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::task::JoinHandle<Result<(), DaemonError>> {
+        let daemon = harness.daemon().clone();
+        let entry = crate::vfs::registry_entry(&daemon, &harness.workspace).unwrap();
+        let invocation = crate::vfs::background_invocation(&daemon, &entry).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let query = v1alpha::Query {
+                kind: Some(v1alpha::query::Kind::Status(Default::default())),
+                snapshot_policy: v1alpha::SnapshotPolicy::Auto.into(),
+                ..Default::default()
+            };
+            let mut held = crate::vfs::HeldNotices::default();
+            let result = run_query(&daemon, &invocation, &query, &mut held, &|| {
+                gone.load(Ordering::SeqCst)
+            })
+            .map(drop);
+            daemon.vfs.command_ended(held, result.is_ok());
+            result
+        })
+    }
+
+    /// A command that queued on the lock for longer than the session wait,
+    /// then found jjfsd reconnecting, still waits for the new session: the
+    /// time on the lock doesn't count against the session wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_lock_wait_does_not_count_against_the_session_wait() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let root = jjfsd.root.clone();
+        let daemon = harness.daemon().clone();
+        daemon.vfs.sessions.set_session_wait(Duration::from_secs(1));
+        let lock = daemon
+            .vfs
+            .command_lock_of(&crate::vfs::key_of(&harness.workspace));
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _held = lock.lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.await.unwrap();
+        let mut query = vfs_status(&harness);
+        {
+            let daemon = daemon.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, 1);
+            })
+            .await
+            .unwrap();
+        }
+        // Longer on the lock than the whole session wait.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        break_stream(&harness, jjfsd).await;
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        expect_waiting(&mut query).await;
+        let mut jjfsd = crate::vfs::testutil::ScriptedJjfsd::try_attach_at(&harness, root)
+            .await
+            .unwrap();
+        answer_snapshot(&mut jjfsd).await;
+        query.await.unwrap().unwrap();
+    }
+
+    /// A command waiting for jjfsd's session stops waiting when its client
+    /// goes away, long before the session wait ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_wait_for_the_session_ends_when_the_client_is_gone() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        harness
+            .daemon()
+            .vfs
+            .sessions
+            .set_session_wait(Duration::from_secs(30));
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        break_stream(&harness, jjfsd).await;
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut query = vfs_status_until_gone(&harness, gone.clone());
+        expect_waiting(&mut query).await;
+        gone.store(true, Ordering::SeqCst);
+        let err = tokio::time::timeout(Duration::from_secs(5), query)
+            .await
+            .expect("the query kept waiting for jjfsd after its client went away")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.reason, "CLIENT_GONE", "{err:?}");
+    }
+
+    /// A command that gets the lock, then waits for jjfsd again, waits for
+    /// the lock again only for the rest of its one lock wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_lock_wait_is_per_command() {
+        let harness = crate::vfs::testutil::Harness::new().await;
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        let daemon = harness.daemon().clone();
+        daemon.vfs.sessions.set_session_wait(Duration::from_secs(1));
+        *daemon.vfs.command_lock_wait.lock().unwrap() = Some(Wait::fixed(Duration::from_secs(2)));
+        let lock = daemon
+            .vfs
+            .command_lock_of(&crate::vfs::key_of(&harness.workspace));
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking({
+            let lock = lock.clone();
+            move || {
+                let _held = lock.lock();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }
+        });
+        locked_rx.await.unwrap();
+        let start = std::time::Instant::now();
+        let query = vfs_status(&harness);
+        {
+            let daemon = daemon.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::stats::tests::wait_for_command_lock_waiters(&daemon.stats, 1);
+            })
+            .await
+            .unwrap();
+        }
+        // 1.5 s of the 2 s lock wait spent; the query takes the lock, finds
+        // the session gone, and lets go to wait for it (1 s).
+        tokio::time::sleep_until((start + Duration::from_millis(1500)).into()).await;
+        break_stream(&harness, jjfsd).await;
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Taken again while it waits for jjfsd: it then has 0.5 s left.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _held = lock.lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(20), query)
+            .await
+            .expect("the wait isn't bounded")
+            .unwrap()
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+        assert_eq!(err.reason, "VFS_BUSY", "{err:?}");
+        // 1.5 s on the lock, 1 s for jjfsd, 0.5 s on the lock: 3 s, where a
+        // new lock wait would end at 4.5 s.
+        assert!(
+            elapsed < Duration::from_millis(3700),
+            "failed after {elapsed:?}: a new lock wait"
+        );
     }
 }
