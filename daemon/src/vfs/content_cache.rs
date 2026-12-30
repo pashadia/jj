@@ -66,7 +66,9 @@
 //! cannot fit is transient. A start removes files over the budget.
 //!
 //! A download that finds the disk full removes cached files that no request
-//! pins, least recently used first, and starts over once.
+//! pins, least recently used first, and starts over once. A download whose
+//! size is known removes them before its first byte, if the disk has less
+//! free space than the file needs.
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -368,10 +370,26 @@ pub(crate) struct ContentCache {
     emptying_trash: Arc<Mutex<bool>>,
     /// Whether `trash/` is a directory the start made sure of.
     has_trash: bool,
+    /// Held by [`Self::make_space`] from its look at the free space to the
+    /// end of its eviction, so that downloads that start together don't each
+    /// remove files for the same shortfall. Taken before `inner`, never
+    /// while it is held. Holds the free space read after the last eviction
+    /// that removed files but gave no space back (removed files still open
+    /// keep their bytes): until the free space grows past it, the next
+    /// downloads don't remove files for the same shortfall again.
+    making_space: Mutex<Option<u64>>,
     /// How many bytes the disk holds for the cached files and a download,
     /// for tests of a full disk: see [`Download::test_disk`].
     #[cfg(test)]
     disk_bytes: AtomicU64,
+    /// For tests, if not `u64::MAX`: the test disk's free bytes, which
+    /// removing files doesn't change, as for removed files still open.
+    #[cfg(test)]
+    disk_free_kept: AtomicU64,
+    /// Whether [`Self::free_bytes`] gives the free bytes of the test's disk
+    /// (see `disk_bytes`) rather than of the real one.
+    #[cfg(test)]
+    disk_reports_free: AtomicBool,
 }
 
 /// A file ready to be read, pinned until this is dropped.
@@ -554,8 +572,13 @@ impl ContentCache {
             scratch: None,
             emptying_trash,
             has_trash,
+            making_space: Mutex::new(None),
             #[cfg(test)]
             disk_bytes: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            disk_reports_free: AtomicBool::new(false),
+            #[cfg(test)]
+            disk_free_kept: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -640,6 +663,29 @@ impl ContentCache {
     #[cfg(test)]
     pub(crate) fn set_disk_bytes(&self, bytes: u64) {
         self.disk_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Makes the free space seen before a download that of the test's disk
+    /// (see [`Self::set_disk_bytes`]), not the real disk's.
+    #[cfg(test)]
+    pub(crate) fn set_disk_reports_free(&self) {
+        self.disk_reports_free.store(true, Ordering::Relaxed);
+    }
+
+    /// Makes the test's free space stay where it is when files are
+    /// removed, as for removed files still open.
+    #[cfg(test)]
+    pub(crate) fn set_disk_keeps_removed(&self) {
+        let disk = self.disk_bytes.load(Ordering::Relaxed);
+        let free = disk.saturating_sub(self.lock().used);
+        self.disk_free_kept.store(free, Ordering::Relaxed);
+    }
+
+    /// Gives the test disk `bytes` more free space, as when files still open
+    /// are closed: see [`Self::set_disk_keeps_removed`].
+    #[cfg(test)]
+    pub(crate) fn add_disk_free(&self, bytes: u64) {
+        self.disk_free_kept.fetch_add(bytes, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -907,10 +953,33 @@ impl ContentCache {
     /// whether it held anything too. After [`Self::close`], removes nothing.
     /// Blocks.
     fn evict_for_full_disk(&self, bytes: Option<u64>) -> (u64, bool) {
+        let why = "the disk is full";
+        let freed = self.evict(bytes, why);
+        let trash = self.root.join("trash");
+        // A trash that held anything may have freed space, whoever removed
+        // it, even if some of it stays: worth one more try.
+        let trashed = self.has_trash
+            && fs::read_dir(&trash).is_ok_and(|mut entries| entries.next().is_some());
+        if trashed {
+            let _emptying = self.emptying_trash.lock().expect("trash lock");
+            let removed = empty_trash_now(&trash);
+            if removed > 0 {
+                eprintln!(
+                    "jj-daemon: {why}; removed {removed} entries from the content cache's trash"
+                );
+            }
+        }
+        (freed, trashed)
+    }
+
+    /// Removes cached files as [`Self::evict_for_full_disk`] does, logging
+    /// `why`, but leaves `trash/` alone. Returns the bytes of the files
+    /// deleted. Blocks.
+    fn evict(&self, bytes: Option<u64>, why: &str) -> u64 {
         let victims: Vec<_> = {
             let mut inner = self.lock();
             if inner.closing {
-                return (0, false);
+                return 0;
             }
             let mut picked = 0;
             let mut keys = Vec::new();
@@ -941,26 +1010,82 @@ impl ContentCache {
         }
         if files > 0 {
             eprintln!(
-                "jj-daemon: the disk is full; removed {files} files ({freed} bytes) from the \
-                 content cache"
+                "jj-daemon: {why}; removed {files} files ({freed} bytes) from the content cache"
             );
         }
-        let trash = self.root.join("trash");
-        // A trash that held anything may have freed space, whoever removed
-        // it, even if some of it stays: worth one more try.
-        let trashed = self.has_trash
-            && fs::read_dir(&trash).is_ok_and(|mut entries| entries.next().is_some());
-        if trashed {
-            let _emptying = self.emptying_trash.lock().expect("trash lock");
-            let removed = empty_trash_now(&trash);
-            if removed > 0 {
-                eprintln!(
-                    "jj-daemon: the disk is full; removed {removed} entries from the content \
-                     cache's trash"
-                );
+        freed
+    }
+
+    /// The bytes free for this user on the disk of `tmp/`. Blocks.
+    fn free_bytes(&self) -> io::Result<u64> {
+        #[cfg(test)]
+        if self.disk_reports_free.load(Ordering::Relaxed) {
+            let disk = self.disk_bytes.load(Ordering::Relaxed);
+            let kept = self.disk_free_kept.load(Ordering::Relaxed);
+            if kept != u64::MAX {
+                return Ok(kept);
+            }
+            return Ok(disk.saturating_sub(self.lock().used));
+        }
+        let stat = rustix::fs::statvfs(self.root.join("tmp"))?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+
+    /// Before a download of `size` bytes: if the disk has less free space,
+    /// removes cached files as for a full disk (see
+    /// [`Self::evict_for_full_disk`]), enough for the difference, so that the
+    /// download doesn't fail near its end and start over. The free space
+    /// also counts out what the other downloads of known size have yet to
+    /// write (their size less their progress), which the disk doesn't show
+    /// yet; if the cached files can't cover that too, it removes enough for
+    /// this download alone. Removes nothing if the free space can't be read,
+    /// or if removing every file it could wouldn't be enough even for this
+    /// download: the size may be a listing's, not checked against the
+    /// content, and a file that can't fit anyway shouldn't empty the cache.
+    /// A full disk is then found by the download's writes, as for a file
+    /// whose size is unknown. One download at a time does this, so that the
+    /// next sees the space the previous one made. If removing files gave no
+    /// space back (they are still open), the next downloads remove nothing
+    /// until the free space grows. Leaves `trash/` alone: emptying it, or
+    /// waiting for the start's thread to, can take seconds, and every other
+    /// download of known size would wait for it here; the full-disk retry
+    /// still empties it. Blocks.
+    fn make_space(&self, key: &Key, size: u64) {
+        let mut stuck_at = self.making_space.lock().expect("making space lock");
+        let Ok(free) = self.free_bytes() else {
+            return;
+        };
+        if stuck_at.is_some_and(|stuck| free <= stuck) {
+            return;
+        }
+        *stuck_at = None;
+        let (mut evictable, mut others) = (0u64, 0u64);
+        for (other, slot) in &self.lock().entries {
+            if slot.state == State::Ready && slot.pins == 0 && !slot.transient {
+                evictable += slot.cached_bytes();
+            } else if slot.state == State::Downloading && other != key {
+                let written = slot.shared.progress.load(Ordering::Relaxed);
+                others = others.saturating_add(slot.size.unwrap_or(0).saturating_sub(written));
             }
         }
-        (freed, trashed)
+        let with_others = size.saturating_add(others).saturating_sub(free);
+        let short = if with_others <= evictable {
+            with_others
+        } else {
+            size.saturating_sub(free)
+        };
+        if short > 0 && short <= evictable {
+            let freed = self.evict(
+                Some(short),
+                &format!("not enough free space for a download of {size} bytes"),
+            );
+            if freed > 0
+                && let Ok(after) = self.free_bytes()
+                && after <= free
+            {
+                *stuck_at = Some(after);
+            }
+        }
     }
 
     fn pin(self: &Arc<Self>, key: &Key, shared: &Arc<Shared>) -> Pin {
@@ -1319,6 +1444,20 @@ impl Download {
                 cache.evict_for_full_disk(size)
             } else {
                 (0, false)
+            }
+        }
+    }
+
+    /// What removes cached files before the download starts, if its size is
+    /// known and the disk has less free space (see
+    /// [`ContentCache::make_space`]), to run on the blocking pool. Another
+    /// download may take the space first: a full disk then still removes
+    /// files once (see [`Self::evict_for_full_disk`]).
+    pub(crate) fn make_space(&self) -> impl FnOnce() + Send + use<> {
+        let (cache, key, size) = (self.cache.clone(), self.key.clone(), self.size);
+        move || {
+            if let Some(size) = size {
+                cache.make_space(&key, size);
             }
         }
     }
