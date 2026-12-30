@@ -895,6 +895,12 @@ fn run_transaction(
 ) -> impl Future<Output = v1alpha::TransactionResult> {
     daemon.active.fetch_add(1, Ordering::SeqCst);
     async move {
+        // Counted until the result is recorded. This future runs on a task
+        // that is never aborted, so it is dropped only when the runtime shuts
+        // down; if that happens while it awaits the blocking work, the gauge
+        // goes down while the work may still run, `active` stays raised, and
+        // the ledger has no result for the transaction.
+        let running = daemon.stats.transaction();
         let name = format!("transactions/{}", spec.transaction_id);
         let transaction_id = spec.transaction_id.clone();
         let progress = Arc::new(Mutex::new(Progress::default()));
@@ -950,6 +956,7 @@ fn run_transaction(
         );
         let result = finished_result(&name, outcome, progress);
         let (result, written) = daemon.ledger.finish(&transaction_id, &workspace, result);
+        drop(running);
         daemon.active.fetch_sub(1, Ordering::SeqCst);
         if let Err(err) = written {
             // The client still gets the result, and so does a later
@@ -3957,6 +3964,59 @@ mod tests {
             .into_inner();
         assert_eq!(result_of(&mut again).await, result);
         assert_eq!(services.0.active.load(Ordering::SeqCst), 0);
+    }
+
+    /// A transaction counts as running after its handler returned, while its
+    /// result is recorded, and no longer once the result is sent.
+    #[tokio::test]
+    async fn test_running_transactions_are_counted() {
+        let served = Served::new();
+        let services = &served.services;
+        let invocation = served.invocation().await;
+        let spec = served.spec(&invocation, "t1", v1alpha::CommandKind::New, new_commit());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        *services.0.pause_work.lock().unwrap() = Some(Box::new(move || {
+            started_tx.send(()).ok();
+            resume_rx.recv().ok();
+        }));
+        let while_finishing = Arc::new(Mutex::new(None));
+        let seen = while_finishing.clone();
+        let daemon = services.0.clone();
+        *services.0.ledger.pause_finish.lock().unwrap() = Some(Box::new(move || {
+            *seen.lock().unwrap() = Some(daemon.stats.snapshot().transactions_running);
+        }));
+        let running = |snapshot: jj_daemon_api::debug_v1alpha::GetStatsResponse| {
+            (
+                snapshot.transactions_running,
+                snapshot.transactions_running_peak,
+            )
+        };
+        let deadline = Duration::from_secs(60);
+
+        let mut stream = services
+            .execute_transaction(begin_request(spec))
+            .await
+            .unwrap()
+            .into_inner();
+        tokio::time::timeout(deadline, started_rx)
+            .await
+            .expect("the transaction's work didn't start within 60 s")
+            .unwrap();
+        // The handler has returned; the command runs.
+        assert_eq!(running(services.0.stats.snapshot()), (1, 1));
+
+        resume_tx.send(()).unwrap();
+        let result = tokio::time::timeout(deadline, result_of(&mut stream))
+            .await
+            .expect("no result within 60 s");
+        assert_eq!(
+            result.transaction.as_ref().unwrap().state(),
+            v1alpha::TransactionState::Succeeded
+        );
+        assert_eq!(*while_finishing.lock().unwrap(), Some(1));
+        // The result is sent after the transaction's future returned.
+        assert_eq!(running(services.0.stats.snapshot()), (0, 1));
     }
 
     #[tokio::test]
