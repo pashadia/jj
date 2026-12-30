@@ -4221,7 +4221,8 @@ mod tests {
                     jjfsd.root.clone(),
                 );
                 move || {
-                    crate::vfs::flow::reconcile_attach(&daemon, &workspace, &root, "").unwrap();
+                    crate::vfs::flow::reconcile_attach(&daemon, &workspace, &root, "", &|| true)
+                        .unwrap();
                 }
             }),
         ];

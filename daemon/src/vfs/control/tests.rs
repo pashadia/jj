@@ -224,3 +224,71 @@ async fn test_request_on_a_full_queue_times_out() {
     assert!(!err.is_uncertain());
     assert!(session.pending.lock().unwrap().is_none());
 }
+
+/// Only the workspace's latest attach gets the session: an older one,
+/// superseded after its reconcile, changes nothing.
+#[test]
+fn test_superseded_attach_gets_no_session() {
+    let sessions = Sessions::default();
+    let key = ("repo".to_owned(), "default".to_owned());
+    let older = sessions.attaching(&key);
+    let newer = sessions.attaching(&key);
+    let attach = |attaching| {
+        let (outbound, _rx) = mpsc::channel(1);
+        sessions.attach(
+            attaching,
+            outbound,
+            vec![],
+            String::new(),
+            vec![],
+            Default::default(),
+        )
+    };
+    assert!(!sessions.is_latest_attach(&key, older.id));
+    assert!(attach(&older).is_none());
+    assert_eq!(sessions.session_id(&key), None);
+    let session = attach(&newer).expect("the latest attach gets the session");
+    assert_eq!(sessions.session_id(&key), Some(session.id));
+    let newer_id = newer.id;
+    drop(newer);
+    assert!(!sessions.is_latest_attach(&key, newer_id));
+}
+
+/// An older attach that ends (jjfsd gave it up, or its reconcile failed)
+/// after a newer one started leaves the newer one the latest: it still
+/// reconciles and gets the session.
+#[test]
+fn test_older_attach_ending_keeps_newer_latest() {
+    let sessions = Sessions::default();
+    let key = ("repo".to_owned(), "default".to_owned());
+    let older = sessions.attaching(&key);
+    let newer = sessions.attaching(&key);
+    drop(older);
+    assert!(sessions.is_latest_attach(&key, newer.id));
+    let (outbound, _rx) = mpsc::channel(1);
+    let session = sessions
+        .attach(
+            &newer,
+            outbound,
+            vec![],
+            String::new(),
+            vec![],
+            Default::default(),
+        )
+        .expect("the latest attach gets the session");
+    assert_eq!(sessions.session_id(&key), Some(session.id));
+}
+
+/// Attaches of different workspaces never supersede each other.
+#[test]
+fn test_attaches_of_other_workspaces_are_independent() {
+    let sessions = Sessions::default();
+    let one = ("repo".to_owned(), "one".to_owned());
+    let two = ("repo".to_owned(), "two".to_owned());
+    let first = sessions.attaching(&one);
+    let second = sessions.attaching(&two);
+    assert!(sessions.is_latest_attach(&one, first.id));
+    assert!(sessions.is_latest_attach(&two, second.id));
+    drop(second);
+    assert!(sessions.is_latest_attach(&one, first.id));
+}
