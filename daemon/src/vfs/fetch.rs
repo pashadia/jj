@@ -43,7 +43,6 @@
 //! to `@` by itself.
 
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::TryStreamExt as _;
@@ -301,17 +300,20 @@ fn fetch_as(
     // jjfsd's tree too. A client that gave up must not find its fetch
     // applied much later, so the wait is bounded.
     let lock = daemon.vfs.command_lock_of(key);
-    let _command = lock_within(daemon.clone(), lock, lock_wait)?.ok_or_else(|| DaemonError {
-        hints: vec!["Run `jj workspace fetch` again once they finish.".to_owned()],
-        ..DaemonError::precondition(
-            "VFS_BUSY",
-            format!(
-                "Waited {lock_wait:?} for the commands and snapshots before it in workspace {} of \
-                 repository {} to finish",
-                key.1, key.0
-            ),
-        )
-    })?;
+    let _command = daemon
+        .stats
+        .lock_command_within(&lock, lock_wait, &|| false)
+        .map_err(|_| DaemonError {
+            hints: vec!["Run `jj workspace fetch` again once they finish.".to_owned()],
+            ..DaemonError::precondition(
+                "VFS_BUSY",
+                format!(
+                    "Waited {lock_wait:?} for the commands and snapshots before it in workspace \
+                     {} of repository {} to finish",
+                    key.1, key.0
+                ),
+            )
+        })?;
     let cached = daemon.workspaces.get(invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
 
@@ -767,56 +769,6 @@ pub(crate) async fn descends_from(
         }
     }
     Ok((false, read))
-}
-
-/// The command lock, held for fetch by a thread of its own.
-struct HeldLock {
-    release: Option<std::sync::mpsc::Sender<()>>,
-    holder: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for HeldLock {
-    fn drop(&mut self) {
-        drop(self.release.take());
-        if let Some(holder) = self.holder.take() {
-            holder.join().ok();
-        }
-    }
-}
-
-/// Takes `lock`, waiting at most `wait`. It blocks on the lock instead of
-/// polling it, so it takes the lock as soon as the OS wakes it when the lock
-/// is released (not strictly in FIFO order: std's `Mutex` isn't fair). A
-/// thread of its own takes and holds it, as std's `Mutex` has no timed lock;
-/// if the wait ends first, the thread releases the lock as soon as it gets
-/// it. The thread's wait is counted in `daemon`'s stats, as another take's
-/// ([`crate::stats::Stats::lock_command`]), also after the wait here ended.
-/// A poisoned lock is taken.
-fn lock_within(
-    daemon: Arc<Daemon>,
-    lock: Arc<Mutex<()>>,
-    wait: Duration,
-) -> Result<Option<HeldLock>, DaemonError> {
-    let (acquired, is_acquired) = std::sync::mpsc::channel::<()>();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::Builder::new()
-        .name("fetch-lock".to_owned())
-        .spawn(move || {
-            let _guard = daemon.stats.lock_command(&lock);
-            if acquired.send(()).is_ok() {
-                // Until fetch drops its `HeldLock`.
-                released.recv().ok();
-            }
-        })
-        .map_err(|err| DaemonError::internal(format!("cannot start a thread: {err}")))?;
-    match is_acquired.recv_timeout(wait) {
-        Ok(()) => Ok(Some(HeldLock {
-            release: Some(release),
-            holder: Some(holder),
-        })),
-        // The thread finds `is_acquired` or `release` gone, and lets go.
-        Err(_) => Ok(None),
-    }
 }
 
 impl From<FetchReport> for api::FetchWorkspaceResponse {

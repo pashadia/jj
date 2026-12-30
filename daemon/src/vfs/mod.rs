@@ -38,6 +38,7 @@
 //! working-copy commit's tree with every conflict materialised as a file with
 //! conflict markers ([`flatten`]).
 
+pub(crate) mod command_lock;
 pub(crate) mod content_cache;
 pub(crate) mod content_socket;
 pub(crate) mod control;
@@ -71,6 +72,7 @@ use crate::error::DaemonError;
 use crate::invocation::Invocation;
 use crate::registry;
 use crate::service::Daemon;
+use crate::vfs::command_lock::CommandLock;
 
 /// A workspace as the VFS protocol names it: repository id and workspace
 /// name.
@@ -117,7 +119,7 @@ pub(crate) struct VfsState {
     loaded: Mutex<HashMap<WorkspaceKey, Arc<Loaded>>>,
     /// Per workspace, held from a command's snapshot to its publish, and by
     /// snapshots that jjfsd asks for.
-    command_locks: Mutex<HashMap<WorkspaceKey, Arc<Mutex<()>>>>,
+    command_locks: Mutex<HashMap<WorkspaceKey, Arc<CommandLock>>>,
     /// The attached jjfsd of every workspace.
     pub(crate) sessions: control::Sessions,
     /// Snapshots on `WorkspaceDirty`, throttled.
@@ -596,7 +598,7 @@ pub(crate) fn join_backing(
 
 impl VfsState {
     /// The command lock of a VFS workspace.
-    pub(crate) fn command_lock_of(&self, key: &WorkspaceKey) -> Arc<Mutex<()>> {
+    pub(crate) fn command_lock_of(&self, key: &WorkspaceKey) -> Arc<CommandLock> {
         self.command_locks
             .lock()
             .expect("command locks lock")
@@ -608,7 +610,7 @@ impl VfsState {
 
 /// The command lock of the invocation's workspace, if it is a VFS
 /// workspace.
-pub(crate) fn command_lock(daemon: &Daemon, invocation: &Invocation) -> Option<Arc<Mutex<()>>> {
+pub(crate) fn command_lock(daemon: &Daemon, invocation: &Invocation) -> Option<Arc<CommandLock>> {
     invocation.vfs.then(|| {
         daemon
             .vfs
@@ -616,10 +618,8 @@ pub(crate) fn command_lock(daemon: &Daemon, invocation: &Invocation) -> Option<A
     })
 }
 
-/// Takes a command lock. A command that panicked while holding it left
-/// nothing half-done that the lock protects, so a poisoned lock is taken.
+/// Takes a command lock, waiting as long as it takes.
 #[cfg(test)]
-pub(crate) fn lock_command(lock: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+pub(crate) fn lock_command(lock: &CommandLock) -> command_lock::CommandGuard<'_> {
     lock.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -36,6 +36,9 @@ use tonic::Response;
 use tonic::Status;
 
 use crate::service::Services;
+use crate::vfs::command_lock::CommandGuard;
+use crate::vfs::command_lock::CommandLock;
+use crate::vfs::command_lock::NotTaken;
 
 /// How many paths [`Stats`] counts fetches (and, apart, cache hits) of one
 /// by one. Those of other paths go to one shared counter, so that the map
@@ -446,27 +449,44 @@ impl Stats {
 
     /// Takes `lock`, a command lock, counting the wait if another holder
     /// made it wait. The wait is counted in `command_lock_waits` when it
-    /// ends, and in `command_lock_waiting` while it lasts. A poisoned lock is
-    /// taken.
-    pub(crate) fn lock_command<'a>(&self, lock: &'a Mutex<()>) -> std::sync::MutexGuard<'a, ()> {
-        match lock.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let started = Instant::now();
-                self.command_lock_waiting.fetch_add(1, Ordering::Relaxed);
-                let _waiting = InFlight(&self.command_lock_waiting);
-                #[cfg(test)]
-                self.command_lock_waiters.fetch_add(1, Ordering::SeqCst);
-                let guard = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                self.command_lock_waits.fetch_add(1, Ordering::Relaxed);
-                self.command_lock_wait_micros
-                    .fetch_add(micros, Ordering::Relaxed);
-                guard
-            }
+    /// ends, and in `command_lock_waiting` while it lasts.
+    pub(crate) fn lock_command<'a>(&self, lock: &'a CommandLock) -> CommandGuard<'a> {
+        if let Some(guard) = lock.try_lock() {
+            return guard;
+        }
+        let _wait = self.command_lock_wait();
+        lock.lock()
+    }
+
+    /// [`Self::lock_command`], waiting at most `wait` and giving up when
+    /// `gone` returns true ([`CommandLock::lock_within`]). A wait that gives
+    /// up is counted too.
+    pub(crate) fn lock_command_within<'a>(
+        &self,
+        lock: &'a CommandLock,
+        wait: Duration,
+        gone: &dyn Fn() -> bool,
+    ) -> Result<CommandGuard<'a>, NotTaken> {
+        if gone() {
+            return Err(NotTaken::Gone);
+        }
+        if let Some(guard) = lock.try_lock() {
+            return Ok(guard);
+        }
+        let _wait = self.command_lock_wait();
+        lock.lock_within(wait, gone)
+    }
+
+    /// Counts a wait for a command lock, from now until the returned guard
+    /// is dropped.
+    fn command_lock_wait(&self) -> CommandLockWait<'_> {
+        let started = Instant::now();
+        self.command_lock_waiting.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.command_lock_waiters.fetch_add(1, Ordering::SeqCst);
+        CommandLockWait {
+            stats: self,
+            started,
         }
     }
 
@@ -638,6 +658,27 @@ impl Drop for DemandWait<'_> {
 
 /// One counted in a gauge, such as `requests_in_flight`, while this lives.
 pub(crate) struct InFlight<'a>(&'a AtomicU64);
+
+/// A wait for a command lock in progress ([`Stats::command_lock_wait`]).
+struct CommandLockWait<'a> {
+    stats: &'a Stats,
+    started: Instant,
+}
+
+impl Drop for CommandLockWait<'_> {
+    fn drop(&mut self) {
+        let micros = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.stats
+            .command_lock_waits
+            .fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .command_lock_wait_micros
+            .fetch_add(micros, Ordering::Relaxed);
+        self.stats
+            .command_lock_waiting
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
@@ -1083,7 +1124,7 @@ pub(crate) mod tests {
     #[test]
     fn test_command_lock_waits() {
         let stats = Stats::default();
-        let lock = Mutex::new(());
+        let lock = CommandLock::default();
         drop(stats.lock_command(&lock));
         let snapshot = stats.snapshot();
         assert_eq!(
@@ -1105,6 +1146,23 @@ pub(crate) mod tests {
         assert_eq!(snapshot.command_lock_waits, 1);
         assert!(snapshot.command_lock_wait_micros >= 40_000);
         assert_eq!(snapshot.command_lock_waiting, 0);
+    }
+
+    /// A timed take that gives up counts its wait, and is no longer counted
+    /// as waiting once it gave up.
+    #[test]
+    fn test_command_lock_wait_given_up() {
+        let stats = Stats::default();
+        let lock = CommandLock::default();
+        let _held = lock.lock();
+        let taken = stats.lock_command_within(&lock, Duration::from_millis(50), &|| false);
+        assert_eq!(taken.err(), Some(NotTaken::Busy));
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            (snapshot.command_lock_waits, snapshot.command_lock_waiting),
+            (1, 0)
+        );
+        assert!(snapshot.command_lock_wait_micros >= 40_000);
     }
 
     /// The counters of the whole process ([`PROCESS`]); the others are 0.
