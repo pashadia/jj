@@ -367,6 +367,7 @@ pub(crate) struct Stats {
     head_polls: AtomicU64,
     command_lock_waits: AtomicU64,
     command_lock_wait_micros: AtomicU64,
+    command_lock_waiting: AtomicU64,
     requests_in_flight: AtomicU64,
     requests_in_flight_peak: AtomicU64,
     transactions_running: AtomicU64,
@@ -403,6 +404,7 @@ impl Stats {
             head_polls: AtomicU64::default(),
             command_lock_waits: AtomicU64::default(),
             command_lock_wait_micros: AtomicU64::default(),
+            command_lock_waiting: AtomicU64::default(),
             requests_in_flight: AtomicU64::default(),
             requests_in_flight_peak: AtomicU64::default(),
             transactions_running: AtomicU64::default(),
@@ -430,14 +432,17 @@ impl Stats {
     }
 
     /// Takes `lock`, a command lock, counting the wait if another holder
-    /// made it wait. The wait is counted when it ends: a wait still in
-    /// progress doesn't show. A poisoned lock is taken.
+    /// made it wait. The wait is counted in `command_lock_waits` when it
+    /// ends, and in `command_lock_waiting` while it lasts. A poisoned lock is
+    /// taken.
     pub(crate) fn lock_command<'a>(&self, lock: &'a Mutex<()>) -> std::sync::MutexGuard<'a, ()> {
         match lock.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 let started = Instant::now();
+                self.command_lock_waiting.fetch_add(1, Ordering::Relaxed);
+                let _waiting = InFlight(&self.command_lock_waiting);
                 #[cfg(test)]
                 self.command_lock_waiters.fetch_add(1, Ordering::SeqCst);
                 let guard = lock
@@ -574,6 +579,7 @@ impl Stats {
             head_polls: load(&self.head_polls),
             command_lock_waits: load(&self.command_lock_waits),
             command_lock_wait_micros: load(&self.command_lock_wait_micros),
+            command_lock_waiting: load(&self.command_lock_waiting),
             requests_in_flight: load(&self.requests_in_flight),
             requests_in_flight_peak: load(&self.requests_in_flight_peak),
             transactions_running: load(&self.transactions_running),
@@ -739,6 +745,7 @@ impl debug::debug_service_server::DebugService for Services {
 ///  "background_snapshots": {"dirty": 4, "follow": 1, "follow_settled": 0},
 ///  "head_polls": 30,
 ///  "command_lock_waits": 1, "command_lock_wait_micros": 5000,
+///  "command_lock_waiting": 0,
 ///  "requests_in_flight": 1, "requests_in_flight_peak": 6,
 ///  "transactions_running": 1, "transactions_running_peak": 2}
 /// ```
@@ -785,6 +792,7 @@ pub fn stats_json(stats: &debug::GetStatsResponse) -> serde_json::Value {
         "head_polls": stats.head_polls,
         "command_lock_waits": stats.command_lock_waits,
         "command_lock_wait_micros": stats.command_lock_wait_micros,
+        "command_lock_waiting": stats.command_lock_waiting,
         "requests_in_flight": stats.requests_in_flight,
         "requests_in_flight_peak": stats.requests_in_flight_peak,
         "transactions_running": stats.transactions_running,
@@ -953,6 +961,7 @@ pub(crate) mod tests {
                 "head_polls": 0,
                 "command_lock_waits": 0,
                 "command_lock_wait_micros": 0,
+                "command_lock_waiting": 0,
                 "requests_in_flight": 0,
                 "requests_in_flight_peak": 0,
                 "transactions_running": 0,
@@ -1063,11 +1072,17 @@ pub(crate) mod tests {
         let stats = Stats::default();
         let lock = Mutex::new(());
         drop(stats.lock_command(&lock));
-        assert_eq!(stats.snapshot().command_lock_waits, 0);
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            (snapshot.command_lock_waits, snapshot.command_lock_waiting),
+            (0, 0)
+        );
         std::thread::scope(|scope| {
             let held = stats.lock_command(&lock);
             let waiter = scope.spawn(|| drop(stats.lock_command(&lock)));
             wait_for_command_lock_waiters(&stats, 1);
+            // Raised before the count above, and the waiter still waits.
+            assert_eq!(stats.snapshot().command_lock_waiting, 1);
             // The wait's clock runs from before the count above.
             std::thread::sleep(Duration::from_millis(50));
             drop(held);
@@ -1076,6 +1091,7 @@ pub(crate) mod tests {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.command_lock_waits, 1);
         assert!(snapshot.command_lock_wait_micros >= 40_000);
+        assert_eq!(snapshot.command_lock_waiting, 0);
     }
 
     /// The counters of the whole process ([`PROCESS`]); the others are 0.

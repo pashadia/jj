@@ -126,12 +126,15 @@ message GetStatsResponse {
   // Reads of the operation heads by the head watchers.
   uint64 head_polls = 21;
   // Takes of a VFS workspace's command lock that had to wait for another
-  // holder, counted when the wait ends: a wait still in progress doesn't
-  // show. A fetch's take, on a thread of its own with a deadline, is not
-  // counted.
+  // holder, counted when the wait ends: a wait still in progress shows in
+  // `command_lock_waiting`. A fetch's take, on a thread of its own with a
+  // deadline, is not counted.
   uint64 command_lock_waits = 22;
   // The summed wait of `command_lock_waits`, in microseconds.
   uint64 command_lock_wait_micros = 23;
+  // Takes of a VFS workspace's command lock that wait now for another
+  // holder. Not a total.
+  uint64 command_lock_waiting = 28;
   // gRPC requests jj-daemon is serving now, until their answer starts: a
   // streamed answer until its stream is set up, before its first message.
   // `ExecuteTransaction` is not counted while its command runs: it returns
