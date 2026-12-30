@@ -36,6 +36,17 @@ fn key_of(namespace: &str, content: &[u8]) -> Key {
     (namespace.to_owned(), FileId::new(id.as_bytes().to_vec()))
 }
 
+/// Opens a cache and waits until the start's thread has emptied `trash/`, so
+/// that a test can change `trash/` without racing it.
+async fn open_settled(dir: &Path) -> Arc<ContentCache> {
+    let cache = open(dir);
+    until("the start emptied the trash", || {
+        cache.trash_emptied_at_start()
+    })
+    .await;
+    cache
+}
+
 /// Waits up to 5 s for `done`: files are removed on the blocking pool.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1525,7 +1536,7 @@ async fn test_a_crash_start_does_not_wait_for_the_old_files() {
 async fn test_the_trash_is_emptied() {
     let dir = tempfile::tempdir().unwrap();
     let trash = dir.path().join("trash");
-    drop(fetch(&open(dir.path()), &key("a", 1), b"x").await);
+    drop(fetch(&open_settled(dir.path()).await, &key("a", 1), b"x").await);
     fs::create_dir_all(trash.join("old")).unwrap();
     fs::write(trash.join("old/x"), b"x").unwrap();
 
@@ -1549,7 +1560,9 @@ async fn test_the_trash_is_emptied() {
 async fn test_a_symlink_in_place_of_trash_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("cache");
-    drop(open(&root));
+    // The first open empties `trash/` on its own thread: let it finish, so it
+    // cannot list `elsewhere` through the symlink made below.
+    drop(open_settled(&root).await);
     let elsewhere = dir.path().join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     fs::write(elsewhere.join("x"), b"x").unwrap();
@@ -1687,7 +1700,12 @@ async fn test_a_full_disk_that_waits_for_the_start_thread_retries() {
 async fn test_a_symlink_trash_that_stays_is_not_used() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("cache");
-    let a = fetch(&open(&root), &key("a", 1), b"x").await.path.clone();
+    // Let the first start empty `trash/` before it becomes a symlink, so its
+    // thread cannot delete `canary` through it.
+    let a = fetch(&open_settled(&root).await, &key("a", 1), b"x")
+        .await
+        .path
+        .clone();
     let elsewhere = dir.path().join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     fs::write(elsewhere.join("canary"), b"x").unwrap();
