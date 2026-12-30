@@ -1232,10 +1232,7 @@ fn record_lost_writes(
     if pending_commit.change_id() != wc_commit.change_id() {
         return Ok(None);
     }
-    let head = repo_loader
-        .load_at_head(Some(name))
-        .block_on()
-        .map_err(backend)?;
+    let head = reload_head(repo_loader, name)?;
     let Some(head_wc_id) = head.view().get_wc_commit_id(name) else {
         return Ok(None);
     };
@@ -2251,17 +2248,13 @@ fn moved(err: &DaemonError) -> bool {
         || err.reason == crate::server::HEAD_MOVED
 }
 
-/// The head after another machine moved the workspace's record: the
-/// record's operation is published together with the record, so it is an
-/// operation head or an ancestor of one.
+/// The repository at the operation heads, counted in `head_loads` (and a
+/// merge of divergent heads in `head_merges`).
 fn reload_head(
     repo_loader: &jj_lib::repo::RepoLoader,
     name: &WorkspaceName,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
-    repo_loader
-        .load_at_head(Some(name))
-        .block_on()
-        .map_err(backend)
+    crate::engine::load_at_head(repo_loader, name).map_err(backend)
 }
 
 /// Records the writes of a snapshot (`result`) and brings the working copy

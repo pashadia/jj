@@ -9786,3 +9786,69 @@ async fn test_second_edit_after_two_publish_failures_keeps_the_first() {
     until_recorded_at_head(&harness).await;
     jjfsd.expect_no_request().await;
 }
+
+/// Reloads of the head, and the load that records lost writes, count their
+/// load, and a merge of divergent heads.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_head_reloads_count_their_load_and_merge() {
+    use crate::stats::tests::thread_heads_of;
+    let harness = Harness::new().await;
+    let loader = harness.repo_loader_with_op_heads_faults(vec![]);
+    let op_heads = || loader.op_heads_store().get_op_heads().block_on().unwrap();
+    // Two operations on the one head.
+    let diverge = || {
+        let base = harness.repo();
+        for side in ["one side", "other side"] {
+            base.start_transaction()
+                .commit(format!("test: {side}"))
+                .block_on()
+                .unwrap();
+        }
+        assert_eq!(op_heads().len(), 2);
+    };
+    let name = jj_lib::ref_name::WorkspaceName::DEFAULT;
+    assert_eq!(op_heads().len(), 1);
+    let (_, counted) = thread_heads_of(|| super::reload_head(&loader, name).unwrap());
+    assert_eq!(counted, (1, 0));
+
+    diverge();
+    let (head, counted) = thread_heads_of(|| super::reload_head(&loader, name).unwrap());
+    assert_eq!(counted, (1, 1));
+    assert_eq!(head.operation().parent_ids().len(), 2);
+    let merge = head.operation().metadata();
+    assert_eq!(merge.workspace_name.as_deref(), Some(name));
+    assert_eq!(merge.description, "reconcile divergent operations");
+    assert_eq!(op_heads().len(), 1);
+
+    // A workspace with no working-copy commit at head: the writes' commit is
+    // `@`'s change, so it loads the head, and then has nothing to record.
+    // (Read before the heads diverge: `wc_commit` would merge them.)
+    let wc = harness.wc_commit();
+    diverge();
+    let pending = crate::vfs::working_copy::Pending {
+        operation_id: None,
+        at_operation_id: None,
+        root: vec![],
+        tree: wc.tree(),
+        commit_id: Some(wc.id().clone()),
+        kind: crate::vfs::working_copy::PendingKind::Snapshot,
+        base_tree: None,
+        transaction_id: None,
+        instance_id: None,
+        writes_elsewhere: false,
+    };
+    let other = jj_lib::ref_name::WorkspaceNameBuf::from("other");
+    let (recorded, counted) = thread_heads_of(|| {
+        super::record_lost_writes(&loader, &other, &wc.tree(), Some(wc.id()), &pending).unwrap()
+    });
+    assert_eq!(recorded, None);
+    assert_eq!(counted, (1, 1));
+    assert_eq!(op_heads().len(), 1);
+
+    // A load that fails reading the heads counts too.
+    let failing =
+        harness.repo_loader_with_op_heads_faults(vec![crate::vfs::testutil::OpHeadsFault::Fail]);
+    let (reloaded, counted) = thread_heads_of(|| super::reload_head(&failing, name));
+    assert!(reloaded.is_err());
+    assert_eq!(counted, (1, 0));
+}

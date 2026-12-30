@@ -104,15 +104,18 @@ pub struct GetStatsResponse {
     #[prost(uint64, tag = "17")]
     pub ancestry_operations_read: u64,
     /// Repository loads at the operation heads (not at --at-operation) for a
-    /// command, a query or a snapshot, counted before the heads are read, so
-    /// failed loads count too. Reloads of the head during a command, the load
-    /// that records lost writes, and the load for a workspace's info are not
-    /// counted.
+    /// command, a query or a snapshot, a reload of the head during a command, a
+    /// snapshot or an attach, the load that records lost writes, and the load
+    /// for a workspace's info, counted before the heads are read, so failed loads
+    /// count too. Loads that set things up are not counted: when a workspace
+    /// becomes a VFS workspace, and when jj-daemon joins a repository that is
+    /// on jj-server.
     #[prost(uint64, tag = "18")]
     pub head_loads: u64,
     /// Merges of divergent operations: a load counted in `head_loads` that
-    /// found several heads
-    /// ("Concurrent modification detected"), fetch merging the local operation
+    /// still found several heads once heads that are ancestors of others were
+    /// left out (counted as it starts the merge; a command or query then shows
+    /// "Concurrent modification detected"), fetch merging the local operation
     /// with the head, and a snapshot or command merging its operation with a
     /// head that moved meanwhile.
     #[prost(uint64, tag = "19")]

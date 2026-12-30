@@ -39,6 +39,7 @@ use jj_lib::op_store::OperationId;
 use jj_lib::op_store::RefTarget;
 use jj_lib::operation::Operation;
 use jj_lib::ref_name::RefNameBuf;
+use jj_lib::ref_name::WorkspaceName;
 use jj_lib::ref_name::WorkspaceNameBuf;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::ReadonlyRepo;
@@ -280,6 +281,36 @@ fn request_loader(workspace: &Workspace, invocation: &Invocation) -> RepoLoader 
         workspace.repo_loader().index_store().clone(),
         workspace.repo_loader().submodule_store().clone(),
     )
+}
+
+/// Loads the repository at the operation heads, merging divergent heads in
+/// an operation attributed to `name`, and counts the load and the merge.
+///
+/// This is jj-lib's `RepoLoader::load_at_head` with the counts added: a
+/// change to that function upstream is not followed here.
+pub(crate) fn load_at_head(
+    loader: &RepoLoader,
+    name: &WorkspaceName,
+) -> Result<Arc<ReadonlyRepo>, jj_lib::repo::RepoLoaderError> {
+    crate::stats::PROCESS.head_load();
+    let op = jj_lib::op_heads_store::resolve_op_heads(
+        loader.op_heads_store().as_ref(),
+        loader.op_store(),
+        async |op_heads| -> Result<Operation, jj_lib::repo::RepoLoaderError> {
+            crate::stats::PROCESS.head_merge();
+            let (merged, _rebased) = loader
+                .merge_operations(
+                    op_heads,
+                    Some(name),
+                    Some("reconcile divergent operations"),
+                    [],
+                )
+                .await?;
+            Ok(merged.operation().clone())
+        },
+    )
+    .block_on()?;
+    loader.load_at(&op).block_on()
 }
 
 fn load_with(
