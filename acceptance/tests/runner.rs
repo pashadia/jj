@@ -18,6 +18,7 @@
 
 mod build_out_of_snapshots;
 mod checkout_in_mount;
+mod conflict_in_mount;
 mod crash_after_write_reply;
 mod daemon_unavailable;
 mod diverged_mount;

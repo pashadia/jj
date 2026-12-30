@@ -17,6 +17,7 @@
 use futures::StreamExt as _;
 use jj_lib::backend::BackendResult;
 use jj_lib::backend::CopyId;
+use jj_lib::backend::MergedTreeValueExt as _;
 use jj_lib::backend::TreeId;
 use jj_lib::backend::TreeValue;
 use jj_lib::conflicts::ConflictMarkerStyle;
@@ -39,8 +40,9 @@ pub(crate) fn conflict_marker_len(file: &MaterializedFileConflictValue) -> usize
 /// id if it has no conflict; otherwise a tree written to the store, in which
 /// every conflicted file is a plain file with conflict markers.
 ///
-/// A conflict that is not between files (a file against a symlink, say)
-/// becomes its first present side.
+/// A conflict that is not between files (a file against a directory, say)
+/// becomes a file that describes the conflict, as in stock jj, so that the
+/// mount shows every conflict.
 pub(crate) async fn flatten(tree: &MergedTree) -> BackendResult<TreeId> {
     if let Some(id) = tree.tree_ids().as_resolved() {
         return Ok(id.clone());
@@ -71,11 +73,15 @@ pub(crate) async fn flatten(tree: &MergedTree) -> BackendResult<TreeId> {
                             copy_id: CopyId::placeholder(),
                         })
                     }
-                    MaterializedTreeValue::OtherConflict { id, .. } => id
-                        .adds()
-                        .flatten()
-                        .find(|value| !matches!(value, TreeValue::Tree(_)))
-                        .cloned(),
+                    MaterializedTreeValue::OtherConflict { id, labels } => {
+                        let text = id.describe(&labels);
+                        let id = store.write_file(&path, &mut text.as_bytes()).await?;
+                        Some(TreeValue::File {
+                            id,
+                            executable: false,
+                            copy_id: CopyId::placeholder(),
+                        })
+                    }
                     _ => None,
                 }
             }

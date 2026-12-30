@@ -60,6 +60,7 @@ debug.operation-timestamp = "2001-02-03T04:05:06+07:00"
 "#;
 
 /// One entry of a test tree.
+#[derive(Clone, Copy)]
 pub(crate) enum Content<'a> {
     /// A regular file.
     File(&'a [u8]),

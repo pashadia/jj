@@ -1499,6 +1499,47 @@ fn test_daemon_vfs_same_file_edited_on_two_mounts_conflicts() {
     assert_eq!(test.jjfsd.root(), other.jjfsd.root());
 }
 
+/// While `@` has a conflict in a directory, a write in that directory changes
+/// only the file that was written: the other files stay, in `@` and in both
+/// mounts.
+#[test]
+fn test_daemon_vfs_write_next_to_a_conflict_keeps_the_other_files() {
+    let test = VfsTest::new(&[
+        ("d/sub/f", "base\n"),
+        ("d/sub/x", "x\n"),
+        ("d/y", "y\n"),
+        ("top", "top\n"),
+    ]);
+    let other = OtherMachine::new(&test, "b");
+    test.jjfsd.write("d/sub/f", b"from A\n");
+    test.jj(&["status"]).success();
+    other.jjfsd.write("d/sub/f", b"from B\n");
+    let output = other.jj(&test, &["status"]).success();
+    assert!(output.stdout.raw().contains("conflict"), "{output}");
+
+    let show = |path: &str| {
+        let output = other.jj(&test, &["file", "show", "-r", "@", path]);
+        output.success().stdout.into_raw()
+    };
+
+    // First another file in the directory, then a resolution.
+    other.jjfsd.write("d/sub/x", b"edited\n");
+    let output = other.jj(&test, &["status"]).success();
+    assert!(output.stdout.raw().contains("conflict"), "{output}");
+    let conflict = show("d/sub/f");
+    assert!(conflict.contains("from A"), "{conflict}");
+    assert!(conflict.contains("from B"), "{conflict}");
+    other.jjfsd.write("d/sub/f", b"resolved\n");
+    let output = other.jj(&test, &["status"]).success();
+    assert!(!output.stdout.raw().contains("conflict"), "{output}");
+    assert_eq!(show("d/sub/f"), "resolved\n");
+    assert_eq!(show("d/sub/x"), "edited\n");
+    assert_eq!(show("d/y"), "y\n");
+    assert_eq!(show("top"), "top\n");
+    test.jj(&["status"]).success();
+    assert_eq!(test.jjfsd.root(), other.jjfsd.root());
+}
+
 /// B has a write when A changes `@`; B's next command (`jj describe`)
 /// merges the write first, then applies, without an error.
 #[test]
