@@ -248,9 +248,9 @@ fn test_daemon_workspace_no_address() {
     "#);
 }
 
-/// With jj-daemon down, `jj workspace fetch` fails after about a second: a
-/// jj-daemon that is starting up gets that long to bind its socket, not the
-/// 5 s that one restarting in the middle of a command gets.
+/// With jj-daemon down, `jj workspace fetch` fails after about 3 s: a
+/// jj-daemon that is restarting gets that long to listen again, not the 5 s
+/// that one restarting in the middle of a command gets.
 #[test]
 fn test_daemon_workspace_fetch_not_running_fails_fast() {
     let test_env = TestEnvironment::default();
@@ -266,19 +266,19 @@ fn test_daemon_workspace_fetch_not_running_fails_fast() {
     [exit status: 1]
     ");
     assert!(
-        elapsed >= std::time::Duration::from_millis(900),
+        elapsed >= std::time::Duration::from_millis(2900),
         "took {elapsed:?}"
     );
     assert!(
-        elapsed < std::time::Duration::from_secs(4),
+        elapsed < std::time::Duration::from_secs(5),
         "took {elapsed:?}"
     );
 }
 
-/// With jj-daemon down, jj fails after about a second with the error above,
-/// both when the socket is gone and when a stale socket refuses
-/// connections: a jj-daemon that is starting up gets that long to bind its
-/// socket, not the 5 s that one restarting during a command gets.
+/// With jj-daemon down, jj fails after about 3 s with the error above, both
+/// when the socket is gone and when a stale socket refuses connections: a
+/// jj-daemon that is restarting gets that long to listen again, not the 5 s
+/// that one restarting during a command gets.
 #[test]
 fn test_daemon_workspace_not_running_fails_fast() {
     let test_env = TestEnvironment::default();
@@ -298,11 +298,11 @@ fn test_daemon_workspace_not_running_fails_fast() {
     [exit status: 1]
     ");
     assert!(
-        elapsed >= std::time::Duration::from_millis(900),
+        elapsed >= std::time::Duration::from_millis(2900),
         "took {elapsed:?}"
     );
     assert!(
-        elapsed < std::time::Duration::from_secs(4),
+        elapsed < std::time::Duration::from_secs(5),
         "took {elapsed:?}"
     );
 
@@ -325,11 +325,11 @@ fn test_daemon_workspace_not_running_fails_fast() {
     [exit status: 1]
     ");
     assert!(
-        elapsed >= std::time::Duration::from_millis(900),
+        elapsed >= std::time::Duration::from_millis(2900),
         "took {elapsed:?}"
     );
     assert!(
-        elapsed < std::time::Duration::from_secs(4),
+        elapsed < std::time::Duration::from_secs(5),
         "took {elapsed:?}"
     );
 }

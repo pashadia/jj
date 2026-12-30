@@ -635,11 +635,15 @@ fn reset_ui(
 /// restarting) and nothing has been printed yet.
 const RETRY_BUDGET: Duration = Duration::from_secs(5);
 /// How long jj keeps trying to reach a jj-daemon it hasn't reached yet in
-/// this command: one that is starting up (or being replaced by a newer one)
-/// binds its socket within this, and longer only delays the error when
-/// jj-daemon isn't running. jj tries until the deadline itself: the last
-/// wait is cut to what is left.
-const STARTUP_BUDGET: Duration = Duration::from_secs(1);
+/// this command, which is also how long jj takes to report that jj-daemon
+/// isn't running. A jj-daemon that is restarting refuses connections from
+/// the moment it starts to stop until the requests in flight finish, then
+/// may wait up to 2 s for blocking work before it exits (its
+/// `SHUTDOWN_TIMEOUT`); the new one listens tens of milliseconds after it
+/// starts. So this covers that wait, the new start and about a second of
+/// requests in flight. jj tries until the deadline itself: the last wait is
+/// cut to what is left.
+const STARTUP_BUDGET: Duration = Duration::from_secs(3);
 /// How long jj waits for a transaction that jj-daemon is still running,
 /// for example after the connection broke and jj reconnected. Publishing
 /// can take longer than reconnecting.
@@ -674,7 +678,7 @@ impl From<CommandError> for AttemptError {
 /// server unreachable) starts over with back-off: connect, check
 /// compatibility, resolve the invocation and send the request again. Once
 /// output is printed, a failure is an error. Until jj reaches jj-daemon,
-/// it may be starting up, but only briefly: with jj-daemon down, jj fails
+/// it may be restarting, but only briefly: with jj-daemon down, jj fails
 /// within [`STARTUP_BUDGET`].
 ///
 /// A mutating command keeps one `transaction_id` across attempts, and
