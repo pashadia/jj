@@ -47,6 +47,7 @@ use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::conflicts;
 use jj_lib::conflicts::MaterializedTreeValue;
 use jj_lib::conflicts::materialize_tree_value;
+use jj_lib::matchers::DifferenceMatcher;
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::matchers::PrefixMatcher;
 use jj_lib::merge::Merge;
@@ -653,6 +654,13 @@ pub(crate) enum ApplyError {
         /// below, if that is why the entry is refused.
         reserved: Option<String>,
     },
+    /// Recording the entries would remove a file that none of them removes
+    /// (see [`check_removals`]).
+    #[error(
+        "Recording the mount's writes would remove {path:?}, which nothing in the mount removed; \
+         nothing was recorded"
+    )]
+    UnexplainedRemoval { path: String },
     #[error(transparent)]
     Backend(#[from] BackendError),
 }
@@ -976,6 +984,43 @@ async fn flattened_dirs(
     Ok(dirs)
 }
 
+/// Checks that `result`, which is `base` with entries at `entry_paths`
+/// applied, lacks no path of `base` for another reason than an entry: one at
+/// or above the path, or one below it if the mount showed a file or symlink
+/// there, which a directory then replaced. A submodule isn't shown, so
+/// nobody replaced it.
+///
+/// This is a safety net: a mistake in [`apply_changes`] then refuses the
+/// snapshot, and jjfsd keeps the writes, instead of losing files without a
+/// word. It reads only directories that the entries changed.
+async fn check_removals(
+    base: &MergedTree,
+    result: &MergedTree,
+    entry_paths: &[RepoPathBuf],
+) -> Result<(), ApplyError> {
+    let elsewhere = DifferenceMatcher::new(EverythingMatcher, PrefixMatcher::new(entry_paths));
+    let mut changes = base.diff(result, &elsewhere);
+    while let Some(change) = changes.next().await {
+        let values = change.values?;
+        if values.after.is_present() {
+            continue;
+        }
+        let shown = !matches!(
+            values.before.as_resolved(),
+            Some(Some(TreeValue::GitSubmodule(_)))
+        );
+        let replaced = entry_paths
+            .iter()
+            .any(|path| path.starts_with(&change.path));
+        if !(shown && replaced) {
+            return Err(ApplyError::UnexplainedRemoval {
+                path: change.path.as_internal_file_string().to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Applies jjfsd's changed entries, in order, to `base`: the tree the
 /// entries are relative to. Paths no entry touches keep their value, conflicts
 /// included.
@@ -1133,7 +1178,9 @@ pub(crate) async fn apply_changes(
             .set_or_remove_merge(path, value)
             .expect("conflicts come from the base tree");
     }
-    Ok(builder.write_tree().await?)
+    let result = builder.write_tree().await?;
+    check_removals(base, &result, &replaced).await?;
+    Ok(result)
 }
 
 #[cfg(test)]

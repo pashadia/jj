@@ -2436,6 +2436,16 @@ fn record_writes(
                 error.hints.push(hint);
                 error
             }
+            ApplyError::UnexplainedRemoval { ref path } => {
+                let mut error = DaemonError::invalid("VFS_INVALID_SNAPSHOT", &err);
+                error.hints.push(format!(
+                    "The writes are safe in the mount, but every command in this workspace fails \
+                     the same way until those next to or below `{path}` are gone: move these \
+                     files out of the mount. They are among: {}",
+                    written_paths(&entry_paths(&result.entries))
+                ));
+                error
+            }
             // The store failed, not jjfsd's entries.
             ApplyError::Backend(err) => backend(err),
         })?;

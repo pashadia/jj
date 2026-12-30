@@ -38,6 +38,7 @@ use pollster::FutureExt as _;
 
 use super::ApplyError;
 use super::apply_changes;
+use super::check_removals;
 use crate::vfs::flatten::flatten;
 use crate::vfs::testutil::Content;
 use crate::vfs::testutil::changed;
@@ -652,6 +653,62 @@ fn test_conflict_with_a_submodule_is_shown() {
     ));
     let result = apply_flattened(&base, &[changed("n", file(file_id(&store, b"n\n")))]);
     assert_eq!(value(&result, "d"), value(&base, "d"));
+}
+
+/// The safety net: a path may leave the tree only if an entry is at or above
+/// it, or below a file or symlink that the mount showed there.
+#[test]
+fn test_unexplained_removals_are_refused() {
+    let content = Content::File(b"x\n");
+    // The files before and after, the entries, and the path that is lost.
+    type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str], Option<&'a str>);
+    let cases: [Case; 7] = [
+        (&["d/a", "d/b"], &["d/a", "d/b", "d/n"], &["d/n"], None),
+        (&["d/a", "d/b"], &["d/n"], &["d/n"], Some("d/a")),
+        (&["d/a", "d/b"], &["d/a"], &["d/a"], Some("d/b")),
+        (&["d/a", "d/b", "e"], &["e"], &["d"], None),
+        (&["d/a", "d/b", "e"], &[], &["d"], Some("e")),
+        (&["d", "e"], &["d/n/m", "e"], &["d/n/m"], None),
+        (&["d", "dd"], &["d/n"], &["d/n"], Some("dd")),
+    ];
+    for (_dir, store) in stores() {
+        let tree = |paths: &[&str]| {
+            let entries: Vec<_> = paths.iter().map(|path| (*path, content)).collect();
+            write_tree(&store, &entries)
+        };
+        for (before, after, entries, lost) in cases {
+            let paths: Vec<_> = entries
+                .iter()
+                .map(|path| RepoPath::from_internal_string(path).unwrap().to_owned())
+                .collect();
+            let result = check_removals(&tree(before), &tree(after), &paths).block_on();
+            match (result, lost) {
+                (Ok(()), None) => {}
+                (Err(ApplyError::UnexplainedRemoval { path }), Some(lost)) => {
+                    assert_eq!(path, lost);
+                }
+                (result, _) => panic!("{before:?} to {after:?} with {entries:?}: {result:?}"),
+            }
+        }
+    }
+}
+
+/// The mount doesn't show a submodule, so a directory made in its place
+/// hasn't replaced it: the snapshot is refused. Removing the path is fine.
+#[test]
+fn test_write_below_a_submodule_is_refused() {
+    let (_dir, store) = stores().remove(0);
+    let path = RepoPath::from_internal_string("d").unwrap();
+    let mut builder = MergedTreeBuilder::new(store.empty_merged_tree());
+    let id = jj_lib::backend::CommitId::new(vec![1; 20]);
+    builder.set_or_remove(path.to_owned(), Some(TreeValue::GitSubmodule(id)));
+    let base = builder.write_tree().block_on().unwrap();
+    let new = file(file_id(&store, b"new\n"));
+    match apply(&base, &[changed("d/n", new)]) {
+        Err(ApplyError::UnexplainedRemoval { path }) => assert_eq!(path, "d"),
+        other => panic!("{other:?}"),
+    }
+    assert!(apply(&base, &[changed("d", deleted())]).is_ok());
 }
 
 /// A file id of the wrong length is refused; on the Git backend it reached
