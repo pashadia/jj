@@ -1343,7 +1343,11 @@ async fn test_a_write_error_fails_the_read_and_leaves_nothing() {
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
     assert!(err.message().contains("tmp"), "{err}");
-    assert_eq!(fixture.cache.entry(&fixture.key(&id)), None);
+    // The entry goes after the reply.
+    until("the entry is gone", || {
+        fixture.cache.entry(&fixture.key(&id)).is_none()
+    })
+    .await;
     assert_eq!(fixture.files_on_disk(), (vec![], 0));
     assert_eq!(
         read_through_daemon(&source, 0, None).await.unwrap(),
@@ -2671,6 +2675,11 @@ async fn test_a_full_disk_with_nothing_to_evict_fails_once() {
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
     assert!(err.message().contains("no cached file"), "{err}");
     assert_eq!(fixture.calls(), 2);
+    // The temporary file, then the entry, go after the reply.
+    until("the entry is gone", || {
+        fixture.cache.entry(&fixture.key(&ids[1])).is_none()
+    })
+    .await;
     assert_eq!(fixture.files_on_disk(), (vec![], 1));
     drop(pinned);
     let read = read_through_daemon(&fixture.source(&ids[0]), 0, None).await;
