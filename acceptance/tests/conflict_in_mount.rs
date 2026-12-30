@@ -31,7 +31,6 @@ use jj_acceptance::Backend;
 use jj_acceptance::Stack;
 use jj_acceptance::check;
 use jj_acceptance::check_eq;
-use jj_acceptance::expect_red;
 use jj_acceptance::fixture;
 use jj_acceptance::run_test;
 
@@ -40,24 +39,18 @@ const EDITED: &str = "src/nested/deeper/deep.txt";
 const REPLACED: &str = fixture::paths::LIB;
 /// Unchanged files next to [`EDITED`] and [`REPLACED`].
 const KEPT: [&str; 2] = ["src/nested/deeper/kept.txt", "src/nested/kept.txt"];
-/// Why the test is red at the pinned jj-daemon, and the first check that
-/// fails there.
-const NOT_SHOWN_REASON: &str = "the jj-daemon at FORK_DAEMON_REV shows nothing for a conflict \
-                                between directories, and a write next to a conflict removes the \
-                                other files";
-const NOT_SHOWN: &str = "the merge: the files in the mount";
 
 #[test]
 fn local() {
     run_test(TEST, "local", Backend::Local.needs(), || {
-        expect_red(NOT_SHOWN_REASON, NOT_SHOWN, || body(Backend::Local));
+        body(Backend::Local);
     });
 }
 
 #[test]
 fn server() {
     run_test(TEST, "server", Backend::Server.needs(), || {
-        expect_red(NOT_SHOWN_REASON, NOT_SHOWN, || body(Backend::Server));
+        body(Backend::Server);
     });
 }
 

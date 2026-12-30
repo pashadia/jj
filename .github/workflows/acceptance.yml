@@ -83,7 +83,7 @@ env:
   # jj-vcs/jj-vfs, branch main.
   JJ_VFS_REV: d6dbd4770f1e5e19554a4c2e618069617ffd5df1
   # pashadia/jj, branch main.
-  FORK_DAEMON_REV: f37bb0e12414c04a5c0612c9d64c9aa1f2c8d9c0
+  FORK_DAEMON_REV: d8712065e84fed0fd35916b4e49fa14015b563e5
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # jj-server's rust-toolchain.toml says "stable"; build everything with the
