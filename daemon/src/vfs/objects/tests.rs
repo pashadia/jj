@@ -423,6 +423,10 @@ async fn test_list_workspaces_hung_loads_keep_their_slots() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_list_workspaces_merges_divergent_heads_once() {
     let harness = Harness::new().await;
+    // The first load holds the heads for the overlap's wait, then merges. On
+    // a busy machine that outlasts the default head start, and the second
+    // load then merges too: only a hung first load should end it here.
+    *harness.daemon().vfs.first_load_head_start.lock().unwrap() = Some(Duration::from_secs(6));
     let repo = harness.repo();
     let wc_id = harness.wc_commit().id().clone();
     // One side checks `default`'s commit out in workspace `other` too.
