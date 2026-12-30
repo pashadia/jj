@@ -852,9 +852,13 @@ pub(super) async fn check_entries<'a>(
 /// markers, so the markers are parsed back as stock jj does; the conflict
 /// stays until they are gone. Any other path gets a plain file.
 ///
-/// A conflict that is not between files (a file against a symlink, say) is
-/// served as one of its sides; saving that side resolves the conflict to the
-/// saved file. Stock jj keeps such a conflict and ignores the file instead.
+/// A conflict that is not between files (a file against a directory, say) is
+/// served as a file that describes it. As in stock jj, the conflict stays if
+/// that file is made executable, or saved with the same text (see
+/// [`same_description`]). Saving another content resolves the conflict to the
+/// saved file. Stock jj keeps the conflict then, too, and leaves the edited
+/// file on disk, unrecorded; the mount can't, as it shows only what is
+/// recorded: the edit would be lost.
 async fn saved_file_value(
     stats: &Stats,
     base: &MergedTree,
@@ -875,15 +879,11 @@ async fn saved_file_value(
             copy_id: copy_id.clone(),
         })
     };
-    let Some(old_ids) = prior.to_file_id_merge().filter(|_| !prior.is_resolved()) else {
+    if prior.is_resolved() || !prior.is_file_like() {
         return Ok(plain(id));
-    };
+    }
     let store = base.store();
-    let MaterializedTreeValue::FileConflict(file) =
-        materialize_tree_value(store, path, prior.clone(), base.labels()).await?
-    else {
-        return Ok(plain(id));
-    };
+    let shown = materialize_tree_value(store, path, prior.clone(), base.labels()).await?;
     let mut content = vec![];
     let mut reader = store.read_file(path, &id).await?;
     let fetched = stats.fetch(path.as_internal_file_string());
@@ -896,6 +896,17 @@ async fn saved_file_value(
             source: err.into(),
         })?;
     fetched.add_bytes(content.len() as u64);
+    let file = match shown {
+        MaterializedTreeValue::FileConflict(file) => file,
+        MaterializedTreeValue::OtherConflict {
+            id: conflict,
+            labels,
+        } => {
+            let same = same_description(&content, &conflict.describe(&labels));
+            return Ok(if same { conflict } else { plain(id) });
+        }
+        _ => return Ok(plain(id)),
+    };
     // Parsed at the length jjfsd serves the file with now. Known limitation:
     // an editor that still holds the file as served before an earlier save
     // lengthened its markers saves shorter markers, which this doesn't parse,
@@ -904,12 +915,33 @@ async fn saved_file_value(
     // path.
     let marker_len = super::flatten::conflict_marker_len(&file);
     let new_ids =
-        conflicts::update_from_content(&old_ids, store, path, &content, marker_len).await?;
+        conflicts::update_from_content(&file.unsimplified_ids, store, path, &content, marker_len)
+            .await?;
     Ok(match new_ids.into_resolved() {
         Ok(new_id) => plain(new_id.unwrap_or(id)),
         // Still a conflict: its executable bits stay, as in stock jj.
         Err(new_ids) => prior.with_new_file_ids(&new_ids),
     })
+}
+
+/// Whether `saved` is the description `shown` of a conflict, apart from the
+/// labels at the ends of the lines, the line endings, and the whitespace
+/// around lines. An editor may change those, and a rebase changes the labels
+/// while an editor still holds the old text. The sides, which the lines name
+/// by their ids, must be the same.
+fn same_description(saved: &[u8], shown: &str) -> bool {
+    fn sides(text: &str) -> impl Iterator<Item = &str> {
+        text.lines()
+            .map(str::trim)
+            .map(|line| {
+                let label = line
+                    .strip_suffix(')')
+                    .and_then(|line| line.split_once(" ("));
+                label.map_or(line, |(side, _label)| side)
+            })
+            .filter(|line| !line.is_empty())
+    }
+    str::from_utf8(saved).is_ok_and(|saved| sides(saved).eq(sides(shown)))
 }
 
 /// The directories of `base` that hold a conflict, by the id of their
@@ -1004,8 +1036,10 @@ pub(crate) async fn apply_changes(
         Ok(())
     }
 
-    // Removes files and symlinks at the ancestors of `path`: `path` becomes
-    // a path below directories.
+    // Removes the files and symlinks at the ancestors of `path`, the files
+    // shown for conflicts included: `path` becomes a path below directories.
+    // A directory with a conflict in it is an unresolved merge, too, but
+    // still a directory, and stays.
     async fn remove_file_ancestors(
         base: &MergedTree,
         changed: &mut BTreeMap<RepoPathBuf, MergedTreeValue>,
@@ -1015,15 +1049,8 @@ pub(crate) async fn apply_changes(
             if ancestor.is_root() {
                 break;
             }
-            let is_file = match changed.get(ancestor) {
-                Some(value) => value.is_present(),
-                None => {
-                    let value = base.path_value(ancestor).await?;
-                    value.is_present()
-                        && !matches!(value.as_resolved(), Some(Some(TreeValue::Tree(_))))
-                }
-            };
-            if is_file {
+            let value = current_value(base, changed, ancestor).await?;
+            if value.is_file_like() {
                 changed.insert(ancestor.to_owned(), Merge::absent());
             }
         }
@@ -1032,7 +1059,13 @@ pub(crate) async fn apply_changes(
 
     for (path, kind) in entries {
         let prior = match kind {
-            Kind::File(_) => current_value(base, &changed, &path).await?,
+            // A file that was removed and put back since the last snapshot:
+            // stock jj sees only that it is there, so a conflict it still
+            // shows stays.
+            Kind::File(_) => match current_value(base, &changed, &path).await? {
+                current if current.is_absent() => base.path_value(&path).await?,
+                current => current,
+            },
             _ => Merge::absent(),
         };
         remove_subtree(base, &mut changed, &path).await?;

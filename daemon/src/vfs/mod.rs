@@ -35,8 +35,8 @@
 //!   file on the [`content_socket`].
 //!
 //! jjfsd never sees a conflict: the root tree jj-daemon hands out is the
-//! working-copy commit's tree with every conflict materialised as a file with
-//! conflict markers ([`flatten`]).
+//! working-copy commit's tree with every conflict materialised as a file, with
+//! conflict markers or a description of the conflict ([`flatten`]).
 
 pub(crate) mod command_lock;
 pub(crate) mod content_cache;

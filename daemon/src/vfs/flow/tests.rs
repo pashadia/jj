@@ -353,6 +353,88 @@ async fn test_snapshot_with_an_unknown_base_keeps_the_writes() {
     assert_eq!(harness.wc_files(), ["a", "b"]);
 }
 
+/// A mount can still show the tree that an older jj-daemon flattened, which
+/// showed one side of a conflict that is not between files, or nothing. The
+/// writes made there are judged by what the mount showed, not by what
+/// jj-daemon would show now: no side of the conflict is lost, and neither is
+/// a write.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_writes_on_a_tree_flattened_by_an_older_daemon_keep_the_conflict() {
+    use jj_lib::merge::Merge;
+    use jj_lib::merged_tree::MergedTree;
+
+    use crate::vfs::testutil::write_tree;
+    // What the right side has at `p/d`, what the older jj-daemon showed
+    // there, and what is written.
+    let right_file = ("p/d", Content::File(b"right\n"));
+    let right_dir = ("p/d/right", Content::File(b"right\n"));
+    for (right, shown, path) in [
+        (right_dir, None, "p/d/new"),
+        (right_dir, None, "p/d/left"),
+        (right_dir, None, "p/d"),
+        (right_dir, None, "p/k"),
+        (right_file, Some(right_file), "p/d"),
+        (right_file, Some(right_file), "p/k"),
+    ] {
+        let harness = Harness::new().await;
+        let store = harness.repo().store().clone();
+        let kept = ("p/k", Content::File(b"k\n"));
+        let tree = |entry| write_tree(&store, &[kept, entry]);
+        harness.set_wc_tree(
+            MergedTree::merge(Merge::from_vec(vec![
+                (
+                    tree(("p/d/left", Content::File(b"left\n"))),
+                    "left".to_owned(),
+                ),
+                (tree(("p/d", Content::File(b"base\n"))), "base".to_owned()),
+                (tree(right), "right".to_owned()),
+            ]))
+            .block_on()
+            .unwrap(),
+        );
+        let before = harness.wc_commit().tree();
+        let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+        let old_root = match shown {
+            Some(entry) => tree(entry),
+            None => write_tree(&store, &[kept]),
+        };
+        jjfsd.root = root_of(&old_root);
+        assert_ne!(jjfsd.root, root_of(&before));
+        let entry = written(&mut jjfsd, path, b"written\n").await;
+        let snapshot = harness.snapshot_reporting();
+        answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+        let (result, checkout) = answer_checkouts_until(&mut jjfsd, snapshot).await;
+        result.unwrap();
+        let after = harness.wc_commit().tree();
+        assert!(after.has_conflict(), "{path}");
+        assert_eq!(checkout.root_tree_id, root_of(&after), "{path}");
+        let at = |tree: &MergedTree, path: &str| {
+            let path = RepoPath::from_internal_string(path).unwrap();
+            tree.path_value(path).block_on().unwrap()
+        };
+        let conflict = at(&after, "p/d");
+        if path == "p/k" {
+            assert_eq!(conflict, at(&before, "p/d"));
+            assert_eq!(served_text(&after, "p/k"), "written\n");
+            continue;
+        }
+        // The sides are all there, but for the one that was written over.
+        for side in at(&before, "p/d").adds().flatten() {
+            let written_over = path == "p/d" && matches!(side, TreeValue::File { .. });
+            assert_eq!(
+                conflict.adds().flatten().any(|kept| kept == side),
+                !written_over,
+                "{path}: {side:?} in {conflict:?}"
+            );
+        }
+        assert_eq!(
+            conflict.adds().flatten().count(),
+            at(&before, "p/d").adds().flatten().count() + usize::from(shown.is_none()),
+            "{path}: the write is a side: {conflict:?}"
+        );
+    }
+}
+
 /// A tree id of the store's length that names no tree in the store.
 fn missing_tree_id(harness: &Harness) -> Vec<u8> {
     let length = harness.repo().store().empty_tree_id().as_bytes().len();

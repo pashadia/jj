@@ -17,13 +17,19 @@
 
 use std::sync::Arc;
 
+use futures::AsyncReadExt as _;
 use futures::StreamExt as _;
+use jj_lib::backend::MergedTreeValue;
+use jj_lib::backend::MergedTreeValueExt as _;
 use jj_lib::backend::TreeValue;
 use jj_lib::matchers::EverythingMatcher;
+use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
+use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPath;
 use jj_lib::store::Store;
 use jj_lib::workspace::Workspace;
 use jjfsd_proto::v1alpha;
@@ -32,6 +38,7 @@ use pollster::FutureExt as _;
 
 use super::ApplyError;
 use super::apply_changes;
+use crate::vfs::flatten::flatten;
 use crate::vfs::testutil::Content;
 use crate::vfs::testutil::changed;
 use crate::vfs::testutil::settings;
@@ -123,6 +130,528 @@ fn assert_refused(result: Result<MergedTree, ApplyError>, path: &str, problem: &
         }
         other => panic!("expected the entry at {path:?} to be refused, got {other:?}"),
     }
+}
+
+/// The merge of `left` and `right`, two changes of `base`.
+fn merged(left: &MergedTree, base: &MergedTree, right: &MergedTree) -> MergedTree {
+    MergedTree::merge(Merge::from_vec(vec![
+        (left.clone(), "left".to_owned()),
+        (base.clone(), "base".to_owned()),
+        (right.clone(), "right".to_owned()),
+    ]))
+    .block_on()
+    .unwrap()
+}
+
+/// Applies `entries` to `base`, which has conflicts, as jjfsd serves it.
+fn apply_flattened(base: &MergedTree, entries: &[v1alpha::ChangedEntry]) -> MergedTree {
+    assert!(base.has_conflict());
+    let flat_tree = flatten(base).block_on().unwrap();
+    apply_changes(&crate::stats::Stats::default(), base, &flat_tree, entries)
+        .block_on()
+        .unwrap()
+}
+
+fn value(tree: &MergedTree, path: &str) -> MergedTreeValue {
+    let path = RepoPath::from_internal_string(path).unwrap();
+    tree.path_value(path).block_on().unwrap()
+}
+
+fn deleted() -> Kind {
+    Kind::Deleted(v1alpha::changed_entry::Deleted {})
+}
+
+/// A directory with a conflict in it is itself an unresolved merge, of trees.
+/// It is still a directory: a write below it changes only what was written,
+/// and leaves the conflicts in other files as they are.
+#[test]
+fn test_write_next_to_a_conflict_keeps_the_directory() {
+    const ALL: [&str; 6] = ["d/other", "d/sub/f", "d/sub/x", "d/sub/y", "d/z/k", "top"];
+    for (_dir, store) in stores() {
+        let side = |f: &[u8]| {
+            let files = ALL.map(|path| {
+                let content: &[u8] = if path == "d/sub/f" { f } else { b"same\n" };
+                (path, Content::File(content))
+            });
+            write_tree(&store, &files)
+        };
+        let base = merged(&side(b"left\n"), &side(b"base\n"), &side(b"right\n"));
+        let moved = write_tree(&store, &[("in", Content::File(b"in\n"))]);
+        let moved = moved.tree_ids().as_resolved().unwrap().to_bytes();
+        let new = || file(file_id(&store, b"new\n"));
+        let link = Kind::Symlink(v1alpha::changed_entry::Symlink {
+            target: "x".to_owned(),
+        });
+        // What is written, and the paths that this adds and removes.
+        type Case<'a> = (&'a str, Kind, &'a [&'a str], &'a [&'a str]);
+        let cases: [Case; 9] = [
+            ("d/sub/f", new(), &[], &[]),
+            ("d/sub/x", new(), &[], &[]),
+            ("d/sub/new", new(), &["d/sub/new"], &[]),
+            ("d/sub/a/b", new(), &["d/sub/a/b"], &[]),
+            ("d/new", new(), &["d/new"], &[]),
+            ("d/sub/link", link, &["d/sub/link"], &[]),
+            ("d/sub/dir", tree(moved), &["d/sub/dir/in"], &[]),
+            ("d/sub/x", deleted(), &[], &["d/sub/x"]),
+            ("d/sub/f", deleted(), &[], &["d/sub/f"]),
+        ];
+        for (path, kind, added, removed) in cases {
+            let what = format!("{path}: {kind:?}");
+            let result = apply_flattened(&base, &[changed(path, kind)]);
+            let mut expected: Vec<&str> = ALL.iter().chain(added).copied().collect();
+            expected.retain(|path| !removed.contains(path));
+            expected.sort_unstable();
+            let mut actual = files(&result);
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{what}");
+            // Writing or removing the conflicted file resolves it.
+            assert_eq!(result.has_conflict(), path != "d/sub/f", "{what}");
+            for other in ALL.iter().filter(|other| **other != path) {
+                assert_eq!(value(&result, other), value(&base, other), "{what}");
+            }
+        }
+    }
+}
+
+/// One side deleted the directory `d`, the other edited a file in it. `d` is
+/// still a directory in the mount, with the conflicted file in it: that a
+/// side has nothing there doesn't make it a file, and a write below keeps it.
+#[test]
+fn test_write_in_a_directory_that_one_side_deleted_keeps_it() {
+    for (_dir, store) in stores() {
+        let side = |entries: &[(&str, Content)]| {
+            let top = [("top", Content::File(b"top\n"))];
+            write_tree(&store, &[&top, entries].concat())
+        };
+        let base = merged(
+            &side(&[("d/sub/f", Content::File(b"edited\n"))]),
+            &side(&[("d/sub/f", Content::File(b"base\n"))]),
+            &side(&[]),
+        );
+        assert!(value(&base, "d").iter().any(|side| side.is_none()));
+        assert_eq!(files(&shown(&base)), ["d/sub/f", "top"]);
+        for path in ["d/new", "d/sub/new"] {
+            let entry = changed(path, file(file_id(&store, b"new\n")));
+            let result = apply_flattened(&base, &[entry]);
+            let mut expected = ["d/sub/f", path, "top"];
+            expected.sort_unstable();
+            assert_eq!(files(&result), expected);
+            assert_eq!(value(&result, "d/sub/f"), value(&base, "d/sub/f"));
+        }
+    }
+}
+
+/// Both sides made a directory of the file `d`. The mount shows a file there,
+/// so no directory can be renamed to `d` over sides that the user hasn't
+/// seen: whoever renames one there has removed that file, which resolves the
+/// conflict, as in stock jj.
+#[test]
+fn test_rename_onto_a_conflict_of_directories() {
+    for (_dir, store) in stores() {
+        let side = |path| {
+            let entries = [
+                (path, Content::File(b"side\n")),
+                ("src/s", Content::File(b"s\n")),
+            ];
+            write_tree(&store, &entries)
+        };
+        let base = merged(&side("d/left"), &side("d"), &side("d/right"));
+        assert_eq!(files(&shown(&base)), ["d", "src/s"]);
+        let renamed = [
+            changed("src", deleted()),
+            changed("d", shown_kind(&base, "src")),
+        ];
+        let result = apply_flattened(&base, &renamed);
+        assert_eq!(files(&result), ["d/s"]);
+        assert!(!result.has_conflict());
+    }
+}
+
+/// Every kind of conflict that is not between files, at `p/d`, next to
+/// `p/k`, with what each side has there.
+fn described_conflicts(store: &Arc<Store>) -> Vec<(&'static str, MergedTree)> {
+    let kept = ("p/k", Content::File(b"k\n"));
+    let side = |entries: &[(&str, Content)]| write_tree(store, &[&[kept], entries].concat());
+    let file = |content| side(&[("p/d", Content::File(content))]);
+    let link = side(&[("p/d", Content::Symlink("k"))]);
+    let left = side(&[("p/d/left", Content::File(b"l\n"))]);
+    let right = side(&[("p/d/right", Content::File(b"r\n"))]);
+    vec![
+        (
+            "directories in place of a file",
+            merged(&left, &file(b"base\n"), &right),
+        ),
+        (
+            "directory and file",
+            merged(&left, &file(b"base\n"), &file(b"new\n")),
+        ),
+        (
+            "directory and deletion",
+            merged(&left, &file(b"base\n"), &side(&[])),
+        ),
+        (
+            "symlink and file",
+            merged(&link, &file(b"base\n"), &file(b"new\n")),
+        ),
+        (
+            "symlink and directory",
+            merged(&link, &file(b"base\n"), &right),
+        ),
+        (
+            "two symlinks",
+            merged(
+                &link,
+                &file(b"base\n"),
+                &side(&[("p/d", Content::Symlink("l"))]),
+            ),
+        ),
+    ]
+}
+
+/// The tree that the mount shows for `tree`.
+fn shown(tree: &MergedTree) -> MergedTree {
+    MergedTree::resolved(tree.store().clone(), flatten(tree).block_on().unwrap())
+}
+
+/// The entry kind for what the mount shows at `path`, as jjfsd reports it
+/// when it is saved again or moved.
+fn shown_kind(base: &MergedTree, path: &str) -> Kind {
+    match value(&shown(base), path).into_resolved() {
+        Ok(Some(TreeValue::File { id, .. })) => file(id.to_bytes()),
+        Ok(Some(TreeValue::Tree(id))) => tree(id.to_bytes()),
+        other => panic!("{path}: {other:?}"),
+    }
+}
+
+/// A conflict that is not between files is shown as stock jj shows it: as a
+/// file that describes it.
+#[test]
+fn test_other_conflicts_are_shown_as_their_description() {
+    for (_dir, store) in stores() {
+        for (what, base) in described_conflicts(&store) {
+            let path = RepoPath::from_internal_string("p/d").unwrap();
+            let conflict = value(&base, "p/d");
+            assert!(!conflict.is_resolved(), "{what}");
+            let shown = value(&shown(&base), "p/d");
+            let Some(Some(TreeValue::File { id, executable, .. })) = shown.as_resolved() else {
+                panic!("{what}: {shown:?}");
+            };
+            assert!(!executable, "{what}");
+            let mut text = String::new();
+            let mut reader = store.read_file(path, id).block_on().unwrap();
+            reader.read_to_string(&mut text).block_on().unwrap();
+            assert_eq!(text, conflict.describe(base.labels()), "{what}");
+        }
+    }
+}
+
+/// Such a conflict stays when its description is saved without a change (an
+/// editor's temporary file and rename, or `chmod`, included), and moves with
+/// the directory above it, also when there are writes next to it in the same
+/// snapshot. The description itself, copied or renamed, is a plain file.
+#[test]
+fn test_described_conflict_stays() {
+    for (_dir, store) in stores() {
+        for (what, base) in described_conflicts(&store) {
+            let conflict = value(&base, "p/d");
+            let same = || shown_kind(&base, "p/d");
+            let Kind::File(description) = same() else {
+                panic!("{what}");
+            };
+            let executable = Kind::File(v1alpha::changed_entry::File {
+                executable: true,
+                ..description
+            });
+            let new = || file(file_id(&store, b"new\n"));
+            let dir = || shown_kind(&base, "p");
+            // The entries, and what is there then.
+            type Case<'a> = (Vec<v1alpha::ChangedEntry>, &'a str, &'a [&'a str]);
+            let cases: [Case; 5] = [
+                (vec![changed("p/n", new())], "p/d", &["p/d", "p/k", "p/n"]),
+                (vec![changed("p/d", same())], "p/d", &["p/d", "p/k"]),
+                (vec![changed("p/d", executable)], "p/d", &["p/d", "p/k"]),
+                (
+                    vec![changed("p", deleted()), changed("q", dir())],
+                    "q/d",
+                    &["q/d", "q/k"],
+                ),
+                (
+                    vec![
+                        changed("q", dir()),
+                        changed("q/d", same()),
+                        changed("q/n", new()),
+                        changed("p", deleted()),
+                    ],
+                    "q/d",
+                    &["q/d", "q/k", "q/n"],
+                ),
+            ];
+            for (entries, path, expected) in cases {
+                let result = apply_flattened(&base, &entries);
+                assert_eq!(files(&result), expected, "{what}: {entries:?}");
+                assert_eq!(value(&result, path), conflict, "{what}: {entries:?}");
+            }
+            // As in stock jj; a copy leaves the conflict where it is.
+            let result = apply_flattened(&base, &[changed("copy", same())]);
+            assert!(value(&result, "copy").is_resolved(), "{what}");
+            assert_eq!(value(&result, "p/d"), conflict, "{what}");
+            let renamed = [changed("p/d", deleted()), changed("e/f", same())];
+            let result = apply_flattened(&base, &renamed);
+            assert_eq!(files(&result), ["e/f", "p/k"], "{what}");
+            assert_eq!(value(&result, "e/f"), value(&shown(&base), "p/d"), "{what}");
+            assert!(!result.has_conflict(), "{what}");
+            // The same with writes next to both, and below the old path.
+            let mut entries = renamed.to_vec();
+            entries.extend(["e/n", "p/d/a/n", "p/n"].map(|path| changed(path, new())));
+            let result = apply_flattened(&base, &entries);
+            let expected = ["e/f", "e/n", "p/d/a/n", "p/k", "p/n"];
+            assert_eq!(files(&result), expected, "{what}");
+            assert_eq!(value(&result, "e/f"), value(&shown(&base), "p/d"), "{what}");
+            assert!(!result.has_conflict(), "{what}");
+        }
+    }
+}
+
+/// The content of the file that the mount shows at `path`.
+fn shown_text(base: &MergedTree, path: &str) -> String {
+    let shown = value(&shown(base), path);
+    let Some(Some(TreeValue::File { id, .. })) = shown.as_resolved() else {
+        panic!("{path}: {shown:?}");
+    };
+    let path = RepoPath::from_internal_string(path).unwrap();
+    let mut text = String::new();
+    let mut reader = base.store().read_file(path, id).block_on().unwrap();
+    reader.read_to_string(&mut text).block_on().unwrap();
+    text
+}
+
+/// Such a conflict also stays when only the labels, the line endings or the
+/// whitespace around the lines of its description change: an editor adds a
+/// final newline, or still holds the text from before a rebase. Any other
+/// change resolves it.
+#[test]
+fn test_trivial_changes_to_the_description_keep_the_conflict() {
+    for (_dir, store) in stores() {
+        for (what, base) in described_conflicts(&store) {
+            let text = shown_text(&base, "p/d");
+            assert!(text.contains(" (left)\n"), "{what}: {text}");
+            let save = |text: &str| {
+                let entry = changed("p/d", file(file_id(&store, text.as_bytes())));
+                value(&apply_flattened(&base, &[entry]), "p/d")
+            };
+            for same in [
+                text.trim_end().to_owned(),
+                format!("{text}\n"),
+                text.replace('\n', "\r\n"),
+                text.replace("  ", "\t"),
+                text.replace(" (left)", " (rebased \"(x)\")"),
+                text.replace(" (left)", ""),
+            ] {
+                assert_ne!(same, text, "{what}");
+                assert_eq!(save(&same), value(&base, "p/d"), "{what}: {same:?}");
+            }
+            let (first, last) = text.trim_end().rsplit_once('\n').unwrap();
+            for other in [
+                first.to_owned(),
+                format!("{text}more\n"),
+                text.replace(" (left)", " (left) note"),
+                format!("{first}\n{first}\n{last}\n"),
+                text.replace("Adding", "Removing"),
+                text.replace(" with id ", " with id 0"),
+                String::new(),
+            ] {
+                let saved = file(file_id(&store, other.as_bytes()));
+                let Kind::File(saved) = saved else {
+                    unreachable!()
+                };
+                let result = save(&other);
+                let Some(Some(TreeValue::File { id, .. })) = result.as_resolved() else {
+                    panic!("{what}: {other:?}: {result:?}");
+                };
+                assert_eq!(id.to_bytes(), saved.file_id, "{what}: {other:?}");
+            }
+        }
+    }
+}
+
+/// A conflict stays, as in stock jj, when what the mount shows for it is
+/// removed and put back between two snapshots, alone or with the directory
+/// above it. What the user put there instead wins, and so does a file that
+/// comes back only after a snapshot without it.
+#[test]
+fn test_conflict_removed_and_put_back_stays() {
+    for (_dir, store) in stores() {
+        for (what, described) in described_conflicts(&store) {
+            // `p/f` is a conflict between files.
+            let with_f = |content: &[u8]| {
+                let mut builder = MergedTreeBuilder::new(store.empty_merged_tree());
+                let path = RepoPath::from_internal_string("p/f").unwrap();
+                let tree = write_tree(&store, &[("p/f", Content::File(content))]);
+                builder.set_or_remove(
+                    path.to_owned(),
+                    value(&tree, "p/f").into_resolved().unwrap(),
+                );
+                builder.write_tree().block_on().unwrap()
+            };
+            let files_conflict = merged(&with_f(b"1\n"), &with_f(b"0\n"), &with_f(b"2\n"));
+            let mut builder = MergedTreeBuilder::new(described);
+            let path = RepoPath::from_internal_string("p/f").unwrap();
+            builder
+                .set_or_remove_merge(path.to_owned(), value(&files_conflict, "p/f"))
+                .unwrap();
+            let base = builder.write_tree().block_on().unwrap();
+            let back = |path: &str| changed(path, shown_kind(&base, path));
+            let gone = |path: &str| changed(path, deleted());
+            for entries in [
+                vec![gone("p"), back("p/d"), back("p/f"), back("p/k")],
+                vec![gone("p/d"), gone("p/f"), back("p/d"), back("p/f")],
+            ] {
+                let result = apply_flattened(&base, &entries);
+                assert_eq!(files(&result), ["p/d", "p/f", "p/k"], "{what}");
+                for path in ["p/d", "p/f", "p/k"] {
+                    assert_eq!(value(&result, path), value(&base, path), "{what}: {path}");
+                }
+            }
+
+            let new = || file(file_id(&store, b"new\n"));
+            let replaced = [gone("p"), changed("p/d", new()), changed("p/f", new())];
+            let result = apply_flattened(&base, &replaced);
+            assert_eq!(files(&result), ["p/d", "p/f"], "{what}");
+            for path in ["p/d", "p/f"] {
+                let expected = write_tree(&store, &[(path, Content::File(b"new\n"))]);
+                assert_eq!(
+                    value(&result, path),
+                    value(&expected, path),
+                    "{what}: {path}"
+                );
+            }
+
+            let without = apply_flattened(&base, &[gone("p/d"), gone("p/f")]);
+            assert_eq!(files(&without), ["p/k"], "{what}");
+            let result = apply(&without, &[back("p/d"), back("p/f")]).unwrap();
+            assert!(!result.has_conflict(), "{what}");
+            assert_eq!(files(&result), ["p/d", "p/f", "p/k"], "{what}");
+        }
+    }
+}
+
+/// Such a conflict is resolved by what replaces its description: another
+/// content, a symlink, a directory or nothing. A write at any depth below
+/// means that a directory took its place, whether jjfsd reports the removal
+/// of the file or not, and also where the snapshot moved the conflict.
+#[test]
+fn test_replacing_the_description_resolves_the_conflict() {
+    for (_dir, store) in stores() {
+        let new = || file(file_id(&store, b"new\n"));
+        let link = || {
+            Kind::Symlink(v1alpha::changed_entry::Symlink {
+                target: "x".to_owned(),
+            })
+        };
+        let moved = write_tree(&store, &[("in", Content::File(b"in\n"))]);
+        let moved = || tree(moved.tree_ids().as_resolved().unwrap().to_bytes());
+        for (what, base) in described_conflicts(&store) {
+            let move_p = [
+                changed("p", deleted()),
+                changed("q", shown_kind(&base, "p")),
+            ];
+            type Case<'a> = (Vec<v1alpha::ChangedEntry>, &'a [&'a str]);
+            let mut cases: Vec<Case> = vec![
+                (vec![changed("p/d", new())], &["p/d", "p/k"]),
+                (vec![changed("p/d", link())], &["p/d", "p/k"]),
+                (vec![changed("p/d", moved())], &["p/d/in", "p/k"]),
+                (vec![changed("p/d", deleted())], &["p/k"]),
+                (vec![changed("p", deleted())], &[]),
+                (vec![changed("p/d/left", new())], &["p/d/left", "p/k"]),
+                (vec![changed("p/d/a/b", link())], &["p/d/a/b", "p/k"]),
+                (vec![changed("p/d/a", moved())], &["p/d/a/in", "p/k"]),
+                (
+                    vec![changed("p/d", deleted()), changed("p/d/a/b", new())],
+                    &["p/d/a/b", "p/k"],
+                ),
+            ];
+            for path in ["q/d/n", "q/d/a/b"] {
+                let mut entries = move_p.to_vec();
+                entries.push(changed(path, new()));
+                let expected: &[&str] = if path == "q/d/n" {
+                    &["q/d/n", "q/k"]
+                } else {
+                    &["q/d/a/b", "q/k"]
+                };
+                cases.push((entries, expected));
+            }
+            for (entries, expected) in cases {
+                let result = apply_flattened(&base, &entries);
+                assert_eq!(files(&result), expected, "{what}: {entries:?}");
+                assert!(!result.has_conflict(), "{what}: {entries:?}");
+            }
+        }
+    }
+}
+
+/// A side that is a file doesn't make a path a file if a base of the
+/// conflict cancels it out: `a/d` is a directory here, which the mount shows,
+/// and a write below it keeps the files in it. So it does after `a` moved.
+#[test]
+fn test_write_below_a_directory_with_a_canceled_file_keeps_it() {
+    for (_dir, store) in stores() {
+        let side = |paths: &[&str]| {
+            let entries: Vec<_> = paths
+                .iter()
+                .map(|path| (*path, Content::File(path.as_bytes())))
+                .collect();
+            write_tree(&store, &entries)
+        };
+        // As written by a jj that didn't resolve what cancels out.
+        let base = MergedTree::merge_no_resolve(Merge::from_vec(vec![
+            (side(&["a/d", "o1"]), "1".to_owned()),
+            (side(&["a/d", "o2"]), "2".to_owned()),
+            (side(&["a/d/l", "o"]), "3".to_owned()),
+            (side(&["o"]), "4".to_owned()),
+            (side(&["a/d/r"]), "5".to_owned()),
+        ]));
+        assert!(
+            value(&base, "a/d")
+                .adds()
+                .flatten()
+                .any(|side| matches!(side, TreeValue::File { .. }))
+        );
+        assert!(files(&shown(&base)).contains(&"a/d/l".to_owned()));
+        let new = || file(file_id(&store, b"new\n"));
+        let result = apply_flattened(&base, &[changed("a/d/x/n", new())]);
+        let below = |tree: &MergedTree, dir: &str| {
+            let mut files = files(tree);
+            files.retain(|path| path.starts_with(dir));
+            files
+        };
+        assert_eq!(below(&result, "a/"), ["a/d/l", "a/d/r", "a/d/x/n"]);
+        let moved = [
+            changed("a", deleted()),
+            changed("b", shown_kind(&base, "a")),
+            changed("b/d/x/n", new()),
+        ];
+        let result = apply_flattened(&base, &moved);
+        assert_eq!(below(&result, "b/"), ["b/d/l", "b/d/r", "b/d/x/n"]);
+    }
+}
+
+/// A submodule isn't shown, but a conflict with one is, like the others.
+#[test]
+fn test_conflict_with_a_submodule_is_shown() {
+    let (_dir, store) = stores().remove(0);
+    let path = RepoPath::from_internal_string("d").unwrap();
+    let mut builder = MergedTreeBuilder::new(store.empty_merged_tree());
+    let id = jj_lib::backend::CommitId::new(vec![1; 20]);
+    builder.set_or_remove(path.to_owned(), Some(TreeValue::GitSubmodule(id)));
+    let submodule = builder.write_tree().block_on().unwrap();
+    let side = |content| write_tree(&store, &[("d/keep", Content::File(content))]);
+    let base = merged(&submodule, &side(b"1\n"), &side(b"2\n"));
+    assert!(matches!(
+        value(&shown(&base), "d").as_resolved(),
+        Some(Some(TreeValue::File { .. }))
+    ));
+    let result = apply_flattened(&base, &[changed("n", file(file_id(&store, b"n\n")))]);
+    assert_eq!(value(&result, "d"), value(&base, "d"));
 }
 
 /// A file id of the wrong length is refused; on the Git backend it reached
