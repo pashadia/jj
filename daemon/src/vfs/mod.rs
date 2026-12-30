@@ -109,6 +109,9 @@ pub(crate) struct VfsState {
     /// The `ListWorkspaces` loads that may run at once, across calls. A load
     /// holds its slot until it ends, also after its call has answered.
     pub(crate) list_workspaces_slots: objects::LoadSlots,
+    /// How long a query or transaction waits for the command lock, if not
+    /// `service::COMMAND_LOCK_WAIT`. Set by tests.
+    pub(crate) command_lock_wait: Mutex<Option<command_lock::Wait>>,
     /// The environment jj-daemon resolves configuration with for its own
     /// work in VFS workspaces (loading stores; later, snapshots that jjfsd
     /// asks for). It starts as jj-daemon's own environment and follows the
@@ -616,6 +619,22 @@ pub(crate) fn command_lock(daemon: &Daemon, invocation: &Invocation) -> Option<A
             .vfs
             .command_lock_of(&flow::key_of_invocation(invocation))
     })
+}
+
+/// The error of a take of workspace `key`'s command lock that gave up after
+/// `waited`, with `hint` on what to do.
+pub(crate) fn busy(key: &WorkspaceKey, waited: std::time::Duration, hint: &str) -> DaemonError {
+    DaemonError {
+        hints: vec![hint.to_owned()],
+        ..DaemonError::precondition(
+            "VFS_BUSY",
+            format!(
+                "Waited {waited:?} for the commands and snapshots before it in workspace {} of \
+                 repository {} to finish",
+                key.1, key.0
+            ),
+        )
+    }
 }
 
 /// Takes a command lock, waiting as long as it takes.

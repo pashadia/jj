@@ -63,6 +63,7 @@ use tonic::Status;
 
 use super::HeldNotices;
 use super::WorkspaceKey;
+use super::command_lock::Wait;
 use super::control::ControlFailure;
 use super::flatten::flatten;
 use super::flow;
@@ -302,16 +303,12 @@ fn fetch_as(
     let lock = daemon.vfs.command_lock_of(key);
     let _command = daemon
         .stats
-        .lock_command_within(&lock, lock_wait, &|| false)
-        .map_err(|_| DaemonError {
-            hints: vec!["Run `jj workspace fetch` again once they finish.".to_owned()],
-            ..DaemonError::precondition(
-                "VFS_BUSY",
-                format!(
-                    "Waited {lock_wait:?} for the commands and snapshots before it in workspace \
-                     {} of repository {} to finish",
-                    key.1, key.0
-                ),
+        .lock_command_within(&lock, Wait::fixed(lock_wait), &|| false)
+        .map_err(|_| {
+            super::busy(
+                key,
+                lock_wait,
+                "Run `jj workspace fetch` again once they finish.",
             )
         })?;
     let cached = daemon.workspaces.get(invocation)?;
