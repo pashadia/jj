@@ -279,15 +279,19 @@ async fn test_read_op_heads_of_a_frozen_server_gives_up() {
     on.fake.hang.store(true, Ordering::SeqCst);
     let config = on.config.clone();
 
-    let read = tokio::task::spawn_blocking(move || {
-        crate::server::read_op_heads(&config, super::HEAD_READ_TIMEOUT)
-    });
+    // A short deadline, not HEAD_READ_TIMEOUT: the test checks that the read
+    // gives up at the deadline it is given. It also covers the connection, so
+    // it leaves room for a slow start on a loaded machine.
+    let deadline = Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    let read = tokio::task::spawn_blocking(move || crate::server::read_op_heads(&config, deadline));
 
-    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    let read = tokio::time::timeout(Duration::from_secs(10), read).await;
     assert!(
-        read.expect("the read returns within 30 s")
+        read.expect("the read returns within 10 s")
             .unwrap()
             .is_err()
     );
+    assert!(started.elapsed() >= deadline, "{:?}", started.elapsed());
     assert_eq!(on.fake.get_op_heads.load(Ordering::SeqCst), 1);
 }
