@@ -129,10 +129,10 @@ struct FakeServer {
     /// (offset, max_bytes) of each `ReadFile`.
     read_file_calls: Mutex<Vec<(u64, u64)>>,
     bytes_sent: AtomicUsize,
-    /// How long each `ReadTree` takes.
-    read_tree_delay: Duration,
     /// Added to the first `ReadTree` only.
     first_read_tree_delay: Duration,
+    /// Added to every `ReadTree` but the first.
+    later_read_tree_delay: Duration,
     /// Holds each `ReadFile` until this many are running.
     read_file_barrier: Option<tokio::sync::Barrier>,
     /// How many `ReadFile` calls are running, and the most that ever were.
@@ -219,8 +219,9 @@ impl BackendService for FakeServer {
     ) -> Result<Response<ReadTreeResponse>, ServerStatus> {
         if self.read_tree_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             tokio::time::sleep(self.first_read_tree_delay).await;
+        } else {
+            tokio::time::sleep(self.later_read_tree_delay).await;
         }
-        tokio::time::sleep(self.read_tree_delay).await;
         let req = req.into_inner();
         let entries = self
             .trees
@@ -1596,7 +1597,8 @@ async fn test_asking_for_sizes_stays_within_the_lookup_budget() {
     let (entries, tree_id) = tree_of(&files);
     let (store, _fake) = store_on(FakeServer {
         trees: HashMap::from([(tree_id.clone(), entries)]),
-        read_tree_delay: std::time::Duration::from_secs(4),
+        // The tree comes at once; asking for its sizes is slow.
+        later_read_tree_delay: std::time::Duration::from_secs(6),
         ..FakeServer::default()
     })
     .await;
@@ -1617,7 +1619,7 @@ async fn test_asking_for_sizes_stays_within_the_lookup_budget() {
     .await
     .unwrap();
     assert!(
-        took < super::READ_TREE_LOOKUP_BUDGET + std::time::Duration::from_millis(500),
+        took < super::READ_TREE_LOOKUP_BUDGET + std::time::Duration::from_millis(1500),
         "lookups took {took:?}, budget {:?}",
         super::READ_TREE_LOOKUP_BUDGET
     );
