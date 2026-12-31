@@ -3098,14 +3098,26 @@ fn test_commands_without_a_repository_need_no_jj_daemon() {
     assert!(written.contains("color = \"never\""), "{path}: {written}");
     // The repository's and the workspace's config are in jj-daemon's
     // repository, and the user's config is listed with them: jj-daemon
-    // answers these.
-    for args in [
+    // answers these. Each waits out jj's 3 s for jj-daemon to listen, so
+    // they run at once.
+    let commands = [
         &["config", "set", "--repo", "ui.color", "never"][..],
         &["config", "path", "--workspace"][..],
         &["config", "list"][..],
         &["config", "get", "ui.color"][..],
-    ] {
-        let output = client.run_jj(args);
+    ]
+    .map(|args| {
+        let mut cmd = contract.daemon_env.new_jj_cmd();
+        cmd.current_dir(client.root()).args(args);
+        (args, cmd)
+    });
+    let outputs = std::thread::scope(|scope| {
+        commands
+            .map(|(args, mut cmd)| (args, scope.spawn(move || cmd.output().unwrap())))
+            .map(|(args, run)| (args, run.join().unwrap()))
+    });
+    for (args, output) in outputs {
+        let output = contract.daemon_env.command_output(output);
         assert!(
             output
                 .stderr

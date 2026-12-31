@@ -300,6 +300,16 @@ impl TestEnvironment {
         edit_script
     }
 
+    /// The normalized output of a `jj` command from [`Self::new_jj_cmd`].
+    #[must_use]
+    pub fn command_output(&self, output: std::process::Output) -> CommandOutput {
+        CommandOutput {
+            stdout: self.normalize_output(String::from_utf8(output.stdout).unwrap()),
+            stderr: self.normalize_output(String::from_utf8(output.stderr).unwrap()),
+            status: output.status,
+        }
+    }
+
     #[must_use]
     fn normalize_output(&self, raw: String) -> CommandOutputString {
         let mut normalized = raw.replace("jj.exe", "jj");
@@ -367,11 +377,7 @@ impl TestWorkDir<'_> {
         let env = &self.env;
         let mut cmd = env.new_jj_cmd();
         let output = configure(cmd.current_dir(&self.root)).output().unwrap();
-        CommandOutput {
-            stdout: env.normalize_output(String::from_utf8(output.stdout).unwrap()),
-            stderr: env.normalize_output(String::from_utf8(output.stderr).unwrap()),
-            status: output.status,
-        }
+        env.command_output(output)
     }
 
     /// Reads the current operation id without resolving divergence nor

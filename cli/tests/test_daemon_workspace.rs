@@ -15,6 +15,7 @@
 //! How jj detects jj-daemon workspaces. Talking to jj-daemon is tested in
 //! jj-cli-lib.
 
+use crate::common::CommandOutput;
 use crate::common::TestEnvironment;
 use crate::common::TestWorkDir;
 
@@ -113,8 +114,16 @@ fn test_daemon_workspace_not_running() {
     [EOF]
     [exit status: 1]
     "#);
+}
 
-    // Found from a subdirectory and through -R, as stock jj finds workspaces.
+// Found from a subdirectory and through -R, as stock jj finds workspaces.
+
+#[test]
+fn test_daemon_workspace_not_running_from_a_subdirectory() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+
     let sub_dir = work_dir.create_dir_all("sub");
     let output = sub_dir.run_jj(["status"]);
     insta::assert_snapshot!(output.normalize_stderr_with(|s| s.lines().next().unwrap().to_owned()), @r"
@@ -122,13 +131,29 @@ fn test_daemon_workspace_not_running() {
     Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)[EOF]
     [exit status: 1]
     ");
+}
+
+#[test]
+fn test_daemon_workspace_not_running_through_repository_flag() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+
     let output = test_env.run_jj_in(".", ["status", "-R", "ws"]);
     insta::assert_snapshot!(output.normalize_stderr_with(|s| s.lines().next().unwrap().to_owned()), @r"
     ------- stderr -------
     Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)[EOF]
     [exit status: 1]
     ");
-    // --vfs is accepted in a jj-daemon workspace.
+}
+
+/// --vfs is accepted in a jj-daemon workspace.
+#[test]
+fn test_daemon_workspace_not_running_with_vfs() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+
     let output = work_dir.run_jj(["--vfs", "status"]);
     insta::assert_snapshot!(output.normalize_stderr_with(|s| s.lines().next().unwrap().to_owned()), @r"
     ------- stderr -------
@@ -137,9 +162,33 @@ fn test_daemon_workspace_not_running() {
     ");
 }
 
+/// The request lines of what `jj status` in `work_dir` exported to a
+/// collector of its own, with `OTEL_TRACES_SAMPLER=parentbased_always_off`
+/// (the sampler jj-daemon and jjfsd get) and `traceparent`, by the time jj
+/// exited.
+#[cfg(feature = "otel")]
+fn exported_status_traces(work_dir: &TestWorkDir, traceparent: Option<&str>) -> Vec<String> {
+    let (endpoint, exports) = fake_collector();
+    let output = work_dir.run_jj_with(|cmd| {
+        cmd.arg("status")
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint)
+            .env("OTEL_TRACES_SAMPLER", "parentbased_always_off");
+        if let Some(traceparent) = traceparent {
+            cmd.env("TRACEPARENT", traceparent);
+        }
+        cmd
+    });
+    // jj-daemon isn't running; the command's span is exported anyway, by
+    // the time jj exits.
+    assert_eq!(output.status.code(), Some(1), "{output}");
+    exports
+        .try_iter()
+        .map(|(request_line, _)| request_line)
+        .collect()
+}
+
 /// jj starts a trace for each command also with the sampler that jj-daemon
-/// and jjfsd get, `parentbased_always_off`, but exports nothing for a command
-/// whose `TRACEPARENT` is not sampled.
+/// and jjfsd get, `parentbased_always_off`.
 #[cfg(feature = "otel")]
 #[test]
 fn test_daemon_workspace_command_is_traced_whatever_the_sampler() {
@@ -147,36 +196,27 @@ fn test_daemon_workspace_command_is_traced_whatever_the_sampler() {
     let work_dir = test_env.work_dir("ws");
     write_daemon_workspace(&work_dir, Some(IDENTITY), true);
 
-    let (endpoint, exports) = fake_collector();
-    let status = |traceparent: Option<&str>| {
-        let output = work_dir.run_jj_with(|cmd| {
-            cmd.arg("status")
-                .env("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint)
-                .env("OTEL_TRACES_SAMPLER", "parentbased_always_off");
-            if let Some(traceparent) = traceparent {
-                cmd.env("TRACEPARENT", traceparent);
-            }
-            cmd
-        });
-        // jj-daemon isn't running; the command's span is exported anyway, by
-        // the time jj exits.
-        assert_eq!(output.status.code(), Some(1), "{output}");
-        exports
-            .try_iter()
-            .map(|(request_line, _)| request_line)
-            .collect::<Vec<_>>()
-    };
-
     // jj drops the span if the collector takes longer than half a second,
     // which can happen on a loaded machine: try a few times.
-    let exported = (0..5).map(|_| status(None)).find(|lines| !lines.is_empty());
+    let exported = (0..5)
+        .map(|_| exported_status_traces(&work_dir, None))
+        .find(|lines| !lines.is_empty());
     assert_eq!(exported.unwrap(), ["POST /v1/traces HTTP/1.1"]);
-    assert_eq!(
-        status(Some(
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
-        )),
-        Vec::<String>::new()
+}
+
+/// jj exports nothing for a command whose `TRACEPARENT` is not sampled.
+#[cfg(feature = "otel")]
+#[test]
+fn test_daemon_workspace_command_with_unsampled_parent_is_not_exported() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+
+    let exported = exported_status_traces(
+        &work_dir,
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"),
     );
+    assert_eq!(exported, Vec::<String>::new());
 }
 
 /// A collector that takes the connection and never answers holds jj up for
@@ -184,13 +224,12 @@ fn test_daemon_workspace_command_is_traced_whatever_the_sampler() {
 #[cfg(feature = "otel")]
 #[test]
 fn test_daemon_workspace_stalled_collector_does_not_hold_up_jj() {
-    let test_env = TestEnvironment::default();
-    let work_dir = test_env.work_dir("ws");
-    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
-
-    // The kernel accepts connections into the backlog; nobody reads them.
-    let collector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let run = |endpoint: &str| {
+    /// How long `jj status` takes in a workspace of its own whose jj-daemon
+    /// isn't running, exporting to `endpoint`.
+    fn status_time(endpoint: &str) -> std::time::Duration {
+        let test_env = TestEnvironment::default();
+        let work_dir = test_env.work_dir("ws");
+        write_daemon_workspace(&work_dir, Some(IDENTITY), true);
         let start = std::time::Instant::now();
         let output = work_dir.run_jj_with(|cmd| {
             cmd.arg("status")
@@ -198,9 +237,17 @@ fn test_daemon_workspace_stalled_collector_does_not_hold_up_jj() {
         });
         assert_eq!(output.status.code(), Some(1), "{output}");
         start.elapsed()
-    };
-    let without = run("");
-    let with = run(&format!("http://{}", collector.local_addr().unwrap()));
+    }
+
+    // The kernel accepts connections into the backlog; nobody reads them.
+    let collector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stalled = format!("http://{}", collector.local_addr().unwrap());
+    // Each run waits out jj's 3 s for jj-daemon to listen: run both at once.
+    let (without, with) = std::thread::scope(|scope| {
+        let without = scope.spawn(|| status_time(""));
+        let with = status_time(&stalled);
+        (without.join().unwrap(), with)
+    });
     // Well over 0.5 s for a loaded machine, well under 5 s.
     assert!(
         with < without + std::time::Duration::from_secs(3),
@@ -275,28 +322,14 @@ fn test_daemon_workspace_fetch_not_running_fails_fast() {
     );
 }
 
-/// With jj-daemon down, jj fails after about 3 s with the error above, both
-/// when the socket is gone and when a stale socket refuses connections: a
-/// jj-daemon that is restarting gets that long to listen again, not the 5 s
-/// that one restarting during a command gets.
-#[test]
-fn test_daemon_workspace_not_running_fails_fast() {
-    let test_env = TestEnvironment::default();
-    let work_dir = test_env.work_dir("ws");
-    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
-    let first_line = |output: crate::common::CommandOutput| {
-        output.normalize_stderr_with(|s| s.lines().take(2).collect::<Vec<_>>().join("\n"))
-    };
-
+/// Runs `jj status` in `work_dir`, and checks that it failed after about
+/// 3 s: a jj-daemon that is restarting gets that long to listen again, not
+/// the 5 s that one restarting during a command gets.
+#[must_use]
+fn status_failing_fast(work_dir: &TestWorkDir) -> CommandOutput {
     let start = std::time::Instant::now();
     let output = work_dir.run_jj(["status"]);
     let elapsed = start.elapsed();
-    insta::assert_snapshot!(first_line(output), @r"
-    ------- stderr -------
-    Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)
-    Caused by: No such file or directory (os error 2)[EOF]
-    [exit status: 1]
-    ");
     assert!(
         elapsed >= std::time::Duration::from_millis(2900),
         "took {elapsed:?}"
@@ -305,6 +338,30 @@ fn test_daemon_workspace_not_running_fails_fast() {
         elapsed < std::time::Duration::from_secs(5),
         "took {elapsed:?}"
     );
+    output.normalize_stderr_with(|s| s.lines().take(2).collect::<Vec<_>>().join("\n"))
+}
+
+/// With jj-daemon down, jj fails after about 3 s with the error above.
+#[test]
+fn test_daemon_workspace_not_running_fails_fast() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
+
+    insta::assert_snapshot!(status_failing_fast(&work_dir), @r"
+    ------- stderr -------
+    Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)
+    Caused by: No such file or directory (os error 2)[EOF]
+    [exit status: 1]
+    ");
+}
+
+/// Likewise when a stale socket refuses connections.
+#[test]
+fn test_daemon_workspace_stale_socket_fails_fast() {
+    let test_env = TestEnvironment::default();
+    let work_dir = test_env.work_dir("ws");
+    write_daemon_workspace(&work_dir, Some(IDENTITY), true);
 
     // A jj-daemon that was killed leaves its socket behind.
     let run_dir = test_env.env_root().join("run/jj-daemon");
@@ -315,21 +372,10 @@ fn test_daemon_workspace_not_running_fails_fast() {
     )
     .unwrap();
     drop(std::os::unix::net::UnixListener::bind(run_dir.join("daemon.sock")).unwrap());
-    let start = std::time::Instant::now();
-    let output = work_dir.run_jj(["status"]);
-    let elapsed = start.elapsed();
-    insta::assert_snapshot!(first_line(output), @r"
+    insta::assert_snapshot!(status_failing_fast(&work_dir), @r"
     ------- stderr -------
     Error: jj-daemon is not running (nothing listens on $TEST_ENV/ws/.jj/daemon.sock)
     Caused by: Connection refused (os error 111)[EOF]
     [exit status: 1]
     ");
-    assert!(
-        elapsed >= std::time::Duration::from_millis(2900),
-        "took {elapsed:?}"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "took {elapsed:?}"
-    );
 }
