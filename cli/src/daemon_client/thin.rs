@@ -1032,32 +1032,36 @@ async fn print_version(
     app.try_get_matches_from_mut(words)
         .map_err(CommandError::from)?;
     write!(ui.stdout(), "{}", app.render_version()).map_err(internal_error)?;
-    let compatibility = async {
-        Client::connect(&workspace.socket)
-            .await?
-            .compatibility()
-            .await
-    };
+    match daemon_version(&workspace.socket).await {
+        Ok((line, warning)) => {
+            writeln!(ui.stdout(), "{line}").map_err(internal_error)?;
+            if let Some(warning) = warning {
+                writeln!(ui.warning_default(), "{warning}").map_err(internal_error)?;
+            }
+        }
+        Err(warning) => writeln!(ui.warning_default(), "{warning}").map_err(internal_error)?,
+    }
+    Ok(())
+}
+
+/// What `jj version` prints after jj's own line, from jj-daemon at `socket`:
+/// jj-daemon's line and a warning if it speaks another major protocol
+/// version, or only a warning if it doesn't answer.
+async fn daemon_version(socket: &Path) -> Result<(String, Option<String>), String> {
+    let compatibility = async { Client::connect(socket).await?.compatibility().await };
     match compatibility.await {
         Ok(compatibility) => {
-            writeln!(
-                ui.stdout(),
+            let line = format!(
                 "jj-daemon {} (protocol {})",
-                compatibility.jj_version,
-                compatibility.protocol_version
-            )
-            .map_err(internal_error)?;
+                compatibility.jj_version, compatibility.protocol_version
+            );
             // The case where the user most needs both versions.
-            if let Err(err) = jj_cli_lib::check_compatibility_response(&compatibility) {
-                writeln!(ui.warning_default(), "{err}").map_err(internal_error)?;
-            }
-            Ok(())
+            let warning = jj_cli_lib::check_compatibility_response(&compatibility)
+                .err()
+                .map(|err| err.to_string());
+            Ok((line, warning))
         }
-        Err(err) => writeln!(
-            ui.warning_default(),
-            "Couldn't get jj-daemon's version: {err}"
-        )
-        .map_err(internal_error),
+        Err(err) => Err(format!("Couldn't get jj-daemon's version: {err}")),
     }
 }
 
@@ -1954,6 +1958,38 @@ mod tests {
         assert_eq!(limit(&["log", "-n", "0"]), (Some(1), false));
         assert_eq!(limit(&["log", "-n", "3"]), (Some(3), true));
         assert_eq!(limit(&["log"]), (None, true));
+    }
+
+    /// Something that takes the connection and never answers, like a stopped
+    /// jj-daemon: `jj version` gives up on it once the answer timeout has
+    /// passed, and says so.
+    #[tokio::test(start_paused = true)]
+    async fn test_version_of_a_hung_jj_daemon() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let socket = temp_dir.path().join("run/jj-daemon/daemon.sock");
+        jj_daemon_api::endpoint::prepare(&socket).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.push(stream);
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let version = daemon_version(&socket).await;
+        let elapsed = start.elapsed();
+        assert!(elapsed >= jj_cli_lib::ANSWER_TIMEOUT, "{elapsed:?}");
+        assert!(
+            elapsed < jj_cli_lib::ANSWER_TIMEOUT + Duration::from_millis(100),
+            "{elapsed:?}"
+        );
+        assert_eq!(
+            version,
+            Err(
+                "Couldn't get jj-daemon's version: jj-daemon didn't answer within 10 seconds"
+                    .to_owned()
+            )
+        );
     }
 
     #[tokio::test(start_paused = true)]
