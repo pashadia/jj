@@ -3592,13 +3592,41 @@ fn test_config_errors_while_serving() {
     // jj-daemon loads the client's workspace on its first command and keeps
     // it: load it with plain settings first.
     contract.run(&["log"]);
-    let commands: [&[&str]; 6] = [
+    let commands: [&[&str]; 14] = [
         &["--config", "revsets.log=1", "log"],
         &["--config", "templates.log=1", "log"],
         &["--config", "ui.graph.style=\"nosuch\"", "log"],
         &["--config", "revset-aliases=1", "log"],
         &["--config", "templates.op_log=1", "op", "log"],
         &["--config", "templates.log_node=1", "log"],
+        &["--config", "ui.log-word-wrap=\"x\"", "log"],
+        &["--config", "ui.log-word-wrap=\"x\"", "log", "--no-graph"],
+        &["--config", "ui.log-word-wrap=\"x\"", "op", "log"],
+        // With a bad template too: stock jj reports the word-wrap setting.
+        &[
+            "--config",
+            "templates.log=1",
+            "--config",
+            "ui.log-word-wrap=\"x\"",
+            "log",
+        ],
+        &[
+            "--config",
+            "templates.op_log=1",
+            "--config",
+            "ui.log-word-wrap=\"x\"",
+            "op",
+            "log",
+        ],
+        &["--config", "ui.log-synthetic-elided-nodes=\"x\"", "log"],
+        &["--config", "ui.graph.style=\"nosuch\"", "log", "--no-graph"],
+        &[
+            "--config",
+            "ui.graph.style=\"nosuch\"",
+            "op",
+            "log",
+            "--no-graph",
+        ],
     ];
     for args in commands {
         let output = contract.run(args).to_string();

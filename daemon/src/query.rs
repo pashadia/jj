@@ -208,6 +208,12 @@ pub fn render_log(
         revsets.parse_union(&args.revisions)?
     };
     let ids = revsets.evaluate_expression(repo.as_ref(), expression.clone())?;
+    // Read before the templates, and with `--no-graph` too, as stock jj does.
+    let graph_style = GraphStyle::from_settings(settings).map_err(DaemonError::config)?;
+    let use_elided_nodes = settings
+        .get_bool("ui.log-synthetic-elided-nodes")
+        .map_err(DaemonError::config)?;
+    let with_content_format = LogContentFormat::new(&ui, settings).map_err(DaemonError::config)?;
     let templates = Templates::new(repo, revsets, config)?;
     let template_text = match &args.template {
         Some(text) => text.clone(),
@@ -217,8 +223,6 @@ pub fn render_log(
     };
     let template = templates.commit_template(&template_text, &["log", "commit"])?;
     let store = repo.store();
-    let with_content_format =
-        LogContentFormat::new(&ui, settings).map_err(DaemonError::internal)?;
     let mut out: Vec<u8> = Vec::new();
     if args.no_graph {
         let mut ids = ids;
@@ -246,10 +250,6 @@ pub fn render_log(
             .get_string("templates.log_node")
             .map_err(DaemonError::config)?,
     )?;
-    let graph_style = GraphStyle::from_settings(settings).map_err(DaemonError::config)?;
-    let use_elided_nodes = settings
-        .get_bool("ui.log-synthetic-elided-nodes")
-        .unwrap_or(true);
     // Evaluate the graph with jj's prioritisation, like cmd_log.
     let id_prefix_context = revsets.env().new_id_prefix_context();
     let symbol_resolver = jj_lib::revset::SymbolResolver::new(
@@ -656,6 +656,9 @@ pub fn render_op_log(
                     .labeled(labels.iter().copied()),
             )
         };
+    // Read before the templates, and with `--no-graph` too, as stock jj does.
+    let graph_style = GraphStyle::from_settings(settings).map_err(DaemonError::config)?;
+    let with_content_format = LogContentFormat::new(&ui, settings).map_err(DaemonError::config)?;
     let text = match template_text {
         Some(text) => text.to_owned(),
         None => settings
@@ -667,8 +670,6 @@ pub fn render_op_log(
         .get_string("templates.op_log_node")
         .map_err(DaemonError::config)?;
     let node_template = parse(&node_text, &["op_log", "operation", "node"])?;
-    let with_content_format =
-        LogContentFormat::new(&ui, settings).map_err(DaemonError::internal)?;
     let ops: Vec<Operation> =
         jj_lib::op_walk::walk_ancestors(std::slice::from_ref(repo.operation()))
             .take(limit.unwrap_or(usize::MAX))
@@ -687,7 +688,6 @@ pub fn render_op_log(
         drop(formatter);
         return Ok(out);
     }
-    let graph_style = GraphStyle::from_settings(settings).map_err(DaemonError::config)?;
     let mut graph = get_graphlog(&ui, graph_style, formatter.as_mut());
     for op in &ops {
         let edges: Vec<GraphEdge<jj_lib::op_store::OperationId>> = op
@@ -827,7 +827,7 @@ pub fn render_conflict_report(
         let hints = invocation
             .settings
             .get_bool("hints.resolving-conflicts")
-            .map_err(DaemonError::internal)?;
+            .map_err(DaemonError::config)?;
         if hints {
             let only_one = added.len() == 1;
             let roots = get_commits(
@@ -1269,6 +1269,87 @@ mod tests {
                 .as_deref()
                 .map(|source| source as &(dyn std::error::Error + 'static))
         }
+    }
+
+    /// A wrongly typed `hints.resolving-conflicts`, read when an operation
+    /// made new conflicts, is a config error, not an internal one. (The
+    /// report comes after the operation is published.)
+    #[test]
+    fn test_wrongly_typed_conflict_hint_setting_is_a_config_error() {
+        use crate::vfs::testutil::Content;
+        use crate::vfs::testutil::write_tree;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = crate::vfs::testutil::settings().config().clone();
+        config.extend_layers(jj_cli::config::default_config_layers());
+        config.add_layer(
+            ConfigLayer::parse(
+                ConfigSource::CommandArg,
+                "hints.resolving-conflicts = \"x\"",
+            )
+            .unwrap(),
+        );
+        let settings =
+            jj_lib::settings::UserSettings::from_config_and_home_dir(config.clone(), None).unwrap();
+        let (workspace, repo) = jj_lib::workspace::Workspace::init_simple(
+            &settings,
+            temp_dir.path(),
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+        )
+        .block_on()
+        .unwrap();
+        let store = repo.store().clone();
+        let tree = |content: &[u8]| {
+            write_tree(&store, &[("a.txt", Content::File(content))])
+                .tree_ids()
+                .as_resolved()
+                .unwrap()
+                .clone()
+        };
+        let conflicted = jj_lib::merged_tree::MergedTree::new(
+            store.clone(),
+            jj_lib::merge::Merge::from_vec(vec![
+                tree(b"left\n"),
+                tree(b"base\n"),
+                tree(b"right\n"),
+            ]),
+            jj_lib::conflict_labels::ConflictLabels::unlabeled(),
+        );
+        let mut tx = repo.start_transaction();
+        tx.repo_mut()
+            .new_commit(vec![store.root_commit_id().clone()], conflicted)
+            .write()
+            .block_on()
+            .unwrap();
+        let new_repo = tx.commit("conflict").block_on().unwrap();
+        let invocation = crate::invocation::Invocation {
+            workspace: v1alpha::WorkspaceRef::default(),
+            cwd: temp_dir.path().to_owned(),
+            workspace_root: temp_dir.path().to_owned(),
+            config,
+            settings,
+            at_operation: None,
+            attributes: vec![],
+            environment: vec![],
+            created: std::time::Instant::now(),
+            vfs: false,
+        };
+        let revsets = crate::engine::Revsets::new(&workspace, &invocation).unwrap();
+        let render = Render {
+            color: "never",
+            width: 0,
+        };
+        let err = render_conflict_report(
+            &repo,
+            &new_repo,
+            &revsets,
+            &invocation,
+            &render,
+            None,
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, jj_daemon_api::reason::CONFIG, "{err:?}");
     }
 
     /// Each diagnostic becomes a warning with the context, then its error
