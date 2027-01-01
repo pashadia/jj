@@ -119,10 +119,11 @@ pub(super) fn store_of(
 ///
 /// With `heads_by`, it starts no load after that time (`DEADLINE_EXCEEDED`),
 /// and in jj-server its reads of the operation heads end by then
-/// (`SERVER_UNAVAILABLE`, see `server::heads_read_by`). The rest of the load
-/// (a merge of divergent heads, the view read, index build, commit read and
-/// flatten) keeps its own bounds (see `engine::load_at_head`), so a slow
-/// merge isn't cut off.
+/// (`SERVER_UNAVAILABLE`, see `server::heads_read_by`), and so does its
+/// read of the view. A merge of divergent heads that this load runs keeps
+/// the load's own deadline (see `engine::load_with`), so a slow merge isn't
+/// cut off, nor the view read after it; the index build after the final
+/// view read, the commit read and the flatten have no deadline.
 fn workspace_info(
     daemon: &Daemon,
     entry: &registry::Entry,
@@ -150,6 +151,7 @@ fn workspace_info(
                 &repo_loader,
                 &loaded.workspace_name,
                 crate::server::SERVER_CALL_TIMEOUT,
+                heads_by,
             )
         })
         .map_err(Status::from)?;

@@ -2286,7 +2286,7 @@ fn reload_head(
     repo_loader: &jj_lib::repo::RepoLoader,
     name: &WorkspaceName,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
-    crate::engine::load_at_head(repo_loader, name, crate::server::SERVER_CALL_TIMEOUT)
+    crate::engine::load_at_head(repo_loader, name, crate::server::SERVER_CALL_TIMEOUT, None)
 }
 
 /// Records the writes of a snapshot (`result`) and brings the working copy

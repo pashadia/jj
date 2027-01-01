@@ -366,8 +366,18 @@ pub(crate) fn read_within<T>(
     timeout: Duration,
     read: impl Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
 ) -> Result<T, DaemonError> {
+    read_by(loader, std::time::Instant::now() + timeout, read)
+}
+
+/// As [`read_within`], until `deadline`; a read that runs out says how long
+/// it had (see [`budget_until`]).
+pub(crate) fn read_by<T>(
+    loader: &RepoLoader,
+    deadline: std::time::Instant,
+    read: impl Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
+) -> Result<T, DaemonError> {
     let on_server = is_on_server(loader);
-    within(on_server, timeout, read)
+    within_until(on_server, deadline, budget_until(deadline), read)
         .block_on()
         .map_err(|err| load_error(&*err, on_server))
 }
@@ -977,9 +987,11 @@ fn is_published_within(repo_loader: &RepoLoader, id: &OperationId, timeout: Dura
 /// fails with [`NoAnswer`], which [`server_error`] and [`load_error`] take
 /// for a jj-server that can't be reached; it is dropped then (an RPC that
 /// the client library started for it may run on until its own end). A read
-/// changes nothing; a load's merge of divergent heads, which writes, leaves
-/// at most objects that no operation refers to, or heads that jj-server
-/// moved, which the next load reads.
+/// changes nothing. A load's merge of divergent heads writes: cut, it can
+/// leave objects that no operation refers to, a publish request already
+/// sent that still moves the heads (the next load reads them), and a
+/// publish that the client library doesn't record as failed. The deadline is cooperative: `read`
+/// is dropped only when it waits, not during work between two waits.
 ///
 /// `read` runs on the caller's thread; the timer runs on jj-server's client
 /// runtime, as the caller may have no Tokio runtime, and ends at `timeout`
@@ -996,6 +1008,14 @@ pub(crate) async fn within<T>(
         read,
     )
     .await
+}
+
+/// The time left until `deadline`, to the millisecond and at least 1 ms,
+/// which a read that runs out of it reports.
+fn budget_until(deadline: std::time::Instant) -> Duration {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let millis = u64::try_from((left.as_micros() + 500) / 1000).unwrap_or(u64::MAX);
+    Duration::from_millis(millis.max(1))
 }
 
 /// As [`within`], until `deadline`, failing with [`NoAnswer`] naming
@@ -1029,7 +1049,8 @@ async fn within_until<T>(
 
 /// `loader`, whose reads of the operation heads from jj-server (before and
 /// after a load takes the heads lock) end by `deadline` with [`NoAnswer`].
-/// A merge and its publish keep their own bounds. A loader of a local
+/// A merge and its publish keep the load's own deadline (see
+/// `engine::load_with`). A loader of a local
 /// repository is returned as it is.
 pub(crate) fn heads_read_by(loader: &RepoLoader, deadline: std::time::Instant) -> RepoLoader {
     if !is_on_server(loader) {
@@ -1077,10 +1098,7 @@ impl OpHeadsStore for HeadsReadBy {
     }
 
     async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
-        let timeout = self
-            .deadline
-            .saturating_duration_since(std::time::Instant::now());
-        within_until(true, self.deadline, timeout, async {
+        within_until(true, self.deadline, budget_until(self.deadline), async {
             Ok(self.inner.get_op_heads().await)
         })
         .await
