@@ -90,7 +90,7 @@ pub const WORKSPACE_MOVED_ON_SERVER: &str = jj_daemon_api::reason::WORKSPACE_MOV
 pub const WRITES_NOT_ON_SERVER: &str = "WRITES_NOT_ON_SERVER";
 
 /// The error of a call to jj-server: `SERVER_UNAVAILABLE` (code
-/// `UNAVAILABLE`) when jj-server couldn't be reached (see [`unreachable`]),
+/// `UNAVAILABLE`) when jj-server couldn't be reached (see [`lost_server`]),
 /// or when nothing in the error says why and the call ran out of its
 /// deadline (`timed_out`), so that a client may run the request again once
 /// it is back; an internal error otherwise. In a transaction that was
@@ -103,7 +103,7 @@ pub(crate) fn server_error(
     if let Some(refused) = DaemonError::auth_refused(err) {
         return refused;
     }
-    if !unreachable(err).unwrap_or(timed_out) {
+    if !lost_server(err).unwrap_or(timed_out) {
         return DaemonError::internal(err);
     }
     unavailable_error(err)
@@ -124,64 +124,47 @@ fn unavailable_error(err: &(dyn std::error::Error + 'static)) -> DaemonError {
     daemon_err
 }
 
-/// Whether the first cause of `err` (itself included) that says anything
-/// says that jj-server couldn't be reached, the connection broke, or a
-/// deadline passed. `None` if no cause says: plain text, such as the
-/// client library's own deadline.
+/// Whether `err`, from a call to jj-server, says that jj-server couldn't be
+/// reached, the connection broke, or a deadline passed: the first of its
+/// causes (itself included) that says anything. `None` if none says: plain
+/// text, such as a claim's own deadline.
 ///
-/// * A status `UNAVAILABLE` or `DEADLINE_EXCEEDED` says yes; any other
-///   status is jj-server's definite answer, and says no.
-/// * An I/O error (refused or reset connection, connect timeout, failed
-///   name lookup) says yes, except `InvalidData` and `InvalidInput`: a TLS
-///   handshake that failed on the certificate, or a bad address, which no
-///   retry fixes.
+/// * A status `UNAVAILABLE`, `DEADLINE_EXCEEDED` or `CANCELLED` (tonic's
+///   HTTP/2 reset) says yes; any other status is jj-server's definite
+///   answer, and says no.
 /// * A deadline (`Elapsed`, [`NoAnswer`]) says yes.
+/// * An I/O error under a transport error (refused or reset connection,
+///   connect timeout, failed name lookup) says yes, except `InvalidData`
+///   and `InvalidInput`: a TLS handshake that failed on the certificate, or
+///   a bad address, which no retry fixes. One with no transport error
+///   around it is the caller's own, such as the index's on a full disk, and
+///   says no.
 /// * A transport error by itself says nothing: an invalid `server_url` is
 ///   one too. Its I/O cause, if any, decides.
 ///
 /// jj-server's client library uses its own tonic, whose types these are.
-fn unreachable(err: &(dyn std::error::Error + 'static)) -> Option<bool> {
-    std::iter::successors(Some(err), |&err| err.source()).find_map(|err| {
-        if let Some(status) = err.downcast_ref::<tonic_jj_server::Status>() {
-            return Some(matches!(
-                status.code(),
-                tonic_jj_server::Code::Unavailable | tonic_jj_server::Code::DeadlineExceeded
-            ));
-        }
-        if let Some(io) = err.downcast_ref::<std::io::Error>() {
-            return Some(retry_may_fix(io));
-        }
-        (err.is::<tokio::time::error::Elapsed>() || err.is::<NoAnswer>()).then_some(true)
-    })
-}
-
-/// Whether `err`, from a read of jj-server, says that jj-server couldn't be
-/// reached or didn't answer. As [`unreachable`], except that a status
-/// `CANCELLED` (tonic's HTTP/2 reset) says yes too, and an I/O error says yes
-/// only under a transport error: the reader's own, such as the index's on a
-/// full disk, says no. Nothing that says means no.
-fn lost_server(err: &(dyn std::error::Error + 'static)) -> bool {
+fn lost_server(err: &(dyn std::error::Error + 'static)) -> Option<bool> {
     let mut transport = false;
     // Through jj-lib's transparent wrappers, whose `source()` skips the
     // status of a failed operation or commit read.
     for err in crate::error::causes(err) {
         if let Some(status) = err.downcast_ref::<tonic_jj_server::Status>() {
-            return matches!(
+            return Some(matches!(
                 status.code(),
                 tonic_jj_server::Code::Unavailable
                     | tonic_jj_server::Code::DeadlineExceeded
                     | tonic_jj_server::Code::Cancelled
-            );
+            ));
         }
-        if err.is::<NoAnswer>() {
-            return true;
+        if err.is::<tokio::time::error::Elapsed>() || err.is::<NoAnswer>() {
+            return Some(true);
         }
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
-            return transport && retry_may_fix(io);
+            return Some(transport && retry_may_fix(io));
         }
         transport |= err.is::<tonic_jj_server::transport::Error>();
     }
-    false
+    None
 }
 
 /// Whether a retry may fix `io`, an I/O error reaching jj-server: not
@@ -329,7 +312,7 @@ pub(crate) fn unavailable(
     err: &(dyn std::error::Error + 'static),
     on_server: bool,
 ) -> Option<DaemonError> {
-    (on_server && lost_server(err)).then(|| DaemonError {
+    (on_server && lost_server(err) == Some(true)).then(|| DaemonError {
         sources: crate::error::source_strings(err),
         ..unavailable_error(err)
     })
@@ -1141,36 +1124,102 @@ mod tests {
         assert_server_unavailable(&err);
     }
 
+    /// A runtime for a test's calls to tonic and tokio.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A TLS handshake that failed (`InvalidData` under the transport
+    /// error), as on a refused certificate, isn't a lost jj-server: no retry
+    /// fixes it. Here the server answers in plain text.
+    #[test]
+    fn test_failed_tls_handshake_is_not_a_lost_server() {
+        let runtime = runtime();
+        let plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = plain.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            if let Ok((mut stream, _)) = plain.accept() {
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").ok();
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let handshake = runtime
+            .block_on(jj_server_lib::util::connect_channel(format!(
+                "https://{address}"
+            )))
+            .unwrap_err();
+        // A plaintext peer, not a real certificate refusal: it gives the same
+        // kind, a transport error with an `InvalidData` cause under it.
+        let under_transport = crate::error::causes(&*handshake)
+            .skip_while(|err| !err.is::<tonic_jj_server::transport::Error>())
+            .skip(1)
+            .any(|err| {
+                err.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
+            });
+        assert!(under_transport, "{handshake:?}");
+        assert_eq!(lost_server(&*handshake), Some(false), "{handshake:?}");
+    }
+
+    /// tokio's deadline is a lost jj-server, also behind jj-lib's transparent
+    /// wrapper in a load.
+    #[test]
+    fn test_elapsed_is_a_lost_server() {
+        let runtime = runtime();
+        let elapsed = || {
+            // Made inside the runtime, whose timer it needs.
+            runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::ZERO, std::future::pending::<()>()).await
+                })
+                .unwrap_err()
+        };
+        assert_eq!(lost_server(&elapsed()), Some(true));
+        let wrapped = jj_lib::op_store::OpStoreError::Other(Box::new(elapsed()));
+        assert_server_unavailable(&load_error(&wrapped, true));
+    }
+
     /// Which errors mean that jj-server is unreachable: only those that say
     /// so, through their causes too.
     #[test]
-    fn test_unreachable() {
+    fn test_lost_server() {
         use tonic_jj_server::Status;
         let boxed = |err: Box<dyn std::error::Error + Send + Sync>| err;
         let io = std::io::Error::from;
-        assert_eq!(unreachable(&Status::unavailable("down")), Some(true));
-        assert_eq!(unreachable(&Status::deadline_exceeded("slow")), Some(true));
-        assert_eq!(unreachable(&Status::internal("bug")), Some(false));
+        assert_eq!(lost_server(&Status::unavailable("down")), Some(true));
+        assert_eq!(lost_server(&Status::deadline_exceeded("slow")), Some(true));
+        assert_eq!(lost_server(&Status::cancelled("reset")), Some(true));
+        assert_eq!(lost_server(&Status::internal("bug")), Some(false));
         assert_eq!(
-            unreachable(&Status::permission_denied("token")),
+            lost_server(&Status::permission_denied("token")),
             Some(false)
         );
+        // A refused connection, under the transport error that reports it.
+        let refused = runtime()
+            .block_on(
+                tonic_jj_server::transport::Endpoint::from_shared(format!(
+                    "http://{}",
+                    closed_port()
+                ))
+                .unwrap()
+                .connect(),
+            )
+            .unwrap_err();
+        assert_eq!(lost_server(&refused), Some(true), "{refused:?}");
+        // With no transport error around it, an I/O error is the caller's
+        // own, whatever its kind.
+        for kind in [
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::StorageFull,
+        ] {
+            assert_eq!(lost_server(&io(kind)), Some(false), "{kind:?}");
+        }
         assert_eq!(
-            unreachable(&io(std::io::ErrorKind::ConnectionRefused)),
-            Some(true)
-        );
-        assert_eq!(unreachable(&io(std::io::ErrorKind::TimedOut)), Some(true));
-        // A certificate the TLS handshake refused, or a bad address.
-        assert_eq!(
-            unreachable(&io(std::io::ErrorKind::InvalidData)),
-            Some(false)
-        );
-        assert_eq!(
-            unreachable(&io(std::io::ErrorKind::InvalidInput)),
-            Some(false)
-        );
-        assert_eq!(
-            unreachable(&*boxed(
+            lost_server(&*boxed(
                 "PublishOperation returned another operation".into()
             )),
             None
@@ -1179,7 +1228,7 @@ mod tests {
         let op_heads = jj_lib::op_heads_store::OpHeadsStoreError::Read(boxed(Box::new(
             Status::unavailable("down"),
         )));
-        assert_eq!(unreachable(&op_heads), Some(true));
+        assert_eq!(lost_server(&op_heads), Some(true));
         let err = server_error(&Status::internal("bug"), false);
         assert_eq!(err.code, tonic::Code::Internal);
         // An error that took the whole deadline and says nothing else, such
@@ -1469,6 +1518,19 @@ mod tests {
         dir: &std::path::Path,
         op_heads: impl FnOnce(Arc<dyn jj_lib::op_heads_store::OpHeadsStore>) -> Arc<H>,
     ) -> (RepoLoader, Arc<H>, Operation) {
+        unpublished_with_stores(dir, op_heads, |op_store| op_store)
+    }
+
+    /// An operation store, as a repository loader holds it.
+    type OpStoreRef = Arc<dyn jj_lib::op_store::OpStore>;
+
+    /// [`unpublished_with`], with `op_store` of the local operation store
+    /// as the loader's.
+    fn unpublished_with_stores<H: jj_lib::op_heads_store::OpHeadsStore + 'static>(
+        dir: &std::path::Path,
+        op_heads: impl FnOnce(Arc<dyn jj_lib::op_heads_store::OpHeadsStore>) -> Arc<H>,
+        op_store: impl FnOnce(OpStoreRef) -> OpStoreRef,
+    ) -> (RepoLoader, Arc<H>, Operation) {
         let (workspace, repo) = Workspace::init_simple(&settings(), dir, WorkspaceName::DEFAULT)
             .block_on()
             .unwrap();
@@ -1478,7 +1540,7 @@ mod tests {
             loader.settings().clone(),
             loader.store().clone(),
             loader.workspace_store().clone(),
-            loader.op_store().clone(),
+            op_store(loader.op_store().clone()),
             op_heads.clone(),
             loader.index_store().clone(),
             loader.submodule_store().clone(),
@@ -1533,6 +1595,278 @@ mod tests {
             *op_heads.built_on.lock().unwrap() = Some(child.clone());
             publish_locally(&loader, &operation, on_heads, SERVER_CALL_TIMEOUT).unwrap();
             assert_eq!(heads(&loader), vec![child]);
+        }
+    }
+
+    /// A maker of an error of a call to jj-server.
+    type MakeError = fn() -> Box<dyn std::error::Error + Send + Sync>;
+
+    /// Asserts that `err` is `SERVER_UNAVAILABLE` if `unavailable`, else
+    /// `INTERNAL`.
+    fn assert_classified(err: &DaemonError, unavailable: bool) {
+        if unavailable {
+            assert_server_unavailable(err);
+        } else {
+            assert_eq!(err.code, tonic::Code::Internal, "{err:?}");
+            assert_eq!(err.reason, "INTERNAL", "{err:?}");
+        }
+    }
+
+    /// An error of a read from jj-server whose connection was reset (tonic
+    /// reports an HTTP/2 reset as `CANCELLED`).
+    fn reset() -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(tonic_jj_server::Status::cancelled(
+            "h2 protocol error: stream reset",
+        ))
+    }
+
+    /// An I/O error of the local disk, with no transport error around it.
+    fn disk_full() -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "No space left on device",
+        ))
+    }
+
+    /// A local operation-heads store that jj-daemon takes for jj-server's,
+    /// whose updates fail with `error`, and whose reads answer `heads` if
+    /// set, else fail with `error`. It counts the updates.
+    #[derive(Debug)]
+    struct BrokenServerOpHeads {
+        inner: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+        error: MakeError,
+        heads: Option<Vec<OperationId>>,
+        updates: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BrokenServerOpHeads {
+        fn new(
+            inner: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+            error: MakeError,
+            heads: Option<Vec<OperationId>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                error,
+                heads,
+                updates: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl jj_lib::op_heads_store::OpHeadsStore for BrokenServerOpHeads {
+        fn name(&self) -> &str {
+            JJ_SERVER
+        }
+
+        async fn update_op_heads(
+            &self,
+            _old_ids: &[OperationId],
+            new_id: &OperationId,
+        ) -> Result<(), jj_lib::op_heads_store::OpHeadsStoreError> {
+            self.updates
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(jj_lib::op_heads_store::OpHeadsStoreError::Write {
+                new_op_id: new_id.clone(),
+                source: (self.error)(),
+            })
+        }
+
+        async fn get_op_heads(
+            &self,
+        ) -> Result<Vec<OperationId>, jj_lib::op_heads_store::OpHeadsStoreError> {
+            if let Some(heads) = &self.heads {
+                return Ok(heads.clone());
+            }
+            Err(jj_lib::op_heads_store::OpHeadsStoreError::Read((self
+                .error)(
+            )))
+        }
+
+        async fn lock(
+            &self,
+        ) -> Result<
+            Box<dyn jj_lib::op_heads_store::OpHeadsStoreLock + '_>,
+            jj_lib::op_heads_store::OpHeadsStoreError,
+        > {
+            self.inner.lock().await
+        }
+    }
+
+    /// A publish, and the read of the heads before a publish on them, whose
+    /// connection jj-server reset are `SERVER_UNAVAILABLE`, as a load is; a
+    /// local I/O error is not, as in a load.
+    #[test]
+    fn test_publish_classifies_errors_as_a_load_does() {
+        for on_heads in [false, true] {
+            for (error, unavailable) in [(reset as MakeError, true), (disk_full, false)] {
+                let temp_dir = tempfile::tempdir().unwrap();
+                let (loader, _, operation) = unpublished_with(temp_dir.path(), |inner| {
+                    BrokenServerOpHeads::new(inner, error, None)
+                });
+                let err = within_10s(move || {
+                    publish_locally(&loader, &operation, on_heads, SERVER_CALL_TIMEOUT)
+                })
+                .unwrap_err();
+                assert_classified(&err, unavailable);
+            }
+        }
+    }
+
+    /// The local operation store, except that a read of the operation
+    /// `fails` fails with `error` behind jj-lib's transparent
+    /// `OpStoreError::Other`, and is counted.
+    #[derive(Debug)]
+    struct BrokenOps {
+        inner: Arc<dyn jj_lib::op_store::OpStore>,
+        fails: OperationId,
+        error: MakeError,
+        failed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl jj_lib::op_store::OpStore for BrokenOps {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn root_operation_id(&self) -> &OperationId {
+            self.inner.root_operation_id()
+        }
+
+        async fn read_view(
+            &self,
+            id: &jj_lib::op_store::ViewId,
+        ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::View> {
+            self.inner.read_view(id).await
+        }
+
+        async fn write_view(
+            &self,
+            contents: &jj_lib::op_store::View,
+        ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::ViewId> {
+            self.inner.write_view(contents).await
+        }
+
+        async fn read_operation(
+            &self,
+            id: &OperationId,
+        ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::Operation> {
+            if *id == self.fails {
+                self.failed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(jj_lib::op_store::OpStoreError::Other((self.error)()));
+            }
+            self.inner.read_operation(id).await
+        }
+
+        async fn write_operation(
+            &self,
+            contents: &jj_lib::op_store::Operation,
+        ) -> jj_lib::op_store::OpStoreResult<OperationId> {
+            self.inner.write_operation(contents).await
+        }
+
+        async fn resolve_operation_id_prefix(
+            &self,
+            prefix: &jj_lib::object_id::HexPrefix,
+        ) -> jj_lib::op_store::OpStoreResult<jj_lib::object_id::PrefixResolution<OperationId>>
+        {
+            self.inner.resolve_operation_id_prefix(prefix).await
+        }
+
+        async fn gc(
+            &self,
+            head_ids: &[OperationId],
+            keep_newer: std::time::SystemTime,
+        ) -> jj_lib::op_store::OpStoreResult<()> {
+            self.inner.gc(head_ids, keep_newer).await
+        }
+    }
+
+    /// Before a publish on the heads, both reads of the heads answer a head
+    /// that isn't a parent (another client published first, or an earlier
+    /// attempt did), so the check loads that head to learn whether it
+    /// descends from the operation. That load failing on a status behind
+    /// jj-lib's transparent `OpStoreError::Other` is classified as a load's,
+    /// and nothing is sent.
+    #[test]
+    fn test_publish_on_heads_classifies_the_published_check_as_a_load_does() {
+        let other_head = OperationId::new(vec![7; 64]);
+        for (error, unavailable) in [(reset as MakeError, true), (disk_full, false)] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (loader, op_heads, operation) = unpublished_with_stores(
+                temp_dir.path(),
+                |inner| BrokenServerOpHeads::new(inner, error, Some(vec![other_head.clone()])),
+                |inner| {
+                    Arc::new(BrokenOps {
+                        inner,
+                        fails: other_head.clone(),
+                        error,
+                        failed: failed.clone(),
+                    })
+                },
+            );
+            let err =
+                within_10s(move || publish_locally(&loader, &operation, true, SERVER_CALL_TIMEOUT))
+                    .unwrap_err();
+            assert_classified(&err, unavailable);
+            assert_eq!(failed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                op_heads.updates.load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+        }
+    }
+
+    /// A claim's call that jj-server reset is `SERVER_UNAVAILABLE`, one it
+    /// refuses for the token `SERVER_AUTH_FAILED`, and a local I/O error
+    /// `INTERNAL`, all well within the claim's deadline.
+    #[test]
+    fn test_claim_call_classifies_errors_as_a_load_does() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (claim, _) = claim_at(closed_port(), temp_dir.path());
+        let fail = |error: MakeError| {
+            claim
+                .call(async move { Err::<(), _>(error()) })
+                .unwrap_err()
+        };
+        assert_classified(&fail(reset), true);
+        assert_classified(&fail(disk_full), false);
+        fn unauthenticated() -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(tonic_jj_server::Status::unauthenticated("no token"))
+        }
+        let err = fail(unauthenticated);
+        assert_eq!(err.code, tonic::Code::Unauthenticated, "{err:?}");
+        assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
+    }
+
+    /// A claim's and a publish's errors are classified as a load's (see the
+    /// tests of `load_error` above): a reset, and a status behind jj-lib's
+    /// transparent `OpStoreError::Other`, are `SERVER_UNAVAILABLE`; a local
+    /// I/O error is not.
+    #[test]
+    fn test_server_error_classifies_as_a_load_error() {
+        let cases: [(Box<dyn std::error::Error + Send + Sync>, bool); 3] = [
+            (
+                Box::new(jj_lib::op_heads_store::OpHeadsStoreError::Read(reset())),
+                true,
+            ),
+            (
+                Box::new(jj_lib::op_store::OpStoreError::Other(Box::new(
+                    tonic_jj_server::Status::unavailable("jj-server restarts"),
+                ))),
+                true,
+            ),
+            (
+                Box::new(jj_lib::op_heads_store::OpHeadsStoreError::Read(disk_full())),
+                false,
+            ),
+        ];
+        for (err, unavailable) in cases {
+            assert_classified(&server_error(&*err, false), unavailable);
         }
     }
 
