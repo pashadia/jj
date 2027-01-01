@@ -1219,6 +1219,7 @@ impl ScriptedJjfsd {
 }
 
 /// A clock that moves only when the test says so.
+#[derive(Debug)]
 pub(crate) struct ManualClock {
     now: tokio::sync::watch::Sender<std::time::Instant>,
 }
@@ -1425,18 +1426,209 @@ impl Harness {
 
     fn repo_loader_with_op_heads(&self, faults: Vec<OpHeadsFault>, unlocked: bool) -> RepoLoader {
         let loader = &self.repo_loader;
-        RepoLoader::new(
-            loader.settings().clone(),
-            loader.store().clone(),
-            loader.workspace_store().clone(),
-            loader.op_store().clone(),
-            Arc::new(FaultyOpHeads {
-                inner: loader.op_heads_store().clone(),
-                faults: std::sync::Mutex::new(faults.into()),
-                unlocked,
-            }),
-            loader.index_store().clone(),
-            loader.submodule_store().clone(),
+        let op_heads = Arc::new(FaultyOpHeads {
+            inner: loader.op_heads_store().clone(),
+            faults: std::sync::Mutex::new(faults.into()),
+            unlocked,
+        });
+        loader_with(loader, None, None, op_heads)
+    }
+}
+
+/// A loader with `local`'s stores, but `store` and `op_store` where given,
+/// and `op_heads_store`.
+pub(crate) fn loader_with(
+    local: &RepoLoader,
+    store: Option<Arc<jj_lib::store::Store>>,
+    op_store: Option<Arc<dyn jj_lib::op_store::OpStore>>,
+    op_heads_store: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+) -> RepoLoader {
+    RepoLoader::new(
+        local.settings().clone(),
+        store.unwrap_or_else(|| local.store().clone()),
+        local.workspace_store().clone(),
+        op_store.unwrap_or_else(|| local.op_store().clone()),
+        op_heads_store,
+        local.index_store().clone(),
+        local.submodule_store().clone(),
+    )
+}
+
+/// A backend that answers everything from a simple backend except file
+/// contents, which fail as from a jj-server that can't be reached: as a
+/// jj-server that answers metadata and not contents. It fails at once
+/// rather than hang, so that a test doesn't wait out a 30 s deadline.
+#[derive(Debug)]
+struct UnreachableFileReads(jj_lib::simple_backend::SimpleBackend, Arc<FileReadFaults>);
+
+/// What a test changes in the file reads of
+/// [`Harness::make_file_reads_unreachable`].
+#[derive(Debug, Default)]
+pub(crate) struct FileReadFaults {
+    /// Moves a test clock this far before the next failing read fails, as
+    /// a read that waits out its deadline would. Once.
+    pub stall: std::sync::Mutex<Option<(Arc<ManualClock>, std::time::Duration)>>,
+}
+
+mod unreachable_file_reads {
+    use std::pin::Pin;
+    use std::time::SystemTime;
+
+    use futures::AsyncRead;
+    use futures::stream::BoxStream;
+    use jj_lib::backend::Backend;
+    use jj_lib::backend::BackendError;
+    use jj_lib::backend::BackendResult;
+    use jj_lib::backend::ChangeId;
+    use jj_lib::backend::Commit;
+    use jj_lib::backend::CommitId;
+    use jj_lib::backend::CopyHistory;
+    use jj_lib::backend::CopyId;
+    use jj_lib::backend::CopyRecord;
+    use jj_lib::backend::FileId;
+    use jj_lib::backend::RelatedCopy;
+    use jj_lib::backend::SigningFn;
+    use jj_lib::backend::SymlinkId;
+    use jj_lib::backend::Tree;
+    use jj_lib::backend::TreeId;
+    use jj_lib::repo_path::RepoPath;
+    use jj_lib::repo_path::RepoPathBuf;
+
+    #[async_trait::async_trait]
+    impl Backend for super::UnreachableFileReads {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn commit_id_length(&self) -> usize {
+            self.0.commit_id_length()
+        }
+        fn change_id_length(&self) -> usize {
+            self.0.change_id_length()
+        }
+        fn root_commit_id(&self) -> &CommitId {
+            self.0.root_commit_id()
+        }
+        fn root_change_id(&self) -> &ChangeId {
+            self.0.root_change_id()
+        }
+        fn empty_tree_id(&self) -> &TreeId {
+            self.0.empty_tree_id()
+        }
+        fn concurrency(&self) -> usize {
+            self.0.concurrency()
+        }
+        async fn read_file(
+            &self,
+            path: &RepoPath,
+            id: &FileId,
+        ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
+            if let Some((clock, by)) = self.1.stall.lock().unwrap().take() {
+                clock.advance(by);
+            }
+            Err(BackendError::ReadFile {
+                path: path.to_owned(),
+                id: id.clone(),
+                source: Box::new(tonic_jj_server::Status::unavailable("no answer")),
+            })
+        }
+        async fn write_file(
+            &self,
+            path: &RepoPath,
+            contents: &mut (dyn AsyncRead + Send + Unpin),
+        ) -> BackendResult<FileId> {
+            self.0.write_file(path, contents).await
+        }
+        async fn read_symlink(&self, path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
+            self.0.read_symlink(path, id).await
+        }
+        async fn write_symlink(&self, path: &RepoPath, target: &str) -> BackendResult<SymlinkId> {
+            self.0.write_symlink(path, target).await
+        }
+        async fn read_copy(&self, id: &CopyId) -> BackendResult<CopyHistory> {
+            self.0.read_copy(id).await
+        }
+        async fn write_copy(&self, copy: &CopyHistory) -> BackendResult<CopyId> {
+            self.0.write_copy(copy).await
+        }
+        async fn get_related_copies(&self, copy_id: &CopyId) -> BackendResult<Vec<RelatedCopy>> {
+            self.0.get_related_copies(copy_id).await
+        }
+        async fn read_tree(&self, path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
+            self.0.read_tree(path, id).await
+        }
+        async fn write_tree(&self, path: &RepoPath, contents: &Tree) -> BackendResult<TreeId> {
+            self.0.write_tree(path, contents).await
+        }
+        async fn read_commit(&self, id: &CommitId) -> BackendResult<Commit> {
+            self.0.read_commit(id).await
+        }
+        async fn write_commit(
+            &self,
+            contents: Commit,
+            sign_with: Option<&mut SigningFn>,
+        ) -> BackendResult<(CommitId, Commit)> {
+            self.0.write_commit(contents, sign_with).await
+        }
+        fn get_copy_records(
+            &self,
+            paths: Option<&[RepoPathBuf]>,
+            root: &CommitId,
+            head: &CommitId,
+        ) -> BackendResult<BoxStream<'_, BackendResult<CopyRecord>>> {
+            self.0.get_copy_records(paths, root, head)
+        }
+        async fn gc(&self, heads: &[CommitId], keep_newer: SystemTime) -> BackendResult<()> {
+            self.0.gc(heads, keep_newer).await
+        }
+    }
+}
+
+impl Harness {
+    /// Replaces the daemon's loaded workspace with one on
+    /// [`UnreachableFileReads`], whose reads count as jj-server's (see
+    /// [`SlowServerOpHeads`]), and returns what changes them.
+    pub fn make_file_reads_unreachable(&self) -> Arc<FileReadFaults> {
+        let cached = self.cache_entry();
+        let mut workspace = cached.workspace.lock().unwrap();
+        let local = workspace.repo_loader().clone();
+        let repo_path = workspace.repo_path().to_owned();
+        let faults = Arc::new(FileReadFaults::default());
+        let store = jj_lib::store::Store::new(
+            Box::new(UnreachableFileReads(
+                jj_lib::simple_backend::SimpleBackend::load(&repo_path.join("store")),
+                faults.clone(),
+            )),
+            jj_lib::signing::Signer::new(None, vec![]),
+            local.store().merge_options().clone(),
+        );
+        let op_heads = Arc::new(SlowServerOpHeads {
+            inner: local.op_heads_store().clone(),
+            delay: std::time::Duration::ZERO,
+        });
+        let loader = loader_with(&local, Some(store.clone()), None, op_heads);
+        let root = workspace.workspace_root().to_owned();
+        let factories = crate::vfs::working_copy_factories();
+        let wc = jj_lib::workspace::get_working_copy_factory(
+            &*jj_lib::default_backend_factories::default_workspace_loader_factory()
+                .create(&root)
+                .unwrap(),
+            &factories,
         )
+        .unwrap()
+        .load_working_copy(
+            store,
+            root.clone(),
+            root.join(".jj").join("working_copy"),
+            local.settings(),
+        )
+        .unwrap();
+        *workspace = Workspace::new(&root, repo_path, wc, loader).unwrap();
+        faults
+    }
+
+    /// Undoes [`Harness::make_file_reads_unreachable`]: the daemon loads the
+    /// workspace from disk again on its next use.
+    pub fn make_file_reads_reachable(&self) {
+        self.daemon().workspaces.evict_entry(&self.cache_entry());
     }
 }

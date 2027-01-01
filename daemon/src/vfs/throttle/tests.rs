@@ -24,6 +24,7 @@ use jjfsd_proto::v1alpha::control_from_jjfsd::Msg as FromJjfsd;
 
 use crate::vfs::flow::Cause;
 use crate::vfs::testutil::Content;
+use crate::vfs::testutil::FileReadFaults;
 use crate::vfs::testutil::Harness;
 use crate::vfs::testutil::ManualClock;
 use crate::vfs::testutil::ScriptedJjfsd;
@@ -1082,4 +1083,164 @@ async fn test_a_stale_stopping_report_does_not_count_for_a_new_jjfsd() {
     new.expect_no_request().await;
     clock.advance(Duration::from_secs(1));
     answer(&mut new, vec![]).await;
+}
+
+/// A harness on a manual clock whose conflicted `@` can't be read, with
+/// jjfsd attached, and the file-read faults. The head watcher's snapshot
+/// checks whether the working copy is settled, and that check fails with
+/// `SERVER_UNAVAILABLE`.
+async fn unreadable_conflict() -> (
+    Harness,
+    std::sync::Arc<ManualClock>,
+    ScriptedJjfsd,
+    std::sync::Arc<FileReadFaults>,
+) {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    harness.set_conflicted_wc();
+    let jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let faults = harness.make_file_reads_unreachable();
+    (harness, clock, jjfsd, faults)
+}
+
+/// A head-watcher snapshot whose settled check fails (jj-server doesn't
+/// answer for a conflicted `@`'s contents) is retried as the head
+/// watcher's: the retries, and a follow while one is pending, check again,
+/// rather than run a report's snapshot, whose reads of jj-server have no
+/// deadline. The follow doesn't wait for the backoff. jjfsd is asked for
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_retry_of_a_failed_settled_check_checks_again() {
+    let (harness, clock, mut jjfsd, _faults) = unreadable_conflict().await;
+    let daemon = harness.daemon().clone();
+    let key = crate::vfs::key_of(&harness.workspace);
+    daemon.vfs.workspace_follow(&daemon, &key);
+    let throttle = &daemon.vfs.throttle;
+    throttle.failures_handled(1).await;
+    let checks = async {
+        // Two retries: the next one is due 4 s after the second.
+        clock.advance(Duration::from_secs(2));
+        throttle.failures_handled(2).await;
+        clock.advance(Duration::from_secs(2));
+        throttle.failures_handled(3).await;
+        // A follow snapshots at the 2 s mark, before the retry.
+        daemon.vfs.workspace_follow(&daemon, &key);
+        clock.advance(Duration::from_secs(2));
+        throttle.failures_handled(4).await;
+    };
+    if let Err(request) = jjfsd.race(checks).await {
+        panic!("a retry or follow asked jjfsd for a snapshot: {request:?}");
+    }
+}
+
+/// A failed follow's retry waits from the attempt's end: a check that held
+/// the locks until jj-server's deadline doesn't start again at once, and a
+/// pending backoff counts from there too, not only the 2 s interval.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_retry_waits_from_the_failed_attempts_end() {
+    let (harness, clock, mut jjfsd, faults) = unreadable_conflict().await;
+    let daemon = harness.daemon().clone();
+    let key = crate::vfs::key_of(&harness.workspace);
+    daemon.vfs.workspace_follow(&daemon, &key);
+    let throttle = &daemon.vfs.throttle;
+    let checks = async {
+        throttle.failures_handled(1).await;
+        clock.advance(Duration::from_secs(2));
+        throttle.failures_handled(2).await;
+        // The next retry's check takes 30 s; its retry is due 4 s after it.
+        *faults.stall.lock().unwrap() = Some((clock.clone(), Duration::from_secs(30)));
+        clock.advance(Duration::from_secs(2));
+        throttle.failures_handled(3).await;
+        clock.advance(Duration::from_secs(2));
+        let early = tokio::time::timeout(Duration::from_millis(300), throttle.failures_handled(4));
+        assert!(early.await.is_err(), "the retry started before its backoff");
+        clock.advance(Duration::from_secs(2));
+        throttle.failures_handled(4).await;
+    };
+    if let Err(request) = jjfsd.race(checks).await {
+        panic!("a retry asked jjfsd for a snapshot: {request:?}");
+    }
+}
+
+/// A report that arrives while a follow's retry is pending makes that retry
+/// one report's snapshot, which asks jjfsd for its writes, and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_report_during_a_follow_retry_makes_one_report_snapshot() {
+    let (harness, clock, mut jjfsd, _faults) = unreadable_conflict().await;
+    let daemon = harness.daemon().clone();
+    let key = crate::vfs::key_of(&harness.workspace);
+    daemon.vfs.workspace_follow(&daemon, &key);
+    daemon.vfs.throttle.failures_handled(1).await;
+    daemon.vfs.workspace_dirty(&daemon, &key);
+    jjfsd.expect_no_request().await;
+    harness.make_file_reads_reachable();
+    clock.advance(Duration::from_secs(2));
+    answer(&mut jjfsd, vec![]).await;
+    daemon.vfs.throttle.successes_handled(1).await;
+    expect_no_pending_snapshot(&clock, &mut jjfsd).await;
+}
+
+/// Once jj-server answers again, a follow's retry finds the working copy
+/// settled, and no retry follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_follow_retry_settles_once_the_server_answers() {
+    let (harness, clock, mut jjfsd, _faults) = unreadable_conflict().await;
+    let daemon = harness.daemon().clone();
+    let key = crate::vfs::key_of(&harness.workspace);
+    daemon.vfs.workspace_follow(&daemon, &key);
+    let throttle = &daemon.vfs.throttle;
+    let checks = async {
+        throttle.failures_handled(1).await;
+        harness.make_file_reads_reachable();
+        clock.advance(Duration::from_secs(2));
+        throttle.successes_handled(1).await;
+        clock.advance(Duration::from_secs(60));
+        let again = tokio::time::timeout(Duration::from_millis(300), throttle.successes_handled(2));
+        assert!(again.await.is_err(), "the retry ran again after it settled");
+    };
+    if let Err(request) = jjfsd.race(checks).await {
+        panic!("the retry asked jjfsd for a snapshot: {request:?}");
+    }
+    let stats = daemon.stats.snapshot();
+    assert_eq!(stats.background_snapshots["follow_settled"], 1, "{stats:?}");
+    assert_eq!(stats.background_snapshots["follow"], 0, "{stats:?}");
+}
+
+/// When the head moves while jj-server doesn't answer, the follow's retry
+/// follows it once jj-server answers again, without another wake.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_follow_retry_follows_a_head_that_moved_meanwhile() {
+    let (harness, clock, mut jjfsd, _faults) = unreadable_conflict().await;
+    let daemon = harness.daemon().clone();
+    let key = crate::vfs::key_of(&harness.workspace);
+    daemon.vfs.workspace_follow(&daemon, &key);
+    daemon.vfs.throttle.failures_handled(1).await;
+    let moved = crate::vfs::testutil::write_tree(
+        &harness.repo().store().clone(),
+        &[("a", Content::File(b"a\n"))],
+    );
+    harness.set_wc_tree_behind_jjfsd(moved.clone());
+    let moved_op = harness.repo().op_id().clone();
+    harness.make_file_reads_reachable();
+    clock.advance(Duration::from_secs(2));
+    answer(&mut jjfsd, vec![]).await;
+    let ToJjfsd::CheckoutRequest(checkout) = jjfsd.next_request().await else {
+        panic!("expected the follow's checkout");
+    };
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: checkout.request_id,
+        }))
+        .await;
+    let moved_root = crate::vfs::flatten::flatten(&moved).await.unwrap();
+    assert_eq!(
+        checkout.root_tree_id,
+        jj_lib::object_id::ObjectId::to_bytes(&moved_root)
+    );
+    daemon.vfs.throttle.successes_handled(1).await;
+    let stats = daemon.stats.snapshot();
+    assert_eq!(stats.background_snapshots["follow"], 1, "{stats:?}");
+    let workspace = harness.load_backing_workspace();
+    assert_eq!(workspace.working_copy().operation_id(), &moved_op);
 }

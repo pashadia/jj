@@ -29,25 +29,31 @@
 //! hold it while they wait, so a command that arrives meanwhile snapshots
 //! the burst itself.
 //!
-//! A failed snapshot is retried with a delay that starts at 1 s and
-//! doubles up to 30 s, timed from the failed attempt's start. Every attempt
-//! counts toward the interval, so the first retry comes 2 s after the
-//! failed attempt's start, then 2 s, 4 s and so on. While a retry is
+//! A failed snapshot is retried with a delay that starts at 1 s and doubles
+//! up to 30 s, timed from the failed attempt's start. Every attempt counts
+//! toward the interval, so the first retry comes 2 s after the failed
+//! attempt's start, then 2 s, 4 s and so on. The retry of a follow's
+//! snapshot, and a follow while it is pending, are follows: they check
+//! first whether the working copy is settled at the head. That check can
+//! hold the locks until jj-server's 30 s deadline, as long as the longest
+//! backoff, so after a failed follow the retry and the interval count from
+//! the attempt's end instead, leaving commands a gap. While a retry is
 //! pending, a report doesn't cut the backoff short: jjfsd reports the
 //! workspace dirty again after each snapshot walk or upload it fails, so
 //! the retry covers the report. A follow does wake the task, and it
-//! snapshots 2 s after the failed attempt's start without waiting for the
-//! backoff. A failure a retry can't fix isn't retried: when no jjfsd is
-//! attached any more (it reports the workspace dirty again once it
-//! attaches, if it holds changes), or when jjfsd's writes can't be
-//! recorded as they are (`VFS_UNKNOWN_BASE`, `VFS_INVALID_SNAPSHOT`). In
-//! both cases jjfsd has started a snapshot walk or will attach again, so it
-//! reports the next write, and the task waits for that report. Every other
-//! failure, including any before a `SnapshotRequest` reaches jjfsd (such as
-//! `VFS_NOT_SERVED`), is retried, as jjfsd doesn't report writes again
-//! until a snapshot walk starts. Each failure is logged once, with its
-//! reason, until it changes or a snapshot succeeds. A task that panics is
-//! logged and replaced by one that snapshots 2 s later.
+//! snapshots at the 2 s mark (after the failed attempt's start, or a failed
+//! follow's end) without waiting for the backoff. A failure a retry can't
+//! fix isn't retried: when no jjfsd is attached any more (it reports the
+//! workspace dirty again once it attaches, if it holds changes), or when
+//! jjfsd's writes can't be recorded as they are (`VFS_UNKNOWN_BASE`,
+//! `VFS_INVALID_SNAPSHOT`). In both cases jjfsd has started a snapshot walk
+//! or will attach again, so it reports the next write, and the task waits
+//! for that report. Every other failure, including any before a
+//! `SnapshotRequest` reaches jjfsd (such as `VFS_NOT_SERVED`), is retried,
+//! as jjfsd doesn't report writes again until a snapshot walk starts. Each
+//! failure is logged once, with its reason, until it changes or a snapshot
+//! succeeds. A task that panics is logged and replaced by one that
+//! snapshots 2 s later.
 //!
 //! A `WorkspaceDirty` with `stopping` (jjfsd stops, and unmounts after a
 //! short wait) snapshots at once, without waiting for the interval or the
@@ -62,13 +68,13 @@
 //! first waits for the snapshot its last report asks for.
 //!
 //! When the head watcher sees another machine's operation, the same task
-//! snapshots (and so follows `@`) at once, without waiting for the
-//! interval or the settle delay: those batch a burst of local writes, and a
-//! follow has no reason to wait. A report waiting for either meanwhile is
-//! covered by that snapshot. While a retry is pending, a follow waits for
-//! the 2 s mark after the failed attempt's start (a report waits for the
-//! retry itself), so a failing workspace isn't snapshotted more often than
-//! the interval allows. A follow also waits while a command runs.
+//! snapshots (and so follows `@`) at once, without waiting for the interval
+//! or the settle delay: those batch a burst of local writes, and a follow
+//! has no reason to wait. A report waiting for either meanwhile is covered
+//! by that snapshot. While a retry is pending, a follow waits for the 2 s
+//! mark (see above; a report waits for the retry itself), so a failing
+//! workspace isn't snapshotted more often than the interval allows. A
+//! follow also waits while a command runs.
 //!
 //! The watcher wakes the task at most once per new set of operation heads,
 //! so follows make at most one snapshot per head-poll interval (1 s by
@@ -88,6 +94,7 @@ use std::time::Instant;
 use tokio::sync::Notify;
 
 use super::WorkspaceKey;
+use super::flow::Cause;
 use crate::error::DaemonError;
 use crate::service::Daemon;
 
@@ -141,7 +148,8 @@ impl Clock for TokioClock {
 /// Per-workspace throttle state.
 pub(crate) struct Throttle {
     clock: Mutex<Arc<dyn Clock>>,
-    /// When each workspace's last snapshot started.
+    /// When each workspace's last snapshot started, or a failed follow
+    /// ended.
     last_start: Mutex<HashMap<WorkspaceKey, Instant>>,
     /// The wake-ups of each workspace's snapshot task.
     wakes: Mutex<HashMap<WorkspaceKey, Arc<Wake>>>,
@@ -152,6 +160,9 @@ pub(crate) struct Throttle {
     /// handled, for tests.
     #[cfg(test)]
     failures: tokio::sync::watch::Sender<u64>,
+    /// How many snapshots the snapshot tasks have made, for tests.
+    #[cfg(test)]
+    successes: tokio::sync::watch::Sender<u64>,
     /// How many reports the snapshot tasks have taken and set a settle
     /// deadline for, for tests.
     #[cfg(test)]
@@ -168,6 +179,8 @@ impl Default for Throttle {
             panic_next: Default::default(),
             #[cfg(test)]
             failures: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            successes: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             settles: tokio::sync::watch::Sender::new(0),
         }
@@ -199,6 +212,16 @@ impl Throttle {
             .ok();
     }
 
+    /// Waits until the snapshot tasks have made `count` snapshots in all.
+    #[cfg(test)]
+    pub(crate) async fn successes_handled(&self, count: u64) {
+        let mut successes = self.successes.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), successes.wait_for(|n| *n >= count))
+            .await
+            .expect("the snapshot didn't succeed")
+            .ok();
+    }
+
     /// Waits until the snapshot tasks have taken `count` reports in all and
     /// set their settle deadlines.
     #[cfg(test)]
@@ -215,13 +238,15 @@ impl Throttle {
         self.clock.lock().expect("clock lock").clone()
     }
 
-    /// Records that a snapshot of the workspace starts now.
-    pub(crate) fn snapshot_started(&self, key: &WorkspaceKey) {
+    /// Records that a snapshot of the workspace starts now (or that a failed
+    /// follow ends), and returns now.
+    pub(crate) fn snapshot_started(&self, key: &WorkspaceKey) -> Instant {
         let now = self.clock().now();
         self.last_start
             .lock()
             .expect("last start lock")
             .insert(key.clone(), now);
+        now
     }
 
     fn last_start(&self, key: &WorkspaceKey) -> Option<Instant> {
@@ -315,9 +340,13 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         wake_ups: wake_ups.clone(),
     };
     let mut stopping = daemon.vfs.stopping.subscribe();
-    // The delay before retrying a failed snapshot, and when that attempt
-    // started, if the last one failed and a retry may help.
-    let mut retry: Option<(Duration, Instant)> = None;
+    // The delay before retrying a failed snapshot, when that attempt
+    // started (a follow's: ended), and what it was for, if the last one
+    // failed and a retry may help. A head watcher's retry, and a follow
+    // while it is pending, check again whether the working copy is settled
+    // (see `flow::background_snapshot`); a report that comes meanwhile
+    // still makes the snapshot a report's.
+    let mut retry: Option<(Duration, Instant, Cause)> = None;
     // If the last snapshot failed while jjfsd was stopping: when it started,
     // and jjfsd's session then. jjfsd is still stopping as long as it has
     // that session; on a new one, it says so again.
@@ -326,7 +355,7 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
     loop {
         let retry_due = match retry {
             None => futures::future::Either::Left(std::future::pending()),
-            Some((delay, start)) => futures::future::Either::Right(
+            Some((delay, start, _)) => futures::future::Either::Right(
                 daemon.vfs.throttle.clock().sleep_until(start + delay),
             ),
         };
@@ -341,14 +370,15 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         // When a report that the task took lets the snapshot start.
         let mut settle_until: Option<Instant> = None;
         // Whether anything but the head watcher asked for this snapshot: a
-        // report from jjfsd or a retry.
+        // report from jjfsd, or the retry of a snapshot that was not the
+        // head watcher's alone.
         let mut dirty = tokio::select! {
             biased;
             // jj-daemon stops.
             _ = stopping.wait_for(|stopping| *stopping) => return,
             () = wake_ups.follow.notified() => {
                 follow = retry.is_none();
-                !follow
+                retry.is_some_and(|(_, _, cause)| cause == Cause::Dirty)
             }
             // jjfsd unmounts soon: no interval, no backoff.
             () = wake_ups.stopping.notified() => {
@@ -365,7 +395,7 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
             () = retry_due => {
                 jjfsd_stops = failed_stopping
                     .is_some_and(|(_, session)| session == daemon.vfs.sessions.session_id(&key));
-                true
+                retry.is_some_and(|(_, _, cause)| cause == Cause::Dirty)
             }
         };
         let throttle = &daemon.vfs.throttle;
@@ -414,15 +444,10 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
         futures::FutureExt::now_or_never(wake_ups.follow.notified());
         // A wake from the head watcher alone may come from a poll that a
         // command made stale; the snapshot checks the heads again.
-        let cause = if dirty {
-            super::flow::Cause::Dirty
-        } else {
-            super::flow::Cause::Follow
-        };
+        let cause = if dirty { Cause::Dirty } else { Cause::Follow };
         // The attempt counts toward the interval even if it fails before
         // `flow::snapshot` marks a start.
-        let attempt_start = throttle.clock().now();
-        throttle.snapshot_started(&key);
+        let attempt_start = throttle.snapshot_started(&key);
         let session = daemon.vfs.sessions.session_id(&key);
         let reported = stopping_reported(&daemon, &key, cause);
         let snapshot = {
@@ -453,9 +478,17 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
                 }
                 retry = None;
                 failed_stopping = None;
+                #[cfg(test)]
+                throttle.successes.send_modify(|successes| *successes += 1);
                 continue;
             }
             Err(err) => err,
+        };
+        // A failed follow's interval and retry count from its end.
+        let retry_from = if cause == Cause::Follow {
+            throttle.snapshot_started(&key)
+        } else {
+            attempt_start
         };
         let helps = retry_helps(&daemon, &key, &err);
         if log.failed(&err) {
@@ -475,9 +508,9 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
             let delay = if jjfsd_stops {
                 STOPPING_RETRY
             } else {
-                retry.map_or(FIRST_RETRY, |(delay, _)| next_retry(delay))
+                retry.map_or(FIRST_RETRY, |(delay, _, _)| next_retry(delay))
             };
-            (delay, attempt_start)
+            (delay, retry_from, cause)
         });
         failed_stopping = jjfsd_stops.then_some((attempt_start, session));
         #[cfg(test)]
@@ -502,9 +535,9 @@ const WRITES_KEPT: &str = "writes since its last snapshot are not recorded yet: 
 fn stopping_reported(
     daemon: &Daemon,
     key: &WorkspaceKey,
-    cause: super::flow::Cause,
+    cause: Cause,
 ) -> Option<(Arc<super::control::Session>, u64)> {
-    if cause == super::flow::Cause::Follow {
+    if cause == Cause::Follow {
         return None;
     }
     let session = daemon.vfs.sessions.current(key)?;
@@ -594,12 +627,12 @@ async fn final_snapshot(
     deadline: tokio::time::Instant,
     timeout: Duration,
 ) {
-    let reported = stopping_reported(daemon, &key, super::flow::Cause::Dirty);
+    let reported = stopping_reported(daemon, &key, Cause::Dirty);
     let snapshot = {
         let daemon = daemon.clone();
         let key = key.clone();
         tokio::task::spawn_blocking(move || {
-            super::flow::background_snapshot(&daemon, &key, super::flow::Cause::Dirty)
+            super::flow::background_snapshot(&daemon, &key, Cause::Dirty)
         })
     };
     let failure = match tokio::time::timeout_at(deadline, snapshot).await {

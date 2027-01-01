@@ -10186,14 +10186,11 @@ fn test_settled_check_reads_within_a_deadline() {
             inner: local.op_heads_store().clone(),
             delay: std::time::Duration::ZERO,
         };
-        let loader = jj_lib::repo::RepoLoader::new(
-            local.settings().clone(),
-            local.store().clone(),
-            local.workspace_store().clone(),
-            std::sync::Arc::new(op_store),
+        let loader = crate::vfs::testutil::loader_with(
+            local,
+            None,
+            Some(std::sync::Arc::new(op_store)),
             std::sync::Arc::new(op_heads),
-            local.index_store().clone(),
-            local.submodule_store().clone(),
         );
         let tree = repo.store().root_commit().block_on().tree();
         super::settled_at(
@@ -10208,4 +10205,32 @@ fn test_settled_check_reads_within_a_deadline() {
     })
     .unwrap_err();
     assert_server_unavailable(&err);
+}
+
+/// A head-watcher snapshot of a conflicted `@` in a jj-server that answers
+/// the commit and trees and not the conflicted file's contents: the settled
+/// check fails with `SERVER_UNAVAILABLE`, and the snapshot returns it, for
+/// the snapshot task to retry, instead of running and flattening the same
+/// tree again with no deadline under the workspace lock and the command
+/// lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_follow_snapshot_of_an_unreachable_conflict_is_unavailable() {
+    let harness = Harness::new().await;
+    harness.set_conflicted_wc();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    harness.make_file_reads_unreachable();
+    let daemon = harness.daemon().clone();
+    let key = crate::vfs::key_of(&harness.workspace);
+    // In the runtime, as a blocking task is; on a thread of its own, so that
+    // a snapshot that waits for jjfsd doesn't hold the runtime's shutdown.
+    let runtime = tokio::runtime::Handle::current();
+    let err = crate::vfs::testutil::within_10s(move || {
+        let _runtime = runtime.enter();
+        super::background_snapshot(&daemon, &key, super::Cause::Follow)
+    })
+    .unwrap_err();
+    crate::vfs::testutil::assert_server_unavailable(&err);
+    jjfsd.expect_no_request().await;
+    let snapshots = harness.daemon().stats.snapshot().background_snapshots;
+    assert_eq!(snapshots["follow"], 0, "{snapshots:?}");
 }
