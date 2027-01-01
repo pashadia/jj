@@ -48,6 +48,75 @@ use tonic::transport::Endpoint;
 use crate::service::Daemon;
 use crate::service::Services;
 
+/// A fake gpg that fails, as gpg does without a secret key.
+pub(crate) const FAILING_GPG: &str = "#!/bin/sh\necho 'No private key found' >&2\nexit 2\n";
+
+/// The error of a commit write to the local store whose signing program was
+/// [`FAILING_GPG`], with its causes (a Git store puts "Could not write object
+/// of type commit: " first).
+pub(crate) const FAILED_SIGNING: &str =
+    "Signing error: GPG failed with exit status: 2:\nNo private key found";
+
+/// The details of jj-daemon's `status`.
+fn details(status: &tonic::Status) -> Vec<prost_types::Any> {
+    use prost::Message as _;
+    jj_daemon_api::protos::google::rpc::Status::decode(status.details())
+        .unwrap()
+        .details
+}
+
+/// The reason in the `google.rpc.ErrorInfo` of jj-daemon's `status`.
+pub(crate) fn error_reason(status: &tonic::Status) -> String {
+    use prost::Message as _;
+    let details = details(status);
+    let info = details
+        .iter()
+        .find(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+        .expect("an ErrorInfo");
+    jj_daemon_api::protos::google::rpc::ErrorInfo::decode(info.value.as_slice())
+        .unwrap()
+        .reason
+}
+
+/// The type names of the details of jj-daemon's `status`, in their order.
+pub(crate) fn detail_types(status: &tonic::Status) -> Vec<String> {
+    details(status)
+        .into_iter()
+        .map(|any| {
+            any.type_url
+                .strip_prefix("type.googleapis.com/")
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// A status from jj-server, as its client library returns it: with the
+/// response's `date` header, and a sentinel in another header and in its
+/// details, none of which belongs in an error's text.
+pub(crate) fn jj_server_status(
+    code: tonic_jj_server::Code,
+    message: &str,
+    date: &str,
+) -> tonic_jj_server::Status {
+    let mut metadata = tonic_jj_server::metadata::MetadataMap::new();
+    metadata.insert("date", date.parse().unwrap());
+    metadata.insert("x-sentinel", "METADATA-SENTINEL".parse().unwrap());
+    tonic_jj_server::Status::with_details_and_metadata(
+        code,
+        message.to_owned(),
+        tonic_jj_server::codegen::Bytes::from_static(b"DETAILS-SENTINEL"),
+        metadata,
+    )
+}
+
+/// Writes an executable `script` at `path`.
+pub(crate) fn write_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// The test user's configuration.
 pub(crate) const USER_CONFIG: &str = r#"
 user.name = "Test User"
@@ -202,22 +271,19 @@ impl Harness {
     /// `GNUPGHOME`, and writes down its environment in `$GNUPGHOME/env`.
     /// Returns that `GNUPGHOME`.
     pub fn sign_with_client_gnupghome(&self) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = self.temp_dir.path();
         let gnupghome = dir.join("client-gnupg");
         std::fs::create_dir(&gnupghome).unwrap();
         let program = dir.join("fake-gpg");
-        std::fs::write(
+        write_script(
             &program,
-            format!(
+            &format!(
                 "#!/bin/sh\n[ \"$GNUPGHOME\" = '{}' ] || exit 2\nenv > \"$GNUPGHOME/env\"\ncat > \
                  /dev/null\nprintf -- '-----BEGIN PGP SIGNATURE-----\\nfake\\n-----END PGP \
                  SIGNATURE-----\\n'\n",
                 gnupghome.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let config = dir.join("config-signing.toml");
         std::fs::write(
             &config,
@@ -242,6 +308,12 @@ impl Harness {
             ("PATH".to_owned(), std::env::var("PATH").unwrap()),
         ]));
         gnupghome
+    }
+
+    /// Replaces the fake gpg of [`Self::sign_with_client_gnupghome`] with
+    /// `script`, say [`FAILING_GPG`].
+    pub fn replace_gpg(&self, script: &str) {
+        std::fs::write(self.temp_dir.path().join("fake-gpg"), script).unwrap();
     }
 
     /// Stops jj-daemon and starts a new one on the same registry, backing

@@ -6151,6 +6151,82 @@ async fn test_reattach_that_merges_writes_signs_with_the_clients_environment() {
     );
 }
 
+/// The attach's status, when it merges the other mount's writes (as in
+/// the test above) and signs them with `gpg`, a script.
+async fn reattach_signing_with(gpg: &str) -> tonic::Status {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    harness.sign_with_client_gnupghome();
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let entry = written(&mut jjfsd, "b", b"b\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    drop(jjfsd);
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(err.reason, "VFS_CHECKOUT_UNCERTAIN", "{err:?}");
+    let store = harness.repo().store().clone();
+    harness.set_wc_tree_behind_jjfsd(crate::vfs::testutil::write_tree(
+        &store,
+        &[("a", Content::File(b"a\n")), ("x", Content::File(b"x\n"))],
+    ));
+    harness.replace_gpg(gpg);
+    ScriptedJjfsd::try_attach_at(&harness, request.root_tree_id.clone())
+        .await
+        .err()
+        .expect("the attach fails")
+}
+
+/// As above, with a signing program that fails at the attach: jjfsd, which
+/// logs the status's message, gets why.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reattach_with_failed_signing_names_the_cause() {
+    let status = reattach_signing_with(crate::vfs::testutil::FAILING_GPG).await;
+    assert_eq!(status.code(), Code::Internal, "{status:?}");
+    // Once, in the message: no `ErrorSources` repeats the causes.
+    assert_eq!(status.message(), crate::vfs::testutil::FAILED_SIGNING);
+    assert_eq!(crate::vfs::testutil::error_reason(&status), "INTERNAL");
+    assert_eq!(
+        crate::vfs::testutil::detail_types(&status),
+        ["google.rpc.ErrorInfo"]
+    );
+}
+
+/// As above, with a signing program that writes 6 KiB of "%" (3 bytes
+/// each in `grpc-message`): the message is cut, and jjfsd still gets the
+/// status with its code and reason rather than a broken connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reattach_with_long_signing_error_keeps_code_and_reason() {
+    let status = reattach_signing_with(&format!(
+        "#!/bin/sh\nprintf '%s' '{}' >&2\nexit 2\n",
+        "%".repeat(6144)
+    ))
+    .await;
+    assert_eq!(status.code(), Code::Internal, "{status:?}");
+    assert_eq!(crate::vfs::testutil::error_reason(&status), "INTERNAL");
+    assert!(status.message().starts_with("Signing error: GPG failed"));
+    assert!(status.message().ends_with("%…"), "{status:?}");
+    assert!(status.message().len() <= 2048, "{}", status.message().len());
+}
+
+/// As above, with a character of 3 bytes across the cut: the message ends
+/// before it, with "…".
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reattach_with_long_signing_error_cuts_at_a_character() {
+    let prefix = "Signing error: GPG failed with exit status: 2:\n";
+    // "€" takes bytes 2044 to 2046: the cut, at 2045 ("…" takes the last 3
+    // bytes of 2048), falls inside it.
+    let padding = "a".repeat(2044 - prefix.len());
+    let status = reattach_signing_with(&format!(
+        "#!/bin/sh\nprintf '%s' '{padding}{}' >&2\nexit 2\n",
+        "€".repeat(100)
+    ))
+    .await;
+    assert_eq!(status.message(), format!("{prefix}{padding}…"));
+}
+
 /// With the local stores: a snapshot's operation is left unpublished with
 /// its checkout applied (as after other mounts kept publishing during the
 /// snapshot), and another mount publishes again. The next snapshot settles
@@ -6719,6 +6795,24 @@ async fn test_background_snapshot_signs_with_the_clients_environment() {
         seen.contains(&format!("GNUPGHOME={}\n", gnupghome.display())),
         "{seen}"
     );
+}
+
+/// A background snapshot whose signing program fails: the error that
+/// jj-daemon logs names why.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_background_snapshot_with_failed_signing_names_the_cause() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    harness.sign_with_client_gnupghome();
+    harness.replace_gpg(crate::vfs::testutil::FAILING_GPG);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+
+    let entry = written(&mut jjfsd, "b", b"b\n").await;
+    let background = harness.background_snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![entry]).await;
+    let err = background.await.unwrap_err();
+    assert_eq!(err.reason, "INTERNAL", "{err:?}");
+    assert_eq!(err.to_string(), crate::vfs::testutil::FAILED_SIGNING);
 }
 
 /// As `test_settle_of_a_lost_snapshot_records_its_writes_again`, in a

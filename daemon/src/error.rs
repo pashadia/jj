@@ -14,7 +14,6 @@
 
 //! Daemon errors and their mapping to gRPC status (AIP-193 style reason).
 
-use std::error::Error as _;
 use std::fmt;
 use std::iter;
 
@@ -97,9 +96,7 @@ impl DaemonError {
             }
             CommandErrorKind::BrokenPipe | CommandErrorKind::Internal => tonic::Code::Internal,
         };
-        let sources = iter::successors(err.error.source(), |&err| err.source())
-            .map(|err| err.to_string())
-            .collect();
+        let sources = cause_texts(&*err.error);
         let kind = match err.kind {
             CommandErrorKind::Cli => Some(ErrorKind::Cli),
             CommandErrorKind::Config => Some(ErrorKind::Config),
@@ -151,10 +148,8 @@ impl DaemonError {
             return refused;
         }
         Self {
-            sources: iter::successors(err.source(), |&err| err.source())
-                .map(|err| err.to_string())
-                .collect(),
-            ..Self::internal(err)
+            sources: cause_texts(err),
+            ..Self::internal(cause_text(err))
         }
     }
 
@@ -191,7 +186,7 @@ impl DaemonError {
             )
         };
         Some(Self {
-            sources: causes(err).map(|err| err.to_string()).collect(),
+            sources: causes(err).map(cause_text).collect(),
             hints: vec![hint.to_owned()],
             ..Self::new(code, jj_daemon_api::reason::SERVER_AUTH_FAILED, message)
         })
@@ -238,6 +233,29 @@ impl DaemonError {
     /// NOT_FOUND.
     pub fn not_found(reason: &'static str, message: impl fmt::Display) -> Self {
         Self::new(tonic::Code::NotFound, reason, message)
+    }
+}
+
+/// [`DaemonError::from_store_error`] of `err`, for `map_err`.
+pub(crate) fn store_err(err: impl std::error::Error + 'static) -> DaemonError {
+    DaemonError::from_store_error(&err)
+}
+
+/// The texts of `err`'s causes ([`cause_text`]), outermost first.
+fn cause_texts(err: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    iter::successors(err.source(), |&err| err.source())
+        .map(cause_text)
+        .collect()
+}
+
+/// The text of `err` as a cause. A status from jj-server, bare or in jj-lib's
+/// transparent wrappers, shows only its code and message: tonic's Display
+/// also prints the response's metadata (say, a `date` header that differs at
+/// every retry) and its binary details.
+pub(crate) fn cause_text(err: &(dyn std::error::Error + 'static)) -> String {
+    match unwrap_transparent(err).downcast_ref::<tonic_jj_server::Status>() {
+        Some(status) => format!("{:?}: {}", status.code(), status.message()),
+        None => err.to_string(),
     }
 }
 
@@ -316,9 +334,28 @@ fn transparent_inner<'a>(
     }
 }
 
+/// The most bytes of [`DaemonError`]'s Display. jjfsd gets it as the message
+/// of a status, which travels twice in the response's headers (as
+/// `grpc-message`, percent-encoded up to 3 bytes for 1, and inside the
+/// base64 `grpc-status-details-bin`): about 9 KiB at most, in jjfsd's 16 KiB
+/// header budget.
+const MAX_DISPLAY_BYTES: usize = 2048;
+
 impl fmt::Display for DaemonError {
+    /// The message, then each cause after ": ", for readers that see no
+    /// `ErrorSources`: jj-daemon's log and jjfsd. Cut at
+    /// [`MAX_DISPLAY_BYTES`], with "…" at the end.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.message)
+        let mut text = self.message.clone();
+        for source in &self.sources {
+            text.push_str(": ");
+            text.push_str(source);
+        }
+        if text.len() > MAX_DISPLAY_BYTES {
+            text.truncate(text.floor_char_boundary(MAX_DISPLAY_BYTES - '…'.len_utf8()));
+            text.push('…');
+        }
+        f.write_str(&text)
     }
 }
 
@@ -576,6 +613,19 @@ impl Formatter for SpanRecorder {
     }
 }
 
+impl DaemonError {
+    /// The error as a status for jjfsd, which logs the message and reads no
+    /// `ErrorSources`: the causes (say, why a signing program failed) move
+    /// into the message, cut at [`MAX_DISPLAY_BYTES`] (the Display).
+    pub(crate) fn into_jjfsd_status(self) -> tonic::Status {
+        tonic::Status::from(Self {
+            message: self.to_string(),
+            sources: vec![],
+            ..self
+        })
+    }
+}
+
 impl From<DaemonError> for tonic::Status {
     /// The status of [`DaemonError::to_rpc_status`], carried in tonic's
     /// status details.
@@ -645,7 +695,10 @@ mod tests {
         );
         // The transparent wrapper isn't a cause of its own: the CLI would
         // print the status twice.
-        assert_eq!(err.sources, [denied().to_string()]);
+        assert_eq!(
+            err.sources,
+            ["PermissionDenied: commit-scoped tokens are restricted to read-only RPCs"]
+        );
     }
 
     /// A load error is a transparent wrapper around the store's, so both
@@ -662,11 +715,11 @@ mod tests {
         ] {
             let err = DaemonError::from_store_error(&load);
             assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
-            assert_eq!(err.sources, [status().to_string()]);
+            assert_eq!(err.sources, ["Unauthenticated: invalid bearer token"]);
         }
         let at_operation = jj_lib::op_walk::OpsetEvaluationError::OpStore(refused());
         let err = DaemonError::auth_refused(&at_operation).unwrap();
-        assert_eq!(err.sources, [status().to_string()]);
+        assert_eq!(err.sources, ["Unauthenticated: invalid bearer token"]);
     }
 
     /// jj-server's own storage may be what denies the permission: the error
@@ -715,22 +768,7 @@ mod tests {
         )
     }
 
-    /// The type names of `status`'s details, in their order.
-    fn detail_types(status: &tonic::Status) -> Vec<String> {
-        use jj_daemon_api::protos::google::rpc;
-        use prost::Message as _;
-        rpc::Status::decode(status.details())
-            .unwrap()
-            .details
-            .into_iter()
-            .map(|any| {
-                any.type_url
-                    .strip_prefix("type.googleapis.com/")
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect()
-    }
+    use crate::vfs::testutil::detail_types;
 
     /// A command error keeps its message, its cause chain outermost first,
     /// and its hints in order, plain and formatted (without the formatted

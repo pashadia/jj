@@ -937,7 +937,7 @@ impl VfsControl for Services {
                     &instance_id,
                     &|| daemon.vfs.sessions.is_latest_attach(&key, id),
                 )
-                .map_err(Status::from);
+                .map_err(crate::error::DaemonError::into_jjfsd_status);
                 #[cfg(test)]
                 daemon.vfs.sessions.pause(AttachPoint::BeforeInstall);
                 lags
@@ -966,7 +966,7 @@ impl VfsControl for Services {
                 "VFS_ATTACH_SUPERSEDED",
                 "a newer attach of the workspace superseded this one",
             )
-            .into());
+            .into_jjfsd_status());
         };
         drop(attaching);
         let mut reader_closed = session.closed.subscribe();
