@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use jj_lib::backend::TreeValue;
 use jj_lib::commit::Commit;
@@ -275,9 +276,23 @@ impl Harness {
     /// to it fails, as while the server is unreachable.
     pub fn kill_server(&mut self) {
         if let Some(server) = &mut self._server {
-            server.child.kill().ok();
-            server.child.wait().ok();
+            stop(&mut server.child);
         }
+    }
+
+    /// Makes every later call to jj-server fail as unauthenticated, as when
+    /// jj-daemon has no token or a wrong one ([`TestServer::refuse_tokens`]).
+    pub fn refuse_tokens(&mut self) {
+        self.server().refuse_tokens();
+    }
+
+    /// Undoes [`Self::refuse_tokens`], as when jj-daemon's token is fixed.
+    pub fn accept_tokens(&mut self) {
+        self.server().accept_tokens();
+    }
+
+    fn server(&mut self) -> &mut TestServer {
+        self._server.as_mut().expect("a harness with a jj-server")
     }
 
     /// The daemon state.
@@ -655,6 +670,13 @@ enum Backend {
 /// Clients reach it through a proxy that counts the bytes it sends them.
 pub(crate) struct TestServer {
     child: std::process::Child,
+    /// `child`'s address.
+    address: String,
+    /// Where the proxy sends new connections, and the ones open.
+    upstream: Arc<Mutex<Upstream>>,
+    /// A second, empty jj-server that accepts only a token no client here
+    /// has, while the proxy sends connections to it ([`Self::refuse_tokens`]).
+    refusing: Option<std::process::Child>,
     pub url: String,
     /// Bytes jj-server has sent to its clients so far.
     pub sent: Arc<std::sync::atomic::AtomicU64>,
@@ -662,7 +684,6 @@ pub(crate) struct TestServer {
 
 impl TestServer {
     pub fn start() -> Self {
-        use std::io::BufRead as _;
         // This process loads jj-server workspaces with jj-server-lib: keep it
         // off jj-server-daemon, which would otherwise be the user's own one
         // (in their real state directory) or one that outlives the test.
@@ -672,9 +693,32 @@ impl TestServer {
             // workspace; nothing in the test harness reads it concurrently.
             unsafe { std::env::set_var("JJ_SERVER_USE_DAEMON", "0") };
         });
+        let (child, address) = Self::spawn(None);
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let upstream = Arc::new(Mutex::new(Upstream {
+            address: address.clone(),
+            connections: Default::default(),
+            next_connection: 0,
+        }));
+        let proxy = counting_proxy(upstream.clone(), sent.clone());
+        Self {
+            child,
+            address,
+            upstream,
+            refusing: None,
+            url: format!("http://{proxy}"),
+            sent,
+        }
+    }
+
+    /// Starts jj-server on a free port, accepting only `token` if given, and
+    /// returns it with its address.
+    fn spawn(token: Option<&str>) -> (std::process::Child, String) {
+        use std::io::BufRead as _;
         let binary = std::env::var_os("JJ_SERVER_BIN").expect("JJ_SERVER_BIN");
         let mut child = std::process::Command::new(binary)
             .args(["--store-type", "memory", "--port", "0"])
+            .args(token.map(|token| format!("--auth-token={token}")))
             .env("NO_COLOR", "1")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -698,12 +742,27 @@ impl TestServer {
         let address = address
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("jj-server didn't print its address");
-        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let proxy = counting_proxy(address, sent.clone());
-        Self {
-            child,
-            url: format!("http://{proxy}"),
-            sent,
+        (child, address)
+    }
+
+    /// Sends every later call to an empty jj-server that accepts only a
+    /// token no client here has, so that it is refused as unauthenticated,
+    /// until [`Self::accept_tokens`]. Does nothing if it does already.
+    pub fn refuse_tokens(&mut self) {
+        if self.refusing.is_some() {
+            return;
+        }
+        let (refusing, address) = Self::spawn(Some("test-token"));
+        self.refusing = Some(refusing);
+        switch_upstream(&self.upstream, address);
+    }
+
+    /// Sends every later call to the first jj-server again, which needs no
+    /// token, as when jj-daemon's token is fixed.
+    pub fn accept_tokens(&mut self) {
+        switch_upstream(&self.upstream, self.address.clone());
+        if let Some(mut refusing) = self.refusing.take() {
+            stop(&mut refusing);
         }
     }
 
@@ -734,14 +793,43 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        self.child.kill().ok();
-        self.child.wait().ok();
+        stop(&mut self.child);
+        if let Some(refusing) = &mut self.refusing {
+            stop(refusing);
+        }
     }
 }
 
-/// Forwards connections on a new local port to `server`, adding the bytes
+/// Kills `child` and reaps it.
+fn stop(child: &mut std::process::Child) {
+    child.kill().ok();
+    child.wait().ok();
+}
+
+/// Where [`counting_proxy`] sends new connections, and the client side of
+/// each one open.
+struct Upstream {
+    address: String,
+    connections: std::collections::HashMap<u64, std::net::TcpStream>,
+    next_connection: u64,
+}
+
+/// Sends new connections to `address`, and breaks the open ones, so that
+/// clients connect again, to `address`.
+fn switch_upstream(upstream: &Mutex<Upstream>, address: String) {
+    let mut upstream = upstream.lock().unwrap();
+    upstream.address = address;
+    for (_, connection) in upstream.connections.drain() {
+        connection.shutdown(std::net::Shutdown::Both).ok();
+    }
+}
+
+/// Forwards connections on a new local port to `upstream`, adding the bytes
 /// the server sends back to `sent`, and returns that port's address.
-fn counting_proxy(server: String, sent: Arc<std::sync::atomic::AtomicU64>) -> std::net::SocketAddr {
+fn counting_proxy(
+    target: Arc<Mutex<Upstream>>,
+    sent: Arc<std::sync::atomic::AtomicU64>,
+) -> std::net::SocketAddr {
     use std::io::Read as _;
     use std::io::Write as _;
     use std::net::Shutdown;
@@ -751,6 +839,8 @@ fn counting_proxy(server: String, sent: Arc<std::sync::atomic::AtomicU64>) -> st
     std::thread::spawn(move || {
         for client in listener.incoming() {
             let Ok(mut client) = client else { continue };
+            let mut current = target.lock().unwrap();
+            let server = current.address.clone();
             let mut upstream = match TcpStream::connect(&server) {
                 Ok(upstream) => upstream,
                 Err(err) => {
@@ -759,6 +849,10 @@ fn counting_proxy(server: String, sent: Arc<std::sync::atomic::AtomicU64>) -> st
                     continue;
                 }
             };
+            let id = current.next_connection;
+            current.next_connection += 1;
+            current.connections.insert(id, client.try_clone().unwrap());
+            drop(current);
             // Without it, Nagle's algorithm holds each small HTTP/2 write
             // until the last one is acknowledged, which slows every call.
             client.set_nodelay(true).ok();
@@ -770,6 +864,7 @@ fn counting_proxy(server: String, sent: Arc<std::sync::atomic::AtomicU64>) -> st
                 to_server.shutdown(Shutdown::Write).ok();
             });
             let sent = sent.clone();
+            let target = target.clone();
             std::thread::spawn(move || {
                 let mut buffer = vec![0; 64 * 1024];
                 while let Ok(n @ 1..) = upstream.read(&mut buffer) {
@@ -779,6 +874,7 @@ fn counting_proxy(server: String, sent: Arc<std::sync::atomic::AtomicU64>) -> st
                     sent.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 client.shutdown(Shutdown::Write).ok();
+                target.lock().unwrap().connections.remove(&id);
             });
         }
     });
@@ -1354,4 +1450,12 @@ impl Harness {
             loader.submodule_store().clone(),
         )
     }
+}
+
+/// jj-server's refusal of the token, as a reconcile fails with it.
+pub(crate) fn token_refused() -> crate::error::DaemonError {
+    crate::error::DaemonError::auth_refused(&tonic_jj_server::Status::unauthenticated(
+        "invalid bearer token",
+    ))
+    .expect("a refusal")
 }

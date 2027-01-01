@@ -404,7 +404,7 @@ fn fetch_as(
         // Without jjfsd, nothing can be checked out, and a pending checkout
         // waits for its attach.
         if pending {
-            return Err(not_attached());
+            return Err(not_attached(daemon, key));
         }
         let repo = head_repo(&workspace, invocation, &head, notices, &merged)?;
         let commit = wc_commit(&repo, &name)?;
@@ -416,7 +416,7 @@ fn fetch_as(
             .block_on()
             .map_err(backend)?;
         if flatten(&commit.tree()).block_on().map_err(backend)? != recorded {
-            return Err(not_attached());
+            return Err(not_attached(daemon, key));
         }
         locked
             .locked_wc()
@@ -630,8 +630,12 @@ fn with_merged_hint(mut err: DaemonError) -> DaemonError {
     err
 }
 
-/// The error of a fetch that needs jjfsd while none is attached.
-fn not_attached() -> DaemonError {
+/// The error of a fetch that needs jjfsd while none is attached: jj-server's
+/// refusal of jjfsd's last attach, if it refused the token.
+fn not_attached(daemon: &Daemon, key: &WorkspaceKey) -> DaemonError {
+    if let Err(ControlFailure::AttachRefused(refused)) = daemon.vfs.sessions.session(key) {
+        return *refused;
+    }
     DaemonError {
         hints: vec![
             "jjfsd's next attach brings the mount to @ by itself; if jjfsd isn't running, start \

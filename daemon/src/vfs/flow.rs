@@ -76,6 +76,9 @@ pub(crate) fn key_of_invocation(invocation: &Invocation) -> WorkspaceKey {
 
 /// The error a command fails with when jjfsd fails a request.
 pub(crate) fn control_error(err: ControlFailure) -> DaemonError {
+    if let ControlFailure::AttachRefused(refused) = err {
+        return *refused;
+    }
     let code = match err {
         ControlFailure::NotAttached | ControlFailure::Settings(_) => {
             tonic::Code::FailedPrecondition

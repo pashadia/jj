@@ -4884,6 +4884,70 @@ mod tests {
         );
     }
 
+    /// Attaches a jjfsd to the harness's workspace, which jj-server refuses
+    /// as unauthenticated.
+    async fn refused_attach(harness: &crate::vfs::testutil::Harness) {
+        // The attach fails before it looks at the root.
+        let err = crate::vfs::testutil::ScriptedJjfsd::try_attach_at(harness, vec![0; 20])
+            .await
+            .err()
+            .expect("jj-server accepted a missing token");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err:?}");
+    }
+
+    /// jj-server refuses jjfsd's attach, as jj-daemon has no valid token: a
+    /// command then fails with that refusal and its hints, without waiting
+    /// for jjfsd to attach, not with `VFS_NOT_ATTACHED`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
+    async fn test_command_after_a_refused_attach_fails_with_the_refusal() {
+        let mut harness = crate::vfs::testutil::Harness::new_server().await;
+        harness.refuse_tokens();
+        refused_attach(&harness).await;
+        // A command that waited for jjfsd would time out.
+        let sessions = &harness.daemon().vfs.sessions;
+        sessions.set_session_wait(Duration::from_secs(60));
+        sessions.set_started(std::time::Instant::now());
+        let err = tokio::time::timeout(Duration::from_secs(20), vfs_status(&harness))
+            .await
+            .expect("the command waited for jjfsd")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err.reason,
+            jj_daemon_api::reason::SERVER_AUTH_FAILED,
+            "{err:?}"
+        );
+        for hint in ["JJ_SERVER_CLIENT_AUTH_TOKEN_FILE", "jjfsd's last attach"] {
+            assert!(err.hints.iter().any(|h| h.contains(hint)), "{err:?}");
+        }
+    }
+
+    /// Once jj-server accepts the token again, jjfsd's next attach gets its
+    /// session, and a command after that session ends waits for jjfsd and
+    /// fails as not attached, not with the old refusal.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
+    async fn test_refusal_ends_with_an_accepted_attach() {
+        let mut harness = crate::vfs::testutil::Harness::new_server().await;
+        harness.refuse_tokens();
+        refused_attach(&harness).await;
+        harness.accept_tokens();
+        let jjfsd = crate::vfs::testutil::ScriptedJjfsd::attach(&harness).await;
+        break_stream(&harness, jjfsd).await;
+        harness
+            .daemon()
+            .vfs
+            .sessions
+            .set_session_wait(Duration::from_millis(500));
+        let err = tokio::time::timeout(Duration::from_secs(20), vfs_status(&harness))
+            .await
+            .expect("the command hung")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.reason, "VFS_NOT_ATTACHED", "{err:?}");
+    }
+
     /// A command that found the session, then queued on the command lock
     /// while jjfsd's stream broke, waits for the new session too.
     #[tokio::test(flavor = "multi_thread")]

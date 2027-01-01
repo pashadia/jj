@@ -360,6 +360,40 @@ async fn test_fetch_needs_jjfsd() {
     assert_eq!(recorded(&harness).0, before.0);
 }
 
+/// Keeps a refusal of the token by jj-server as the last attach's, as when
+/// jj-daemon has no valid token.
+fn seed_refusal(harness: &Harness) {
+    let key = crate::vfs::key_of(&harness.workspace);
+    harness
+        .daemon()
+        .vfs
+        .sessions
+        .seed_refusal(&key, &crate::vfs::testutil::token_refused());
+}
+
+/// Whether `err` is the kept refusal of jjfsd's last attach.
+fn is_kept_refusal(err: &crate::error::DaemonError) -> bool {
+    err.reason == jj_daemon_api::reason::SERVER_AUTH_FAILED
+        && err
+            .hints
+            .iter()
+            .any(|hint| hint.contains("jjfsd's last attach"))
+}
+
+/// The same after jj-server refused jjfsd's last attach: fetch fails with
+/// that refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_needs_jjfsd_refused() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let before = recorded(&harness);
+    publish_elsewhere(&harness, &[("b", Content::File(b"b\n"))]);
+    seed_refusal(&harness);
+    let err = fetch(&harness).await.unwrap_err();
+    assert!(is_kept_refusal(&err), "{err:?}");
+    assert_eq!(recorded(&harness).0, before.0);
+}
+
 /// Another machine moved the head without changing `@`'s tree: fetch
 /// snapshots (nothing to record), records the new operation, and checks
 /// nothing out.
@@ -639,6 +673,14 @@ async fn test_fetch_without_jjfsd_leaves_an_unsettled_checkout() {
     let err = fetch(&harness).await.unwrap_err();
     assert_eq!(err.code, tonic::Code::FailedPrecondition, "{err:?}");
     assert_eq!(err.reason, "VFS_NOT_ATTACHED", "{err:?}");
+    assert_eq!(pending_root(&harness), Some(request.root_tree_id.clone()));
+    assert_eq!(recorded(&harness).0, before.0);
+
+    // The same after jj-server refused jjfsd's last attach, with the
+    // record left alone.
+    seed_refusal(&harness);
+    let err = fetch(&harness).await.unwrap_err();
+    assert!(is_kept_refusal(&err), "{err:?}");
     assert_eq!(pending_root(&harness), Some(request.root_tree_id.clone()));
     assert_eq!(recorded(&harness).0, before.0);
 
