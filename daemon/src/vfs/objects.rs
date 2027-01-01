@@ -131,9 +131,13 @@ fn workspace_info(
     let repo = daemon
         .vfs
         .with_environment(|| {
-            crate::engine::load_at_head(&loaded.repo_loader, &loaded.workspace_name)
+            crate::engine::load_at_head(
+                &loaded.repo_loader,
+                &loaded.workspace_name,
+                crate::server::SERVER_CALL_TIMEOUT,
+            )
         })
-        .map_err(|err| Status::internal(err.to_string()))?;
+        .map_err(Status::from)?;
     let wc_id = repo
         .view()
         .get_wc_commit_id(&loaded.workspace_name)
@@ -1800,8 +1804,10 @@ impl VfsObjects for Services {
         })
         .await?;
         if filtered {
-            // Its own load is the only work: no deadline, and its error is
-            // the answer. A name not served gives an empty list.
+            // Its own load is the only work: no call deadline (the reads of
+            // the heads end within `SERVER_CALL_TIMEOUT`; the view read and
+            // index build after them have no deadline), and its error is the
+            // answer. A name not served gives an empty list.
             let mut workspaces = vec![];
             if let Some(entry) = entries.into_iter().next() {
                 let daemon = self.0.clone();

@@ -584,14 +584,13 @@ fn default_config() -> Result<(StackedConfig, UserSettings), DaemonError> {
     Ok((config, settings))
 }
 
-/// The operation heads of `workspace`'s repository, sorted.
+/// The operation heads of `workspace`'s repository, sorted, read from
+/// jj-server within `SERVER_CALL_TIMEOUT`.
 fn op_heads(workspace: &Workspace) -> Result<Vec<OperationId>, DaemonError> {
-    let mut heads = workspace
-        .repo_loader()
-        .op_heads_store()
-        .get_op_heads()
-        .block_on()
-        .map_err(backend)?;
+    let mut heads = crate::server::op_heads_within(
+        workspace.repo_loader(),
+        crate::server::SERVER_CALL_TIMEOUT,
+    )?;
     heads.sort();
     Ok(heads)
 }
