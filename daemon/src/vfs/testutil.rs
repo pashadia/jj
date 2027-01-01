@@ -804,8 +804,113 @@ pub(crate) struct SlowServerOpHeads {
     pub publish_delay: std::time::Duration,
 }
 
+/// An operation store, as a repository loader holds it.
+type OpStoreRef = Arc<dyn jj_lib::op_store::OpStore>;
+
+/// How [`ScriptedViews`] answers a read of a view.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ViewAnswer {
+    /// Never, as a jj-server that froze after it sent the operation
+    /// heads and operations.
+    Never,
+    /// After a delay on jj-server's client runtime.
+    After(std::time::Duration),
+    /// At once with `Unavailable`, as a jj-server that restarts.
+    Unavailable,
+}
+
+/// An operation store that answers reads of views as `answer` says, and
+/// counts the reads in `reads`.
+#[derive(Debug)]
+pub(crate) struct ScriptedViews {
+    pub(crate) inner: OpStoreRef,
+    pub(crate) answer: ViewAnswer,
+    pub(crate) reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl jj_lib::op_store::OpStore for ScriptedViews {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn root_operation_id(&self) -> &jj_lib::op_store::OperationId {
+        self.inner.root_operation_id()
+    }
+
+    async fn read_view(
+        &self,
+        id: &jj_lib::op_store::ViewId,
+    ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::View> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.answer {
+            ViewAnswer::Never => std::future::pending().await,
+            ViewAnswer::After(delay) => {
+                sleep_on_tokio(delay).await;
+                self.inner.read_view(id).await
+            }
+            ViewAnswer::Unavailable => Err(jj_lib::op_store::OpStoreError::Other(Box::new(
+                tonic_jj_server::Status::unavailable("jj-server restarts"),
+            ))),
+        }
+    }
+
+    async fn write_view(
+        &self,
+        contents: &jj_lib::op_store::View,
+    ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::ViewId> {
+        self.inner.write_view(contents).await
+    }
+
+    async fn read_operation(
+        &self,
+        id: &jj_lib::op_store::OperationId,
+    ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::Operation> {
+        self.inner.read_operation(id).await
+    }
+
+    async fn write_operation(
+        &self,
+        contents: &jj_lib::op_store::Operation,
+    ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::OperationId> {
+        self.inner.write_operation(contents).await
+    }
+
+    async fn resolve_operation_id_prefix(
+        &self,
+        prefix: &jj_lib::object_id::HexPrefix,
+    ) -> jj_lib::op_store::OpStoreResult<
+        jj_lib::object_id::PrefixResolution<jj_lib::op_store::OperationId>,
+    > {
+        self.inner.resolve_operation_id_prefix(prefix).await
+    }
+
+    async fn gc(
+        &self,
+        head_ids: &[jj_lib::op_store::OperationId],
+        keep_newer: std::time::SystemTime,
+    ) -> jj_lib::op_store::OpStoreResult<()> {
+        self.inner.gc(head_ids, keep_newer).await
+    }
+}
+
+/// Views that jj-server sends as `answer` says, counting the reads in
+/// `reads`.
+pub(crate) fn scripted_views(
+    answer: ViewAnswer,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+) -> impl FnOnce(OpStoreRef) -> OpStoreRef {
+    move |inner| {
+        Arc::new(ScriptedViews {
+            inner,
+            answer,
+            reads,
+        })
+    }
+}
+
 /// Sleeps for `delay` on jj-server's client runtime.
-async fn sleep_on_tokio(delay: std::time::Duration) {
+pub(crate) async fn sleep_on_tokio(delay: std::time::Duration) {
     jj_server_lib::util::run_on_tokio(async move {
         tokio::time::sleep(delay).await;
         Ok(())
@@ -1476,6 +1581,25 @@ impl Harness {
         op_heads: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
     ) -> RepoLoader {
         crate::server::with_op_heads_store(&self.repo_loader, op_heads)
+    }
+
+    /// [`Self::repo_loader_with_op_heads_store`], with `op_store(local)`
+    /// as its operation store.
+    pub(crate) fn repo_loader_with_stores(
+        &self,
+        op_heads: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+        op_store: impl FnOnce(OpStoreRef) -> OpStoreRef,
+    ) -> RepoLoader {
+        let loader = self.repo_loader_with_op_heads_store(op_heads);
+        RepoLoader::new(
+            loader.settings().clone(),
+            loader.store().clone(),
+            loader.workspace_store().clone(),
+            op_store(loader.op_store().clone()),
+            loader.op_heads_store().clone(),
+            loader.index_store().clone(),
+            loader.submodule_store().clone(),
+        )
     }
 
     /// The operation-heads store of the backing repository.

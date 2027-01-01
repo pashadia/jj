@@ -712,6 +712,65 @@ async fn test_list_workspaces_for_one_workspace_bounds_the_read_after_the_lock()
     assert_eq!(sorted(op_heads()), divergent, "something was published");
 }
 
+/// A call for one workspace whose jj-server sends the operation heads and
+/// then never the view (it froze mid-load) answers `SERVER_UNAVAILABLE` by
+/// `ListWorkspaces`' deadline, not by the load's 30 s, and its load has
+/// ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_for_one_workspace_whose_view_read_stalls() {
+    let harness = Harness::new().await;
+    let timeout = Duration::from_millis(1000);
+    *harness.daemon().vfs.list_workspaces_timeout.lock().unwrap() = Some(timeout);
+    // Heads that come at once, from a store named as jj-server's, so the
+    // load's reads have deadlines.
+    let heads = crate::vfs::testutil::SlowServerOpHeads {
+        inner: harness.op_heads_store(),
+        delay: Duration::ZERO,
+        publish_delay: Duration::ZERO,
+    };
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let loader = harness.repo_loader_with_stores(
+        std::sync::Arc::new(heads),
+        crate::vfs::testutil::scripted_views(
+            crate::vfs::testutil::ViewAnswer::Never,
+            reads.clone(),
+        ),
+    );
+    let workspace = add_workspace(&harness, "repo-1", "default", loader, "default");
+    let slots = harness.daemon().vfs.list_workspaces_slots.0.clone();
+    let mut client = harness.objects().await;
+    let start = std::time::Instant::now();
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(workspace),
+        }),
+    )
+    .await
+    .expect("no answer within 5 s")
+    .unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        reads.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the view was never read: {status:?}"
+    );
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert_eq!(
+        crate::vfs::testutil::reason_of(&status),
+        jj_daemon_api::reason::SERVER_UNAVAILABLE
+    );
+    assert!(
+        elapsed >= timeout - Duration::from_millis(100)
+            && elapsed < timeout + Duration::from_millis(400),
+        "answered at {elapsed:?}"
+    );
+    assert_eq!(
+        slots.available_permits(),
+        super::LIST_WORKSPACES_CONCURRENCY,
+        "the load still holds its slot"
+    );
+}
+
 /// A call for one workspace in jj-server reads the operation heads by
 /// `ListWorkspaces`' deadline, but a merge of divergent heads that is still
 /// publishing at the deadline isn't cut off by it: it publishes, and the

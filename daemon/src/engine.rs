@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 use futures::StreamExt as _;
 use jj_cli::cli_util::load_fileset_aliases;
@@ -294,17 +295,65 @@ fn request_loader(workspace: &Workspace, invocation: &Invocation) -> RepoLoader 
 /// merging divergent heads in an operation attributed to `name`.
 ///
 /// This is jj-lib's `RepoLoader::load_at_head` with the counts added: a
-/// change to that function upstream is not followed here.
+/// change to that function upstream is not followed here. With `view_by`,
+/// the view read also ends by then, unless the load merged.
 pub(crate) fn load_at_head(
     loader: &RepoLoader,
     name: &WorkspaceName,
     timeout: Duration,
+    view_by: Option<Instant>,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
-    let op = resolve_head(loader, name, &[], &mut vec![], timeout)?;
-    loader
-        .load_at(&op)
+    load_head(loader, name, &[], &mut vec![], timeout, view_by)
+}
+
+/// [`load_at_head`] with the merge's `attributes`, recording its status
+/// lines in `notices`.
+fn load_head(
+    loader: &RepoLoader,
+    name: &WorkspaceName,
+    attributes: &[(String, String)],
+    notices: &mut Vec<String>,
+    timeout: Duration,
+    view_by: Option<Instant>,
+) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    let deadline = Instant::now() + timeout;
+    let before = notices.len();
+    let op = crate::server::read_by(
+        loader,
+        deadline,
+        resolve_head(loader, name, attributes, notices),
+    )?;
+    // A merge that this load runs isn't cut off by `view_by` (see
+    // `vfs::objects::workspace_info`), nor is the view read after it. Only
+    // those add notices.
+    let merged = notices.len() > before;
+    let view_by = match view_by {
+        Some(by) if !merged => by.min(deadline),
+        _ => deadline,
+    };
+    load_at_by(loader, op, view_by)
+}
+
+/// The repository at `op`, as jj-lib's `RepoLoader::load_at` loads it, with
+/// its view read from jj-server by `deadline` (what is left of the load's,
+/// see [`load_with`]); one that runs out says how long it had left. The
+/// index build after it has no deadline: a segment is saved only once it is
+/// built, so a build cut off at the deadline would keep nothing and fail
+/// again on every retry.
+fn load_at_by(
+    loader: &RepoLoader,
+    op: Operation,
+    deadline: Instant,
+) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    let view = crate::server::read_by(loader, deadline, async {
+        op.view().await.map_err(Into::into)
+    })?;
+    let index = loader
+        .index_store()
+        .get_index_at_op(&op, loader.store())
         .block_on()
-        .map_err(|err| DaemonError::from_store_error(&err))
+        .map_err(|err| DaemonError::from_store_error(&jj_lib::repo::RepoLoaderError::from(err)))?;
+    Ok(loader.create_from(op, view, index))
 }
 
 /// The operation at the operation heads, merging divergent heads in an
@@ -312,59 +361,59 @@ pub(crate) fn load_at_head(
 /// and the merge. Records the status lines stock jj prints for a merge in
 /// `notices`.
 ///
-/// A jj-server that accepts the connection and never answers would hold
-/// this, and the workspace lock callers hold, for good: the connect timeout
-/// ends once connected, and HTTP/2 keepalive drops the connection only
-/// after about 320 s. So in jj-server, the heads read, the operations it
-/// reads and the merge end within `timeout` (callers pass
-/// `SERVER_CALL_TIMEOUT`, 30 s, jj-daemon's deadline for a call to
-/// jj-server) with `SERVER_UNAVAILABLE`, which a client may retry. jj waits
-/// on a command as long as jj-daemon runs it, so this bounds what a command
-/// pays here; jjfsd gives up on its own calls sooner (10 s) and may retry.
-/// A cancel leaves at most objects no operation refers to, or a merge
-/// jj-server published, which the next load finds as head. A merge loads
-/// the repository (index included) inside the deadline; the index segments
-/// it writes persist, so a retry after a cut-off merge goes on from there.
-/// The view read and index build (`load_at`) after this have no deadline of
-/// their own.
-fn resolve_head(
+/// Read within the load's deadline (see [`load_with`]).
+async fn resolve_head(
     loader: &RepoLoader,
     name: &WorkspaceName,
     attributes: &[(String, String)],
     notices: &mut Vec<String>,
-    timeout: Duration,
-) -> Result<Operation, DaemonError> {
+) -> Result<Operation, Box<dyn std::error::Error + Send + Sync>> {
     crate::stats::PROCESS.head_load();
-    crate::server::read_within(loader, timeout, async {
-        jj_lib::op_heads_store::resolve_op_heads(
-            loader.op_heads_store().as_ref(),
-            loader.op_store(),
-            async |op_heads| -> Result<Operation, jj_lib::repo::RepoLoaderError> {
-                crate::stats::PROCESS.head_merge();
-                notices
-                    .push("Concurrent modification detected, resolving automatically.".to_owned());
-                let (merged, rebased) = loader
-                    .merge_operations(
-                        op_heads,
-                        Some(name),
-                        Some("reconcile divergent operations"),
-                        attributes.iter().cloned(),
-                    )
-                    .await?;
-                if rebased > 0 {
-                    notices.push(format!(
-                        "Rebased {rebased} descendant commits onto commits rewritten by other \
-                         operation."
-                    ));
-                }
-                Ok(merged.operation().clone())
-            },
-        )
-        .await
-        .map_err(Into::into)
-    })
+    jj_lib::op_heads_store::resolve_op_heads(
+        loader.op_heads_store().as_ref(),
+        loader.op_store(),
+        async |op_heads| -> Result<Operation, jj_lib::repo::RepoLoaderError> {
+            crate::stats::PROCESS.head_merge();
+            notices.push("Concurrent modification detected, resolving automatically.".to_owned());
+            let (merged, rebased) = loader
+                .merge_operations(
+                    op_heads,
+                    Some(name),
+                    Some("reconcile divergent operations"),
+                    attributes.iter().cloned(),
+                )
+                .await?;
+            if rebased > 0 {
+                notices.push(format!(
+                    "Rebased {rebased} descendant commits onto commits rewritten by other \
+                     operation."
+                ));
+            }
+            Ok(merged.operation().clone())
+        },
+    )
+    .await
+    .map_err(Into::into)
 }
 
+/// Loads the repository at `--at-operation` or at head (see
+/// [`resolve_head`]).
+///
+/// A jj-server that accepts the connection and never answers would hold a
+/// load, and the workspace lock callers hold, for good: the connect timeout
+/// ends once connected, and HTTP/2 keepalive drops the connection only
+/// after about 320 s. So in jj-server, the heads read, the operations it
+/// reads, a merge and then the view read end by one deadline, `timeout`
+/// after the load starts (callers pass `SERVER_CALL_TIMEOUT`, 30 s,
+/// jj-daemon's deadline for a call to jj-server), with
+/// `SERVER_UNAVAILABLE`, which a client may retry. jj waits on a command as
+/// long as jj-daemon runs it, so this bounds what a command pays here;
+/// jjfsd gives up on its own calls sooner (10 s) and may retry. The
+/// deadline is cooperative: it ends a wait on jj-server, not work already
+/// running between two waits. A cut in a merge leaves what
+/// [`crate::server::within`] says. Index work inside a merge shares the
+/// deadline; the index build after the final view read has none (see
+/// [`load_at_by`]).
 fn load_with(
     loader: &RepoLoader,
     workspace: &Workspace,
@@ -372,27 +421,16 @@ fn load_with(
     notices: &mut Vec<String>,
     timeout: Duration,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
-    let op = match &invocation.at_operation {
-        Some(op_str) => {
-            // The same deadline as at head (see `resolve_head`): `@` and
-            // the operations it names are read from jj-server.
-            crate::server::read_within(loader, timeout, async {
-                Ok(jj_lib::op_walk::resolve_op_for_load(loader, op_str).await)
-            })?
-            .map_err(|err| operation_resolution_error(err, crate::server::is_on_server(loader)))?
-        }
-        None => resolve_head(
-            loader,
-            workspace.workspace_name(),
-            &invocation.attributes,
-            notices,
-            timeout,
-        )?,
+    let Some(op_str) = &invocation.at_operation else {
+        let name = workspace.workspace_name();
+        return load_head(loader, name, &invocation.attributes, notices, timeout, None);
     };
-    loader
-        .load_at(&op)
-        .block_on()
-        .map_err(|err| DaemonError::from_store_error(&err))
+    let deadline = Instant::now() + timeout;
+    let op = crate::server::read_by(loader, deadline, async {
+        Ok(jj_lib::op_walk::resolve_op_for_load(loader, op_str).await)
+    })?
+    .map_err(|err| operation_resolution_error(err, crate::server::is_on_server(loader)))?;
+    load_at_by(loader, op, deadline)
 }
 
 /// The error of an `--at-operation` that didn't resolve, read from
@@ -993,12 +1031,17 @@ mod tests {
     }
 
     type OpHeads = Arc<dyn jj_lib::op_heads_store::OpHeadsStore>;
+    type OpStore = Arc<dyn jj_lib::op_store::OpStore>;
+    use crate::vfs::testutil::ViewAnswer;
+    use crate::vfs::testutil::scripted_views;
 
-    /// A new local repository in `dir`, loaded with `op_heads` as its
-    /// operation-heads store, and the invocation of a command in it at head.
-    fn load_with_op_heads(
+    /// A new local repository in `dir`, loaded with `op_heads` and
+    /// `op_store` (given the local ones) as its operation-heads store and
+    /// operation store, and the invocation of a command in it at head.
+    fn load_with_stores(
         dir: &std::path::Path,
         op_heads: impl FnOnce(OpHeads) -> OpHeads,
+        op_store: impl FnOnce(OpStore) -> OpStore,
     ) -> (Workspace, RepoLoader, Invocation) {
         let settings = crate::vfs::testutil::settings();
         let (workspace, _) =
@@ -1010,7 +1053,7 @@ mod tests {
             settings.clone(),
             repo_loader.store().clone(),
             repo_loader.workspace_store().clone(),
-            repo_loader.op_store().clone(),
+            op_store(repo_loader.op_store().clone()),
             op_heads(repo_loader.op_heads_store().clone()),
             repo_loader.index_store().clone(),
             repo_loader.submodule_store().clone(),
@@ -1037,8 +1080,11 @@ mod tests {
     #[test]
     fn test_a_refused_token_fails_the_load_as_such() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (workspace, loader, invocation) =
-            load_with_op_heads(temp_dir.path(), |_| Arc::new(RefusedOpHeads));
+        let (workspace, loader, invocation) = load_with_stores(
+            temp_dir.path(),
+            |_| Arc::new(RefusedOpHeads),
+            |op_store| op_store,
+        );
         let err = load_with(
             &loader,
             &workspace,
@@ -1087,19 +1133,22 @@ mod tests {
     ];
 
     /// Runs `load` in a new local repository whose operation-heads store is
-    /// `op_heads` (given the local one), with `timeout`.
+    /// `op_heads` and operation store `op_store` (given the local ones),
+    /// with `timeout`.
     fn run_load(
         load: Load,
         op_heads: impl FnOnce(OpHeads) -> OpHeads,
+        op_store: impl FnOnce(OpStore) -> OpStore,
         timeout: Duration,
     ) -> Result<(), DaemonError> {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (workspace, loader, mut invocation) = load_with_op_heads(temp_dir.path(), op_heads);
+        let (workspace, loader, mut invocation) =
+            load_with_stores(temp_dir.path(), op_heads, op_store);
         match load {
             Load::Head => {}
             Load::AtOperation => invocation.at_operation = Some("@".to_owned()),
             Load::AtHeadForVfs => {
-                return load_at_head(&loader, workspace.workspace_name(), timeout).map(drop);
+                return load_at_head(&loader, workspace.workspace_name(), timeout, None).map(drop);
             }
             Load::OpHeads => return crate::server::op_heads_within(&loader, timeout).map(drop),
         }
@@ -1124,12 +1173,177 @@ mod tests {
                     format!("http://{address}"),
                 );
                 let err = within_10s(move || {
-                    run_load(load, |_| Arc::new(op_heads), Duration::from_secs(1))
+                    run_load(
+                        load,
+                        |_| Arc::new(op_heads),
+                        |op_store| op_store,
+                        Duration::from_secs(1),
+                    )
                 })
                 .unwrap_err();
                 assert_server_unavailable(&err);
             }
         }
+    }
+
+    /// Operation heads that jj-server sends after `delay`.
+    fn slow_heads(delay: Duration) -> impl FnOnce(OpHeads) -> OpHeads {
+        move |inner| {
+            Arc::new(crate::vfs::testutil::SlowServerOpHeads {
+                inner,
+                delay,
+                publish_delay: Duration::ZERO,
+            })
+        }
+    }
+
+    /// Runs each load with heads that come after `heads_delay` and views as
+    /// `answer` says, within `timeout`, and checks that it read the view and
+    /// failed with `SERVER_UNAVAILABLE`.
+    fn expect_unavailable_views(heads_delay: Duration, answer: ViewAnswer, timeout: Duration) {
+        for load in [Load::Head, Load::AtOperation, Load::AtHeadForVfs] {
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let views = scripted_views(answer, reads.clone());
+            let err = crate::vfs::testutil::within_10s(move || {
+                run_load(load, slow_heads(heads_delay), views, timeout)
+            })
+            .expect_err(&format!("{load:?} loaded"));
+            let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(reads > 0, "{load:?} never read the view: {err:?}");
+            crate::vfs::testutil::assert_server_unavailable(&err);
+        }
+    }
+
+    /// A jj-server that answers the operation heads and the operations, and
+    /// then never sends the view (a process that froze mid-load): each load
+    /// of the repository still fails within its deadline with
+    /// `SERVER_UNAVAILABLE`, instead of holding the workspace's lock until
+    /// HTTP/2 keepalive gives up.
+    #[test]
+    fn test_load_whose_view_read_stalls_has_a_deadline() {
+        expect_unavailable_views(
+            Duration::ZERO,
+            ViewAnswer::Never,
+            Duration::from_millis(200),
+        );
+    }
+
+    /// A view read that jj-server fails at once with `Unavailable` (it
+    /// restarts) is `SERVER_UNAVAILABLE` too, which a client retries.
+    #[test]
+    fn test_load_whose_view_read_is_unavailable_is_server_unavailable() {
+        expect_unavailable_views(
+            Duration::ZERO,
+            ViewAnswer::Unavailable,
+            Duration::from_secs(1),
+        );
+    }
+
+    /// The heads read and the view read share the load's deadline: each
+    /// within it, together past it, they fail the load.
+    #[test]
+    fn test_heads_and_view_reads_share_the_load_deadline() {
+        let answer = ViewAnswer::After(Duration::from_millis(400));
+        expect_unavailable_views(
+            Duration::from_millis(400),
+            answer,
+            Duration::from_millis(600),
+        );
+    }
+
+    /// The VFS's load for a filtered listing reads the view by the listing's
+    /// deadline, not by the load's 30 s, and says how long it had.
+    #[test]
+    fn test_view_read_ends_by_the_listing_deadline() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let views = scripted_views(ViewAnswer::Never, Arc::default());
+        let (workspace, loader, _) =
+            load_with_stores(temp_dir.path(), slow_heads(Duration::ZERO), views);
+        let name = workspace.workspace_name().to_owned();
+        let err = crate::vfs::testutil::within_10s(move || {
+            let by = Instant::now() + Duration::from_millis(200);
+            load_at_head(&loader, &name, crate::server::SERVER_CALL_TIMEOUT, Some(by))
+        })
+        .unwrap_err();
+        crate::vfs::testutil::assert_server_unavailable(&err);
+        let text = format!("{err:?}");
+        assert!(text.contains("didn't answer within"), "{text}");
+        assert!(!text.contains("30s"), "names the load's 30 s: {text}");
+    }
+
+    /// A read of jj-server that runs out of its deadline reports the time
+    /// it had, to the millisecond; one whose deadline has passed isn't
+    /// started and reports 1 ms, not 0.
+    #[test]
+    fn test_read_by_reports_its_budget() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_workspace, loader, _) =
+            load_with_stores(temp_dir.path(), slow_heads(Duration::ZERO), |op_store| {
+                op_store
+            });
+        let read = |deadline: Instant| {
+            let started = std::cell::Cell::new(false);
+            let err = crate::server::read_by(&loader, deadline, async {
+                started.set(true);
+                std::future::pending::<Result<(), _>>().await
+            })
+            .unwrap_err();
+            crate::vfs::testutil::assert_server_unavailable(&err);
+            (started.get(), err.message)
+        };
+        let (started, message) = read(Instant::now() + Duration::from_millis(200));
+        assert!(started);
+        // Less than 200 ms if the read starts late on a busy host; far more
+        // than the 1 ms floor and never the load's 30 s.
+        let reported: u64 = message
+            .rsplit("within ")
+            .next()
+            .and_then(|ms| ms.strip_suffix("ms"))
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or_else(|| panic!("no budget in ms: {message}"));
+        assert!((100..=200).contains(&reported), "{message}");
+        let (started, message) = read(Instant::now() - Duration::from_secs(1));
+        assert!(!started);
+        assert!(message.ends_with("didn't answer within 1ms"), "{message}");
+    }
+
+    /// A cold index build whose view reads each answer, but together take
+    /// longer than the load's deadline, still loads: the index build after
+    /// the view read has no deadline.
+    #[test]
+    fn test_cold_index_build_past_the_load_deadline_loads() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let views = scripted_views(ViewAnswer::After(Duration::from_millis(150)), reads.clone());
+        let (workspace, loader, _) =
+            load_with_stores(temp_dir.path(), slow_heads(Duration::ZERO), views);
+        let mut repo = workspace
+            .repo_loader()
+            .load_at_head(None)
+            .block_on()
+            .unwrap();
+        for n in 0..3 {
+            let tx = repo.start_transaction();
+            repo = tx.commit(format!("op {n}")).block_on().unwrap();
+        }
+        loader
+            .index_store()
+            .downcast_ref::<jj_lib::default_index::DefaultIndexStore>()
+            .unwrap()
+            .reinit()
+            .unwrap();
+        let name = workspace.workspace_name().to_owned();
+        let loaded = crate::vfs::testutil::within_10s(move || {
+            load_at_head(&loader, &name, Duration::from_millis(500), None).map(drop)
+        });
+        assert!(loaded.is_ok(), "{loaded:?}");
+        // The load's view read, then the index build's, one per operation
+        // (the root, the repository's start and the three above).
+        let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            reads >= 6,
+            "the index wasn't built cold: {reads} view reads"
+        );
     }
 
     /// A reset of an operation read, which jj-lib wraps in the transparent
@@ -1165,7 +1379,7 @@ mod tests {
                 })
             };
             let loaded = crate::vfs::testutil::within_10s(move || {
-                run_load(load, op_heads, Duration::from_secs(1))
+                run_load(load, op_heads, |op_store| op_store, Duration::from_secs(1))
             });
             assert!(loaded.is_ok(), "{load:?}: {loaded:?}");
         }
