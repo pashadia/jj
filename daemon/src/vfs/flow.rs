@@ -3595,8 +3595,8 @@ pub(crate) fn settle_failed_publish(
 /// What asked for a background snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
-    /// jjfsd's `WorkspaceDirty` (or an attach whose view lags `@`), or a
-    /// retry of a failed snapshot.
+    /// jjfsd's `WorkspaceDirty` (or an attach whose view lags `@`), or the
+    /// retry of a failed snapshot for one.
     Dirty,
     /// The head watcher alone: a poll saw heads other than R's operation.
     Follow,
@@ -3642,17 +3642,32 @@ fn background_snapshot_as(
     let _command = daemon.stats.lock_command(&lock);
     let cached = daemon.workspaces.get(invocation)?;
     let mut locked = daemon.workspaces.lock(&cached)?;
-    // An error in the check means "not settled": the snapshot runs, and
-    // reports it if it persists.
-    if cause == Cause::Follow && settled_at_head(daemon, key, &mut locked).unwrap_or(false) {
-        // The head watcher decides again at its next poll, rather than
-        // trusting the heads it acted on, should this check ever be wrong.
-        // Counted first: a test that sees the skip sees the count.
-        daemon
-            .stats
-            .background_snapshot(BackgroundSnapshot::FollowSettled);
-        daemon.vfs.follow_was_skipped(key);
-        return Ok(());
+    if cause == Cause::Follow {
+        match settled_at_head(daemon, key, &mut locked) {
+            Ok(true) => {
+                // The head watcher decides again at its next poll, rather
+                // than trusting the heads it acted on, should this check
+                // ever be wrong. Counted first: a test that sees the skip
+                // sees the count.
+                daemon
+                    .stats
+                    .background_snapshot(BackgroundSnapshot::FollowSettled);
+                daemon.vfs.follow_was_skipped(key);
+                return Ok(());
+            }
+            // jj-server didn't answer the check in time, which reads file
+            // contents only for a stale follow (heads still R's): `follow`
+            // would flatten the same conflicted `@` with no deadline under
+            // the locks. The snapshot task retries, as a follow. A follow of
+            // new heads, or with a checkout pending, isn't bounded.
+            Err(err) if err.reason == jj_daemon_api::reason::SERVER_UNAVAILABLE => {
+                return Err(err);
+            }
+            // Any other error (a local one, starting the working-copy
+            // mutation or reading the stores) means "not settled": the
+            // snapshot runs, and reports it if it persists.
+            _ => {}
+        }
     }
     daemon.stats.background_snapshot(match cause {
         Cause::Dirty => BackgroundSnapshot::Dirty,
@@ -3726,12 +3741,11 @@ fn settled_at_head(
 /// tree `recorded_tree`, which flattens to `served`. In jj-server, they end
 /// within `timeout`, as the callers hold the workspace lock and the command
 /// lock: a jj-server that stops answering fails the check with
-/// `SERVER_UNAVAILABLE`, which the caller takes for "not settled". The
-/// snapshot that follows then loads the repository, within its own
-/// deadline. A conflicted `@` is flattened whole within the deadline too,
-/// but the deadline only ends a wait on jj-server: it cannot stop conflict
-/// rendering that is already running. The snapshot that follows flattens
-/// the same tree again in `follow`, with no deadline of its own.
+/// `SERVER_UNAVAILABLE`, which the caller returns instead of running the
+/// snapshot, whose flattening of the same tree has no deadline. A
+/// conflicted `@` is flattened whole within the deadline too, but the
+/// deadline only ends a wait on jj-server: it cannot stop conflict
+/// rendering that is already running.
 fn settled_at(
     repo_loader: &RepoLoader,
     name: &WorkspaceName,
