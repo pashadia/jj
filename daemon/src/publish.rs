@@ -189,7 +189,7 @@ pub fn publish_written_operation(
     let operation = repo_loader
         .load_operation(id)
         .block_on()
-        .map_err(DaemonError::internal)?;
+        .map_err(|err| crate::server::load_error(&err, crate::server::is_on_server(repo_loader)))?;
     #[cfg(test)]
     injected_head_update_failure(&operation)?;
     match claim {

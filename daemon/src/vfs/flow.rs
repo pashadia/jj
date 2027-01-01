@@ -133,9 +133,13 @@ pub(crate) fn control_error(err: ControlFailure) -> DaemonError {
     }
 }
 
-/// An internal error: a store or the working copy failed.
+/// The error of a store or the working copy, as
+/// [`crate::server::load_error`] gives it. Callers with a loader at hand
+/// pass [`crate::server::is_on_server`]; this has none, and passes true:
+/// only jj-server's client library and its deadlines give errors that
+/// classify as a lost jj-server, so a local store's never does.
 pub(super) fn backend(err: impl std::error::Error + 'static) -> DaemonError {
-    DaemonError::from_store_error(&err)
+    crate::server::load_error(&err, true)
 }
 
 /// The VFS working copy of a locked VFS workspace.
@@ -1097,18 +1101,23 @@ fn as_strs(paths: &[String]) -> Vec<&str> {
 /// # Errors
 ///
 /// The operation heads, or the operations between them and `id`, can't be
-/// read (a jj-server that doesn't answer, say): whether `id` is published
-/// is unknown.
+/// read: whether `id` is published is unknown. Classified as
+/// [`crate::server::load_error`] does (`SERVER_UNAVAILABLE` for a lost
+/// jj-server), with this message.
 fn is_published(
     repo_loader: &jj_lib::repo::RepoLoader,
     id: &OperationId,
 ) -> Result<bool, DaemonError> {
     published(repo_loader, id).block_on().map_err(|err| {
-        DaemonError::internal(format!(
+        let message = format!(
             "Cannot tell whether operation {} is published: {}",
             id.hex(),
             error_chain(err.as_ref())
-        ))
+        );
+        DaemonError {
+            message,
+            ..crate::server::load_error(&*err, crate::server::is_on_server(repo_loader))
+        }
     })
 }
 
