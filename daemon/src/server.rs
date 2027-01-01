@@ -129,9 +129,9 @@ fn unavailable_error(err: &(dyn std::error::Error + 'static)) -> DaemonError {
 /// causes (itself included) that says anything. `None` if none says: plain
 /// text, such as a claim's own deadline.
 ///
-/// * A status `UNAVAILABLE`, `DEADLINE_EXCEEDED` or `CANCELLED` (tonic's
-///   HTTP/2 reset) says yes; any other status is jj-server's definite
-///   answer, and says no.
+/// * A status `UNAVAILABLE`, `DEADLINE_EXCEEDED` or `CANCELLED` says yes.
+///   `INTERNAL` or `UNKNOWN` says yes only when [`broken_link`] does. Any
+///   other status is jj-server's definite answer, and says no.
 /// * A deadline (`Elapsed`, [`NoAnswer`]) says yes.
 /// * An I/O error under a transport error (refused or reset connection,
 ///   connect timeout, failed name lookup) says yes, except `InvalidData`
@@ -149,12 +149,12 @@ fn lost_server(err: &(dyn std::error::Error + 'static)) -> Option<bool> {
     // status of a failed operation or commit read.
     for err in crate::error::causes(err) {
         if let Some(status) = err.downcast_ref::<tonic_jj_server::Status>() {
-            return Some(matches!(
-                status.code(),
-                tonic_jj_server::Code::Unavailable
-                    | tonic_jj_server::Code::DeadlineExceeded
-                    | tonic_jj_server::Code::Cancelled
-            ));
+            use tonic_jj_server::Code;
+            return Some(match status.code() {
+                Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled => true,
+                Code::Internal | Code::Unknown => broken_link(status),
+                _ => false,
+            });
         }
         if err.is::<tokio::time::error::Elapsed>() || err.is::<NoAnswer>() {
             return Some(true);
@@ -165,6 +165,34 @@ fn lost_server(err: &(dyn std::error::Error + 'static)) -> Option<bool> {
         transport |= err.is::<tonic_jj_server::transport::Error>();
     }
     None
+}
+
+/// Whether the causes of `status` show that the link to jj-server broke:
+/// jj-server reset the stream (RST_STREAM) or closed the connection
+/// (GOAWAY, also a graceful one while it drains), or an I/O error that a
+/// retry may fix (see [`retry_may_fix`]), such as a connection dropped
+/// mid-body. Not a reset or GOAWAY by this side, such as of a request over
+/// the size limit or a malformed reply, nor a peer that doesn't speak
+/// HTTP/2 (its own GOAWAY(HTTP_1_1_REQUIRED) included): no retry fixes
+/// those.
+///
+/// A heuristic on the source that tonic attaches: a status read from
+/// jj-server's trailers has none. It holds on a direct connection only:
+/// through jj-server-daemon, a break beyond it arrives as a relayed status
+/// with no source.
+fn broken_link(status: &tonic_jj_server::Status) -> bool {
+    crate::error::causes(status).any(|err| {
+        if let Some(h2) = err.downcast_ref::<h2::Error>() {
+            // jj-server's RST_STREAM or GOAWAY, unless it asks for HTTP/1.1.
+            let by_peer = h2.is_remote()
+                && (h2.is_reset()
+                    || (h2.is_go_away() && h2.reason() != Some(h2::Reason::HTTP_1_1_REQUIRED)));
+            by_peer || h2.get_io().is_some_and(retry_may_fix)
+        } else {
+            err.downcast_ref::<std::io::Error>()
+                .is_some_and(retry_may_fix)
+        }
+    })
 }
 
 /// Whether a retry may fix `io`, an I/O error reaching jj-server: not
@@ -1240,6 +1268,266 @@ mod tests {
         // A refused token says so, whatever the elapsed time.
         let err = server_error(&Status::permission_denied("token"), true);
         assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
+    }
+
+    /// What [`fake_server`] does with the one ReadFile call it gets.
+    #[derive(Clone, Copy, Debug)]
+    enum Peer {
+        /// After one message, RST_STREAM(INTERNAL_ERROR).
+        Reset,
+        /// After one message, the TCP connection closes, with no GOAWAY.
+        Drop,
+        /// After one message, trailers with `grpc-status: 13`: jj-server's
+        /// answer.
+        Internal,
+        /// Nothing: the request is over the client's limit, and the client
+        /// resets its stream.
+        OversizedRequest,
+        /// It speaks HTTP/1.1 only.
+        Http1,
+        /// Before the response headers, GOAWAY with this error code and last
+        /// stream 0, which leaves the call out. In raw frames: h2's server
+        /// doesn't let a test choose the last stream.
+        GoAway(h2::Reason),
+        /// After one message, the client's reads fail with `InvalidData`, as
+        /// on a TLS record that fails its check.
+        Corrupt,
+    }
+
+    /// Reads the client's preface and frames up to its HEADERS frame, when
+    /// the call is in flight.
+    async fn read_until_headers(tcp: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt as _;
+        tcp.read_exact(&mut [0; 24]).await.unwrap();
+        loop {
+            let mut header = [0; 9];
+            tcp.read_exact(&mut header).await.unwrap();
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+            tcp.read_exact(&mut vec![0; length as usize]).await.unwrap();
+            if header[3] == 0x1 {
+                return;
+            }
+        }
+    }
+
+    /// A reader whose reads fail with `InvalidData` once `corrupt` is set.
+    struct CorruptibleReader {
+        read: tokio::net::tcp::OwnedReadHalf,
+        corrupt: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl tokio::io::AsyncRead for CorruptibleReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.corrupt.load(std::sync::atomic::Ordering::Relaxed) {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::InvalidData.into()));
+            }
+            std::pin::Pin::new(&mut self.read).poll_read(cx, buf)
+        }
+    }
+
+    /// Serves `conn` until `until` completes, for at most 10 s: the
+    /// connection sends and receives frames only while it is polled.
+    async fn serve(
+        conn: &mut h2::server::Connection<tokio::net::TcpStream, tonic_jj_server::codegen::Bytes>,
+        until: impl Future,
+    ) {
+        let either = async {
+            tokio::select! {
+                () = async { while conn.accept().await.is_some() {} } => {}
+                _ = until => {}
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), either)
+            .await
+            .ok();
+    }
+
+    /// A fake jj-server over raw HTTP/2, which tonic's server can't break
+    /// mid-stream. It waits for the returned sender before it ends the
+    /// stream, which the client fires once it has read the first message.
+    async fn fake_server(peer: Peer) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            use tokio::io::AsyncWriteExt as _;
+            match peer {
+                Peer::Http1 => {
+                    let reply = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n";
+                    tcp.write_all(reply).await.ok();
+                }
+                Peer::GoAway(reason) => {
+                    // An empty SETTINGS frame, then the client's HEADERS.
+                    tcp.write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0]).await.ok();
+                    read_until_headers(&mut tcp).await;
+                    // GOAWAY: length 8, last stream 0, then the error code.
+                    let mut go_away = vec![0, 0, 8, 0x7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                    go_away.extend(u32::from(reason).to_be_bytes());
+                    tcp.write_all(&go_away).await.ok();
+                }
+                _ => {}
+            }
+            if let Peer::Http1 | Peer::GoAway(_) = peer {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                return;
+            }
+            let mut conn = h2::server::handshake(tcp).await.unwrap();
+            if let Peer::OversizedRequest = peer {
+                serve(&mut conn, std::future::pending::<()>()).await;
+                return;
+            }
+            let (_request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let response = http::Response::builder()
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            // No compression, length 0.
+            let message = tonic_jj_server::codegen::Bytes::from_static(&[0; 5]);
+            send.send_data(message.clone(), false).unwrap();
+            serve(&mut conn, read_rx).await;
+            match peer {
+                Peer::Reset => send.send_reset(h2::Reason::INTERNAL_ERROR),
+                Peer::Drop => return,
+                Peer::Internal => {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
+                    send.send_trailers(trailers).unwrap();
+                }
+                // A second message, which the client reads as `InvalidData`.
+                Peer::Corrupt => send.send_data(message, false).unwrap(),
+                Peer::OversizedRequest | Peer::Http1 | Peer::GoAway(_) => unreachable!(),
+            }
+            serve(&mut conn, std::future::pending::<()>()).await;
+        });
+        (address, read_tx)
+    }
+
+    /// The messages read and the error of a ReadFile call to
+    /// [`fake_server`], read to the end, over a direct connection (never
+    /// through a jj-server-daemon of the machine) that [`Peer::Corrupt`]
+    /// corrupts.
+    fn read_file_error(peer: Peer) -> (usize, Box<dyn std::error::Error + Send + Sync>) {
+        use jj_server_common::backend::ReadFileRequest;
+        use jj_server_common::backend::backend_service_client::BackendServiceClient;
+        runtime().block_on(async {
+            let (address, read_tx) = fake_server(peer).await;
+            let mut read_tx = Some(read_tx);
+            let mut messages = 0;
+            let corrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let connector = tower::service_fn({
+                let corrupt = Arc::clone(&corrupt);
+                move |_| {
+                    let corrupt = Arc::clone(&corrupt);
+                    async move {
+                        let tcp = tokio::net::TcpStream::connect(address).await?;
+                        let (read, write) = tcp.into_split();
+                        let stream = tokio::io::join(CorruptibleReader { read, corrupt }, write);
+                        Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+                    }
+                }
+            });
+            let read = async {
+                let channel =
+                    tonic_jj_server::transport::Endpoint::from_shared(format!("http://{address}"))?
+                        .connect_with_connector(connector)
+                        .await?;
+                let mut client = BackendServiceClient::new(channel).max_encoding_message_size(64);
+                let size = if matches!(peer, Peer::OversizedRequest) {
+                    128
+                } else {
+                    0
+                };
+                let request = ReadFileRequest {
+                    file_id: vec![7; size],
+                    ..Default::default()
+                };
+                let mut stream = client.read_file(request).await?.into_inner();
+                while stream.message().await?.is_some() {
+                    messages += 1;
+                    if let Peer::Corrupt = peer {
+                        corrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if let Some(read_tx) = read_tx.take() {
+                        read_tx.send(()).ok();
+                    }
+                }
+                Err::<(), Box<dyn std::error::Error + Send + Sync>>(
+                    "the stream ended cleanly".into(),
+                )
+            };
+            let result = tokio::time::timeout(Duration::from_secs(10), read).await;
+            let err = result.expect("ReadFile hung").unwrap_err();
+            (messages, err)
+        })
+    }
+
+    /// A call that jj-server breaks is a lost jj-server, though tonic reports
+    /// it as a sourced `INTERNAL` or `UNKNOWN`. jj-server's own answer, a
+    /// reset by this side, an HTTP/1.1 peer (or a GOAWAY asking for one)
+    /// and bad data are not: no retry fixes them.
+    #[test]
+    fn test_broken_stream_is_a_lost_server() {
+        use tonic_jj_server::Code;
+        let mut wrong = vec![];
+        for (peer, code, sourced, messages, lost) in [
+            (Peer::Reset, Code::Internal, true, 1, true),
+            (Peer::Drop, Code::Unknown, true, 1, true),
+            (Peer::Internal, Code::Internal, false, 1, false),
+            (Peer::OversizedRequest, Code::Internal, true, 0, false),
+            (Peer::Http1, Code::Unknown, true, 0, false),
+            (
+                Peer::GoAway(h2::Reason::INTERNAL_ERROR),
+                Code::Internal,
+                true,
+                0,
+                true,
+            ),
+            (
+                Peer::GoAway(h2::Reason::NO_ERROR),
+                Code::Internal,
+                true,
+                0,
+                true,
+            ),
+            (
+                Peer::GoAway(h2::Reason::HTTP_1_1_REQUIRED),
+                Code::Unknown,
+                true,
+                0,
+                false,
+            ),
+            (Peer::Corrupt, Code::Unknown, true, 1, false),
+        ] {
+            let (read, err) = read_file_error(peer);
+            let status = err.downcast_ref::<tonic_jj_server::Status>();
+            let kind = status.map(|s| (s.code(), std::error::Error::source(s).is_some()));
+            let reply = if lost {
+                (
+                    tonic::Code::Unavailable,
+                    jj_daemon_api::reason::SERVER_UNAVAILABLE,
+                )
+            } else {
+                (tonic::Code::Internal, "INTERNAL")
+            };
+            let want = (messages, Some((code, sourced)), Some(lost), reply);
+            let reply_err = server_error(&*err, false);
+            let got = (
+                read,
+                kind,
+                lost_server(&*err),
+                (reply_err.code, reply_err.reason),
+            );
+            if got != want {
+                wrong.push(format!("{peer:?}: want {want:?}, got {got:?}: {err:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A flush jj-server refuses for the token says so, whether the writes or
