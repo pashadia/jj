@@ -87,12 +87,17 @@ pub(crate) fn key_of(workspace: &v1alpha::WorkspaceRef) -> WorkspaceKey {
 }
 
 /// A VFS workspace's stores, loaded once and shared by `VfsObjects` calls.
+/// They keep the settings of that load, which object reads and writes don't
+/// depend on: they sign nothing.
 pub(crate) struct Loaded {
     /// The backing workspace's repository loader (and so its `Store`).
     pub repo_loader: RepoLoader,
     /// The jj workspace name of the backing workspace: the name its
     /// working-copy commit is recorded under in the view.
     pub workspace_name: WorkspaceNameBuf,
+    /// What the workspace-cache entry the stores come from was loaded from,
+    /// or `None` for stores given by tests.
+    pub repository: Option<crate::engine::Repository>,
 }
 
 /// jj-daemon's VFS state, shared by every connection.
@@ -470,6 +475,7 @@ pub(crate) fn loaded(
     let loaded = Arc::new(Loaded {
         repo_loader: cached.repo_loader.clone(),
         workspace_name: cached.workspace_name.clone(),
+        repository: Some(cached.repository()),
     });
     Ok(daemon
         .vfs

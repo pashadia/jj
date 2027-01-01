@@ -175,19 +175,63 @@ async fn test_list_workspaces() {
 /// environment, or the fake gpg fails and jjfsd can't start.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_list_workspaces_signs_a_merge_of_heads_with_the_clients_environment() {
+    list_workspaces_signs_a_merge_of_heads(Change::None).await;
+}
+
+/// As above, with signing turned on after jj-daemon first loaded the
+/// workspace: the merge signs by the current configuration, not the one the
+/// first load read.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_signs_a_merge_with_signing_turned_on_after_the_first_load() {
+    list_workspaces_signs_a_merge_of_heads(Change::Signing).await;
+}
+
+/// As above, with `user.email` changed after the first load: `own` signs the
+/// rebased commit, authored with the new email.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_signs_a_merge_with_the_email_changed_after_the_first_load() {
+    list_workspaces_signs_a_merge_of_heads(Change::Email).await;
+}
+
+/// What changes in the configuration after jj-daemon first loaded the
+/// workspace.
+#[derive(PartialEq)]
+enum Change {
+    None,
+    Signing,
+    Email,
+}
+
+async fn list_workspaces_signs_a_merge_of_heads(change: Change) {
+    const NEW_EMAIL: &str = "new.email@example.com";
     let harness = Harness::new().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
-    // Before the workspace is first loaded, which reads the configuration.
-    let gnupghome = harness.sign_with_client_gnupghome();
+    let loaded = || crate::vfs::loaded(harness.daemon(), &harness.workspace).unwrap();
+    let (first, gnupghome) = if change == Change::Signing {
+        let first = loaded();
+        (first, harness.sign_with_client_gnupghome())
+    } else {
+        let gnupghome = harness.sign_with_client_gnupghome();
+        (loaded(), gnupghome)
+    };
+    if change == Change::Email {
+        harness.sign_with_client_gnupghome_as(NEW_EMAIL);
+    }
     let repo = harness.repo();
     let wc = harness.wc_commit();
-    // One head describes `@`, the other adds a commit on it.
+    // One head adds `b` to `@`, the other adds a commit with `c` on it: the
+    // merge rebases that commit, and writes a tree with both.
+    let with_b = write_tree(
+        repo.store(),
+        &[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))],
+    );
     let mut described = repo.start_transaction();
     async {
         described
             .repo_mut()
             .rewrite_commit(&wc)
             .await
+            .set_tree(with_b.clone())
             .set_description("described")
             .write()
             .await
@@ -200,22 +244,27 @@ async fn test_list_workspaces_signs_a_merge_of_heads_with_the_clients_environmen
         .block_on()
         .unwrap();
     described.commit("test: describe @").block_on().unwrap();
+    let with_c = write_tree(
+        repo.store(),
+        &[("a", Content::File(b"a\n")), ("c", Content::File(b"c\n"))],
+    );
     let mut added = repo.start_transaction();
-    let child = added
-        .repo_mut()
-        .new_commit(vec![wc.id().clone()], wc.tree())
-        .write()
-        .block_on()
-        .unwrap();
+    let mut builder = added.repo_mut().new_commit(vec![wc.id().clone()], with_c);
+    if change == Change::Email {
+        let mut author = builder.author().clone();
+        author.email = NEW_EMAIL.to_owned();
+        builder = builder.set_author(author);
+    }
+    let child = builder.write().block_on().unwrap();
     added.commit("test: add a commit on @").block_on().unwrap();
     assert!(!gnupghome.join("env").exists(), "nothing was signed yet");
 
     let mut client = harness.objects().await;
     // A workspace that can't be loaded is left out of the list.
-    assert_eq!(root_tree(&mut client).await, {
-        let tree = wc.tree();
-        tree.tree_ids().as_resolved().unwrap().to_bytes()
-    });
+    assert_eq!(
+        root_tree(&mut client).await,
+        with_b.tree_ids().as_resolved().unwrap().to_bytes()
+    );
     let repo = harness.repo();
     let rebased = repo
         .view()
@@ -226,11 +275,110 @@ async fn test_list_workspaces_signs_a_merge_of_heads_with_the_clients_environmen
         .expect("the added commit is a head");
     assert_ne!(rebased.id(), child.id(), "the merge rebased it");
     assert!(rebased.is_signed(), "the rebased commit is signed");
+    // The VFS stores, still those of the first load, serve the tree the
+    // merge wrote through the current ones.
+    assert!(std::sync::Arc::ptr_eq(&first, &loaded()));
+    let merged = rebased.tree().tree_ids().as_resolved().unwrap().to_bytes();
+    let entries = read_tree(&harness, &mut client, "", &merged).await;
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c"]);
     let seen = std::fs::read_to_string(gnupghome.join("env")).unwrap();
     assert!(
         seen.contains(&format!("GNUPGHOME={}\n", gnupghome.display())),
         "{seen}"
     );
+}
+
+/// The backing workspace's `.jj` is rebuilt after jj-daemon loaded the VFS
+/// stores, with the same contents: the merge would load it through another
+/// repository than the stores serve, so it is refused, and the workspace is
+/// left out of the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_refuses_a_backing_repository_changed_since_the_first_load() {
+    let harness = Harness::new().await;
+    crate::vfs::loaded(harness.daemon(), &harness.workspace).unwrap();
+    let entry = crate::vfs::registry_entry(harness.daemon(), &harness.workspace).unwrap();
+    let jj = entry.backing_root.join(".jj");
+    let old = entry.backing_root.join(".jj-old");
+    std::fs::rename(&jj, &old).unwrap();
+    std::fs::create_dir(&jj).unwrap();
+    for item in std::fs::read_dir(&old).unwrap() {
+        let item = item.unwrap();
+        std::fs::rename(item.path(), jj.join(item.file_name())).unwrap();
+    }
+
+    let mut client = harness.objects().await;
+    let status = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(harness.workspace.clone()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    assert!(status.message().contains("changed since"), "{status:?}");
+    let (listed, _) = listed_workspaces(&harness).await;
+    assert_eq!(listed, vec![]);
+}
+
+/// Makes the harness's backing workspace a secondary workspace: its
+/// repository moves to `repo-x` beside it, which its `.jj/repo` file names.
+/// Then jj-daemon loads the VFS stores. Returns the `.jj/repo` file and the
+/// repository.
+fn secondary_backing_loaded(harness: &Harness) -> (std::path::PathBuf, std::path::PathBuf) {
+    let entry = crate::vfs::registry_entry(harness.daemon(), &harness.workspace).unwrap();
+    let repo_file = entry.backing_root.join(".jj").join("repo");
+    let repo = entry.backing_root.with_file_name("repo-x");
+    std::fs::rename(&repo_file, &repo).unwrap();
+    std::fs::write(&repo_file, repo.to_str().unwrap()).unwrap();
+    crate::vfs::loaded(harness.daemon(), &harness.workspace).unwrap();
+    (repo_file, repo)
+}
+
+/// A secondary backing workspace whose `.jj/repo` is rewritten in place to
+/// name a copy of its repository: the merge is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_refuses_a_secondary_backing_retargeted_in_place() {
+    let harness = Harness::new().await;
+    let (repo_file, repo) = secondary_backing_loaded(&harness);
+    let copy = repo.with_file_name("repo-y");
+    let status = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(&repo)
+        .arg(&copy)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(&repo_file, copy.to_str().unwrap()).unwrap();
+
+    let mut client = harness.objects().await;
+    let status = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(harness.workspace.clone()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+}
+
+/// A secondary backing workspace whose `.jj/repo` is replaced with an
+/// identical file: the same repository, so the merge runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_accepts_a_secondary_backing_with_an_identical_repo_file() {
+    let harness = Harness::new().await;
+    let (repo_file, _) = secondary_backing_loaded(&harness);
+    let new_file = repo_file.with_file_name("repo-new");
+    std::fs::copy(&repo_file, &new_file).unwrap();
+    std::fs::rename(&new_file, &repo_file).unwrap();
+
+    let mut client = harness.objects().await;
+    let response = client
+        .list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(harness.workspace.clone()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.workspaces.len(), 1);
 }
 
 /// Registers VFS workspace `name` of repository `repository` (beside the
@@ -267,6 +415,7 @@ fn add_workspace(
         std::sync::Arc::new(crate::vfs::Loaded {
             repo_loader,
             workspace_name: jj_lib::ref_name::WorkspaceNameBuf::from(backing_name),
+            repository: None,
         }),
     );
     workspace

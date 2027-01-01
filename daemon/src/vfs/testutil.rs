@@ -202,10 +202,15 @@ impl Harness {
     /// `GNUPGHOME`, and writes down its environment in `$GNUPGHOME/env`.
     /// Returns that `GNUPGHOME`.
     pub fn sign_with_client_gnupghome(&self) -> PathBuf {
+        self.sign_with_client_gnupghome_as("test.user@example.com")
+    }
+
+    /// As [`Self::sign_with_client_gnupghome`], as the user with `email`.
+    pub fn sign_with_client_gnupghome_as(&self, email: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = self.temp_dir.path();
         let gnupghome = dir.join("client-gnupg");
-        std::fs::create_dir(&gnupghome).unwrap();
+        std::fs::create_dir_all(&gnupghome).unwrap();
         let program = dir.join("fake-gpg");
         std::fs::write(
             &program,
@@ -222,8 +227,9 @@ impl Harness {
         std::fs::write(
             &config,
             format!(
-                "{USER_CONFIG}\nsigning.behavior = 'own'\nsigning.backend = \
+                "{}\nsigning.behavior = 'own'\nsigning.backend = \
                  'gpg'\nsigning.backends.gpg.program = {}\n",
+                USER_CONFIG.replace("test.user@example.com", email),
                 toml_edit::Value::from(program.to_str().unwrap())
             ),
         )
