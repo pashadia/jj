@@ -5933,12 +5933,13 @@ async fn snapshot_with_later_writes(
 /// came after it, and jjfsd keeps them on top of what it serves. The next
 /// snapshot records `rest`. In the end `f` must be a conflict between A's
 /// and B's versions: B's later writes are not an edit of A's version.
+/// Returns the notices of the snapshot that records `rest`.
 async fn same_line_in_two_mounts(
     harness: Harness,
     elsewhere: Elsewhere,
     first: &[(&str, Option<&[u8]>)],
     rest: &[(&str, Option<&[u8]>)],
-) {
+) -> Vec<String> {
     harness.set_wc_files(&[("f", Content::File(b"retries = 3\n"))]);
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let mut entries = vec![];
@@ -5954,12 +5955,13 @@ async fn same_line_in_two_mounts(
         Some((elsewhere, &[("f", Content::File(b"retries = A\n"))])),
     )
     .await;
+    let mut notices = vec![];
     if !rest.is_empty() {
         let mut entries = vec![];
         for &write in rest {
             entries.push(write_entry(&mut jjfsd, write).await);
         }
-        snapshot_with_later_writes(&harness, &mut jjfsd, 2, entries, false, None).await;
+        notices = snapshot_with_later_writes(&harness, &mut jjfsd, 2, entries, false, None).await;
     }
 
     let repo = harness.repo();
@@ -5987,6 +5989,7 @@ async fn same_line_in_two_mounts(
     snapshot_with_later_writes(&harness, &mut jjfsd, 3, vec![], false, None).await;
     assert_eq!(jjfsd.root, root_of(&harness.wc_commit().tree()));
     until_recorded_at_head(&harness).await;
+    notices
 }
 
 /// `sed -i`: a temporary file with the new content, then renamed over
@@ -6004,7 +6007,8 @@ const WRITE: &[(&str, Option<&[u8]>)] = &[("f", Some(b"retries = B\n"))];
 #[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
 async fn test_server_rename_over_a_file_after_a_redone_snapshot_conflicts() {
     let harness = Harness::new_server().await;
-    same_line_in_two_mounts(harness, Elsewhere::Server, SED_TEMP, SED_RENAME).await;
+    let notices = same_line_in_two_mounts(harness, Elsewhere::Server, SED_TEMP, SED_RENAME).await;
+    assert_conflict_warning_names_f(&notices);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6024,7 +6028,44 @@ async fn test_server_rename_over_a_file_in_one_snapshot_conflicts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rename_over_a_file_after_a_redone_snapshot_conflicts() {
     let harness = Harness::new().await;
-    same_line_in_two_mounts(harness, Elsewhere::Local, SED_TEMP, SED_RENAME).await;
+    let notices = same_line_in_two_mounts(harness, Elsewhere::Local, SED_TEMP, SED_RENAME).await;
+    assert_conflict_warning_names_f(&notices);
+}
+
+/// One of `notices` is the conflict warning, and it names only `f`.
+fn assert_conflict_warning_names_f(notices: &[String]) {
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("The mount's writes (f) conflict with changes")),
+        "{notices:?}"
+    );
+}
+
+/// A pending snapshot's writes to `f` and `g` are merged into a moved `@`
+/// that changed `f`: the warning names only `f`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_settle_conflict_warning_names_only_conflicts() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("f", Content::File(b"base\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    pending_snapshot(
+        &harness,
+        &mut jjfsd,
+        &[
+            ("f", Content::File(b"mine\n")),
+            ("g", Content::File(b"g\n")),
+        ],
+        true,
+    );
+    move_at_in(
+        &harness.backing,
+        Elsewhere::Local,
+        MoveAt::Rewrite(&[("f", b"theirs\n")]),
+    );
+    let notices = snapshot_with_later_writes(&harness, &mut jjfsd, 1, vec![], false, None).await;
+    assert!(harness.wc_commit().has_conflict());
+    assert_conflict_warning_names_f(&notices);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6033,9 +6074,8 @@ async fn test_write_after_a_redone_snapshot_conflicts() {
     same_line_in_two_mounts(harness, Elsewhere::Local, TRUNCATE, WRITE).await;
 }
 
-/// The conflict warning names only the paths the writes change: not
-/// `sed -i`'s temporary file, created and renamed away before the
-/// snapshot.
+/// One snapshot sees `sed -i` make its temporary file and rename it over
+/// `f`, which another mount changed: the conflict warning names only `f`.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_conflict_warning_names_only_changed_paths() {
     let harness = Harness::new().await;
@@ -6055,12 +6095,7 @@ async fn test_conflict_warning_names_only_changed_paths() {
     )
     .await;
     assert!(harness.wc_commit().has_conflict());
-    let warning = notices
-        .iter()
-        .find(|notice| notice.contains("conflict with changes"))
-        .unwrap_or_else(|| panic!("no conflict warning: {notices:?}"));
-    assert!(warning.contains("The mount's writes (f)"), "{warning}");
-    assert!(!warning.contains("sedtmp"), "{warning}");
+    assert_conflict_warning_names_f(&notices);
 }
 
 /// With the local stores: the single operation head, and `@` at it, which
