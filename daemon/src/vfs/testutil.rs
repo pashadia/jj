@@ -767,6 +767,65 @@ pub(crate) fn within_10s<T: Send + 'static>(call: impl FnOnce() -> T + Send + 's
         .expect("still waiting for jj-server")
 }
 
+/// A jj-server address that refuses connections for as long as the
+/// returned socket lives: it is bound and never listens, so no other
+/// process can take the port. jj-server clients in this process connect
+/// directly from now on, for the rest of the test binary, never through
+/// the user's jj-server-daemon.
+pub(crate) fn refusing_server() -> (std::net::SocketAddr, tokio::net::TcpSocket) {
+    jj_server_lib::daemon_client::force_direct_routing(true);
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    (socket.local_addr().unwrap(), socket)
+}
+
+/// A jj-server address whose backend service answers every call with
+/// `UNAVAILABLE`, as a jj-server shutting down. jj-server clients in this
+/// process connect directly from now on (as [`refusing_server`]). Call
+/// within a Tokio runtime. Also returns the number of calls it has
+/// answered.
+pub(crate) async fn unavailable_server()
+-> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    jj_server_lib::daemon_client::force_direct_routing(true);
+    use tonic_jj_server::body::BoxBody;
+
+    #[derive(Clone)]
+    struct Unavailable(Arc<std::sync::atomic::AtomicUsize>);
+    impl tonic_jj_server::server::NamedService for Unavailable {
+        const NAME: &'static str = "jj_server.backend.BackendService";
+    }
+    impl tower::Service<http::Request<BoxBody>> for Unavailable {
+        type Response = http::Response<BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, _: http::Request<BoxBody>) -> Self::Future {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok(
+                tonic_jj_server::Status::unavailable("shutting down").into_http()
+            ))
+        }
+    }
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let incoming =
+        tonic_jj_server::transport::server::TcpIncoming::from_listener(listener, true, None)
+            .unwrap();
+    tokio::spawn(
+        tonic_jj_server::transport::Server::builder()
+            .add_service(Unavailable(calls.clone()))
+            .serve_with_incoming(incoming),
+    );
+    (address, calls)
+}
+
 /// The reason in the `ErrorInfo` of `status`.
 pub(crate) fn reason_of(status: &tonic::Status) -> String {
     use jj_daemon_api::protos::google::rpc;
@@ -791,6 +850,23 @@ pub(crate) fn assert_server_unavailable(err: &crate::error::DaemonError) {
         "{err:?}"
     );
     assert!(!err.hints.is_empty(), "{err:?}");
+}
+
+/// Asserts that `result` failed with `SERVER_UNAVAILABLE`.
+pub(crate) fn assert_status_server_unavailable<T>(result: Result<T, tonic::Status>, what: &str) {
+    let Err(status) = result else {
+        panic!("{what} succeeded");
+    };
+    assert_eq!(
+        status.code(),
+        tonic::Code::Unavailable,
+        "{what}: {status:?}"
+    );
+    assert_eq!(
+        reason_of(&status),
+        jj_daemon_api::reason::SERVER_UNAVAILABLE,
+        "{what}: {status:?}"
+    );
 }
 
 /// An operation-heads store that jj-server-backed loads take for

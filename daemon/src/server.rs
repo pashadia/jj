@@ -346,8 +346,8 @@ pub(crate) fn unavailable(
     })
 }
 
-/// The error of a repository load: [`unavailable`]'s, else
-/// [`DaemonError::from_store_error`].
+/// The error of a repository load, or of another read or write of its
+/// stores: [`unavailable`]'s, else [`DaemonError::from_store_error`].
 pub(crate) fn load_error(err: &(dyn std::error::Error + 'static), on_server: bool) -> DaemonError {
     unavailable(err, on_server).unwrap_or_else(|| DaemonError::from_store_error(err))
 }
@@ -2106,6 +2106,40 @@ mod tests {
                 op_heads.updates.load(std::sync::atomic::Ordering::SeqCst),
                 0
             );
+        }
+    }
+
+    /// A pending checkout's operation, published alone at attach, is read
+    /// again first: that read classifies its error as a load does.
+    #[test]
+    fn test_publish_written_operation_classifies_the_reread_as_a_load_does() {
+        for (error, unavailable) in [(reset as MakeError, true), (disk_full, false)] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let (local, _, operation) = unpublished_with(temp_dir.path(), |inner| {
+                Arc::new(crate::vfs::testutil::SlowServerOpHeads {
+                    inner,
+                    delay: Duration::ZERO,
+                })
+            });
+            let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let loader = RepoLoader::new(
+                local.settings().clone(),
+                local.store().clone(),
+                local.workspace_store().clone(),
+                Arc::new(BrokenOps {
+                    inner: local.op_store().clone(),
+                    fails: operation.id().clone(),
+                    error,
+                    failed: failed.clone(),
+                }),
+                local.op_heads_store().clone(),
+                local.index_store().clone(),
+                local.submodule_store().clone(),
+            );
+            let err = crate::publish::publish_written_operation(&loader, operation.id(), None)
+                .unwrap_err();
+            assert_classified(&err, unavailable);
+            assert_eq!(failed.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
     }
 

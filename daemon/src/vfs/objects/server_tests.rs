@@ -65,9 +65,9 @@ use crate::vfs::content_cache::ContentCache;
 use crate::vfs::content_cache::ContentCacheOptions;
 use crate::vfs::content_cache::State;
 use crate::vfs::testutil::Harness;
+use crate::vfs::testutil::assert_status_server_unavailable;
 use crate::vfs::testutil::changed;
 use crate::vfs::testutil::closed_port;
-use crate::vfs::testutil::reason_of;
 use crate::vfs::working_copy::ApplyError;
 use crate::vfs::working_copy::check_entries;
 
@@ -860,21 +860,6 @@ async fn reads(
         ("ReadSymlink", symlink.map_err(super::backend_status)),
         ("ReadTree", tree.map_err(super::backend_status)),
     ]
-}
-
-/// Asserts that `result` failed with `SERVER_UNAVAILABLE`.
-fn assert_status_server_unavailable(result: Result<(), tonic::Status>, what: &str) {
-    let status = result.expect_err(what);
-    assert_eq!(
-        status.code(),
-        tonic::Code::Unavailable,
-        "{what}: {status:?}"
-    );
-    assert_eq!(
-        reason_of(&status),
-        jj_daemon_api::reason::SERVER_UNAVAILABLE,
-        "{what}"
-    );
 }
 
 /// `ReadTree` through jj-daemon's gRPC service while jj-server refuses

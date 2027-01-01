@@ -29,7 +29,11 @@ use tonic::Code;
 use crate::vfs::testutil::Content;
 use crate::vfs::testutil::Harness;
 use crate::vfs::testutil::ScriptedJjfsd;
+use crate::vfs::testutil::assert_server_unavailable;
+use crate::vfs::testutil::assert_status_server_unavailable;
 use crate::vfs::testutil::changed;
+use crate::vfs::testutil::refusing_server;
+use crate::vfs::testutil::unavailable_server;
 
 /// The value at `path` in `default`'s working-copy commit at head.
 fn wc_value(harness: &Harness, path: &str) -> Option<TreeValue> {
@@ -10164,7 +10168,6 @@ async fn test_given_up_older_attach_keeps_newer_one() {
 /// holding the workspace lock and the command lock.
 #[test]
 fn test_settled_check_reads_within_a_deadline() {
-    use crate::vfs::testutil::assert_server_unavailable;
     use crate::vfs::testutil::hung_server;
     use crate::vfs::testutil::within_10s;
     let address = hung_server();
@@ -10208,4 +10211,153 @@ fn test_settled_check_reads_within_a_deadline() {
     })
     .unwrap_err();
     assert_server_unavailable(&err);
+}
+
+/// Points the backing repository's commit store at the jj-server at
+/// `address`, or back at its Git store (`None`). jj-daemon loads the
+/// workspace again when its store's type or jj-server changes.
+fn point_store_at(harness: &Harness, address: Option<std::net::SocketAddr>) {
+    let store = harness.backing.join(".jj/repo/store");
+    let Some(address) = address else {
+        std::fs::write(store.join("type"), "git").unwrap();
+        return;
+    };
+    jj_server_lib::util::JjServerConfig {
+        server_url: format!("http://{address}"),
+        repo_id: "repo-1".to_owned(),
+        project_id: None,
+    }
+    .save_to_store(&store)
+    .unwrap();
+    std::fs::write(
+        store.join("type"),
+        jj_server_lib::backend::JjServerBackend::name(),
+    )
+    .unwrap();
+}
+
+/// Points the backing repository's operation heads at the jj-server its
+/// store is pointed at (see [`point_store_at`]), or back at the local
+/// ones.
+fn point_op_heads_at_server(harness: &Harness, on_server: bool) {
+    let name = if on_server {
+        jj_server_lib::op_heads_store::JjServerOpHeadsStore::name()
+    } else {
+        jj_lib::simple_op_heads_store::SimpleOpHeadsStore::NAME
+    };
+    std::fs::write(harness.backing.join(".jj/repo/op_heads/type"), name).unwrap();
+}
+
+/// jj-server is lost after the attach has loaded the repository and before
+/// it reads `@`'s commit (it refuses the connection, or answers
+/// `UNAVAILABLE`): jjfsd gets `SERVER_UNAVAILABLE`, which it retries soon,
+/// and attaches once jj-server is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_attach_while_jj_server_is_lost_is_server_unavailable() {
+    let harness = Harness::new_git().await;
+    let root = ScriptedJjfsd::listed_root(&harness).await;
+    let (refusing, _held) = refusing_server();
+    let (unavailable, answered) = unavailable_server().await;
+    for (down, address) in [
+        ("refusing", refusing),
+        ("answering UNAVAILABLE", unavailable),
+    ] {
+        point_store_at(&harness, Some(address));
+        let attached = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ScriptedJjfsd::try_attach_at(&harness, root.clone()),
+        )
+        .await
+        .expect("the attach answers within 10 s");
+        assert_status_server_unavailable(attached, &format!("attach while jj-server is {down}"));
+    }
+    // The second failure is the fake's answer, not a refused connection.
+    assert!(
+        answered.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the fake jj-server answered no call"
+    );
+    point_store_at(&harness, None);
+    ScriptedJjfsd::try_attach_at(&harness, root)
+        .await
+        .expect("attach once jj-server is back");
+}
+
+/// jj-server is lost while a snapshot reads the working copy's commit:
+/// the snapshot fails with `SERVER_UNAVAILABLE`. Once jj-server is back,
+/// jjfsd's change is snapshotted again and recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_while_jj_server_is_lost_is_server_unavailable() {
+    let harness = Harness::new_git().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let (refusing, _held) = refusing_server();
+    point_store_at(&harness, Some(refusing));
+    let deleted = vec![changed("a", Kind::Deleted(Default::default()))];
+    let snapshot = tokio::spawn(harness.snapshot());
+    answer_snapshot(&mut jjfsd, 1, deleted.clone()).await;
+    let err = tokio::time::timeout(std::time::Duration::from_secs(10), snapshot)
+        .await
+        .expect("the snapshot answers within 10 s")
+        .unwrap()
+        .unwrap_err();
+    assert_server_unavailable(&err);
+    point_store_at(&harness, None);
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, deleted).await;
+    answer_checkout(&mut jjfsd).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), snapshot)
+        .await
+        .expect("the snapshot answers within 10 s")
+        .expect("snapshot once jj-server is back");
+    assert_eq!(wc_value(&harness, "a"), None);
+}
+
+/// jj-server is lost while an attach settles a pending checkout that jjfsd
+/// applied: the check whether its operation is published fails with
+/// `SERVER_UNAVAILABLE` and the pending record stays; the attach once
+/// jj-server is back publishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_attach_settling_a_pending_checkout_while_jj_server_is_lost() {
+    let harness = Harness::new_git().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let (snapshot, request) = snapshot_until_checkout(&harness, &mut jjfsd).await;
+    drop(jjfsd);
+    snapshot.await.unwrap_err();
+    let applied = request.root_tree_id;
+    let (refusing, _held) = refusing_server();
+    point_store_at(&harness, Some(refusing));
+    point_op_heads_at_server(&harness, true);
+    let attached = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        ScriptedJjfsd::try_attach_at(&harness, applied.clone()),
+    )
+    .await
+    .expect("the attach answers within 10 s");
+    assert_status_server_unavailable(attached, "attach settling a pending checkout");
+    point_op_heads_at_server(&harness, false);
+    point_store_at(&harness, None);
+    assert_eq!(pending_root(&harness), Some(applied.clone()));
+    let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, applied)
+        .await
+        .expect("attach once jj-server is back");
+    assert_eq!(wc_value(&harness, "a"), None);
+    assert_eq!(pending_root(&harness), None);
+}
+
+/// A store error that isn't a lost jj-server stays INTERNAL: a local
+/// store's I/O error, an object that doesn't decode, or jj-server's
+/// definite answer.
+#[test]
+fn test_other_store_errors_stay_internal() {
+    use jj_lib::backend::BackendError;
+    for err in [
+        BackendError::Other(Box::new(std::io::Error::other("disk failed"))),
+        BackendError::Other("commit doesn't decode".into()),
+        BackendError::Other(Box::new(tonic_jj_server::Status::data_loss("corrupt"))),
+    ] {
+        let daemon_err = super::backend(err);
+        assert_eq!(daemon_err.code, Code::Internal, "{daemon_err:?}");
+        assert_eq!(daemon_err.reason, "INTERNAL", "{daemon_err:?}");
+    }
 }

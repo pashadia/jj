@@ -304,7 +304,7 @@ pub(crate) fn load_at_head(
     loader
         .load_at(&op)
         .block_on()
-        .map_err(|err| DaemonError::from_store_error(&err))
+        .map_err(|err| crate::server::load_error(&err, crate::server::is_on_server(loader)))
 }
 
 /// The operation at the operation heads, merging divergent heads in an
@@ -392,7 +392,7 @@ fn load_with(
     loader
         .load_at(&op)
         .block_on()
-        .map_err(|err| DaemonError::from_store_error(&err))
+        .map_err(|err| crate::server::load_error(&err, crate::server::is_on_server(loader)))
 }
 
 /// The error of an `--at-operation` that didn't resolve, read from
@@ -947,6 +947,10 @@ pub fn advance_bookmarks_matcher(
 
 #[cfg(test)]
 mod tests {
+    use jj_lib::op_store::OpStoreError;
+    use jj_lib::op_store::OpStoreResult;
+    use jj_lib::op_store::View;
+    use jj_lib::op_store::ViewId;
     use jj_lib::revset::RevsetEvaluationError;
 
     use super::*;
@@ -993,11 +997,21 @@ mod tests {
     }
 
     type OpHeads = Arc<dyn jj_lib::op_heads_store::OpHeadsStore>;
+    type OpStoreRef = Arc<dyn jj_lib::op_store::OpStore>;
 
     /// A new local repository in `dir`, loaded with `op_heads` as its
     /// operation-heads store, and the invocation of a command in it at head.
     fn load_with_op_heads(
         dir: &std::path::Path,
+        op_heads: impl FnOnce(OpHeads) -> OpHeads,
+    ) -> (Workspace, RepoLoader, Invocation) {
+        load_with_stores(dir, |op_store| op_store, op_heads)
+    }
+
+    /// [`load_with_op_heads`], with `op_store` as the operation store too.
+    fn load_with_stores(
+        dir: &std::path::Path,
+        op_store: impl FnOnce(OpStoreRef) -> OpStoreRef,
         op_heads: impl FnOnce(OpHeads) -> OpHeads,
     ) -> (Workspace, RepoLoader, Invocation) {
         let settings = crate::vfs::testutil::settings();
@@ -1010,7 +1024,7 @@ mod tests {
             settings.clone(),
             repo_loader.store().clone(),
             repo_loader.workspace_store().clone(),
-            repo_loader.op_store().clone(),
+            op_store(repo_loader.op_store().clone()),
             op_heads(repo_loader.op_heads_store().clone()),
             repo_loader.index_store().clone(),
             repo_loader.submodule_store().clone(),
@@ -1167,6 +1181,83 @@ mod tests {
                 run_load(load, op_heads, Duration::from_secs(1))
             });
             assert!(loaded.is_ok(), "{load:?}: {loaded:?}");
+        }
+    }
+
+    /// The local operation store, except that jj-server answers no view
+    /// read (`UNAVAILABLE`), as when it drops after the operation heads
+    /// and the head operation were read.
+    #[derive(Debug)]
+    struct ViewsUnavailable(OpStoreRef);
+
+    #[async_trait::async_trait]
+    impl jj_lib::op_store::OpStore for ViewsUnavailable {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn root_operation_id(&self) -> &OperationId {
+            self.0.root_operation_id()
+        }
+        async fn read_view(&self, _: &ViewId) -> OpStoreResult<View> {
+            Err(OpStoreError::Other(Box::new(
+                tonic_jj_server::Status::unavailable("shutting down"),
+            )))
+        }
+        async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
+            self.0.write_view(view).await
+        }
+        async fn read_operation(
+            &self,
+            id: &OperationId,
+        ) -> OpStoreResult<jj_lib::op_store::Operation> {
+            self.0.read_operation(id).await
+        }
+        async fn write_operation(
+            &self,
+            operation: &jj_lib::op_store::Operation,
+        ) -> OpStoreResult<OperationId> {
+            self.0.write_operation(operation).await
+        }
+        async fn resolve_operation_id_prefix(
+            &self,
+            prefix: &jj_lib::object_id::HexPrefix,
+        ) -> OpStoreResult<jj_lib::object_id::PrefixResolution<OperationId>> {
+            self.0.resolve_operation_id_prefix(prefix).await
+        }
+        async fn gc(
+            &self,
+            heads: &[OperationId],
+            keep_newer: std::time::SystemTime,
+        ) -> OpStoreResult<()> {
+            self.0.gc(heads, keep_newer).await
+        }
+    }
+
+    /// jj-server is lost after the load has read the head operation and
+    /// before it reads its view: each load at head, and at `--at-operation`,
+    /// fails with `SERVER_UNAVAILABLE`.
+    #[test]
+    fn test_a_lost_view_read_is_server_unavailable() {
+        use crate::vfs::testutil::assert_server_unavailable;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (workspace, loader, mut invocation) = load_with_stores(
+            temp_dir.path(),
+            |inner| Arc::new(ViewsUnavailable(inner)),
+            |inner| {
+                Arc::new(crate::vfs::testutil::SlowServerOpHeads {
+                    inner,
+                    delay: Duration::ZERO,
+                })
+            },
+        );
+        let timeout = Duration::from_secs(1);
+        let err = load_at_head(&loader, workspace.workspace_name(), timeout).unwrap_err();
+        assert_server_unavailable(&err);
+        for at_operation in [None, Some("@".to_owned())] {
+            invocation.at_operation = at_operation;
+            let err =
+                load_with(&loader, &workspace, &invocation, &mut vec![], timeout).unwrap_err();
+            assert_server_unavailable(&err);
         }
     }
 
