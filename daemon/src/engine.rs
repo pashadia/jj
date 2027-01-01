@@ -1161,6 +1161,7 @@ mod tests {
                 Arc::new(crate::vfs::testutil::SlowServerOpHeads {
                     inner,
                     delay: Duration::from_millis(100),
+                    publish_delay: Duration::ZERO,
                 })
             };
             let loaded = crate::vfs::testutil::within_10s(move || {

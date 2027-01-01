@@ -10185,6 +10185,7 @@ fn test_settled_check_reads_within_a_deadline() {
         let op_heads = crate::vfs::testutil::SlowServerOpHeads {
             inner: local.op_heads_store().clone(),
             delay: std::time::Duration::ZERO,
+            publish_delay: std::time::Duration::ZERO,
         };
         let loader = jj_lib::repo::RepoLoader::new(
             local.settings().clone(),

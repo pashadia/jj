@@ -767,6 +767,21 @@ pub(crate) fn within_10s<T: Send + 'static>(call: impl FnOnce() -> T + Send + 's
         .expect("still waiting for jj-server")
 }
 
+/// The reason in the `ErrorInfo` of `status`.
+pub(crate) fn reason_of(status: &tonic::Status) -> String {
+    use jj_daemon_api::protos::google::rpc;
+    use prost::Message as _;
+    let details = rpc::Status::decode(status.details()).unwrap();
+    let info = details
+        .details
+        .iter()
+        .find(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+        .unwrap();
+    rpc::ErrorInfo::decode(info.value.as_slice())
+        .unwrap()
+        .reason
+}
+
 /// Asserts that `err` is `SERVER_UNAVAILABLE`, with a hint.
 pub(crate) fn assert_server_unavailable(err: &crate::error::DaemonError) {
     assert_eq!(err.code, tonic::Code::Unavailable, "{err:?}");
@@ -780,11 +795,23 @@ pub(crate) fn assert_server_unavailable(err: &crate::error::DaemonError) {
 
 /// An operation-heads store that jj-server-backed loads take for
 /// jj-server's (by its name), and that answers from `inner` after
-/// `delay` without holding the caller's thread.
+/// `delay`, and publishes a new head after `publish_delay`, without holding
+/// the caller's thread.
 #[derive(Debug)]
 pub(crate) struct SlowServerOpHeads {
     pub inner: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
     pub delay: std::time::Duration,
+    pub publish_delay: std::time::Duration,
+}
+
+/// Sleeps for `delay` on jj-server's client runtime.
+async fn sleep_on_tokio(delay: std::time::Duration) {
+    jj_server_lib::util::run_on_tokio(async move {
+        tokio::time::sleep(delay).await;
+        Ok(())
+    })
+    .await
+    .ok();
 }
 
 #[async_trait::async_trait]
@@ -798,19 +825,14 @@ impl jj_lib::op_heads_store::OpHeadsStore for SlowServerOpHeads {
         old_ids: &[jj_lib::op_store::OperationId],
         new_id: &jj_lib::op_store::OperationId,
     ) -> Result<(), jj_lib::op_heads_store::OpHeadsStoreError> {
+        sleep_on_tokio(self.publish_delay).await;
         self.inner.update_op_heads(old_ids, new_id).await
     }
 
     async fn get_op_heads(
         &self,
     ) -> Result<Vec<jj_lib::op_store::OperationId>, jj_lib::op_heads_store::OpHeadsStoreError> {
-        let delay = self.delay;
-        jj_server_lib::util::run_on_tokio(async move {
-            tokio::time::sleep(delay).await;
-            Ok(())
-        })
-        .await
-        .ok();
+        sleep_on_tokio(self.delay).await;
         self.inner.get_op_heads().await
     }
 
@@ -1355,6 +1377,22 @@ pub struct FaultyOpHeads {
     unlocked: bool,
 }
 
+impl FaultyOpHeads {
+    /// A store over `inner` that answers the next `get_op_heads` calls with
+    /// `faults`, and whose lock locks nothing if `unlocked`.
+    pub fn new(
+        inner: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+        faults: Vec<OpHeadsFault>,
+        unlocked: bool,
+    ) -> Self {
+        Self {
+            inner,
+            faults: std::sync::Mutex::new(faults.into()),
+            unlocked,
+        }
+    }
+}
+
 /// The lock of an operation-heads store that locks nothing.
 struct NoLock;
 
@@ -1424,19 +1462,24 @@ impl Harness {
     }
 
     fn repo_loader_with_op_heads(&self, faults: Vec<OpHeadsFault>, unlocked: bool) -> RepoLoader {
-        let loader = &self.repo_loader;
-        RepoLoader::new(
-            loader.settings().clone(),
-            loader.store().clone(),
-            loader.workspace_store().clone(),
-            loader.op_store().clone(),
-            Arc::new(FaultyOpHeads {
-                inner: loader.op_heads_store().clone(),
-                faults: std::sync::Mutex::new(faults.into()),
-                unlocked,
-            }),
-            loader.index_store().clone(),
-            loader.submodule_store().clone(),
-        )
+        self.repo_loader_with_op_heads_store(Arc::new(FaultyOpHeads::new(
+            self.repo_loader.op_heads_store().clone(),
+            faults,
+            unlocked,
+        )))
+    }
+
+    /// A loader of the backing repository with `op_heads` as its
+    /// operation-heads store.
+    pub fn repo_loader_with_op_heads_store(
+        &self,
+        op_heads: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+    ) -> RepoLoader {
+        crate::server::with_op_heads_store(&self.repo_loader, op_heads)
+    }
+
+    /// The operation-heads store of the backing repository.
+    pub fn op_heads_store(&self) -> Arc<dyn jj_lib::op_heads_store::OpHeadsStore> {
+        self.repo_loader.op_heads_store().clone()
     }
 }

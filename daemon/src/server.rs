@@ -47,6 +47,9 @@ use jj_lib::default_backend_factories::default_working_copy_factories;
 use jj_lib::default_backend_factories::default_workspace_store_initializer;
 use jj_lib::local_working_copy::LocalWorkingCopyFactory;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_heads_store::OpHeadsStore;
+use jj_lib::op_heads_store::OpHeadsStoreError;
+use jj_lib::op_heads_store::OpHeadsStoreLock;
 use jj_lib::op_store::OperationId;
 use jj_lib::op_store::RootOperationData;
 use jj_lib::operation::Operation;
@@ -986,20 +989,106 @@ pub(crate) async fn within<T>(
     timeout: Duration,
     read: impl Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
 ) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
+    within_until(
+        on_server,
+        std::time::Instant::now() + timeout,
+        timeout,
+        read,
+    )
+    .await
+}
+
+/// As [`within`], until `deadline`, failing with [`NoAnswer`] naming
+/// `timeout`. A read that would start at or after `deadline` isn't started.
+async fn within_until<T>(
+    on_server: bool,
+    deadline: std::time::Instant,
+    timeout: Duration,
+    read: impl Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
+) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
     if !on_server {
         return read.await;
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(Box::new(NoAnswer(timeout)));
     }
     // Dropping `_cancel` when `within` returns ends the timer task, which
     // would otherwise sleep out `timeout` after a fast read (dropping its
     // join handle doesn't stop it).
     let (_cancel, cancelled) = futures::channel::oneshot::channel::<()>();
-    let deadline = jj_server_lib::util::run_on_tokio(async move {
-        futures::future::select(std::pin::pin!(tokio::time::sleep(timeout)), cancelled).await;
+    let timer = jj_server_lib::util::run_on_tokio(async move {
+        let sleep = tokio::time::sleep_until(deadline.into());
+        futures::future::select(std::pin::pin!(sleep), cancelled).await;
         Ok(())
     });
-    match futures::future::select(std::pin::pin!(read), std::pin::pin!(deadline)).await {
+    match futures::future::select(std::pin::pin!(read), std::pin::pin!(timer)).await {
         futures::future::Either::Left((result, _)) => result,
         futures::future::Either::Right(_) => Err(Box::new(NoAnswer(timeout))),
+    }
+}
+
+/// `loader`, whose reads of the operation heads from jj-server (before and
+/// after a load takes the heads lock) end by `deadline` with [`NoAnswer`].
+/// A merge and its publish keep their own bounds. A loader of a local
+/// repository is returned as it is.
+pub(crate) fn heads_read_by(loader: &RepoLoader, deadline: std::time::Instant) -> RepoLoader {
+    if !is_on_server(loader) {
+        return loader.clone();
+    }
+    let inner = loader.op_heads_store().clone();
+    with_op_heads_store(loader, Arc::new(HeadsReadBy { inner, deadline }))
+}
+
+/// `loader` with `op_heads` as its operation-heads store.
+pub(crate) fn with_op_heads_store(
+    loader: &RepoLoader,
+    op_heads: Arc<dyn OpHeadsStore>,
+) -> RepoLoader {
+    RepoLoader::new(
+        loader.settings().clone(),
+        loader.store().clone(),
+        loader.workspace_store().clone(),
+        loader.op_store().clone(),
+        op_heads,
+        loader.index_store().clone(),
+        loader.submodule_store().clone(),
+    )
+}
+
+/// The operation-heads store of [`heads_read_by`].
+#[derive(Debug)]
+struct HeadsReadBy {
+    inner: Arc<dyn OpHeadsStore>,
+    deadline: std::time::Instant,
+}
+
+#[async_trait::async_trait]
+impl OpHeadsStore for HeadsReadBy {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn update_op_heads(
+        &self,
+        old_ids: &[OperationId],
+        new_id: &OperationId,
+    ) -> Result<(), OpHeadsStoreError> {
+        self.inner.update_op_heads(old_ids, new_id).await
+    }
+
+    async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
+        let timeout = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        within_until(true, self.deadline, timeout, async {
+            Ok(self.inner.get_op_heads().await)
+        })
+        .await
+        .map_err(OpHeadsStoreError::Read)?
+    }
+
+    async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
+        self.inner.lock().await
     }
 }
 
@@ -1048,6 +1137,21 @@ mod tests {
             jj_daemon_api::reason::SERVER_UNAVAILABLE,
             "{daemon_err:?}"
         );
+    }
+
+    /// A read of jj-server whose deadline has passed isn't sent: it fails
+    /// at once with `SERVER_UNAVAILABLE`.
+    #[test]
+    fn test_read_after_its_deadline_is_not_started() {
+        let started = std::cell::Cell::new(false);
+        let err = within_until(true, std::time::Instant::now(), Duration::ZERO, async {
+            started.set(true);
+            Ok(())
+        })
+        .block_on()
+        .unwrap_err();
+        assert!(!started.get());
+        assert_server_unavailable(&load_error(&*err, true));
     }
 
     /// A load whose read jj-server's connection cut short (tonic reports an

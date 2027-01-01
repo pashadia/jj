@@ -116,15 +116,30 @@ pub(super) fn store_of(
 
 /// The `WorkspaceInfo` of a registered workspace: its working-copy commit's
 /// tree at head, flattened.
+///
+/// With `heads_by`, it starts no load after that time (`DEADLINE_EXCEEDED`),
+/// and in jj-server its reads of the operation heads end by then
+/// (`SERVER_UNAVAILABLE`, see `server::heads_read_by`). The rest of the load
+/// (a merge of divergent heads, the view read, index build, commit read and
+/// flatten) keeps its own bounds (see `engine::load_at_head`), so a slow
+/// merge isn't cut off.
 fn workspace_info(
     daemon: &Daemon,
     entry: &registry::Entry,
+    heads_by: Option<Instant>,
 ) -> Result<v1alpha::WorkspaceInfo, Status> {
+    if heads_by.is_some_and(|by| Instant::now() >= by) {
+        return Err(Status::deadline_exceeded("not started before the deadline"));
+    }
     let workspace = v1alpha::WorkspaceRef {
         repository_id: entry.repository_id.clone(),
         workspace_name: entry.workspace_name.clone(),
     };
     let loaded = loaded(daemon, &workspace)?;
+    let repo_loader = match heads_by {
+        Some(by) => crate::server::heads_read_by(&loaded.repo_loader, by),
+        None => loaded.repo_loader.clone(),
+    };
     // Loading at head merges operation heads that diverged, and a commit that
     // the merge rebases is signed: with the client's environment, as in a
     // command.
@@ -132,7 +147,7 @@ fn workspace_info(
         .vfs
         .with_environment(|| {
             crate::engine::load_at_head(
-                &loaded.repo_loader,
+                &repo_loader,
                 &loaded.workspace_name,
                 crate::server::SERVER_CALL_TIMEOUT,
             )
@@ -1803,15 +1818,35 @@ impl VfsObjects for Services {
             Ok(entries)
         })
         .await?;
+        let slots = self.0.vfs.list_workspaces_slots.0.clone();
+        let timeout = self
+            .0
+            .vfs
+            .list_workspaces_timeout
+            .lock()
+            .expect("timeout lock")
+            .unwrap_or(LIST_WORKSPACES_TIMEOUT);
+        let deadline = tokio::time::Instant::now() + timeout;
         if filtered {
-            // Its own load is the only work: no call deadline (the reads of
-            // the heads end within `SERVER_CALL_TIMEOUT`; the view read and
-            // index build after them have no deadline), and its error is the
-            // answer. A name not served gives an empty list.
+            // Its own load is the only work, and its error is the answer. It
+            // takes a slot as the loads below do, waiting until the deadline,
+            // and its reads of the heads end by then (see `workspace_info`).
+            // The rest of the load may outlive jjfsd's 10 s, holding its
+            // slot. A name not served gives an empty list.
             let mut workspaces = vec![];
             if let Some(entry) = entries.into_iter().next() {
                 let daemon = self.0.clone();
-                workspaces.push(blocking(move || workspace_info(&daemon, &entry)).await?);
+                let slot = tokio::time::timeout_at(deadline, slots.acquire_owned())
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("no slot before the deadline"))?
+                    .expect("never closed");
+                workspaces.push(
+                    blocking(move || {
+                        let _slot = slot;
+                        workspace_info(&daemon, &entry, Some(deadline.into_std()))
+                    })
+                    .await?,
+                );
             }
             return Ok(Response::new(v1alpha::ListWorkspacesResponse {
                 workspaces,
@@ -1835,14 +1870,6 @@ impl VfsObjects for Services {
                 None => repositories.push(vec![(index, entry)]),
             }
         }
-        let slots = self.0.vfs.list_workspaces_slots.0.clone();
-        let timeout = self
-            .0
-            .vfs
-            .list_workspaces_timeout
-            .lock()
-            .expect("timeout lock")
-            .unwrap_or(LIST_WORKSPACES_TIMEOUT);
         let first_load_head_start = self
             .0
             .vfs
@@ -1850,7 +1877,6 @@ impl VfsObjects for Services {
             .lock()
             .expect("head start lock")
             .unwrap_or(FIRST_LOAD_HEAD_START);
-        let deadline = tokio::time::Instant::now() + timeout;
         // The deadline drops only the wait: a load already on the blocking
         // pool runs on, holding its thread and its slot, and may still write
         // a merge of the operation heads. That merge adds an operation and
@@ -1875,7 +1901,7 @@ impl VfsObjects for Services {
                     // A panic is an error of this workspace only.
                     blocking(move || {
                         let _slot = slot;
-                        workspace_info(&daemon, &entry)
+                        workspace_info(&daemon, &entry, None)
                     })
                     .await
                 })

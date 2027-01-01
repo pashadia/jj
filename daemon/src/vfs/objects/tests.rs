@@ -547,6 +547,217 @@ async fn test_list_workspaces_for_one_workspace_answers_its_error_or_nothing() {
     assert_eq!(response.workspaces, vec![]);
 }
 
+/// Registers workspace `default` of `repo-1`, loaded with `op_heads` as its
+/// operation-heads store.
+fn add_workspace_with_op_heads(
+    harness: &Harness,
+    op_heads: std::sync::Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+) -> v1alpha::WorkspaceRef {
+    let loader = harness.repo_loader_with_op_heads_store(op_heads);
+    add_workspace(harness, "repo-1", "default", loader, "default")
+}
+
+/// A call for one workspace on a jj-server that accepts connections and
+/// never answers (as during a jj-server restart) takes a shared slot and
+/// answers `SERVER_UNAVAILABLE` by `ListWorkspaces`' deadline, counted from
+/// the call, not from when it got its slot, and its load has ended. With
+/// every slot taken, or no time left once it has one, it starts no load.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_for_one_workspace_on_a_hung_server() {
+    let harness = Harness::new().await;
+    let timeout = Duration::from_millis(1500);
+    let set_timeout = |timeout| {
+        *harness.daemon().vfs.list_workspaces_timeout.lock().unwrap() = Some(timeout);
+    };
+    let hung = add_workspace_with_op_heads(
+        &harness,
+        std::sync::Arc::new(jj_server_lib::op_heads_store::JjServerOpHeadsStore::new(
+            "repo".to_owned(),
+            format!("http://{}", crate::vfs::testutil::hung_server()),
+        )),
+    );
+    let slots = harness.daemon().vfs.list_workspaces_slots.0.clone();
+    let mut client = harness.objects().await;
+    let mut list = async || {
+        let start = std::time::Instant::now();
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.list_workspaces(v1alpha::ListWorkspacesRequest {
+                workspace: Some(hung.clone()),
+            }),
+        )
+        .await
+        .expect("no answer within 5 s")
+        .unwrap_err();
+        (status, start.elapsed())
+    };
+    let assert_unavailable_at_deadline = |status: &tonic::Status, elapsed: Duration| {
+        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+        assert_eq!(
+            crate::vfs::testutil::reason_of(status),
+            jj_daemon_api::reason::SERVER_UNAVAILABLE
+        );
+        assert!(
+            elapsed >= timeout - Duration::from_millis(100)
+                && elapsed < timeout + Duration::from_millis(400),
+            "answered at {elapsed:?}"
+        );
+    };
+
+    // No time left once it has its slot.
+    set_timeout(Duration::ZERO);
+    let (status, _) = list().await;
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    set_timeout(timeout);
+
+    let (status, elapsed) = list().await;
+    assert_unavailable_at_deadline(&status, elapsed);
+    assert_eq!(
+        slots.available_permits(),
+        super::LIST_WORKSPACES_CONCURRENCY,
+        "the load still holds its slot"
+    );
+
+    // A slot freed halfway through leaves the rest of the deadline.
+    let others = slots
+        .clone()
+        .acquire_many_owned(super::LIST_WORKSPACES_CONCURRENCY as u32 - 1)
+        .await
+        .unwrap();
+    let last = slots.clone().acquire_owned().await.unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(timeout / 2).await;
+        drop(last);
+    });
+    let (status, elapsed) = list().await;
+    assert_unavailable_at_deadline(&status, elapsed);
+
+    // Every slot taken.
+    let _last = slots.clone().acquire_owned().await.unwrap();
+    let (status, elapsed) = list().await;
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    assert!(
+        elapsed < timeout + Duration::from_millis(400),
+        "{elapsed:?}"
+    );
+    drop(others);
+}
+
+/// A call for one workspace whose first read of the operation heads finds
+/// them divergent at once, and whose read again after taking the heads lock
+/// gets no answer from jj-server: that read too ends by `ListWorkspaces`'
+/// deadline with `SERVER_UNAVAILABLE`, releasing the slot, and nothing is
+/// published.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_for_one_workspace_bounds_the_read_after_the_lock() {
+    let harness = Harness::new().await;
+    let timeout = Duration::from_secs(1);
+    *harness.daemon().vfs.list_workspaces_timeout.lock().unwrap() = Some(timeout);
+    let repo = harness.repo();
+    for side in ["one", "other"] {
+        repo.start_transaction()
+            .commit(format!("test: {side} side"))
+            .block_on()
+            .unwrap();
+    }
+    let op_heads = || harness.op_heads_store().get_op_heads().block_on().unwrap();
+    let sorted = |mut heads: Vec<_>| {
+        heads.sort();
+        heads
+    };
+    let divergent = sorted(op_heads());
+    assert_eq!(divergent.len(), 2);
+    // The first read answers the divergent heads; the next goes to a
+    // jj-server that never answers.
+    let hung = jj_server_lib::op_heads_store::JjServerOpHeadsStore::new(
+        "repo".to_owned(),
+        format!("http://{}", crate::vfs::testutil::hung_server()),
+    );
+    let workspace = add_workspace_with_op_heads(
+        &harness,
+        std::sync::Arc::new(crate::vfs::testutil::FaultyOpHeads::new(
+            std::sync::Arc::new(hung),
+            vec![OpHeadsFault::Stale(divergent.clone())],
+            true,
+        )),
+    );
+    let slots = harness.daemon().vfs.list_workspaces_slots.0.clone();
+    let mut client = harness.objects().await;
+    let start = std::time::Instant::now();
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(workspace),
+        }),
+    )
+    .await
+    .expect("no answer within 5 s")
+    .unwrap_err();
+    let elapsed = start.elapsed();
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert_eq!(
+        crate::vfs::testutil::reason_of(&status),
+        jj_daemon_api::reason::SERVER_UNAVAILABLE
+    );
+    assert!(
+        elapsed >= timeout - Duration::from_millis(100)
+            && elapsed < timeout + Duration::from_millis(400),
+        "answered at {elapsed:?}"
+    );
+    assert_eq!(
+        slots.available_permits(),
+        super::LIST_WORKSPACES_CONCURRENCY,
+        "the load still holds its slot"
+    );
+    assert_eq!(sorted(op_heads()), divergent, "something was published");
+}
+
+/// A call for one workspace in jj-server reads the operation heads by
+/// `ListWorkspaces`' deadline, but a merge of divergent heads that is still
+/// publishing at the deadline isn't cut off by it: it publishes, and the
+/// call answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_list_workspaces_for_one_workspace_finishes_a_merge_past_the_deadline() {
+    let harness = Harness::new().await;
+    let timeout = Duration::from_secs(1);
+    *harness.daemon().vfs.list_workspaces_timeout.lock().unwrap() = Some(timeout);
+    let repo = harness.repo();
+    for side in ["one", "other"] {
+        repo.start_transaction()
+            .commit(format!("test: {side} side"))
+            .block_on()
+            .unwrap();
+    }
+    let op_heads = || harness.op_heads_store().get_op_heads().block_on().unwrap();
+    assert_eq!(op_heads().len(), 2);
+    let workspace = add_workspace_with_op_heads(
+        &harness,
+        std::sync::Arc::new(crate::vfs::testutil::SlowServerOpHeads {
+            inner: harness.op_heads_store(),
+            delay: Duration::ZERO,
+            publish_delay: timeout * 3 / 2,
+        }),
+    );
+    let mut client = harness.objects().await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(8),
+        client.list_workspaces(v1alpha::ListWorkspacesRequest {
+            workspace: Some(workspace.clone()),
+        }),
+    )
+    .await
+    .expect("no answer within 8 s")
+    .unwrap()
+    .into_inner();
+    let listed: Vec<_> = response
+        .workspaces
+        .into_iter()
+        .map(|info| info.workspace)
+        .collect();
+    assert_eq!(listed, vec![Some(workspace)]);
+    assert_eq!(op_heads().len(), 1);
+}
+
 /// The other workspaces of a repository wait for its first one from the
 /// start of its load, not from its wait for a slot: with every slot taken
 /// for longer than the head start, the two still don't load at once.
@@ -2709,7 +2920,8 @@ async fn test_workspace_info_counts_its_head_load_and_merge() {
     let loader = harness.repo_loader_with_op_heads_faults(vec![]);
     let op_heads = || loader.op_heads_store().get_op_heads().block_on().unwrap();
     assert_eq!(op_heads().len(), 1);
-    let (_, counted) = thread_heads_of(|| super::workspace_info(harness.daemon(), &entry).unwrap());
+    let (_, counted) =
+        thread_heads_of(|| super::workspace_info(harness.daemon(), &entry, None).unwrap());
     assert_eq!(counted, (1, 0));
 
     // Two operations on the one head.
@@ -2722,7 +2934,7 @@ async fn test_workspace_info_counts_its_head_load_and_merge() {
     }
     assert_eq!(op_heads().len(), 2);
     let (info, counted) =
-        thread_heads_of(|| super::workspace_info(harness.daemon(), &entry).unwrap());
+        thread_heads_of(|| super::workspace_info(harness.daemon(), &entry, None).unwrap());
     assert_eq!(counted, (1, 1));
     let heads = op_heads();
     assert_eq!(heads.len(), 1);
