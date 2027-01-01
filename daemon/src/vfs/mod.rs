@@ -555,15 +555,17 @@ pub(crate) fn make_vfs_working_copy(
 /// copy at the workspace's `@` in the repository's latest operation. Adds no
 /// workspace to the view and writes no record on jj-server. Refuses a
 /// workspace the repository doesn't have. On an error, removes the `.jj` it
-/// made.
+/// made. Checks jj-server first (see [`crate::server::check_repo`]).
 pub(crate) fn join_backing(
     backing_root: &std::path::Path,
     server_url: &str,
     repository_id: &str,
     workspace_name: &str,
+    timeout: std::time::Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use jj_lib::repo::Repo as _;
 
+    crate::server::check_repo(server_url, repository_id, timeout)?;
     let jj_dir = backing_root.join(".jj");
     std::fs::create_dir(&jj_dir)?;
     let joined = (|| {

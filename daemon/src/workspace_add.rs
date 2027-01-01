@@ -188,11 +188,13 @@ pub fn run_vfs(args: &WorkspaceAddVfsArgs, registry_path: &Path) -> Result<(), B
             check_mount_against_registered(&client_root, registry_path)?;
             check_mount(&client_root, &backing_root)?;
             if let Some(server) = &args.server {
+                // add-vfs has no deadline of its own.
                 crate::vfs::join_backing(
                     &backing_root,
                     server,
                     &args.repository_id,
                     &args.workspace_name,
+                    crate::server::SERVER_CALL_TIMEOUT,
                 )?;
             }
             let entry = registry::Entry {
