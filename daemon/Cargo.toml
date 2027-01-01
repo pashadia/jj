@@ -30,6 +30,10 @@ dunce = { workspace = true }
 clru = { workspace = true }
 futures = { workspace = true }
 gix = { workspace = true }
+# The h2 of jj-server's client library: its errors tell jj-server's reset
+# of a stream or a broken connection from a local reset. Also the tests'
+# fake jj-server, which breaks a stream mid-body.
+h2 = "0.4.21"
 http = { workspace = true }
 hyper-util = { workspace = true }
 indexmap = { workspace = true }

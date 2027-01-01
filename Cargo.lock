@@ -4226,6 +4226,7 @@ dependencies = [
  "dunce",
  "futures 0.3.34",
  "gix 0.90.0",
+ "h2",
  "http",
  "hyper-util",
  "indexmap 2.14.2",
