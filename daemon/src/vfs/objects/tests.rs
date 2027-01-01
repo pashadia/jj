@@ -236,7 +236,7 @@ async fn test_list_workspaces_signs_a_merge_of_heads_with_the_clients_environmen
 /// Registers VFS workspace `name` of repository `repository` (beside the
 /// harness's own) and has jj-daemon load it with `repo_loader`, as the
 /// harness's jj workspace `backing_name`.
-fn add_workspace(
+pub(super) fn add_workspace(
     harness: &Harness,
     repository: &str,
     name: &str,
