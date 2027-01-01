@@ -767,6 +767,21 @@ pub(crate) fn within_10s<T: Send + 'static>(call: impl FnOnce() -> T + Send + 's
         .expect("still waiting for jj-server")
 }
 
+/// The reason in the `ErrorInfo` of `status`.
+pub(crate) fn reason_of(status: &tonic::Status) -> String {
+    use jj_daemon_api::protos::google::rpc;
+    use prost::Message as _;
+    let details = rpc::Status::decode(status.details()).unwrap();
+    let info = details
+        .details
+        .iter()
+        .find(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+        .unwrap();
+    rpc::ErrorInfo::decode(info.value.as_slice())
+        .unwrap()
+        .reason
+}
+
 /// Asserts that `err` is `SERVER_UNAVAILABLE`, with a hint.
 pub(crate) fn assert_server_unavailable(err: &crate::error::DaemonError) {
     assert_eq!(err.code, tonic::Code::Unavailable, "{err:?}");

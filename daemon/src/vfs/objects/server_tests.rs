@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -33,6 +34,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use gix::objs::WriteTo as _;
 use jj_lib::backend::FileId;
+use jj_lib::backend::SymlinkId;
 use jj_lib::backend::TreeId;
 use jj_lib::files::FileMergeHunkLevel;
 use jj_lib::files::MergeOptions;
@@ -56,6 +58,7 @@ use tonic_jj_server::Streaming;
 use super::Sizes;
 use super::Source;
 use super::read_tree_entries;
+use super::tests::add_workspace;
 use super::tree_entries;
 use crate::stats::Stats;
 use crate::vfs::content_cache::ContentCache;
@@ -63,6 +66,8 @@ use crate::vfs::content_cache::ContentCacheOptions;
 use crate::vfs::content_cache::State;
 use crate::vfs::testutil::Harness;
 use crate::vfs::testutil::changed;
+use crate::vfs::testutil::closed_port;
+use crate::vfs::testutil::reason_of;
 use crate::vfs::working_copy::ApplyError;
 use crate::vfs::working_copy::check_entries;
 
@@ -125,6 +130,9 @@ fn tree_of(files: &[(String, Vec<u8>)]) -> (Vec<TreeEntry>, Vec<u8>) {
 struct FakeServer {
     trees: HashMap<Vec<u8>, Vec<TreeEntry>>,
     files: HashMap<Vec<u8>, Vec<u8>>,
+    symlinks: HashMap<Vec<u8>, String>,
+    /// Answers every read with `UNAVAILABLE`, as a jj-server shutting down.
+    down: AtomicBool,
     read_tree_calls: AtomicUsize,
     /// (offset, max_bytes) of each `ReadFile`.
     read_file_calls: Mutex<Vec<(u64, u64)>>,
@@ -161,6 +169,15 @@ impl Drop for DropCounter {
 
 fn unused<T>() -> Result<Response<T>, ServerStatus> {
     Err(ServerStatus::unimplemented("not used by these tests"))
+}
+
+impl FakeServer {
+    fn check_up(&self) -> Result<(), ServerStatus> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ServerStatus::unavailable("shutting down"));
+        }
+        Ok(())
+    }
 }
 
 #[tonic_jj_server::async_trait]
@@ -217,6 +234,7 @@ impl BackendService for FakeServer {
         &self,
         req: Request<ReadTreeRequest>,
     ) -> Result<Response<ReadTreeResponse>, ServerStatus> {
+        self.check_up()?;
         if self.read_tree_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             tokio::time::sleep(self.first_read_tree_delay).await;
         }
@@ -245,6 +263,7 @@ impl BackendService for FakeServer {
         &self,
         req: Request<ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, ServerStatus> {
+        self.check_up()?;
         let req = req.into_inner();
         self.read_file_calls
             .lock()
@@ -328,9 +347,16 @@ impl BackendService for FakeServer {
     }
     async fn read_symlink(
         &self,
-        _: Request<ReadSymlinkRequest>,
+        req: Request<ReadSymlinkRequest>,
     ) -> Result<Response<ReadSymlinkResponse>, ServerStatus> {
-        unused()
+        self.check_up()?;
+        let target = self
+            .symlinks
+            .get(&req.into_inner().symlink_id)
+            .ok_or_else(|| ServerStatus::not_found("no such symlink"))?;
+        Ok(Response::new(ReadSymlinkResponse {
+            target: target.clone(),
+        }))
     }
     async fn write_symlink(
         &self,
@@ -375,20 +401,25 @@ async fn store_of(
             .add_service(BackendServiceServer::from_arc(Arc::clone(&fake)))
             .serve_with_incoming(incoming),
     );
+    (store_at(url, project_id, repo_id), fake)
+}
+
+/// A store of the jj-server repository `repo_id` in `project_id`, on the
+/// jj-server at `url`.
+fn store_at(url: String, project_id: &str, repo_id: &str) -> Arc<Store> {
     let backend = JjServerBackend::from_config(JjServerConfig {
         server_url: url,
         repo_id: repo_id.to_owned(),
         project_id: Some(project_id.to_owned()),
     });
-    let store = Store::new(
+    Store::new(
         Box::new(backend),
         Signer::new(None, vec![]),
         MergeOptions {
             hunk_level: FileMergeHunkLevel::Line,
             same_change: SameChange::Accept,
         },
-    );
-    (store, fake)
+    )
 }
 
 fn wide_tree(count: usize) -> Vec<(String, Vec<u8>)> {
@@ -785,6 +816,149 @@ async fn test_ranges_of_a_cached_file() {
     assert_eq!(read(len + 5, Some(1)).await.unwrap(), b"");
     assert_eq!(read(7, Some(0)).await.unwrap(), b"");
     assert_eq!(fixture.calls(), 1);
+}
+
+/// `StatFile`, `ReadFile`, `ReadSymlink` and `ReadTree` of `fixture`'s
+/// store, as their handlers do them.
+async fn reads(
+    fixture: &Fixture,
+    tree_id: &TreeId,
+    file_id: &FileId,
+    symlink_id: &SymlinkId,
+) -> [(&'static str, Result<(), tonic::Status>); 4] {
+    let source = fixture.source(file_id);
+    let lookup = tokio::task::spawn_blocking({
+        let source = source.clone();
+        move || super::stat_lookup(&source)
+    })
+    .await
+    .unwrap();
+    let stat = match lookup {
+        Ok(lookup) => super::stat_size(&source, lookup).await.map(drop),
+        Err(status) => Err(status),
+    };
+    let file = read_through_daemon(&source, 0, None).await.map(drop);
+    let (daemon, store) = (source.daemon, source.store);
+    let (tree_id, symlink_id) = (tree_id.clone(), symlink_id.clone());
+    let (symlink, tree) = tokio::task::spawn_blocking(move || {
+        let path = RepoPathBuf::from_internal_string("link").unwrap();
+        let symlink = super::read_symlink(&daemon, &store, &path, &symlink_id);
+        let tree = read_tree_entries(
+            &daemon,
+            &store,
+            RepoPathBuf::root(),
+            &tree_id,
+            super::READ_TREE_LOOKUP_BUDGET,
+        );
+        (symlink.map(drop), tree.map(drop))
+    })
+    .await
+    .unwrap();
+    [
+        ("StatFile", stat),
+        ("ReadFile", file),
+        ("ReadSymlink", symlink.map_err(super::backend_status)),
+        ("ReadTree", tree.map_err(super::backend_status)),
+    ]
+}
+
+/// Asserts that `result` failed with `SERVER_UNAVAILABLE`.
+fn assert_status_server_unavailable(result: Result<(), tonic::Status>, what: &str) {
+    let status = result.expect_err(what);
+    assert_eq!(
+        status.code(),
+        tonic::Code::Unavailable,
+        "{what}: {status:?}"
+    );
+    assert_eq!(
+        reason_of(&status),
+        jj_daemon_api::reason::SERVER_UNAVAILABLE,
+        "{what}"
+    );
+}
+
+/// `ReadTree` through jj-daemon's gRPC service while jj-server refuses
+/// connections: jjfsd gets `SERVER_UNAVAILABLE`, reason included.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_tree_rpc_while_jj_server_refuses_is_server_unavailable() {
+    let harness = Harness::new().await;
+    let local = harness.repo().loader().clone();
+    let refusing = jj_lib::repo::RepoLoader::new(
+        local.settings().clone(),
+        store_at(format!("http://{}", closed_port()), "proj-1", "repo-1"),
+        local.workspace_store().clone(),
+        local.op_store().clone(),
+        local.op_heads_store().clone(),
+        local.index_store().clone(),
+        local.submodule_store().clone(),
+    );
+    // The harness's workspace as jj-daemon loads it, its store on jj-server.
+    let workspace = &harness.workspace;
+    add_workspace(
+        &harness,
+        &workspace.repository_id,
+        &workspace.workspace_name,
+        refusing,
+        "default",
+    );
+    let result = harness
+        .objects()
+        .await
+        .read_tree(v1alpha::ReadTreeRequest {
+            workspace: Some(harness.workspace.clone()),
+            repo_path: String::new(),
+            tree_id: git_blob_id(b"any tree"),
+            page_token: String::new(),
+            page_size: 0,
+        })
+        .await;
+    assert_status_server_unavailable(result.map(drop), "ReadTree");
+}
+
+/// While jj-server refuses connections or answers `UNAVAILABLE`, every read
+/// fails with `UNAVAILABLE`, which jjfsd retries, and nothing of the failure
+/// stays: the same reads succeed once jj-server is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reads_while_jj_server_is_down_are_unavailable() {
+    let content = content_of(1000);
+    let (entries, tree_id) = tree_of(&[("file".to_owned(), content.clone())]);
+    let file_id = git_blob_id(&content);
+    let symlink_id = git_blob_id(b"target");
+    let mut fixture = Fixture::new(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        files: HashMap::from([(file_id.clone(), content)]),
+        symlinks: HashMap::from([(symlink_id.clone(), "target".to_owned())]),
+        down: AtomicBool::new(true),
+        ..FakeServer::default()
+    })
+    .await;
+    let tree_id = TreeId::new(tree_id);
+    let file_id = FileId::new(file_id);
+    let symlink_id = SymlinkId::new(symlink_id);
+    let reachable = fixture.store.clone();
+    let refusing = store_at(format!("http://{}", closed_port()), "proj-1", "repo-1");
+    for (down, store) in [
+        ("refusing", refusing),
+        ("answering UNAVAILABLE", reachable.clone()),
+    ] {
+        fixture.store = store;
+        for (rpc, result) in reads(&fixture, &tree_id, &file_id, &symlink_id).await {
+            assert_status_server_unavailable(result, &format!("{rpc} while jj-server is {down}"));
+        }
+        // The failed download's entry goes after its readers are woken; until
+        // then a read gets the old error, by design, and jjfsd retries. So the
+        // next phase, and the reads once jj-server is back, start afresh.
+        until("the failed download's entry is gone", || {
+            fixture.cache.entry(&fixture.key(&file_id)).is_none()
+        })
+        .await;
+    }
+
+    fixture.fake.down.store(false, Ordering::SeqCst);
+    fixture.store = reachable;
+    for (rpc, result) in reads(&fixture, &tree_id, &file_id, &symlink_id).await {
+        result.unwrap_or_else(|status| panic!("{rpc} once jj-server is back: {status:?}"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

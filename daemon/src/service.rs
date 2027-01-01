@@ -2721,6 +2721,7 @@ fn untrack_needs_working_copy(hint: &str) -> DaemonError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::testutil::reason_of;
 
     #[test]
     fn test_local_tz_offset_of() {
@@ -3158,21 +3159,6 @@ mod tests {
                 .unwrap()
                 .into_inner()
         }
-    }
-
-    /// The reason in the `ErrorInfo` of `status`.
-    fn reason_of(status: &Status) -> String {
-        use jj_daemon_api::protos::google::rpc;
-        use prost::Message as _;
-        let details = rpc::Status::decode(status.details()).unwrap();
-        let info = details
-            .details
-            .iter()
-            .find(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
-            .unwrap();
-        rpc::ErrorInfo::decode(info.value.as_slice())
-            .unwrap()
-            .reason
     }
 
     /// An ExecuteTransaction request stream that sends `begin` and ends.

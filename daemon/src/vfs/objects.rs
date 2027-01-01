@@ -73,12 +73,14 @@ pub(crate) fn server(services: Services) -> VfsObjectsServer<Services> {
         .max_encoding_message_size(jjfsd_proto::MAX_MESSAGE_BYTES)
 }
 
-/// Maps a backend error to the protocol's status codes.
+/// Maps a backend error to the protocol's status codes: `UNAVAILABLE`, which
+/// jjfsd retries, for a lost jj-server (see [`crate::server::unavailable`]).
 pub(crate) fn backend_status(err: BackendError) -> Status {
     match err {
         BackendError::ObjectNotFound { .. } => Status::not_found(err.to_string()),
         BackendError::InvalidHashLength { .. } => Status::invalid_argument(err.to_string()),
-        err => Status::internal(err.to_string()),
+        err => crate::server::unavailable(&err, true)
+            .map_or_else(|| Status::internal(err.to_string()), Status::from),
     }
 }
 
