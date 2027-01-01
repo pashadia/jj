@@ -1376,7 +1376,7 @@ fn add_trailers(
     let temp = builder
         .write_hidden()
         .block_on()
-        .map_err(DaemonError::internal)?;
+        .map_err(crate::error::store_err)?;
     if let Some(text) = templates.add_trailers(&temp)? {
         builder.set_description(text);
     }
@@ -1548,7 +1548,7 @@ fn execute(
                         let temp = builder
                             .write_hidden()
                             .block_on()
-                            .map_err(DaemonError::internal)?;
+                            .map_err(crate::error::store_err)?;
                         query::render_draft_description(&base, &revsets, &invocation.config, &temp)
                     };
                     let edited = description(spec_description, &draft, step_index, interact)?;
@@ -1581,7 +1581,7 @@ fn execute(
                     let new_commit = builder
                         .write(tx.repo_mut())
                         .block_on()
-                        .map_err(DaemonError::internal)?;
+                        .map_err(crate::error::store_err)?;
                     value.commits.push(new_commit.id().clone());
                     value.commit.get_or_insert(new_commit.id().clone());
                 }
@@ -1654,7 +1654,7 @@ fn execute(
                     let temp = builder
                         .write_hidden()
                         .block_on()
-                        .map_err(DaemonError::internal)?;
+                        .map_err(crate::error::store_err)?;
                     if let Some(text) = commit_templates.render_new_description(&temp)? {
                         builder.set_description(text);
                         add_trailers(
@@ -1670,7 +1670,7 @@ fn execute(
                 let commit = builder
                     .write(tx.repo_mut())
                     .block_on()
-                    .map_err(DaemonError::internal)?;
+                    .map_err(crate::error::store_err)?;
                 StepValue {
                     commit: Some(commit.id().clone()),
                     commits: vec![commit.id().clone()],
@@ -1716,7 +1716,7 @@ fn execute(
                         tx.repo_mut()
                             .check_out(name, &target)
                             .block_on()
-                            .map_err(DaemonError::internal)?;
+                            .map_err(crate::error::store_err)?;
                     } else {
                         engine::edit_workspace(tx.repo_mut(), name, &target)?;
                     }
@@ -1816,7 +1816,7 @@ fn execute(
                             .set_tree(new_tree)
                             .write()
                             .block_on()
-                            .map_err(DaemonError::internal)?;
+                            .map_err(crate::error::store_err)?;
                         keep_paths = outcome.keep_paths;
                         untracked = true;
                         StepValue {
@@ -2015,7 +2015,7 @@ fn execute(
                         },
                     )
                     .block_on()
-                    .map_err(DaemonError::internal)?;
+                    .map_err(crate::error::store_err)?;
                 let deleted: Vec<String> = jj_lib::refs::diff_named_ref_targets(
                     base.view().local_bookmarks(),
                     tx.repo().view().local_bookmarks(),
@@ -2210,7 +2210,7 @@ fn execute(
                     let stats = computed
                         .apply(tx.repo_mut(), &options)
                         .block_on()
-                        .map_err(DaemonError::internal)?;
+                        .map_err(crate::error::store_err)?;
                     // rebase.rs print_move_commits_stats.
                     let mut line = |text: String| base_lines.push(query::ReportLine::Text(text));
                     if stats.num_skipped_rebases > 0 {
@@ -2435,7 +2435,7 @@ fn execute(
         .repo_mut()
         .rebase_descendants()
         .block_on()
-        .map_err(DaemonError::internal)?;
+        .map_err(crate::error::store_err)?;
     if spec.end() == v1alpha::TransactionEnd::DryRun
         || spec.end() == v1alpha::TransactionEnd::Discard
     {
@@ -2458,7 +2458,7 @@ fn execute(
             .new_commit(vec![wc_id], wc.tree())
             .write()
             .block_on()
-            .map_err(DaemonError::internal)?;
+            .map_err(crate::error::store_err)?;
         tx.repo_mut()
             .set_wc_commit(ws_name.clone(), new_wc.id().clone())
             .map_err(DaemonError::internal)?;
@@ -3160,20 +3160,7 @@ mod tests {
         }
     }
 
-    /// The reason in the `ErrorInfo` of `status`.
-    fn reason_of(status: &Status) -> String {
-        use jj_daemon_api::protos::google::rpc;
-        use prost::Message as _;
-        let details = rpc::Status::decode(status.details()).unwrap();
-        let info = details
-            .details
-            .iter()
-            .find(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
-            .unwrap();
-        rpc::ErrorInfo::decode(info.value.as_slice())
-            .unwrap()
-            .reason
-    }
+    use crate::vfs::testutil::error_reason as reason_of;
 
     /// An ExecuteTransaction request stream that sends `begin` and ends.
     fn begin_request(
@@ -4204,6 +4191,48 @@ mod tests {
         assert_eq!(
             known,
             Lookup::Done(served.workspace.clone(), Box::new(result))
+        );
+    }
+
+    /// A signing program that fails: `jj describe` fails with why, as stock
+    /// jj prints it after "Caused by:".
+    #[tokio::test]
+    async fn test_describe_with_failed_signing_keeps_the_cause() {
+        let served = Served::new();
+        let program = served.temp_dir.path().join("fake-gpg");
+        crate::vfs::testutil::write_script(&program, crate::vfs::testutil::FAILING_GPG);
+        std::fs::write(
+            served.temp_dir.path().join("config.toml"),
+            format!(
+                "signing.behavior = 'force'\nsigning.backend = \
+                 'gpg'\nsigning.backends.gpg.program = {}\n",
+                toml_edit::Value::from(program.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        let describe = v1alpha::action::Action::Rewrite(v1alpha::RewriteAction {
+            commits: Some(v1alpha::RevisionSet {
+                selector: Some(v1alpha::revision_set::Selector::Revset("@".to_owned())),
+            }),
+            description: Some(v1alpha::DescriptionSpec {
+                source: Some(v1alpha::description_spec::Source::Exact("x\n".to_owned())),
+                add_trailers: false,
+            }),
+            ..Default::default()
+        });
+        let result = served
+            .run("t1", v1alpha::CommandKind::Describe, vec![describe])
+            .await;
+        let live = result.transaction.as_ref().unwrap();
+        assert_eq!(live.state(), v1alpha::TransactionState::Failed);
+        let status = jj_cli_lib::transaction_error_status(live.error.clone().unwrap());
+        // The local store reports the signing error itself (Git wraps it
+        // in "Could not write object of type commit"), and the causes come
+        // once, apart, for "Caused by:".
+        assert_eq!(status.message(), "Signing error");
+        assert_eq!(
+            jj_cli_lib::error_sources(&status),
+            ["GPG failed with exit status: 2:\nNo private key found"]
         );
     }
 

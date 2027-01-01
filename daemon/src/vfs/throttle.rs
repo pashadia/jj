@@ -156,6 +156,9 @@ pub(crate) struct Throttle {
     /// deadline for, for tests.
     #[cfg(test)]
     settles: tokio::sync::watch::Sender<u64>,
+    /// The lines the snapshot tasks and final snapshots logged, for tests.
+    #[cfg(test)]
+    logged: Mutex<Vec<String>>,
 }
 
 impl Default for Throttle {
@@ -170,11 +173,32 @@ impl Default for Throttle {
             failures: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             settles: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            logged: Mutex::default(),
         }
     }
 }
 
 impl Throttle {
+    /// Writes `line` to jj-daemon's log (stderr).
+    fn log(&self, line: String) {
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line);
+    }
+
+    /// The lines logged so far.
+    #[cfg(test)]
+    pub(crate) fn logged(&self) -> Vec<String> {
+        self.logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Replaces the clock, before any snapshot.
     #[cfg(test)]
     pub(crate) fn set_clock(&self, clock: Arc<dyn Clock>) {
@@ -466,10 +490,10 @@ async fn snapshot_task(daemon: Arc<Daemon>, key: WorkspaceKey, wake_ups: Arc<Wak
             } else {
                 "waiting for jjfsd's next report"
             };
-            eprintln!(
-                "jj-daemon: cannot snapshot workspace {} of repository {}: {} ({}); {then}",
-                key.1, key.0, err.message, err.reason
-            );
+            throttle.log(format!(
+                "jj-daemon: cannot snapshot workspace {} of repository {}: {err} ({}); {then}",
+                key.1, key.0, err.reason
+            ));
         }
         retry = helps.then(|| {
             let delay = if jjfsd_stops {
@@ -609,18 +633,18 @@ async fn final_snapshot(
             }
             return;
         }
-        Ok(Ok(Err(err))) => format!("{} ({})", err.message, err.reason),
+        Ok(Ok(Err(err))) => format!("{err} ({})", err.reason),
         Ok(Err(err)) => format!("the snapshot panicked: {err}"),
         Err(_) => format!(
             "no snapshot within {timeout:?}, because jjfsd didn't answer or a command in the \
              workspace ran longer"
         ),
     };
-    eprintln!(
+    daemon.vfs.throttle.log(format!(
         "jj-daemon: stopping without a final snapshot of workspace {} of repository {}: \
          {failure}; {WRITES_KEPT}",
         key.1, key.0
-    );
+    ));
 }
 
 /// Whether to retry a snapshot that failed with `err` rather than wait for
@@ -646,19 +670,22 @@ fn retry_helps(daemon: &Daemon, key: &WorkspaceKey, err: &DaemonError) -> bool {
 /// logged once.
 #[derive(Default)]
 struct FailureLog {
-    /// The reason and message of the last failure, while snapshots fail.
-    last: Option<(&'static str, String)>,
+    /// A hash of the reason, message and causes of the last failure, while
+    /// snapshots fail: of the whole text, as two failures may differ only
+    /// past the cut of the line that is logged, and a hash, as that text
+    /// (say, a signing program's stderr) may be large.
+    last: Option<u64>,
 }
 
 impl FailureLog {
     /// Records a failure; whether to log it: not if it repeats the last.
     fn failed(&mut self, err: &DaemonError) -> bool {
-        let failure = (err.reason, err.message.clone());
-        if self.last.as_ref() == Some(&failure) {
-            return false;
-        }
-        self.last = Some(failure);
-        true
+        use std::hash::Hash as _;
+        use std::hash::Hasher as _;
+        let mut hasher = std::hash::DefaultHasher::new();
+        (err.reason, &err.message, &err.sources).hash(&mut hasher);
+        let failure = hasher.finish();
+        self.last.replace(failure) != Some(failure)
     }
 
     /// Records a success; whether to log it: only after failures.

@@ -535,8 +535,9 @@ fn not_durable(
         return result;
     }
     let warning = format!(
-        "The operation was published, but jj-daemon could not record the transaction durably: \
-         {err}. If jj-daemon restarts, it can no longer report this transaction's outcome."
+        "The operation was published, but jj-daemon could not record the transaction durably: {}. \
+         If jj-daemon restarts, it can no longer report this transaction's outcome.",
+        err.message
     );
     transaction.state = v1alpha::TransactionState::SucceededWithErrors.into();
     match &mut transaction.error {

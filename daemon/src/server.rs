@@ -104,12 +104,12 @@ pub(crate) fn server_error(
         return refused;
     }
     if !unreachable(err).unwrap_or(timed_out) {
-        return DaemonError::internal(err);
+        return DaemonError::internal(crate::error::cause_text(err));
     }
     let mut daemon_err = DaemonError::new(
         tonic::Code::Unavailable,
         jj_daemon_api::reason::SERVER_UNAVAILABLE,
-        format!("Cannot reach jj-server: {err}"),
+        format!("Cannot reach jj-server: {}", crate::error::cause_text(err)),
     );
     daemon_err.hints.push(
         "Check that jj-server is running and that this machine can reach it, then run the command \
@@ -1075,8 +1075,18 @@ mod tests {
             Status::unavailable("down"),
         )));
         assert_eq!(unreachable(&op_heads), Some(true));
-        let err = server_error(&Status::internal("bug"), false);
+        // Without the response's headers, whose `date` differs at every
+        // retry.
+        let err = server_error(
+            &crate::vfs::testutil::jj_server_status(
+                tonic_jj_server::Code::Internal,
+                "bug",
+                "Sat, 02 Jan 2027 10:00:00 GMT",
+            ),
+            false,
+        );
         assert_eq!(err.code, tonic::Code::Internal);
+        assert_eq!(err.message, "Internal: bug");
         // An error that took the whole deadline and says nothing else, such
         // as a claim's own deadline, which it reports as text.
         assert_server_unavailable(&server_error(&*boxed("no answer".into()), true));
@@ -1100,7 +1110,7 @@ mod tests {
         for err in [write, not_confirmed("commit 12", refused())] {
             let err = flush_error(&*err);
             assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
-            assert_eq!(err.sources, [refused().to_string()]);
+            assert_eq!(err.sources, ["PermissionDenied: read-only token"]);
         }
         let err = flush_error(&*not_confirmed("commit 12", Status::not_found("no commit")));
         assert_eq!(err.reason, WRITES_NOT_ON_SERVER);

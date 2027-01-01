@@ -733,6 +733,103 @@ fn test_failure_log_dedups() {
     assert!(log.failed(&error("disk full")));
 }
 
+/// A repeated failure from jj-server is logged once, bare (a refusal) or in
+/// a store error: its text leaves out the response's headers, whose `date`
+/// differs at every retry, and its binary details.
+#[test]
+fn test_failure_log_logs_a_repeated_jj_server_failure_once() {
+    use tonic_jj_server::Code;
+
+    use crate::vfs::testutil::jj_server_status;
+    let refusal = |date: &str| {
+        crate::error::DaemonError::from_store_error(&jj_server_status(
+            Code::Unauthenticated,
+            "invalid bearer token",
+            date,
+        ))
+    };
+    let in_a_store_error = |date: &str| {
+        crate::error::DaemonError::from_store_error(&jj_lib::backend::BackendError::Other(
+            Box::new(jj_server_status(Code::Internal, "storage failed", date)),
+        ))
+    };
+    let cases: [&dyn Fn(&str) -> crate::error::DaemonError; 2] = [&refusal, &in_a_store_error];
+    for failure in cases {
+        let first = failure("Sat, 02 Jan 2027 10:00:00 GMT");
+        let text = first.to_string();
+        assert!(
+            !text.contains("GMT") && !text.contains("SENTINEL"),
+            "{text}"
+        );
+        let mut log = super::FailureLog::default();
+        assert!(log.failed(&first));
+        assert!(
+            !log.failed(&failure("Sat, 02 Jan 2027 10:00:01 GMT")),
+            "logged again: {text}"
+        );
+    }
+    assert_eq!(
+        in_a_store_error("Sat, 02 Jan 2027 10:00:00 GMT").to_string(),
+        "Internal: storage failed"
+    );
+}
+
+/// Two failures that differ only past the cut of the logged line are both
+/// logged.
+#[test]
+fn test_failure_log_compares_past_the_cut() {
+    let signing = |end: &str| crate::error::DaemonError {
+        sources: vec![format!(
+            "GPG failed with exit status: 2:\n{}{end}",
+            "x".repeat(3072)
+        )],
+        ..crate::error::DaemonError::internal("Signing error")
+    };
+    assert_eq!(signing("first").to_string(), signing("second").to_string());
+    let mut log = super::FailureLog::default();
+    assert!(log.failed(&signing("first")));
+    assert!(log.failed(&signing("second")), "not logged");
+}
+
+/// A snapshot whose signing program fails logs why, as `jj status` shows
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failed_signing_is_logged_with_its_cause() {
+    let harness = Harness::new().await;
+    let clock = ManualClock::new();
+    harness.daemon().vfs.throttle.set_clock(clock.clone());
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    harness.sign_with_client_gnupghome();
+    harness.replace_gpg(crate::vfs::testutil::FAILING_GPG);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    dirty(&jjfsd).await;
+    settle(&harness, &clock, 1).await;
+    let ToJjfsd::SnapshotRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a snapshot request");
+    };
+    jjfsd
+        .send(FromJjfsd::SnapshotResult(v1alpha::SnapshotResult {
+            request_id: request.request_id,
+            snapshot_gen: 1,
+            entries: vec![changed("a", Kind::Deleted(Default::default()))],
+            base_root_tree_id: jjfsd.root.clone(),
+        }))
+        .await;
+    harness.daemon().vfs.throttle.failures_handled(1).await;
+    let logged = harness.daemon().vfs.throttle.logged();
+    let [line] = &logged[..] else {
+        panic!("{logged:?}");
+    };
+    assert_eq!(
+        line,
+        &format!(
+            "jj-daemon: cannot snapshot workspace default of repository repo-1: {} (INTERNAL); \
+             retrying with backoff",
+            crate::vfs::testutil::FAILED_SIGNING
+        )
+    );
+}
+
 /// When jj-daemon stops, the final snapshot records jjfsd's writes at once,
 /// though a report is waiting for the interval.
 #[tokio::test(flavor = "multi_thread")]
