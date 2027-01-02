@@ -133,7 +133,7 @@ fn workspace_info(
         .with_environment(|| {
             crate::engine::load_at_head(&loaded.repo_loader, &loaded.workspace_name)
         })
-        .map_err(|err| Status::internal(err.to_string()))?;
+        .map_err(|err| Status::from(crate::error::DaemonError::from_store_error(&err)))?;
     let wc_id = repo
         .view()
         .get_wc_commit_id(&loaded.workspace_name)

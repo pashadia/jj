@@ -145,16 +145,46 @@ impl DaemonError {
     }
 
     /// The error of a call to a store: [`Self::auth_refused`] if jj-server
-    /// refused it, otherwise INTERNAL with `err`'s message and cause chain.
+    /// refused it, [`Self::server_unreachable`] if jj-server couldn't be
+    /// reached, otherwise INTERNAL with `err`'s message and cause chain.
     pub fn from_store_error(err: &(dyn std::error::Error + 'static)) -> Self {
-        if let Some(refused) = Self::auth_refused(err) {
-            return refused;
-        }
+        Self::auth_refused(err)
+            .or_else(|| Self::server_unreachable(err))
+            .unwrap_or_else(|| Self {
+                sources: source_chain(err),
+                ..Self::internal(err)
+            })
+    }
+
+    /// [`Self::server_unavailable`], with `err`'s cause chain, if the first
+    /// status or transport error of jj-server's client library among `err`'s
+    /// causes says that jj-server couldn't be reached. A local I/O error
+    /// says nothing.
+    pub(crate) fn server_unreachable(err: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        let cause = causes(err).find(|cause| {
+            cause.is::<tonic_jj_server::Status>() || cause.is::<tonic_jj_server::transport::Error>()
+        })?;
+        (unreachable(cause) == Some(true)).then(|| Self {
+            sources: source_chain(err),
+            ..Self::server_unavailable(err)
+        })
+    }
+
+    /// `SERVER_UNAVAILABLE` (code `UNAVAILABLE`) for `err`, which says that
+    /// jj-server couldn't be reached, with the hint to check that it runs
+    /// and is reachable: a client may run the request again.
+    pub(crate) fn server_unavailable(err: &(dyn std::error::Error + 'static)) -> Self {
         Self {
-            sources: iter::successors(err.source(), |&err| err.source())
-                .map(|err| err.to_string())
-                .collect(),
-            ..Self::internal(err)
+            hints: vec![
+                "Check that jj-server is running and that this machine can reach it, then run the \
+                 command again."
+                    .to_owned(),
+            ],
+            ..Self::new(
+                tonic::Code::Unavailable,
+                jj_daemon_api::reason::SERVER_UNAVAILABLE,
+                format!("Cannot reach jj-server: {err}"),
+            )
         }
     }
 
@@ -241,6 +271,13 @@ impl DaemonError {
     }
 }
 
+/// The messages of `err`'s causes, outermost first.
+fn source_chain(err: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    iter::successors(err.source(), |&err| err.source())
+        .map(|err| err.to_string())
+        .collect()
+}
+
 /// `err` and its causes, without the `#[error(transparent)]` wrappers: one
 /// prints as the error it holds, and its `source()` skips that error. With
 /// jj-server, that is the status of a refused commit or operation read or
@@ -264,9 +301,10 @@ fn causes<'a>(
 ///   as below. Any other status is jj-server's definite answer, and says
 ///   no.
 /// * An I/O error (refused or reset connection, connect timeout, failed
-///   name lookup) says yes, except `InvalidData` and `InvalidInput`: a TLS
-///   handshake that failed on the certificate, or a bad address, which no
-///   retry fixes.
+///   name lookup) says yes, except `InvalidData`, `InvalidInput` and
+///   `PermissionDenied`: a TLS handshake that failed on the certificate, a
+///   bad address, or a connection this machine's policy forbids, which no
+///   retry fixes. (A failed name lookup has none of these kinds.)
 /// * A deadline (`Elapsed`) says yes.
 /// * A transport error by itself says nothing: an invalid `server_url` is
 ///   one too. Its I/O cause, if any, decides.
@@ -290,7 +328,9 @@ pub(crate) fn unreachable(err: &(dyn std::error::Error + 'static)) -> Option<boo
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
             return Some(!matches!(
                 io.kind(),
-                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+                std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::PermissionDenied
             ));
         }
         err.is::<tokio::time::error::Elapsed>().then_some(true)
@@ -1166,6 +1206,69 @@ mod tests {
             ["google.rpc.ErrorInfo", "google.rpc.Help"]
         );
         assert!(jj_cli_lib::error_formatted_hints(&status).is_empty());
+    }
+
+    /// jj-server's `UNAVAILABLE` while reading the operation heads (as when
+    /// a repository loads): `SERVER_UNAVAILABLE` with its hint, not an
+    /// internal error, keeping the cause chain.
+    #[test]
+    fn test_from_store_error_unavailable_server() {
+        let status = tonic_jj_server::Status::unavailable("connection refused");
+        let err = DaemonError::from_store_error(&jj_lib::op_heads_store::OpHeadsStoreError::Read(
+            Box::new(status.clone()),
+        ));
+        assert_eq!(err.code, tonic::Code::Unavailable, "{err:?}");
+        assert_eq!(err.reason, jj_daemon_api::reason::SERVER_UNAVAILABLE);
+        assert_eq!(
+            err.message,
+            "Cannot reach jj-server: Failed to read operation heads"
+        );
+        assert!(!err.hints.is_empty(), "{err:?}");
+        assert_eq!(err.sources, [status.to_string()]);
+    }
+
+    /// A refused connection to jj-server, as jj-server's client library
+    /// reports it (a transport error with the I/O error as its cause):
+    /// `SERVER_UNAVAILABLE`. A connection this machine's policy forbids
+    /// (`EACCES`) is not retried: internal. The connector fails at once, so
+    /// nothing waits on the network.
+    #[tokio::test]
+    async fn test_from_store_error_failed_connection() {
+        for (kind, code) in [
+            (
+                std::io::ErrorKind::ConnectionRefused,
+                tonic::Code::Unavailable,
+            ),
+            (std::io::ErrorKind::PermissionDenied, tonic::Code::Internal),
+        ] {
+            let fail = tower::service_fn(move |_: http::Uri| async move {
+                Err::<hyper_util::rt::TokioIo<tokio::net::TcpStream>, _>(std::io::Error::from(kind))
+            });
+            let failed = tonic_jj_server::transport::Endpoint::from_static("http://jj-server:1")
+                .connect_with_connector(fail)
+                .await
+                .unwrap_err();
+            let err = DaemonError::from_store_error(
+                &jj_lib::op_heads_store::OpHeadsStoreError::Read(Box::new(failed)),
+            );
+            assert_eq!(err.code, code, "{kind:?}: {err:?}");
+        }
+    }
+
+    /// A local I/O error, even a refused connection, isn't jj-server's: it
+    /// stays internal.
+    #[test]
+    fn test_from_store_error_local_io_error_is_internal() {
+        for kind in [
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::NotFound,
+        ] {
+            let err =
+                DaemonError::from_store_error(&jj_lib::op_heads_store::OpHeadsStoreError::Read(
+                    Box::new(std::io::Error::from(kind)),
+                ));
+            assert_eq!(err.code, tonic::Code::Internal, "{err:?}");
+        }
     }
 
     /// Any other store error stays internal, now with its cause chain.

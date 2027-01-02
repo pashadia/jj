@@ -313,6 +313,23 @@ pub(crate) fn load_at_head(
     loader.load_at(&op).block_on()
 }
 
+/// The error of resolving `--at-operation`: jj-server's refusal, or
+/// `SERVER_UNAVAILABLE` if it couldn't be reached (the expression reads the
+/// operation heads), as for a load without it; otherwise
+/// `OPERATION_RESOLUTION`.
+fn at_operation_error(err: jj_lib::op_walk::OpsetEvaluationError) -> DaemonError {
+    DaemonError::auth_refused(&err)
+        .or_else(|| DaemonError::server_unreachable(&err))
+        .unwrap_or_else(|| match err {
+            // With stock jj's hints, e.g. the operations that `@-` resolved
+            // to after a merge.
+            jj_lib::op_walk::OpsetEvaluationError::OpsetResolution(_) => {
+                DaemonError::from_command_error("OPERATION_RESOLUTION", &CommandError::from(err))
+            }
+            _ => DaemonError::invalid("OPERATION_RESOLUTION", err),
+        })
+}
+
 fn load_with(
     loader: &RepoLoader,
     workspace: &Workspace,
@@ -324,19 +341,7 @@ fn load_with(
         Some(op_str) => {
             let op = jj_lib::op_walk::resolve_op_for_load(&loader, op_str)
                 .block_on()
-                .map_err(|err| {
-                    DaemonError::auth_refused(&err).unwrap_or_else(|| match err {
-                        // With stock jj's hints, e.g. the operations that
-                        // `@-` resolved to after a merge.
-                        jj_lib::op_walk::OpsetEvaluationError::OpsetResolution(_) => {
-                            DaemonError::from_command_error(
-                                "OPERATION_RESOLUTION",
-                                &CommandError::from(err),
-                            )
-                        }
-                        _ => DaemonError::invalid("OPERATION_RESOLUTION", err),
-                    })
-                })?;
+                .map_err(at_operation_error)?;
             loader
                 .load_at(&op)
                 .block_on()
@@ -921,10 +926,10 @@ mod tests {
 
     use super::*;
 
-    /// An operation-heads store that jj-server refuses: every call fails as
-    /// jj-server-lib's store fails on a status `UNAUTHENTICATED`.
+    /// An operation-heads store whose every call fails with the error it
+    /// holds, as jj-server-lib's store fails on a status from jj-server.
     #[derive(Debug)]
-    struct RefusedOpHeads;
+    struct FailingOpHeads(fn() -> jj_lib::op_heads_store::OpHeadsStoreError);
 
     fn refused() -> jj_lib::op_heads_store::OpHeadsStoreError {
         jj_lib::op_heads_store::OpHeadsStoreError::Read(Box::new(
@@ -933,9 +938,9 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl jj_lib::op_heads_store::OpHeadsStore for RefusedOpHeads {
+    impl jj_lib::op_heads_store::OpHeadsStore for FailingOpHeads {
         fn name(&self) -> &'static str {
-            "refused"
+            "failing"
         }
 
         async fn update_op_heads(
@@ -943,13 +948,13 @@ mod tests {
             _old_ids: &[OperationId],
             _new_id: &OperationId,
         ) -> Result<(), jj_lib::op_heads_store::OpHeadsStoreError> {
-            Err(refused())
+            Err((self.0)())
         }
 
         async fn get_op_heads(
             &self,
         ) -> Result<Vec<OperationId>, jj_lib::op_heads_store::OpHeadsStoreError> {
-            Err(refused())
+            Err((self.0)())
         }
 
         async fn lock(
@@ -958,16 +963,16 @@ mod tests {
             Box<dyn jj_lib::op_heads_store::OpHeadsStoreLock + '_>,
             jj_lib::op_heads_store::OpHeadsStoreError,
         > {
-            Err(refused())
+            Err((self.0)())
         }
     }
 
-    /// A repository whose operation heads jj-server refuses to read fails to
-    /// load with `SERVER_AUTH_FAILED`, which says what to fix, not with an
-    /// internal "Failed to read operation heads"; jj-server's message stays
-    /// in the cause chain.
-    #[test]
-    fn test_a_refused_token_fails_the_load_as_such() {
+    /// The error of loading a new repository whose operation heads fail with
+    /// `heads`, at `--at-operation` `at_operation` if given.
+    fn load_failing(
+        heads: fn() -> jj_lib::op_heads_store::OpHeadsStoreError,
+        at_operation: Option<&str>,
+    ) -> DaemonError {
         let temp_dir = tempfile::tempdir().unwrap();
         let settings = crate::vfs::testutil::settings();
         let (workspace, _) = Workspace::init_simple(
@@ -983,7 +988,7 @@ mod tests {
             repo_loader.store().clone(),
             repo_loader.workspace_store().clone(),
             repo_loader.op_store().clone(),
-            Arc::new(RefusedOpHeads),
+            Arc::new(FailingOpHeads(heads)),
             repo_loader.index_store().clone(),
             repo_loader.submodule_store().clone(),
         );
@@ -993,13 +998,22 @@ mod tests {
             workspace_root: temp_dir.path().to_owned(),
             config: settings.config().clone(),
             settings,
-            at_operation: None,
+            at_operation: at_operation.map(str::to_owned),
             attributes: vec![],
             environment: vec![],
             created: std::time::Instant::now(),
             vfs: false,
         };
-        let err = load_with(&loader, &workspace, &invocation, &mut vec![]).unwrap_err();
+        load_with(&loader, &workspace, &invocation, &mut vec![]).unwrap_err()
+    }
+
+    /// A repository whose operation heads jj-server refuses to read fails to
+    /// load with `SERVER_AUTH_FAILED`, which says what to fix, not with an
+    /// internal "Failed to read operation heads"; jj-server's message stays
+    /// in the cause chain.
+    #[test]
+    fn test_a_refused_token_fails_the_load_as_such() {
+        let err = load_failing(refused, None);
         assert_eq!(err.code, tonic::Code::Unauthenticated, "{err:?}");
         assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
         assert_eq!(
@@ -1017,6 +1031,32 @@ mod tests {
             err.hints[0].contains("JJ_SERVER_CLIENT_AUTH_TOKEN"),
             "{err:?}"
         );
+    }
+
+    /// A jj-server that can't be reached while the operation heads are read
+    /// fails the load with `SERVER_UNAVAILABLE`, with and without
+    /// `--at-operation` (which reads them too for `@`), not with an internal
+    /// error or an operation that doesn't resolve.
+    #[test]
+    fn test_an_unreachable_server_fails_the_load_as_unavailable() {
+        fn unavailable() -> jj_lib::op_heads_store::OpHeadsStoreError {
+            jj_lib::op_heads_store::OpHeadsStoreError::Read(Box::new(
+                tonic_jj_server::Status::unavailable("connection refused"),
+            ))
+        }
+        for at_operation in [None, Some("@")] {
+            let err = load_failing(unavailable, at_operation);
+            assert_eq!(
+                err.code,
+                tonic::Code::Unavailable,
+                "{at_operation:?}: {err:?}"
+            );
+            assert_eq!(err.reason, jj_daemon_api::reason::SERVER_UNAVAILABLE);
+            assert!(!err.hints.is_empty(), "{err:?}");
+        }
+        // A bad expression still says so.
+        let err = load_failing(unavailable, Some("nosuch("));
+        assert_eq!(err.reason, "OPERATION_RESOLUTION", "{err:?}");
     }
 
     /// Makes `root` look like a backing workspace in jj-server: its stores

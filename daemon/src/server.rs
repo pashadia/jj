@@ -107,17 +107,7 @@ pub(crate) fn server_error(
     if !unreachable(err).unwrap_or(timed_out) {
         return DaemonError::internal(err);
     }
-    let mut daemon_err = DaemonError::new(
-        tonic::Code::Unavailable,
-        jj_daemon_api::reason::SERVER_UNAVAILABLE,
-        format!("Cannot reach jj-server: {err}"),
-    );
-    daemon_err.hints.push(
-        "Check that jj-server is running and that this machine can reach it, then run the command \
-         again."
-            .to_owned(),
-    );
-    daemon_err
+    DaemonError::server_unavailable(err)
 }
 
 /// The name of jj-server's stores (backend, operation store, operation heads
@@ -1358,6 +1348,11 @@ mod tests {
         );
         assert_eq!(
             unreachable(&io(std::io::ErrorKind::InvalidInput)),
+            Some(false)
+        );
+        // A connection this machine's policy forbids.
+        assert_eq!(
+            unreachable(&io(std::io::ErrorKind::PermissionDenied)),
             Some(false)
         );
         assert_eq!(
