@@ -153,6 +153,45 @@ pub fn create_fixture_repo(ctx: &Ctx, dir: &Path, colocate: bool) -> String {
     jj(dir, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"])
 }
 
+/// Adds the Git submodules [`fixture::SUBMODULES`] (gitlinks to
+/// [`fixture::SUBMODULE_COMMIT`]) in a child of `fixture_commit`, the
+/// fixture commit of the repository that [`create_fixture_repo`] made at
+/// `dir` (not colocated), and moves the workspace's `@` onto it. Returns the
+/// child's id. jj can't make a submodule, so Git's plumbing writes the
+/// commit in the repository's Git store: git runs only here, in the test's
+/// temporary root.
+fn add_submodules(ctx: &Ctx, dir: &Path, fixture_commit: &str) -> String {
+    assert_eq!(
+        fixture::SUBMODULES,
+        ["docs/sub", "module"],
+        "the script below writes exactly these"
+    );
+    let script = format!(
+        r#"set -euo pipefail
+export GIT_DIR=.jj/repo/store/git
+export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.com
+export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.com
+c={fixture_commit}
+link='160000 commit {commit}'
+docs=$({{ git ls-tree "$c:docs"; printf '%s\tsub\n' "$link"; }} | git mktree)
+root=$({{ git ls-tree "$c" | grep -v $'\tdocs$'; printf '040000 tree %s\tdocs\n' "$docs"; \
+printf '%s\tmodule\n' "$link"; }} | git mktree)
+commit=$(git commit-tree "$root" -p "$c" -m '{description} with submodules')
+git update-ref refs/heads/with-submodules "$commit"
+echo "$commit""#,
+        commit = fixture::SUBMODULE_COMMIT,
+        description = fixture::DESCRIPTION,
+    );
+    let output = launch::bash(ctx, dir, &script, launch::FIXTURE_TIMEOUT);
+    assert!(output.success(), "fixture: {}", output.describe());
+    let commit = output.stdout_str().trim().to_owned();
+    for args in [&["git", "import"][..], &["new", &commit]] {
+        let output = launch::jj(ctx, dir, args, launch::FIXTURE_TIMEOUT);
+        assert!(output.success(), "fixture: {}", output.describe());
+    }
+    commit
+}
+
 /// A second jj-daemon and jjfsd mounting the same workspace, as another
 /// machine does: its own mount, socket, registry (and so transaction
 /// ledger) and jjfsd state. See [`Stack::start_second`].
@@ -218,20 +257,20 @@ impl Stack {
     /// in the mount. A missing feature fails with `RED:` at the first step
     /// that needs it.
     pub fn start(backend: Backend) -> Self {
-        Self::start_with(backend, false, launch::JJFSD_LOG, None)
+        Self::start_with(backend, false, launch::JJFSD_LOG, None, false)
     }
 
     /// [`Stack::start`], with jjfsd's state directory (`--state-dir`) at
     /// `jjfsd_state` instead of under the temporary root, so that a test
     /// can put it on a filesystem of its own.
     pub fn start_with_jjfsd_state(backend: Backend, jjfsd_state: PathBuf) -> Self {
-        Self::start_with(backend, false, launch::JJFSD_LOG, Some(jjfsd_state))
+        Self::start_with(backend, false, launch::JJFSD_LOG, Some(jjfsd_state), false)
     }
 
     /// [`Stack::start`], with jjfsd logging every FUSE request it receives
     /// ([`launch::JJFSD_LOG_REQUESTS`]; see [`Stack::jjfsd_log`]).
     pub fn start_logging_requests(backend: Backend) -> Self {
-        Self::start_with(backend, false, launch::JJFSD_LOG_REQUESTS, None)
+        Self::start_with(backend, false, launch::JJFSD_LOG_REQUESTS, None, false)
     }
 
     /// [`Stack::start`], with jj-server's store in SQLite under the
@@ -240,7 +279,14 @@ impl Stack {
     /// the same repositories and workspaces. On the local backend, the same
     /// as [`Stack::start`].
     pub fn start_restartable(backend: Backend) -> Self {
-        Self::start_with(backend, true, launch::JJFSD_LOG, None)
+        Self::start_with(backend, true, launch::JJFSD_LOG, None, false)
+    }
+
+    /// [`Stack::start`] on the local backend, with the Git submodules
+    /// [`fixture::SUBMODULES`] added to the fixture commit with Git's
+    /// plumbing. Needs [`Need::Git`].
+    pub fn start_with_submodules() -> Self {
+        Self::start_with(Backend::Local, false, launch::JJFSD_LOG, None, true)
     }
 
     fn start_with(
@@ -248,6 +294,7 @@ impl Stack {
         restartable: bool,
         jjfsd_log: &'static str,
         jjfsd_state: Option<PathBuf>,
+        submodules: bool,
     ) -> Self {
         let ctx = Ctx::new();
         let root = ctx.root.clone();
@@ -271,17 +318,20 @@ impl Stack {
             ctx,
         };
         match backend {
-            Backend::Local => stack.set_up_local(),
+            Backend::Local => stack.set_up_local(submodules),
             Backend::Server => stack.set_up_server(),
         }
         stack.start_jjfsd();
         stack
     }
 
-    fn set_up_local(&mut self) {
+    fn set_up_local(&mut self, submodules: bool) {
         let backing = self.ctx.root.join("backing");
         let observer = self.ctx.root.join("observer");
         self.fixture_commit = create_fixture_repo(&self.ctx, &backing, false);
+        if submodules {
+            self.fixture_commit = add_submodules(&self.ctx, &backing, &self.fixture_commit);
+        }
         let output = launch::jj(
             &self.ctx,
             &backing,

@@ -56,6 +56,9 @@ pub enum Need {
     /// [`SMALL_FS`] names a directory with `local/` and `server/`, each a
     /// small filesystem of its own that the test may fill.
     SmallFs,
+    /// `git` on `PATH`, for a fixture that jj can't make (see
+    /// [`crate::Stack::start_with_submodules`]).
+    Git,
 }
 
 /// The variable for [`Need::SmallFs`].
@@ -157,6 +160,18 @@ fn missing(needs: &[Need]) -> Vec<String> {
             Need::Linux => {
                 if !cfg!(target_os = "linux") {
                     missing.push(format!("needs Linux (this is {})", std::env::consts::OS));
+                }
+            }
+            Need::Git => {
+                let mut probe = std::process::Command::new("git");
+                probe.arg("--version");
+                match crate::process::quick_command(probe, crate::mount::PROBE_TIMEOUT) {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => missing.push(format!("git --version failed: {}", output.status)),
+                    Err(crate::process::QuickError::Failed(err)) => {
+                        missing.push(format!("git --version: {err}"));
+                    }
+                    Err(err) => panic!("probe `git --version`: {err}"),
                 }
             }
             Need::SmallFs => {

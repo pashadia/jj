@@ -68,7 +68,12 @@ pub(crate) enum Content<'a> {
     Executable(&'a [u8]),
     /// A symlink with this target.
     Symlink(&'a str),
+    /// A Git submodule (a gitlink) at [`SUBMODULE_COMMIT`].
+    Submodule,
 }
+
+/// The commit of every [`Content::Submodule`].
+pub(crate) const SUBMODULE_COMMIT: [u8; 20] = [1; 20];
 
 /// A jj-daemon serving the VFS protocol for workspace `repo-1/default`.
 pub(crate) struct Harness {
@@ -839,6 +844,9 @@ pub(crate) fn write_tree(store: &Arc<Store>, files: &[(&str, Content<'_>)]) -> M
                 Content::Symlink(target) => {
                     TreeValue::Symlink(store.write_symlink(&path, target).await.unwrap())
                 }
+                Content::Submodule => TreeValue::GitSubmodule(jj_lib::backend::CommitId::new(
+                    SUBMODULE_COMMIT.to_vec(),
+                )),
             };
             builder.set_or_remove(path, Some(value));
         }
