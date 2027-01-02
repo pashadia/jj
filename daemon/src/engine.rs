@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use futures::StreamExt as _;
 use jj_cli::cli_util::load_fileset_aliases;
@@ -267,7 +268,13 @@ pub fn load_repo_reporting(
     notices: &mut Vec<String>,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
     let loader = request_loader(workspace, invocation);
-    load_with(&loader, workspace, invocation, notices)
+    load_with(
+        &loader,
+        workspace,
+        invocation,
+        notices,
+        crate::server::SERVER_CALL_TIMEOUT,
+    )
 }
 
 /// A repo loader over the workspace's stores, bound to the request's settings.
@@ -283,34 +290,79 @@ fn request_loader(workspace: &Workspace, invocation: &Invocation) -> RepoLoader 
     )
 }
 
-/// Loads the repository at the operation heads, merging divergent heads in
-/// an operation attributed to `name`, and counts the load and the merge.
+/// Loads the repository at the operation heads (see [`resolve_head`]),
+/// merging divergent heads in an operation attributed to `name`.
 ///
 /// This is jj-lib's `RepoLoader::load_at_head` with the counts added: a
 /// change to that function upstream is not followed here.
 pub(crate) fn load_at_head(
     loader: &RepoLoader,
     name: &WorkspaceName,
-) -> Result<Arc<ReadonlyRepo>, jj_lib::repo::RepoLoaderError> {
+    timeout: Duration,
+) -> Result<Arc<ReadonlyRepo>, DaemonError> {
+    let op = resolve_head(loader, name, &[], &mut vec![], timeout)?;
+    loader
+        .load_at(&op)
+        .block_on()
+        .map_err(|err| DaemonError::from_store_error(&err))
+}
+
+/// The operation at the operation heads, merging divergent heads in an
+/// operation attributed to `name` with `attributes`, and counting the load
+/// and the merge. Records the status lines stock jj prints for a merge in
+/// `notices`.
+///
+/// A jj-server that accepts the connection and never answers would hold
+/// this, and the workspace lock callers hold, for good: the connect timeout
+/// ends once connected, and HTTP/2 keepalive drops the connection only
+/// after about 320 s. So in jj-server, the heads read, the operations it
+/// reads and the merge end within `timeout` (callers pass
+/// `SERVER_CALL_TIMEOUT`, 30 s, jj-daemon's deadline for a call to
+/// jj-server) with `SERVER_UNAVAILABLE`, which a client may retry. jj waits
+/// on a command as long as jj-daemon runs it, so this bounds what a command
+/// pays here; jjfsd gives up on its own calls sooner (10 s) and may retry.
+/// A cancel leaves at most objects no operation refers to, or a merge
+/// jj-server published, which the next load finds as head. A merge loads
+/// the repository (index included) inside the deadline; the index segments
+/// it writes persist, so a retry after a cut-off merge goes on from there.
+/// The view read and index build (`load_at`) after this have no deadline of
+/// their own.
+fn resolve_head(
+    loader: &RepoLoader,
+    name: &WorkspaceName,
+    attributes: &[(String, String)],
+    notices: &mut Vec<String>,
+    timeout: Duration,
+) -> Result<Operation, DaemonError> {
     crate::stats::PROCESS.head_load();
-    let op = jj_lib::op_heads_store::resolve_op_heads(
-        loader.op_heads_store().as_ref(),
-        loader.op_store(),
-        async |op_heads| -> Result<Operation, jj_lib::repo::RepoLoaderError> {
-            crate::stats::PROCESS.head_merge();
-            let (merged, _rebased) = loader
-                .merge_operations(
-                    op_heads,
-                    Some(name),
-                    Some("reconcile divergent operations"),
-                    [],
-                )
-                .await?;
-            Ok(merged.operation().clone())
-        },
-    )
-    .block_on()?;
-    loader.load_at(&op).block_on()
+    crate::server::read_within(loader, timeout, async {
+        jj_lib::op_heads_store::resolve_op_heads(
+            loader.op_heads_store().as_ref(),
+            loader.op_store(),
+            async |op_heads| -> Result<Operation, jj_lib::repo::RepoLoaderError> {
+                crate::stats::PROCESS.head_merge();
+                notices
+                    .push("Concurrent modification detected, resolving automatically.".to_owned());
+                let (merged, rebased) = loader
+                    .merge_operations(
+                        op_heads,
+                        Some(name),
+                        Some("reconcile divergent operations"),
+                        attributes.iter().cloned(),
+                    )
+                    .await?;
+                if rebased > 0 {
+                    notices.push(format!(
+                        "Rebased {rebased} descendant commits onto commits rewritten by other \
+                         operation."
+                    ));
+                }
+                Ok(merged.operation().clone())
+            },
+        )
+        .await
+        .map_err(Into::into)
+    })
 }
 
 fn load_with(
@@ -318,69 +370,47 @@ fn load_with(
     workspace: &Workspace,
     invocation: &Invocation,
     notices: &mut Vec<String>,
+    timeout: Duration,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
-    let loader = loader.clone();
-    match &invocation.at_operation {
+    let op = match &invocation.at_operation {
         Some(op_str) => {
-            let op = jj_lib::op_walk::resolve_op_for_load(&loader, op_str)
-                .block_on()
-                .map_err(|err| {
-                    DaemonError::auth_refused(&err).unwrap_or_else(|| match err {
-                        // With stock jj's hints, e.g. the operations that
-                        // `@-` resolved to after a merge.
-                        jj_lib::op_walk::OpsetEvaluationError::OpsetResolution(_) => {
-                            DaemonError::from_command_error(
-                                "OPERATION_RESOLUTION",
-                                &CommandError::from(err),
-                            )
-                        }
-                        _ => DaemonError::invalid("OPERATION_RESOLUTION", err),
-                    })
-                })?;
-            loader
-                .load_at(&op)
-                .block_on()
-                .map_err(|err| DaemonError::from_store_error(&err))
+            // The same deadline as at head (see `resolve_head`): `@` and
+            // the operations it names are read from jj-server.
+            crate::server::read_within(loader, timeout, async {
+                Ok(jj_lib::op_walk::resolve_op_for_load(loader, op_str).await)
+            })?
+            .map_err(|err| operation_resolution_error(err, crate::server::is_on_server(loader)))?
         }
-        None => {
-            let name = workspace.workspace_name();
-            crate::stats::PROCESS.head_load();
-            let op = jj_lib::op_heads_store::resolve_op_heads(
-                loader.op_heads_store().as_ref(),
-                loader.op_store(),
-                async |op_heads| -> Result<Operation, jj_lib::repo::RepoLoaderError> {
-                    crate::stats::PROCESS.head_merge();
-                    notices.push(
-                        "Concurrent modification detected, resolving automatically.".to_owned(),
-                    );
-                    let (merged, rebased) = loader
-                        .merge_operations(
-                            op_heads,
-                            Some(name),
-                            Some("reconcile divergent operations"),
-                            invocation
-                                .attributes
-                                .iter()
-                                .map(|(k, v)| (k.clone(), v.clone())),
-                        )
-                        .await?;
-                    if rebased > 0 {
-                        notices.push(format!(
-                            "Rebased {rebased} descendant commits onto commits rewritten by other \
-                             operation."
-                        ));
-                    }
-                    Ok(merged.operation().clone())
-                },
-            )
-            .block_on()
-            .map_err(|err| DaemonError::from_store_error(&err))?;
-            loader
-                .load_at(&op)
-                .block_on()
-                .map_err(|err| DaemonError::from_store_error(&err))
+        None => resolve_head(
+            loader,
+            workspace.workspace_name(),
+            &invocation.attributes,
+            notices,
+            timeout,
+        )?,
+    };
+    loader
+        .load_at(&op)
+        .block_on()
+        .map_err(|err| DaemonError::from_store_error(&err))
+}
+
+/// The error of an `--at-operation` that didn't resolve, read from
+/// jj-server if `on_server`.
+fn operation_resolution_error(
+    err: jj_lib::op_walk::OpsetEvaluationError,
+    on_server: bool,
+) -> DaemonError {
+    let refused =
+        crate::server::unavailable(&err, on_server).or_else(|| DaemonError::auth_refused(&err));
+    refused.unwrap_or_else(|| match err {
+        // With stock jj's hints, e.g. the operations that `@-` resolved to
+        // after a merge.
+        jj_lib::op_walk::OpsetEvaluationError::OpsetResolution(_) => {
+            DaemonError::from_command_error("OPERATION_RESOLUTION", &CommandError::from(err))
         }
-    }
+        _ => DaemonError::invalid("OPERATION_RESOLUTION", err),
+    })
 }
 
 /// Snapshot statistics returned to the client.
@@ -962,35 +992,33 @@ mod tests {
         }
     }
 
-    /// A repository whose operation heads jj-server refuses to read fails to
-    /// load with `SERVER_AUTH_FAILED`, which says what to fix, not with an
-    /// internal "Failed to read operation heads"; jj-server's message stays
-    /// in the cause chain.
-    #[test]
-    fn test_a_refused_token_fails_the_load_as_such() {
-        let temp_dir = tempfile::tempdir().unwrap();
+    type OpHeads = Arc<dyn jj_lib::op_heads_store::OpHeadsStore>;
+
+    /// A new local repository in `dir`, loaded with `op_heads` as its
+    /// operation-heads store, and the invocation of a command in it at head.
+    fn load_with_op_heads(
+        dir: &std::path::Path,
+        op_heads: impl FnOnce(OpHeads) -> OpHeads,
+    ) -> (Workspace, RepoLoader, Invocation) {
         let settings = crate::vfs::testutil::settings();
-        let (workspace, _) = Workspace::init_simple(
-            &settings,
-            temp_dir.path(),
-            jj_lib::ref_name::WorkspaceName::DEFAULT,
-        )
-        .block_on()
-        .unwrap();
+        let (workspace, _) =
+            Workspace::init_simple(&settings, dir, jj_lib::ref_name::WorkspaceName::DEFAULT)
+                .block_on()
+                .unwrap();
         let repo_loader = workspace.repo_loader();
         let loader = RepoLoader::new(
             settings.clone(),
             repo_loader.store().clone(),
             repo_loader.workspace_store().clone(),
             repo_loader.op_store().clone(),
-            Arc::new(RefusedOpHeads),
+            op_heads(repo_loader.op_heads_store().clone()),
             repo_loader.index_store().clone(),
             repo_loader.submodule_store().clone(),
         );
         let invocation = Invocation {
             workspace: jj_daemon_api::v1alpha::WorkspaceRef::default(),
-            cwd: temp_dir.path().to_owned(),
-            workspace_root: temp_dir.path().to_owned(),
+            cwd: dir.to_owned(),
+            workspace_root: dir.to_owned(),
             config: settings.config().clone(),
             settings,
             at_operation: None,
@@ -999,7 +1027,26 @@ mod tests {
             created: std::time::Instant::now(),
             vfs: false,
         };
-        let err = load_with(&loader, &workspace, &invocation, &mut vec![]).unwrap_err();
+        (workspace, loader, invocation)
+    }
+
+    /// A repository whose operation heads jj-server refuses to read fails to
+    /// load with `SERVER_AUTH_FAILED`, which says what to fix, not with an
+    /// internal "Failed to read operation heads"; jj-server's message stays
+    /// in the cause chain.
+    #[test]
+    fn test_a_refused_token_fails_the_load_as_such() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (workspace, loader, invocation) =
+            load_with_op_heads(temp_dir.path(), |_| Arc::new(RefusedOpHeads));
+        let err = load_with(
+            &loader,
+            &workspace,
+            &invocation,
+            &mut vec![],
+            crate::server::SERVER_CALL_TIMEOUT,
+        )
+        .unwrap_err();
         assert_eq!(err.code, tonic::Code::Unauthenticated, "{err:?}");
         assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
         assert_eq!(
@@ -1017,6 +1064,110 @@ mod tests {
             err.hints[0].contains("JJ_SERVER_CLIENT_AUTH_TOKEN"),
             "{err:?}"
         );
+    }
+
+    /// A read of the repository from jj-server with a deadline.
+    #[derive(Clone, Copy, Debug)]
+    enum Load {
+        /// A command's load at head.
+        Head,
+        /// A command's load at `--at-operation`.
+        AtOperation,
+        /// The VFS's load at head.
+        AtHeadForVfs,
+        /// The operation heads alone (workspace fetch, the settled check).
+        OpHeads,
+    }
+
+    const LOADS: [Load; 4] = [
+        Load::Head,
+        Load::AtOperation,
+        Load::AtHeadForVfs,
+        Load::OpHeads,
+    ];
+
+    /// Runs `load` in a new local repository whose operation-heads store is
+    /// `op_heads` (given the local one), with `timeout`.
+    fn run_load(
+        load: Load,
+        op_heads: impl FnOnce(OpHeads) -> OpHeads,
+        timeout: Duration,
+    ) -> Result<(), DaemonError> {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (workspace, loader, mut invocation) = load_with_op_heads(temp_dir.path(), op_heads);
+        match load {
+            Load::Head => {}
+            Load::AtOperation => invocation.at_operation = Some("@".to_owned()),
+            Load::AtHeadForVfs => {
+                return load_at_head(&loader, workspace.workspace_name(), timeout).map(drop);
+            }
+            Load::OpHeads => return crate::server::op_heads_within(&loader, timeout).map(drop),
+        }
+        load_with(&loader, &workspace, &invocation, &mut vec![], timeout).map(drop)
+    }
+
+    /// A jj-server that accepts the connection and never answers
+    /// `GetOpHeads` (a frozen process): each load fails within its deadline
+    /// with `SERVER_UNAVAILABLE`, which a client may retry, instead of
+    /// holding the workspace's lock for good. One that refuses the
+    /// connection fails the same way.
+    #[test]
+    fn test_load_from_a_stalled_server_has_a_deadline() {
+        use crate::vfs::testutil::assert_server_unavailable;
+        use crate::vfs::testutil::closed_port;
+        use crate::vfs::testutil::hung_server;
+        use crate::vfs::testutil::within_10s;
+        for load in LOADS {
+            for address in [hung_server(), closed_port()] {
+                let op_heads = jj_server_lib::op_heads_store::JjServerOpHeadsStore::new(
+                    "repo".to_owned(),
+                    format!("http://{address}"),
+                );
+                let err = within_10s(move || {
+                    run_load(load, |_| Arc::new(op_heads), Duration::from_secs(1))
+                })
+                .unwrap_err();
+                assert_server_unavailable(&err);
+            }
+        }
+    }
+
+    /// A reset of an operation read, which jj-lib wraps in the transparent
+    /// `OpStoreError::Other` (whose `source()` skips the status), is
+    /// `SERVER_UNAVAILABLE` at head and at `--at-operation` too.
+    #[test]
+    fn test_reset_behind_a_transparent_wrapper_is_server_unavailable() {
+        use crate::vfs::testutil::assert_server_unavailable;
+        let reset = || {
+            jj_lib::op_store::OpStoreError::Other(Box::new(tonic_jj_server::Status::cancelled(
+                "h2 protocol error: stream reset",
+            )))
+        };
+        let at_head = jj_lib::repo::RepoLoaderError::OpStore(reset());
+        assert_server_unavailable(&crate::server::load_error(&at_head, true));
+        let at_operation = jj_lib::op_walk::OpsetEvaluationError::OpStore(reset());
+        assert_server_unavailable(&operation_resolution_error(at_operation, true));
+    }
+
+    /// A jj-server that answers within the deadline: each load succeeds, so
+    /// the deadline doesn't end a read early. Loads are bounded by
+    /// `SERVER_CALL_TIMEOUT`, which the comments on the deadline (and
+    /// jjfsd's 10 s call timeout they compare it with) assume is 30 s.
+    #[test]
+    fn test_load_from_a_server_that_answers_succeeds() {
+        assert_eq!(crate::server::SERVER_CALL_TIMEOUT, Duration::from_secs(30));
+        for load in LOADS {
+            let op_heads = |inner| -> OpHeads {
+                Arc::new(crate::vfs::testutil::SlowServerOpHeads {
+                    inner,
+                    delay: Duration::from_millis(100),
+                })
+            };
+            let loaded = crate::vfs::testutil::within_10s(move || {
+                run_load(load, op_heads, Duration::from_secs(1))
+            });
+            assert!(loaded.is_ok(), "{load:?}: {loaded:?}");
+        }
     }
 
     /// Makes `root` look like a backing workspace in jj-server: its stores

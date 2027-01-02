@@ -106,6 +106,11 @@ pub(crate) fn server_error(
     if !unreachable(err).unwrap_or(timed_out) {
         return DaemonError::internal(err);
     }
+    unavailable_error(err)
+}
+
+/// `SERVER_UNAVAILABLE` for `err`, with the hint to check jj-server.
+fn unavailable_error(err: &(dyn std::error::Error + 'static)) -> DaemonError {
     let mut daemon_err = DaemonError::new(
         tonic::Code::Unavailable,
         jj_daemon_api::reason::SERVER_UNAVAILABLE,
@@ -130,7 +135,7 @@ pub(crate) fn server_error(
 ///   name lookup) says yes, except `InvalidData` and `InvalidInput`: a TLS
 ///   handshake that failed on the certificate, or a bad address, which no
 ///   retry fixes.
-/// * A deadline (`Elapsed`) says yes.
+/// * A deadline (`Elapsed`, [`NoAnswer`]) says yes.
 /// * A transport error by itself says nothing: an invalid `server_url` is
 ///   one too. Its I/O cause, if any, decides.
 ///
@@ -144,22 +149,64 @@ fn unreachable(err: &(dyn std::error::Error + 'static)) -> Option<bool> {
             ));
         }
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
-            return Some(!matches!(
-                io.kind(),
-                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
-            ));
+            return Some(retry_may_fix(io));
         }
-        err.is::<tokio::time::error::Elapsed>().then_some(true)
+        (err.is::<tokio::time::error::Elapsed>() || err.is::<NoAnswer>()).then_some(true)
     })
 }
+
+/// Whether `err`, from a read of jj-server, says that jj-server couldn't be
+/// reached or didn't answer. As [`unreachable`], except that a status
+/// `CANCELLED` (tonic's HTTP/2 reset) says yes too, and an I/O error says yes
+/// only under a transport error: the reader's own, such as the index's on a
+/// full disk, says no. Nothing that says means no.
+fn lost_server(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut transport = false;
+    // Through jj-lib's transparent wrappers, whose `source()` skips the
+    // status of a failed operation or commit read.
+    for err in crate::error::causes(err) {
+        if let Some(status) = err.downcast_ref::<tonic_jj_server::Status>() {
+            return matches!(
+                status.code(),
+                tonic_jj_server::Code::Unavailable
+                    | tonic_jj_server::Code::DeadlineExceeded
+                    | tonic_jj_server::Code::Cancelled
+            );
+        }
+        if err.is::<NoAnswer>() {
+            return true;
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return transport && retry_may_fix(io);
+        }
+        transport |= err.is::<tonic_jj_server::transport::Error>();
+    }
+    false
+}
+
+/// Whether a retry may fix `io`, an I/O error reaching jj-server: not
+/// `InvalidData` or `InvalidInput`, a TLS certificate refused or a bad
+/// address.
+fn retry_may_fix(io: &std::io::Error) -> bool {
+    !matches!(
+        io.kind(),
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+    )
+}
+
+/// A read of jj-server that ran out of its deadline (see [`within`]).
+#[derive(Debug, thiserror::Error)]
+#[error("jj-server didn't answer within {0:?}")]
+pub(crate) struct NoAnswer(Duration);
 
 /// The name of jj-server's stores (backend, operation store, operation heads
 /// store, index) and working copy.
 const JJ_SERVER: &str = "jj_server";
 
-/// How long a claim, or a flush of written objects, waits for jj-server, as
-/// jj-server's own working copy waits for its sync.
-pub(crate) const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a claim, a flush of written objects, or a load's read of the
+/// operation heads waits for jj-server, as jj-server's own working copy
+/// waits for its sync.
+pub(crate) const SERVER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many operations back from the new one a claim looks for the record's
 /// operation. Further back, the record counts as moved.
@@ -270,10 +317,62 @@ pub(crate) fn init_repo(
     Ok(repo.loader().load_at_head(None).block_on()?)
 }
 
+/// Whether `loader`'s operations are stored in jj-server.
+pub(crate) fn is_on_server(loader: &RepoLoader) -> bool {
+    loader.op_heads_store().name() == JJ_SERVER
+}
+
+/// `SERVER_UNAVAILABLE`, with `err`'s causes, if `err` is that of a read
+/// from jj-server (`on_server`) that lost jj-server (see [`lost_server`]);
+/// None otherwise.
+pub(crate) fn unavailable(
+    err: &(dyn std::error::Error + 'static),
+    on_server: bool,
+) -> Option<DaemonError> {
+    (on_server && lost_server(err)).then(|| DaemonError {
+        sources: crate::error::source_strings(err),
+        ..unavailable_error(err)
+    })
+}
+
+/// The error of a repository load: [`unavailable`]'s, else
+/// [`DaemonError::from_store_error`].
+pub(crate) fn load_error(err: &(dyn std::error::Error + 'static), on_server: bool) -> DaemonError {
+    unavailable(err, on_server).unwrap_or_else(|| DaemonError::from_store_error(err))
+}
+
+/// The operation heads of `loader`'s repository, read from jj-server within
+/// `timeout` (see [`within`]).
+pub(crate) fn op_heads_within(
+    loader: &RepoLoader,
+    timeout: Duration,
+) -> Result<Vec<OperationId>, DaemonError> {
+    read_within(loader, timeout, async {
+        loader
+            .op_heads_store()
+            .get_op_heads()
+            .await
+            .map_err(Into::into)
+    })
+}
+
+/// Runs `read`, reads of `loader`'s repository, within `timeout` if they go
+/// to jj-server (see [`within`]), with [`load_error`]'s error.
+pub(crate) fn read_within<T>(
+    loader: &RepoLoader,
+    timeout: Duration,
+    read: impl Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
+) -> Result<T, DaemonError> {
+    let on_server = is_on_server(loader);
+    within(on_server, timeout, read)
+        .block_on()
+        .map_err(|err| load_error(&*err, on_server))
+}
+
 /// The jj-server repository of a backing workspace, or None if its
 /// operations are stored locally.
 pub fn config_of(workspace: &Workspace) -> Result<Option<JjServerConfig>, DaemonError> {
-    if workspace.repo_loader().op_heads_store().name() != JJ_SERVER {
+    if !is_on_server(workspace.repo_loader()) {
         return Ok(None);
     }
     JjServerConfig::load_from_store(&workspace.repo_path().join("store"))
@@ -383,7 +482,7 @@ impl Claim {
             repo_loader: workspace.repo_loader().clone(),
             workspace_name: workspace.workspace_name().to_owned(),
             user: jj_server_lib::working_copy::resolve_user(settings),
-            timeout: CLAIM_TIMEOUT,
+            timeout: SERVER_CALL_TIMEOUT,
         }))
     }
 
@@ -758,7 +857,7 @@ pub(crate) static FLUSH_FAULTS: std::sync::Mutex<Vec<(String, FlushFault)>> =
 /// Makes the written `operation` an operation head, without a workspace
 /// record.
 pub fn publish_alone(repo_loader: &RepoLoader, operation: &Operation) -> Result<(), DaemonError> {
-    publish_locally(repo_loader, operation, false, CLAIM_TIMEOUT)
+    publish_locally(repo_loader, operation, false, SERVER_CALL_TIMEOUT)
 }
 
 /// The reason [`publish_on_heads`] refuses with.
@@ -772,7 +871,7 @@ pub fn publish_on_heads(
     repo_loader: &RepoLoader,
     operation: &Operation,
 ) -> Result<(), DaemonError> {
-    publish_locally(repo_loader, operation, true, CLAIM_TIMEOUT)
+    publish_locally(repo_loader, operation, true, SERVER_CALL_TIMEOUT)
 }
 
 /// Publishes `operation` (see [`publish_alone`] and [`publish_on_heads`]).
@@ -791,7 +890,7 @@ pub fn publish_on_heads(
 ///
 /// In jj-server, each read of the heads here (the check before a publish
 /// `on_heads`, and the one after an error of the update) ends within
-/// `timeout` ([`CLAIM_TIMEOUT`], jj-daemon's deadline for a call to
+/// `timeout` ([`SERVER_CALL_TIMEOUT`], jj-daemon's deadline for a call to
 /// jj-server). The update between them connects (the client library's
 /// connect timeout, 10 s) and then has the library's deadline for a publish.
 /// That is 30 s for an update that only moves the heads. An operation that
@@ -807,7 +906,7 @@ fn publish_locally(
     on_heads: bool,
     timeout: Duration,
 ) -> Result<(), DaemonError> {
-    let on_server = repo_loader.op_heads_store().name() == JJ_SERVER;
+    let on_server = is_on_server(repo_loader);
     // Whether the update was sent: only then can jj-server have moved the
     // heads without this learning of it.
     let sent = std::cell::Cell::new(false);
@@ -872,15 +971,17 @@ fn is_published_within(repo_loader: &RepoLoader, id: &OperationId, timeout: Dura
 
 /// Runs `read`, a read of jj-server, within `timeout` if `on_server`; a
 /// read of a local store runs as it is. A read that runs out of `timeout`
-/// fails with an I/O error of kind `TimedOut`, which [`server_error`] takes
-/// for a jj-server that can't be reached; it is dropped then, and changes
-/// nothing, as it only reads (an RPC that the client library started for it
-/// may run on until its own end).
+/// fails with [`NoAnswer`], which [`server_error`] and [`load_error`] take
+/// for a jj-server that can't be reached; it is dropped then (an RPC that
+/// the client library started for it may run on until its own end). A read
+/// changes nothing; a load's merge of divergent heads, which writes, leaves
+/// at most objects that no operation refers to, or heads that jj-server
+/// moved, which the next load reads.
 ///
 /// `read` runs on the caller's thread; the timer runs on jj-server's client
 /// runtime, as the caller may have no Tokio runtime, and ends at `timeout`
-/// whatever `read` does.
-async fn within<T>(
+/// whatever `read` does, or as soon as `read` ends.
+pub(crate) async fn within<T>(
     on_server: bool,
     timeout: Duration,
     read: impl Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
@@ -888,16 +989,17 @@ async fn within<T>(
     if !on_server {
         return read.await;
     }
+    // Dropping `_cancel` when `within` returns ends the timer task, which
+    // would otherwise sleep out `timeout` after a fast read (dropping its
+    // join handle doesn't stop it).
+    let (_cancel, cancelled) = futures::channel::oneshot::channel::<()>();
     let deadline = jj_server_lib::util::run_on_tokio(async move {
-        tokio::time::sleep(timeout).await;
+        futures::future::select(std::pin::pin!(tokio::time::sleep(timeout)), cancelled).await;
         Ok(())
     });
     match futures::future::select(std::pin::pin!(read), std::pin::pin!(deadline)).await {
         futures::future::Either::Left((result, _)) => result,
-        futures::future::Either::Right(_) => Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("jj-server didn't answer within {timeout:?}"),
-        ))),
+        futures::future::Either::Right(_) => Err(Box::new(NoAnswer(timeout))),
     }
 }
 
@@ -924,25 +1026,47 @@ mod tests {
         );
     }
     use crate::vfs::testutil::USER_CONFIG;
+    use crate::vfs::testutil::assert_server_unavailable;
+    use crate::vfs::testutil::closed_port;
+    use crate::vfs::testutil::hung_server;
     use crate::vfs::testutil::settings;
+    use crate::vfs::testutil::within_10s;
 
-    /// A jj-server address that accepts connections and never answers.
-    fn hung_server() -> std::net::SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let mut held = vec![];
-            for stream in listener.incoming() {
-                held.push(stream);
-            }
-        });
-        address
+    /// A load from jj-server whose local index write fails (a full disk)
+    /// isn't "Cannot reach jj-server": no check of jj-server fixes it, and
+    /// a client mustn't retry it as transient.
+    #[test]
+    fn test_local_disk_error_in_a_load_is_not_server_unavailable() {
+        let err =
+            jj_lib::index_store::IndexStoreError::Write(Box::new(jj_lib::file_util::PathError {
+                path: ".jj/repo/index/segments/x".into(),
+                source: std::io::Error::new(std::io::ErrorKind::StorageFull, "No space left"),
+            }));
+        let daemon_err = load_error(&err, true);
+        assert_ne!(
+            daemon_err.reason,
+            jj_daemon_api::reason::SERVER_UNAVAILABLE,
+            "{daemon_err:?}"
+        );
     }
 
-    /// A jj-server address where nothing listens.
-    fn closed_port() -> std::net::SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
+    /// A load whose read jj-server's connection cut short (tonic reports an
+    /// HTTP/2 reset as `CANCELLED`) is `SERVER_UNAVAILABLE`, and keeps its
+    /// cause chain.
+    #[test]
+    fn test_reset_load_is_server_unavailable_with_its_causes() {
+        let err = jj_lib::op_heads_store::OpHeadsStoreError::Read(Box::new(
+            tonic_jj_server::Status::cancelled("h2 protocol error: stream reset"),
+        ));
+        let daemon_err = load_error(&err, true);
+        assert_server_unavailable(&daemon_err);
+        assert!(
+            daemon_err
+                .sources
+                .iter()
+                .any(|source| source.contains("stream reset")),
+            "{daemon_err:?}"
+        );
     }
 
     /// A claim on jj-server `address` for a new local repository's default
@@ -963,25 +1087,6 @@ mod tests {
             timeout: Duration::from_secs(1),
         };
         (claim, repo.operation().clone())
-    }
-
-    /// Runs `call` on a thread, and returns its result within 10 s.
-    fn within_10s<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
-        let (sender, outcome) = std::sync::mpsc::channel();
-        std::thread::spawn(move || sender.send(call()).ok());
-        outcome
-            .recv_timeout(Duration::from_secs(10))
-            .expect("still waiting for jj-server")
-    }
-
-    fn assert_server_unavailable(err: &DaemonError) {
-        assert_eq!(err.code, tonic::Code::Unavailable, "{err:?}");
-        assert_eq!(
-            err.reason,
-            jj_daemon_api::reason::SERVER_UNAVAILABLE,
-            "{err:?}"
-        );
-        assert!(!err.hints.is_empty(), "{err:?}");
     }
 
     /// A jj-server that accepts connections and never answers: the claim
@@ -1410,7 +1515,7 @@ mod tests {
         for on_heads in [false, true] {
             let temp_dir = tempfile::tempdir().unwrap();
             let (loader, _, operation) = unpublished_on(temp_dir.path(), Update::LoseAnswer, false);
-            publish_locally(&loader, &operation, on_heads, CLAIM_TIMEOUT).unwrap();
+            publish_locally(&loader, &operation, on_heads, SERVER_CALL_TIMEOUT).unwrap();
             assert_eq!(heads(&loader), vec![operation.id().clone()]);
         }
     }
@@ -1426,7 +1531,7 @@ mod tests {
                 unpublished_on(temp_dir.path(), Update::LoseAnswer, false);
             let child = child_of(&loader, &operation);
             *op_heads.built_on.lock().unwrap() = Some(child.clone());
-            publish_locally(&loader, &operation, on_heads, CLAIM_TIMEOUT).unwrap();
+            publish_locally(&loader, &operation, on_heads, SERVER_CALL_TIMEOUT).unwrap();
             assert_eq!(heads(&loader), vec![child]);
         }
     }
@@ -1438,7 +1543,8 @@ mod tests {
         for on_heads in [false, true] {
             let temp_dir = tempfile::tempdir().unwrap();
             let (loader, _, operation) = unpublished_on(temp_dir.path(), Update::Refuse, false);
-            let err = publish_locally(&loader, &operation, on_heads, CLAIM_TIMEOUT).unwrap_err();
+            let err =
+                publish_locally(&loader, &operation, on_heads, SERVER_CALL_TIMEOUT).unwrap_err();
             assert_server_unavailable(&err);
             assert_eq!(heads(&loader), operation.parent_ids());
         }

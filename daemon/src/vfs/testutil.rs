@@ -741,6 +741,91 @@ impl Drop for TestServer {
     }
 }
 
+/// A jj-server address that accepts connections and never answers.
+pub(crate) fn hung_server() -> std::net::SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut held = vec![];
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+    address
+}
+
+/// A jj-server address where nothing listens.
+pub(crate) fn closed_port() -> std::net::SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// Runs `call` on a thread, and returns its result within 10 s.
+pub(crate) fn within_10s<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(call()).ok());
+    outcome
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("still waiting for jj-server")
+}
+
+/// Asserts that `err` is `SERVER_UNAVAILABLE`, with a hint.
+pub(crate) fn assert_server_unavailable(err: &crate::error::DaemonError) {
+    assert_eq!(err.code, tonic::Code::Unavailable, "{err:?}");
+    assert_eq!(
+        err.reason,
+        jj_daemon_api::reason::SERVER_UNAVAILABLE,
+        "{err:?}"
+    );
+    assert!(!err.hints.is_empty(), "{err:?}");
+}
+
+/// An operation-heads store that jj-server-backed loads take for
+/// jj-server's (by its name), and that answers from `inner` after
+/// `delay` without holding the caller's thread.
+#[derive(Debug)]
+pub(crate) struct SlowServerOpHeads {
+    pub inner: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+    pub delay: std::time::Duration,
+}
+
+#[async_trait::async_trait]
+impl jj_lib::op_heads_store::OpHeadsStore for SlowServerOpHeads {
+    fn name(&self) -> &'static str {
+        jj_server_lib::op_heads_store::JjServerOpHeadsStore::name()
+    }
+
+    async fn update_op_heads(
+        &self,
+        old_ids: &[jj_lib::op_store::OperationId],
+        new_id: &jj_lib::op_store::OperationId,
+    ) -> Result<(), jj_lib::op_heads_store::OpHeadsStoreError> {
+        self.inner.update_op_heads(old_ids, new_id).await
+    }
+
+    async fn get_op_heads(
+        &self,
+    ) -> Result<Vec<jj_lib::op_store::OperationId>, jj_lib::op_heads_store::OpHeadsStoreError> {
+        let delay = self.delay;
+        jj_server_lib::util::run_on_tokio(async move {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        })
+        .await
+        .ok();
+        self.inner.get_op_heads().await
+    }
+
+    async fn lock(
+        &self,
+    ) -> Result<
+        Box<dyn jj_lib::op_heads_store::OpHeadsStoreLock + '_>,
+        jj_lib::op_heads_store::OpHeadsStoreError,
+    > {
+        self.inner.lock().await
+    }
+}
+
 /// Forwards connections on a new local port to `server`, adding the bytes
 /// the server sends back to `sent`, and returns that port's address.
 fn counting_proxy(server: String, sent: Arc<std::sync::atomic::AtomicU64>) -> std::net::SocketAddr {

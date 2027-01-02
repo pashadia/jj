@@ -10157,3 +10157,55 @@ async fn test_given_up_older_attach_keeps_newer_one() {
     answer_snapshot(&mut fresh, 1, vec![]).await;
     snapshot.await.unwrap();
 }
+
+/// A jj-server that answers the operation heads and never answers the
+/// operation read after them: the settled check fails within its deadline
+/// with `SERVER_UNAVAILABLE` (the caller's "not settled") instead of
+/// holding the workspace lock and the command lock.
+#[test]
+fn test_settled_check_reads_within_a_deadline() {
+    use crate::vfs::testutil::assert_server_unavailable;
+    use crate::vfs::testutil::hung_server;
+    use crate::vfs::testutil::within_10s;
+    let address = hung_server();
+    let err = within_10s(move || {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_, repo) = jj_lib::workspace::Workspace::init_simple(
+            &crate::vfs::testutil::settings(),
+            temp_dir.path(),
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+        )
+        .block_on()
+        .unwrap();
+        let local = repo.loader();
+        let op_store = jj_server_lib::op_store::JjServerOpStore::new(
+            "repo".to_owned(),
+            format!("http://{address}"),
+        );
+        let op_heads = crate::vfs::testutil::SlowServerOpHeads {
+            inner: local.op_heads_store().clone(),
+            delay: std::time::Duration::ZERO,
+        };
+        let loader = jj_lib::repo::RepoLoader::new(
+            local.settings().clone(),
+            local.store().clone(),
+            local.workspace_store().clone(),
+            std::sync::Arc::new(op_store),
+            std::sync::Arc::new(op_heads),
+            local.index_store().clone(),
+            local.submodule_store().clone(),
+        );
+        let tree = repo.store().root_commit().block_on().tree();
+        super::settled_at(
+            &loader,
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+            repo.op_id(),
+            None,
+            &tree,
+            &[],
+            std::time::Duration::from_secs(1),
+        )
+    })
+    .unwrap_err();
+    assert_server_unavailable(&err);
+}

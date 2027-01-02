@@ -14,7 +14,6 @@
 
 //! Daemon errors and their mapping to gRPC status (AIP-193 style reason).
 
-use std::error::Error as _;
 use std::fmt;
 use std::iter;
 
@@ -97,9 +96,7 @@ impl DaemonError {
             }
             CommandErrorKind::BrokenPipe | CommandErrorKind::Internal => tonic::Code::Internal,
         };
-        let sources = iter::successors(err.error.source(), |&err| err.source())
-            .map(|err| err.to_string())
-            .collect();
+        let sources = source_strings(&*err.error);
         let kind = match err.kind {
             CommandErrorKind::Cli => Some(ErrorKind::Cli),
             CommandErrorKind::Config => Some(ErrorKind::Config),
@@ -151,9 +148,7 @@ impl DaemonError {
             return refused;
         }
         Self {
-            sources: iter::successors(err.source(), |&err| err.source())
-                .map(|err| err.to_string())
-                .collect(),
+            sources: source_strings(err),
             ..Self::internal(err)
         }
     }
@@ -245,7 +240,7 @@ impl DaemonError {
 /// prints as the error it holds, and its `source()` skips that error. With
 /// jj-server, that is the status of a refused commit or operation read or
 /// write.
-fn causes<'a>(
+pub(crate) fn causes<'a>(
     err: &'a (dyn std::error::Error + 'static),
 ) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
     iter::successors(Some(unwrap_transparent(err)), |&err| {
@@ -320,6 +315,13 @@ impl fmt::Display for DaemonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.message)
     }
+}
+
+/// The texts of `err`'s causes, outermost first, without `err` itself.
+pub(crate) fn source_strings(err: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    iter::successors(err.source(), |&err| err.source())
+        .map(|err| err.to_string())
+        .collect()
 }
 
 impl std::error::Error for DaemonError {}

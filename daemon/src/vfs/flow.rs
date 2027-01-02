@@ -18,6 +18,7 @@
 //! the new tree on jjfsd (which retires what the snapshot saw), then publish.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use jj_lib::backend::BackendError;
 use jj_lib::backend::ChangeId;
@@ -33,6 +34,7 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
+use jj_lib::repo::RepoLoader;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::store::Store;
 use jj_lib::transaction::UnpublishedOperation;
@@ -2284,7 +2286,7 @@ fn reload_head(
     repo_loader: &jj_lib::repo::RepoLoader,
     name: &WorkspaceName,
 ) -> Result<Arc<ReadonlyRepo>, DaemonError> {
-    crate::engine::load_at_head(repo_loader, name).map_err(backend)
+    crate::engine::load_at_head(repo_loader, name, crate::server::SERVER_CALL_TIMEOUT)
 }
 
 /// Records the writes of a snapshot (`result`) and brings the working copy
@@ -3354,7 +3356,7 @@ pub(crate) fn check_out_before_publish(
                 &wc_id,
                 Some(operation.id()),
                 std::slice::from_ref(&root),
-                crate::server::CLAIM_TIMEOUT,
+                crate::server::SERVER_CALL_TIMEOUT,
             )?;
         }
         let wc = workspace
@@ -3708,35 +3710,56 @@ fn settled_at_head(
     if wc.pending().is_some() {
         return Ok(false);
     }
-    let recorded = wc.old_operation_id().clone();
-    let heads = repo_loader
-        .op_heads_store()
-        .get_op_heads()
-        .block_on()
-        .map_err(backend)?;
-    if heads != [recorded.clone()] {
-        return Ok(false);
-    }
-    let operation = repo_loader
-        .load_operation(&recorded)
-        .block_on()
-        .map_err(backend)?;
-    let view = operation.view().block_on().map_err(backend)?;
-    let Some(wc_id) = view.get_wc_commit_id(&name) else {
-        return Ok(false);
-    };
-    if wc.old_commit_id() != Some(wc_id) {
-        return Ok(false);
-    }
-    let tree = repo_loader
-        .store()
-        .get_commit(wc_id)
-        .map_err(backend)?
-        .tree();
-    if wc.old_tree().tree_ids_and_labels() != tree.tree_ids_and_labels() {
-        return Ok(false);
-    }
-    Ok(flatten(&tree).block_on().map_err(backend)?.to_bytes() == served)
+    settled_at(
+        &repo_loader,
+        &name,
+        wc.old_operation_id(),
+        wc.old_commit_id(),
+        wc.old_tree(),
+        &served,
+        crate::server::SERVER_CALL_TIMEOUT,
+    )
+}
+
+/// The reads of [`settled_at_head`]: whether the operation heads are just
+/// `recorded`, whose `@` of workspace `name` is `recorded_commit` with the
+/// tree `recorded_tree`, which flattens to `served`. In jj-server, they end
+/// within `timeout`, as the callers hold the workspace lock and the command
+/// lock: a jj-server that stops answering fails the check with
+/// `SERVER_UNAVAILABLE`, which the caller takes for "not settled". The
+/// snapshot that follows then loads the repository, within its own
+/// deadline. A conflicted `@` is flattened whole within the deadline too,
+/// but the deadline only ends a wait on jj-server: it cannot stop conflict
+/// rendering that is already running. The snapshot that follows flattens
+/// the same tree again in `follow`, with no deadline of its own.
+fn settled_at(
+    repo_loader: &RepoLoader,
+    name: &WorkspaceName,
+    recorded: &OperationId,
+    recorded_commit: Option<&CommitId>,
+    recorded_tree: &MergedTree,
+    served: &[u8],
+    timeout: Duration,
+) -> Result<bool, DaemonError> {
+    crate::server::read_within(repo_loader, timeout, async {
+        let heads = repo_loader.op_heads_store().get_op_heads().await?;
+        if heads.as_slice() != std::slice::from_ref(recorded) {
+            return Ok(false);
+        }
+        let operation = repo_loader.load_operation(recorded).await?;
+        let view = operation.view().await?;
+        let Some(wc_id) = view.get_wc_commit_id(name) else {
+            return Ok(false);
+        };
+        if recorded_commit != Some(wc_id) {
+            return Ok(false);
+        }
+        let tree = repo_loader.store().get_commit_async(wc_id).await?.tree();
+        if recorded_tree.tree_ids_and_labels() != tree.tree_ids_and_labels() {
+            return Ok(false);
+        }
+        Ok(flatten(&tree).await?.to_bytes() == served)
+    })
 }
 
 #[cfg(test)]
