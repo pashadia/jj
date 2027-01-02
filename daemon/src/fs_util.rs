@@ -106,7 +106,7 @@ pub(crate) struct DirNotSynced {
     pub(crate) source: std::io::Error,
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     sync_file(SyncKind::Directory, dir, &File::open(dir)?)
 }
 
