@@ -23,6 +23,8 @@ use super::ControlFailure;
 use super::Session;
 use super::Sessions;
 use super::ToJjfsd;
+use crate::error::DaemonError;
+use crate::vfs::testutil::token_refused;
 
 /// Long enough that a request waiting for it fails the test.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -296,17 +298,23 @@ fn test_attaches_of_other_workspaces_are_independent() {
 /// Attaches a session to `key`, as an attach that got through does.
 fn attach_session(sessions: &Sessions, key: &super::WorkspaceKey) -> std::sync::Arc<Session> {
     let attaching = sessions.attaching(key);
+    install(sessions, &attaching).expect("the latest attach gets the session")
+}
+
+/// Installs the session of `attaching`, unless a newer attach superseded it.
+fn install(
+    sessions: &Sessions,
+    attaching: &super::AttachingGuard<'_>,
+) -> Option<std::sync::Arc<Session>> {
     let (outbound, _rx) = mpsc::channel(1);
-    sessions
-        .attach(
-            &attaching,
-            outbound,
-            vec![],
-            String::new(),
-            vec![],
-            Default::default(),
-        )
-        .expect("the latest attach gets the session")
+    sessions.attach(
+        attaching,
+        outbound,
+        vec![],
+        String::new(),
+        vec![],
+        Default::default(),
+    )
 }
 
 /// Sessions of a jj-daemon that started long ago.
@@ -406,4 +414,250 @@ async fn test_wait_for_session_ends_on_its_own_workspace() {
         .await
         .expect("the attach didn't end the wait")
         .unwrap();
+}
+
+/// Whether a command on `key` fails with a kept refusal of the token.
+fn fails_refused(sessions: &Sessions, key: &super::WorkspaceKey) -> bool {
+    matches!(sessions.session(key), Err(ControlFailure::AttachRefused(_)))
+}
+
+fn key(name: &str) -> super::WorkspaceKey {
+    ("repo".to_owned(), name.to_owned())
+}
+
+/// A refused attach is kept: a command fails with it, without waiting, and
+/// with jj-server's code. Another workspace is unaffected. A refusal of the
+/// storage (`PERMISSION_DENIED`), which no token fixes, is not kept.
+#[test]
+fn test_refused_attach_is_kept_for_its_workspace() {
+    let sessions = Sessions::default();
+    sessions.set_session_wait(Duration::from_secs(60));
+    sessions.seed_refusal(&key("a"), &token_refused());
+    let Err(ControlFailure::AttachRefused(err)) = sessions.session(&key("a")) else {
+        panic!("the refusal wasn't kept");
+    };
+    assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
+    assert_eq!(err.sources, ["jj-server answered Unauthenticated"]);
+    for hint in [
+        "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE",
+        "until jjfsd attaches again",
+    ] {
+        assert!(err.hints.iter().any(|h| h.contains(hint)), "{err:?}");
+    }
+    assert!(!sessions.reattaching(&key("a")));
+    assert!(matches!(
+        sessions.session(&key("b")),
+        Err(ControlFailure::NotAttached)
+    ));
+    assert!(sessions.reattaching(&key("b")));
+
+    let denied = DaemonError::auth_refused(&tonic_jj_server::Status::permission_denied("storage"))
+        .expect("a refusal");
+    sessions.seed_refusal(&key("c"), &denied);
+    assert!(matches!(
+        sessions.session(&key("c")),
+        Err(ControlFailure::NotAttached)
+    ));
+}
+
+/// Nothing jj-server sent beyond its status code (its message, details and
+/// metadata, which could echo a credential) is in the kept error or the
+/// log.
+#[test]
+fn test_kept_refusal_has_nothing_of_the_server_but_its_code() {
+    use prost::Message as _;
+    let mut metadata = tonic_jj_server::metadata::MetadataMap::new();
+    metadata.insert("x-echo", "SENTINEL-3".parse().unwrap());
+    let status = tonic_jj_server::Status::with_details_and_metadata(
+        tonic_jj_server::Code::Unauthenticated,
+        "bad token SENTINEL-1",
+        b"SENTINEL-2".to_vec().into(),
+        metadata,
+    );
+    let read = jj_lib::op_heads_store::OpHeadsStoreError::Read(Box::new(status));
+    let sessions = Sessions::default();
+    sessions.seed_refusal(&key("a"), &DaemonError::from_store_error(&read));
+    let Err(ControlFailure::AttachRefused(err)) = sessions.session(&key("a")) else {
+        panic!("the refusal wasn't kept");
+    };
+    let sent = err.to_rpc_status().encode_to_vec();
+    let logged = sessions.logged.lock().unwrap();
+    assert_eq!(logged.len(), 1);
+    let logged = logged.join("\n");
+    for sentinel in ["SENTINEL-1", "SENTINEL-2", "SENTINEL-3"] {
+        assert!(
+            !String::from_utf8_lossy(&sent).contains(sentinel),
+            "{err:?}"
+        );
+        assert!(!format!("{err:?}").contains(sentinel), "{err:?}");
+        assert!(!logged.contains(sentinel), "{logged}");
+    }
+}
+
+/// An attach that a newer one superseded records nothing when it fails,
+/// whether the newer one got its session or was refused itself; an attach
+/// given up (its guard dropped) records nothing either.
+#[test]
+fn test_only_the_latest_attach_records_its_failure() {
+    let sessions = Sessions::default();
+    let old = sessions.attaching(&key("a"));
+    let new = sessions.attaching(&key("a"));
+    let session = install(&sessions, &new).expect("the latest attach gets the session");
+    sessions.attach_failed(&key("a"), old.id, &token_refused());
+    drop((old, new));
+    sessions.close(&key("a"));
+    assert!(!fails_refused(&sessions, &key("a")));
+    drop(session);
+
+    // The newer attach is refused; the older one's end doesn't clear that.
+    let old = sessions.attaching(&key("a"));
+    let new = sessions.attaching(&key("a"));
+    sessions.attach_failed(&key("a"), new.id, &token_refused());
+    assert!(install(&sessions, &old).is_none());
+    sessions.attach_failed(&key("a"), old.id, &DaemonError::internal("superseded"));
+    drop((old, new));
+    assert!(fails_refused(&sessions, &key("a")));
+
+    let sessions = Sessions::default();
+    let given_up = sessions.attaching(&key("a"));
+    let id = given_up.id;
+    drop(given_up);
+    sessions.attach_failed(&key("a"), id, &token_refused());
+    assert!(!fails_refused(&sessions, &key("a")));
+}
+
+/// The next latest attach that ends otherwise forgets the refusal: one that
+/// fails for another reason, one that started later and fails before it is
+/// counted (unless another is in progress), and one that gets its session,
+/// which then ends as any session does.
+#[test]
+fn test_a_later_attach_forgets_the_refusal() {
+    let sessions = sessions_started_long_ago();
+    sessions.seed_refusal(&key("a"), &token_refused());
+    let attaching = sessions.attaching(&key("a"));
+    sessions.attach_failed(&key("a"), attaching.id, &DaemonError::internal("other"));
+    drop(attaching);
+    assert!(!fails_refused(&sessions, &key("a")));
+
+    sessions.seed_refusal(&key("a"), &token_refused());
+    let in_progress = sessions.attaching(&key("a"));
+    sessions.attach_failed_early(&key("a"), sessions.attempt());
+    drop(in_progress);
+    assert!(fails_refused(&sessions, &key("a")));
+    sessions.attach_failed_early(&key("a"), sessions.attempt());
+    assert!(!fails_refused(&sessions, &key("a")));
+
+    sessions.seed_refusal(&key("a"), &token_refused());
+    let session = attach_session(&sessions, &key("a"));
+    sessions.detach(&key("a"), &session);
+    assert!(matches!(
+        sessions.session(&key("a")),
+        Err(ControlFailure::NotAttached)
+    ));
+    assert!(sessions.reattaching(&key("a")));
+}
+
+/// An attach that started before a refused one, and fails its checks only
+/// after that one ended, doesn't clear the newer refusal.
+#[test]
+fn test_a_slow_early_failure_keeps_a_newer_refusal() {
+    let sessions = Sessions::default();
+    let slow = sessions.attempt();
+    sessions.seed_refusal(&key("a"), &token_refused());
+    sessions.attach_failed_early(&key("a"), slow);
+    assert!(fails_refused(&sessions, &key("a")));
+}
+
+/// A series of refusals is logged once; a refusal after a session was in
+/// is logged again.
+#[test]
+fn test_a_series_of_refusals_is_logged_once() {
+    let sessions = Sessions::default();
+    sessions.seed_refusal(&key("a"), &token_refused());
+    sessions.seed_refusal(&key("a"), &token_refused());
+    attach_session(&sessions, &key("a"));
+    sessions.seed_refusal(&key("a"), &token_refused());
+    assert_eq!(sessions.logged.lock().unwrap().len(), 2);
+}
+
+/// Runs `held` on a thread until it reaches `point`, checks that it holds
+/// the attach lock there, then runs `other` on another thread and lets
+/// `held` go on: `other`, which needs that lock, runs after `held` however
+/// the threads are scheduled.
+fn race(
+    sessions: &Sessions,
+    point: super::RacePoint,
+    held: impl FnOnce() + Send,
+    other: impl FnOnce() + Send,
+) {
+    let (reached, release) = sessions.hold_at(point);
+    std::thread::scope(|scope| {
+        let held = scope.spawn(held);
+        reached.recv_timeout(FAST).expect("never reached the point");
+        assert!(
+            sessions.attaches.try_lock().is_err(),
+            "the attach lock is free at {point:?}"
+        );
+        let other = scope.spawn(other);
+        release.send(()).unwrap();
+        held.join().unwrap();
+        other.join().unwrap();
+    });
+}
+
+/// A failed attach checks that it is the latest and records its refusal
+/// under one lock: a newer attach that gets its session in between isn't
+/// left with the old refusal.
+#[test]
+fn test_a_refusal_is_recorded_under_the_latest_check() {
+    let sessions = sessions_started_long_ago();
+    let old = sessions.attaching(&key("a"));
+    let id = old.id;
+    race(
+        &sessions,
+        super::RacePoint::Checked,
+        || sessions.attach_failed(&key("a"), id, &token_refused()),
+        || {
+            let new = sessions.attaching(&key("a"));
+            install(&sessions, &new).expect("the latest attach gets the session");
+        },
+    );
+    drop(old);
+    assert!(sessions.session_id(&key("a")).is_some());
+    sessions.close(&key("a"));
+    assert!(!fails_refused(&sessions, &key("a")));
+}
+
+/// An attach puts its session in and clears the refusal under one lock: a
+/// newer attach refused in between keeps its refusal.
+#[test]
+fn test_a_session_clears_the_refusal_under_the_same_lock() {
+    let sessions = Sessions::default();
+    let old = sessions.attaching(&key("a"));
+    race(
+        &sessions,
+        super::RacePoint::Installed,
+        || {
+            install(&sessions, &old);
+        },
+        || sessions.seed_refusal(&key("a"), &token_refused()),
+    );
+    drop(old);
+    assert!(fails_refused(&sessions, &key("a")));
+}
+
+/// An attach becomes the latest and drops the old session under one lock:
+/// it can't drop the session of a newer attach that got in between.
+#[test]
+fn test_an_attach_drops_the_old_session_under_the_same_lock() {
+    let sessions = Sessions::default();
+    race(
+        &sessions,
+        super::RacePoint::Registered,
+        || drop(sessions.attaching(&key("a"))),
+        || {
+            attach_session(&sessions, &key("a"));
+        },
+    );
+    assert!(sessions.session_id(&key("a")).is_some());
 }

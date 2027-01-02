@@ -162,7 +162,9 @@ impl DaemonError {
     /// refusal of the request (a status `UNAUTHENTICATED` or
     /// `PERMISSION_DENIED` from jj-server's client library, whose tonic
     /// these types are), with `err`'s whole chain as the cause, so that
-    /// jj-server's own message stays visible.
+    /// jj-server's own message stays visible. The status is given by its
+    /// code and message only: its details and metadata stay out of the
+    /// error, which the client prints and jj-daemon may log.
     pub fn auth_refused(err: &(dyn std::error::Error + 'static)) -> Option<Self> {
         let status = causes(err)
             .filter_map(|err| err.downcast_ref::<tonic_jj_server::Status>())
@@ -191,8 +193,16 @@ impl DaemonError {
             )
         };
         Some(Self {
-            sources: causes(err).map(|err| err.to_string()).collect(),
-            hints: vec![hint.to_owned()],
+            sources: causes(err)
+                .map(|err| match err.downcast_ref::<tonic_jj_server::Status>() {
+                    Some(status) => status_text(status),
+                    None => err.to_string(),
+                })
+                .collect(),
+            hints: vec![format!(
+                "{hint} If JJ_SERVER_CLIENT_AUTH_TOKEN_FILE is set, it wins: put the token in \
+                 that file instead, which jj-daemon reads again within 5 s, with no restart."
+            )],
             ..Self::new(code, jj_daemon_api::reason::SERVER_AUTH_FAILED, message)
         })
     }
@@ -239,6 +249,12 @@ impl DaemonError {
     pub fn not_found(reason: &'static str, message: impl fmt::Display) -> Self {
         Self::new(tonic::Code::NotFound, reason, message)
     }
+}
+
+/// A status of jj-server as "code: message", without its details and
+/// metadata.
+fn status_text(status: &tonic_jj_server::Status) -> String {
+    format!("{:?}: {}", status.code(), status.message())
 }
 
 /// `err` and its causes, without the `#[error(transparent)]` wrappers: one
@@ -645,7 +661,7 @@ mod tests {
         );
         // The transparent wrapper isn't a cause of its own: the CLI would
         // print the status twice.
-        assert_eq!(err.sources, [denied().to_string()]);
+        assert_eq!(err.sources, [status_text(&denied())]);
     }
 
     /// A load error is a transparent wrapper around the store's, so both
@@ -662,11 +678,11 @@ mod tests {
         ] {
             let err = DaemonError::from_store_error(&load);
             assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
-            assert_eq!(err.sources, [status().to_string()]);
+            assert_eq!(err.sources, ["Unauthenticated: invalid bearer token"]);
         }
         let at_operation = jj_lib::op_walk::OpsetEvaluationError::OpStore(refused());
         let err = DaemonError::auth_refused(&at_operation).unwrap();
-        assert_eq!(err.sources, [status().to_string()]);
+        assert_eq!(err.sources, ["Unauthenticated: invalid bearer token"]);
     }
 
     /// jj-server's own storage may be what denies the permission: the error
@@ -682,6 +698,7 @@ mod tests {
         );
         assert!(err.sources[0].contains("storage backend"), "{err:?}");
         assert!(err.hints[0].starts_with("If the token is the cause"));
+        assert!(err.hints[0].contains("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE"));
     }
 
     /// An error whose cause chain is `inner`, outermost first.

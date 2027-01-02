@@ -51,6 +51,7 @@ use super::blocking;
 use super::key_of;
 use super::registry_entry;
 use super::required_workspace;
+use crate::error::DaemonError;
 use crate::service::Daemon;
 use crate::service::Services;
 
@@ -118,6 +119,10 @@ pub(crate) enum ControlFailure {
     /// file that cannot be read). Nothing was sent.
     #[error("{0}")]
     Settings(String),
+    /// No jjfsd is attached because jj-server refused its latest attach
+    /// ([`Sessions::attach_failed`]): the command fails with that refusal.
+    #[error("{0}")]
+    AttachRefused(Box<DaemonError>),
 }
 
 impl ControlFailure {
@@ -351,11 +356,9 @@ pub(crate) struct Sessions {
     /// How many jjfsds are attaching: their old session is closed, and the
     /// new one isn't in `sessions` yet.
     attaching: tokio::sync::watch::Sender<usize>,
-    /// The id of each workspace's latest attach still in progress. Only
-    /// that attach may reconcile and get the session: an older one was
-    /// superseded, and a given-up one has no entry. Lock order: a command
-    /// lock, then this, then `sessions`, then `ended`.
-    latest_attach: Mutex<HashMap<WorkspaceKey, u64>>,
+    /// Each workspace's latest attach and the refusal of the last one.
+    /// Lock order: a command lock, then this, then `sessions`, then `ended`.
+    attaches: Mutex<Attaches>,
     next_attach: AtomicU64,
     /// When each workspace's session last left `sessions` with none in its
     /// place: until [`SESSION_WAIT`] after that, a command waits for jjfsd
@@ -372,6 +375,52 @@ pub(crate) struct Sessions {
     /// holds the attach there.
     #[cfg(test)]
     pub(crate) attach_pause: Mutex<Option<AttachPause>>,
+    /// Holds one thread at a [`RacePoint`], with its locks, once.
+    #[cfg(test)]
+    race_hold: Mutex<Option<RaceHold>>,
+    /// The lines [`Sessions::log`] wrote.
+    #[cfg(test)]
+    logged: Mutex<Vec<String>>,
+}
+
+/// Where [`Sessions::race_hold`] holds a thread: between two steps that
+/// must happen under one lock.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RacePoint {
+    /// A failed attach checked that it is the latest, and hasn't recorded
+    /// its failure.
+    Checked,
+    /// An attach's session is in, and its refusal not yet removed.
+    Installed,
+    /// An attach is the latest, and hasn't dropped the old session.
+    Registered,
+}
+
+/// See [`Sessions::race_hold`].
+#[cfg(test)]
+struct RaceHold {
+    point: RacePoint,
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+/// See [`Sessions::attaches`].
+#[derive(Default)]
+struct Attaches {
+    /// The id of each workspace's latest attach still in progress. Only
+    /// that attach may reconcile and get the session: an older one was
+    /// superseded, and a given-up one has no entry.
+    latest: HashMap<WorkspaceKey, u64>,
+    /// jj-server's refusal of the token (`UNAUTHENTICATED`) in each
+    /// workspace's last attach to end as the latest: jjfsd keeps failing to
+    /// attach until the token is fixed, so a command that finds no session
+    /// fails with this instead of waiting for one. With the id of that
+    /// attach. The next latest attach that ends otherwise (a session is in,
+    /// or it fails for another reason) removes it, and so does an attach
+    /// that started after it was counted and failed before being counted
+    /// ([`Sessions::attach_failed_early`]).
+    refused: HashMap<WorkspaceKey, (u64, DaemonError)>,
 }
 
 /// Where an attach runs [`Sessions::attach_pause`].
@@ -397,13 +446,17 @@ impl Default for Sessions {
             next_request: AtomicU64::default(),
             checkout_timeout: Mutex::new(CHECKOUT_TIMEOUT),
             attaching: tokio::sync::watch::Sender::default(),
-            latest_attach: Mutex::default(),
+            attaches: Mutex::default(),
             next_attach: AtomicU64::default(),
             ended: Mutex::default(),
             started: Mutex::new(Instant::now()),
             session_wait: Mutex::new(SESSION_WAIT),
             #[cfg(test)]
             attach_pause: Mutex::default(),
+            #[cfg(test)]
+            race_hold: Mutex::default(),
+            #[cfg(test)]
+            logged: Mutex::default(),
         }
     }
 }
@@ -420,15 +473,15 @@ impl Drop for AttachingGuard<'_> {
         // An attach that ends, done or given up, is no longer the latest.
         // A poisoned lock is taken: panicking here, maybe while unwinding,
         // would abort the process.
-        let mut latest = self
+        let mut attaches = self
             .sessions
-            .latest_attach
+            .attaches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if latest.get(&self.key) == Some(&self.id) {
-            latest.remove(&self.key);
+        if attaches.latest.get(&self.key) == Some(&self.id) {
+            attaches.latest.remove(&self.key);
         }
-        drop(latest);
+        drop(attaches);
         self.sessions.attaching.send_modify(|count| *count -= 1);
     }
 }
@@ -448,8 +501,8 @@ impl Sessions {
     ) -> Option<Arc<Session>> {
         // Held until the session is in: a newer attach cannot start in
         // between.
-        let latest = self.latest_attach.lock().expect("attach lock");
-        if latest.get(&attaching.key) != Some(&attaching.id) {
+        let mut attaches = self.attaches.lock().expect("attach lock");
+        if attaches.latest.get(&attaching.key) != Some(&attaching.id) {
             return None;
         }
         let session = Arc::new(Session {
@@ -472,25 +525,91 @@ impl Sessions {
             .expect("ended lock")
             .remove(&attaching.key);
         drop(sessions);
-        drop(latest);
+        #[cfg(test)]
+        self.hold(RacePoint::Installed);
+        attaches.refused.remove(&attaching.key);
+        drop(attaches);
         if let Some(old) = old {
             Self::close_session(&old);
         }
         Some(session)
     }
 
+    /// Records the failure `err` of attach `id` of `key`, if it is still
+    /// the latest (see [`Attaches::refused`]). A refusal of the token is
+    /// logged when the one before was not.
+    fn attach_failed(&self, key: &WorkspaceKey, id: u64, err: &DaemonError) {
+        let mut attaches = self.attaches.lock().expect("attach lock");
+        if attaches.latest.get(key) != Some(&id) {
+            return;
+        }
+        #[cfg(test)]
+        self.hold(RacePoint::Checked);
+        let Some(refused) = token_refusal(err) else {
+            attaches.refused.remove(key);
+            return;
+        };
+        let line = format!(
+            "jj-daemon: jjfsd's attach to workspace {} of repository {} failed: {}",
+            key.1, key.0, refused.message
+        );
+        let new = attaches
+            .refused
+            .insert(key.clone(), (id, refused))
+            .is_none();
+        drop(attaches);
+        if new {
+            self.log(line);
+        }
+    }
+
+    /// A number for an attach that may fail before it is counted
+    /// ([`Self::attaching`]), ordered with the ids of attaches.
+    fn attempt(&self) -> u64 {
+        self.next_attach.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// The attach `attempt` of `key` failed before it was counted (its
+    /// workspace or settings could not be read): that failure replaces a
+    /// refusal kept from an attach that started before it, unless another
+    /// attach is in progress, whose end says more.
+    fn attach_failed_early(&self, key: &WorkspaceKey, attempt: u64) {
+        let mut attaches = self.attaches.lock().expect("attach lock");
+        if !attaches.latest.contains_key(key)
+            && attaches
+                .refused
+                .get(key)
+                .is_some_and(|(id, _)| *id < attempt)
+        {
+            attaches.refused.remove(key);
+        }
+    }
+
+    /// Writes a line to jj-daemon's log (stderr).
+    fn log(&self, line: String) {
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.logged.lock().expect("log lock").push(line);
+    }
+
     /// Drops the workspace's session, if any: its requests in flight fail,
     /// and its stream ends.
     fn close(&self, key: &WorkspaceKey) {
+        let old = self.remove_session(key);
+        if let Some(old) = old {
+            Self::close_session(&old);
+        }
+    }
+
+    /// Removes the workspace's session from `sessions`, recording its end,
+    /// and returns it, to close once no lock is held.
+    fn remove_session(&self, key: &WorkspaceKey) -> Option<Arc<Session>> {
         let mut sessions = self.sessions.lock().expect("sessions lock");
         let old = sessions.remove(key);
         if old.is_some() {
             self.record_end(key);
         }
-        drop(sessions);
-        if let Some(old) = old {
-            Self::close_session(&old);
-        }
+        old
     }
 
     /// Records that the workspace's session left `sessions`. Call with the
@@ -526,17 +645,25 @@ impl Sessions {
         Self::close_session(session);
     }
 
-    /// Counts a jjfsd as attaching to `key` until the guard is dropped, and
+    /// Counts a jjfsd as attaching to `key` until the guard is dropped,
     /// makes it the workspace's latest attach, superseding any other in
-    /// progress.
+    /// progress, and drops the workspace's session: its requests in flight
+    /// fail, and its stream ends. Both under one lock, so that an attach
+    /// that a newer one superseded can't drop the newer one's session.
     fn attaching(&self, key: &WorkspaceKey) -> AttachingGuard<'_> {
         self.attaching.send_modify(|count| *count += 1);
         // Under the lock: the latest attach is also the one with the
         // highest id.
-        let mut latest = self.latest_attach.lock().expect("attach lock");
+        let mut attaches = self.attaches.lock().expect("attach lock");
         let id = self.next_attach.fetch_add(1, Ordering::SeqCst);
-        latest.insert(key.clone(), id);
-        drop(latest);
+        attaches.latest.insert(key.clone(), id);
+        #[cfg(test)]
+        self.hold(RacePoint::Registered);
+        let old = self.remove_session(key);
+        drop(attaches);
+        if let Some(old) = old {
+            Self::close_session(&old);
+        }
         AttachingGuard {
             sessions: self,
             key: key.clone(),
@@ -547,7 +674,7 @@ impl Sessions {
     /// Whether attach `id` is still the latest of the workspace `key`, and
     /// still in progress.
     fn is_latest_attach(&self, key: &WorkspaceKey, id: u64) -> bool {
-        self.latest_attach.lock().expect("attach lock").get(key) == Some(&id)
+        self.attaches.lock().expect("attach lock").latest.get(key) == Some(&id)
     }
 
     /// The deadline of a command's wait for jjfsd's session, starting now.
@@ -604,25 +731,24 @@ impl Sessions {
 
     /// Whether `key` has no session but may get one soon: an attach is in
     /// progress, or the session ended (or, if it never had one, jj-daemon
-    /// started) less than [`SESSION_WAIT`] ago. Takes one lock at a time;
-    /// `ended` after `sessions`, which it is written under.
+    /// started) less than [`SESSION_WAIT`] ago, and jj-server didn't refuse
+    /// its last attach. Reads the attaches and the session under their
+    /// locks together, then `ended`, which is written under the `sessions`
+    /// lock.
     pub(crate) fn reattaching(&self, key: &WorkspaceKey) -> bool {
-        if self
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .contains_key(key)
-        {
+        let attaches = self.attaches.lock().expect("attach lock");
+        let sessions = self.sessions.lock().expect("sessions lock");
+        if sessions.contains_key(key) {
             return false;
         }
-        if self
-            .latest_attach
-            .lock()
-            .expect("attach lock")
-            .contains_key(key)
-        {
+        drop(sessions);
+        if attaches.latest.contains_key(key) {
             return true;
         }
+        if attaches.refused.contains_key(key) {
+            return false;
+        }
+        drop(attaches);
         let ended = self.ended.lock().expect("ended lock").get(key).copied();
         let ended = ended.unwrap_or_else(|| *self.started.lock().expect("started lock"));
         ended.elapsed() < self.session_wait()
@@ -684,13 +810,32 @@ impl Sessions {
             .any(|name| name == KEEP_PATHS))
     }
 
-    fn session(&self, key: &WorkspaceKey) -> Result<Arc<Session>, ControlFailure> {
-        self.sessions
+    pub(crate) fn session(&self, key: &WorkspaceKey) -> Result<Arc<Session>, ControlFailure> {
+        let session = self
+            .sessions
             .lock()
             .expect("sessions lock")
             .get(key)
-            .cloned()
-            .ok_or(ControlFailure::NotAttached)
+            .cloned();
+        if let Some(session) = session {
+            return Ok(session);
+        }
+        // Again with the attaches, whose refusal an attach that gets the
+        // session removes under both locks.
+        let attaches = self.attaches.lock().expect("attach lock");
+        let session = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .get(key)
+            .cloned();
+        match (session, attaches.refused.get(key)) {
+            (Some(session), _) => Ok(session),
+            (None, Some((_, refused))) => {
+                Err(ControlFailure::AttachRefused(Box::new(refused.clone())))
+            }
+            (None, None) => Err(ControlFailure::NotAttached),
+        }
     }
 
     /// Shortens the checkout timeout, for tests.
@@ -724,6 +869,49 @@ impl Sessions {
         }
     }
 
+    /// Holds this thread at `point` if a test asked for it there
+    /// ([`Self::hold_at`]), once: says it got there, then waits for the
+    /// release.
+    #[cfg(test)]
+    fn hold(&self, point: RacePoint) {
+        let mut held = self.race_hold.lock().expect("hold lock");
+        if held.as_ref().is_none_or(|hold| hold.point != point) {
+            return;
+        }
+        let hold = held.take().expect("checked above");
+        drop(held);
+        hold.reached.send(()).ok();
+        // A deadline, so that a test that failed before its release can't
+        // hang here.
+        hold.release.recv_timeout(Duration::from_secs(10)).ok();
+    }
+
+    /// Makes the next thread that reaches `point` wait there: returns a
+    /// receiver that gets a message when it does, and the sender that
+    /// releases it.
+    #[cfg(test)]
+    fn hold_at(
+        &self,
+        point: RacePoint,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.race_hold.lock().expect("hold lock") = Some(RaceHold {
+            point,
+            reached,
+            release,
+        });
+        (reached_rx, release_tx)
+    }
+
+    /// Keeps `err` as the refusal of `key`'s last attach, as when jj-server
+    /// refused it.
+    #[cfg(test)]
+    pub(crate) fn seed_refusal(&self, key: &WorkspaceKey, err: &DaemonError) {
+        let attaching = self.attaching(key);
+        self.attach_failed(key, attaching.id, err);
+    }
+
     fn checkout_timeout(&self) -> Duration {
         *self.checkout_timeout.lock().expect("timeout lock")
     }
@@ -731,6 +919,30 @@ impl Sessions {
     fn next_request_id(&self) -> u64 {
         self.next_request.fetch_add(1, Ordering::SeqCst) + 1
     }
+}
+
+/// The error to keep for an attach that failed with `err`, if jj-server
+/// refused the token: jj-daemon's own message and hints, jj-server's status
+/// code, and what that means for jjfsd. jj-server's message, details and
+/// metadata stay out: this error is logged, and may be shown long after.
+fn token_refusal(err: &DaemonError) -> Option<DaemonError> {
+    if err.reason != jj_daemon_api::reason::SERVER_AUTH_FAILED
+        || err.code != tonic::Code::Unauthenticated
+    {
+        return None;
+    }
+    let mut hints = err.hints.clone();
+    hints.push(
+        "jj-server refused jjfsd's last attach of this workspace for this reason. This error \
+         shows until jjfsd attaches again: a running jjfsd retries by itself, backing off to \
+         every 30 s."
+            .to_owned(),
+    );
+    Some(DaemonError {
+        sources: vec!["jj-server answered Unauthenticated".to_owned()],
+        hints,
+        ..DaemonError::new(err.code, err.reason, &err.message)
+    })
 }
 
 fn workspace_ref(key: &WorkspaceKey) -> v1alpha::WorkspaceRef {
@@ -893,11 +1105,16 @@ impl VfsControl for Services {
         };
         let workspace = required_workspace(attach.workspace.as_ref())?.clone();
         let daemon = self.0.clone();
+        let key = key_of(&workspace);
+        // Before the checks below, so that their failure can't clear the
+        // refusal of an attach counted after they started.
+        let attempt = daemon.vfs.sessions.attempt();
         {
             let daemon = daemon.clone();
             let workspace = workspace.clone();
-            blocking(move || registry_entry(&daemon, &workspace).map(drop)).await?;
+            blocking(move || registry_entry(&daemon, &workspace).map(drop)).await
         }
+        .inspect_err(|_| daemon.vfs.sessions.attach_failed_early(&key, attempt))?;
         // Read before the old session is touched: a failure here refuses the
         // attach and leaves everything as it was. An ignore file that cannot
         // be read, or a git configuration that does not parse, is not one: the
@@ -905,15 +1122,14 @@ impl VfsControl for Services {
         let sent = {
             let daemon = daemon.clone();
             let workspace = workspace.clone();
-            blocking(move || super::settings::read(&daemon, &workspace)).await?
-        };
-        let key = key_of(&workspace);
-        // Before the old session closes, so that a stop always sees one of
-        // the two sessions or this.
+            blocking(move || super::settings::read(&daemon, &workspace)).await
+        }
+        .inspect_err(|_| daemon.vfs.sessions.attach_failed_early(&key, attempt))?;
+        // Counted as attaching as the old session closes, so that a stop
+        // always sees one of the two sessions or this. The old stream's
+        // requests are void from now on, and no request goes out until
+        // jjfsd's tree is reconciled with the working copy.
         let attaching = daemon.vfs.sessions.attaching(&key);
-        // The old stream's requests are void from now on, and no request
-        // goes out until jjfsd's tree is reconciled with the working copy.
-        daemon.vfs.sessions.close(&key);
         // Whether jjfsd's view lags `@`: a snapshot (which never checks out
         // over jjfsd's writes) then brings it there once the session is
         // attached.
@@ -937,7 +1153,10 @@ impl VfsControl for Services {
                     &instance_id,
                     &|| daemon.vfs.sessions.is_latest_attach(&key, id),
                 )
-                .map_err(Status::from);
+                .map_err(|err| {
+                    daemon.vfs.sessions.attach_failed(&key, id, &err);
+                    Status::from(err)
+                });
                 #[cfg(test)]
                 daemon.vfs.sessions.pause(AttachPoint::BeforeInstall);
                 lags

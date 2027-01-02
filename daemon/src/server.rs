@@ -1100,7 +1100,7 @@ mod tests {
         for err in [write, not_confirmed("commit 12", refused())] {
             let err = flush_error(&*err);
             assert_eq!(err.reason, jj_daemon_api::reason::SERVER_AUTH_FAILED);
-            assert_eq!(err.sources, [refused().to_string()]);
+            assert_eq!(err.sources, ["PermissionDenied: read-only token"]);
         }
         let err = flush_error(&*not_confirmed("commit 12", Status::not_found("no commit")));
         assert_eq!(err.reason, WRITES_NOT_ON_SERVER);
