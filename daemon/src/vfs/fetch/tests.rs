@@ -71,7 +71,8 @@ fn fetch_report(
     let daemon = harness.daemon().clone();
     let key = crate::vfs::key_of(&harness.workspace);
     let handle = tokio::task::spawn_blocking(move || {
-        super::fetch_within(&daemon, &key, heads.as_ref(), lock_wait)
+        let environment = daemon.vfs.environment();
+        super::fetch_within(&daemon, &key, heads.as_ref(), lock_wait, environment)
     });
     // A fetch that hangs fails the test instead of hanging it.
     async move {
@@ -310,15 +311,31 @@ async fn test_fetch_merges_unsnapshotted_writes() {
     jjfsd.expect_no_request().await;
 }
 
-/// A fetch that merges writes into a moved `@` signs the commit it writes
-/// as a command would: the signing program gets the environment of the
-/// latest client (here its `GNUPGHOME`), not an empty one nor jj-daemon's
-/// own.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_fetch_signs_with_the_clients_environment() {
+/// How [`signed_fetch_environment`] runs its fetch.
+enum SignedFetch {
+    /// Below the RPC.
+    Direct,
+    /// `FetchWorkspace` without an environment, as from an older client.
+    RpcWithoutEnvironment,
+    /// `FetchWorkspace` with the signing setup's environment plus these
+    /// variables.
+    RpcWith(&'static [(&'static str, &'static str)]),
+}
+
+/// Sets up a fetch that merges a write into a moved `@`, and so signs the
+/// merge with the client's `GNUPGHOME`, after another client's command in a
+/// VFS workspace stored its `DISPLAY` (`:other`) and `GPG_TTY`
+/// (`/dev/other`). Runs the fetch as `how` says, and returns the
+/// environment the signing program got.
+async fn signed_fetch_environment(how: SignedFetch) -> String {
     let harness = Harness::new().await;
     harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
     let gnupghome = harness.sign_with_client_gnupghome();
+    let signing = harness.daemon().vfs.environment();
+    let mut other = signing.clone();
+    other.insert("DISPLAY".to_owned(), ":other".to_owned());
+    other.insert("GPG_TTY".to_owned(), "/dev/other".to_owned());
+    harness.daemon().vfs.set_environment(other);
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     publish_elsewhere(
         &harness,
@@ -326,7 +343,37 @@ async fn test_fetch_signs_with_the_clients_environment() {
     );
     let file = jjfsd.write_file(b"c\n").await;
 
-    let fetching = fetch(&harness);
+    let rpc = |environment| {
+        let request = tonic::Request::new(api::FetchWorkspaceRequest {
+            workspace: Some(api::WorkspaceRef {
+                repository_id: "repo-1".to_owned(),
+                workspace_name: "default".to_owned(),
+            }),
+            environment,
+        });
+        let services = harness.services().clone();
+        tokio::spawn(async move {
+            services.fetch_workspace(request).await.unwrap();
+        })
+    };
+    let fetching = match how {
+        SignedFetch::Direct => {
+            let fetching = fetch(&harness);
+            tokio::spawn(async move {
+                fetching.await.unwrap();
+            })
+        }
+        SignedFetch::RpcWithoutEnvironment => rpc(HashMap::new()),
+        SignedFetch::RpcWith(variables) => {
+            let mut environment = signing;
+            environment.extend(
+                variables
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+            );
+            rpc(environment)
+        }
+    };
     answer_snapshot(
         &mut jjfsd,
         vec![changed(
@@ -346,6 +393,43 @@ async fn test_fetch_signs_with_the_clients_environment() {
         seen.contains(&format!("GNUPGHOME={}\n", gnupghome.display())),
         "{seen}"
     );
+    seen
+}
+
+/// A fetch that merges writes into a moved `@` signs the commit it writes
+/// as a command would: the signing program gets the environment of the
+/// latest client (here its `GNUPGHOME` and `GPG_TTY`), not an empty one nor
+/// jj-daemon's own, and none of that client's passphrase prompt variables.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_signs_with_the_clients_environment() {
+    let seen = signed_fetch_environment(SignedFetch::Direct).await;
+    assert!(seen.contains("GPG_TTY=/dev/other\n"), "{seen}");
+    assert!(!seen.contains("DISPLAY="), "{seen}");
+}
+
+/// A `FetchWorkspace` runs with its request's environment as a whole: its
+/// signing program gets that request's prompt variables and `GPG_TTY`,
+/// never another client's.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_rpc_signs_with_the_requests_environment() {
+    let seen = signed_fetch_environment(SignedFetch::RpcWith(&[
+        ("DISPLAY", ":mine"),
+        ("TERM", "xterm-mine"),
+        ("GPG_TTY", "/dev/mine"),
+    ]))
+    .await;
+    assert!(seen.contains("DISPLAY=:mine\n"), "{seen}");
+    assert!(seen.contains("TERM=xterm-mine\n"), "{seen}");
+    assert!(seen.contains("GPG_TTY=/dev/mine\n"), "{seen}");
+}
+
+/// A `FetchWorkspace` without an environment (from an older client) runs
+/// with the shared one: its signing program gets no passphrase prompt
+/// variables, not another client's.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fetch_rpc_without_environment_signs_without_prompt_variables() {
+    let seen = signed_fetch_environment(SignedFetch::RpcWithoutEnvironment).await;
+    assert!(!seen.contains("DISPLAY="), "{seen}");
 }
 
 /// Without an attached jjfsd, there is nothing to check the head out on.
@@ -1238,8 +1322,8 @@ async fn test_descends_from_itself_and_across_a_merge() {
 }
 
 /// The client's environment is taken for a workspace this jj-daemon
-/// serves; a key outside the allowlist is refused, as by
-/// ResolveInvocation.
+/// serves, without the passphrase prompt variables; a key outside the
+/// allowlist is refused, as by ResolveInvocation.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fetch_rpc_environment() {
     let harness = Harness::new().await;
@@ -1267,11 +1351,14 @@ async fn test_fetch_rpc_environment() {
 
     let mut environment = before.clone();
     environment.insert("JJ_USER".to_owned(), "someone".to_owned());
+    let mut with_prompt = environment.clone();
+    with_prompt.insert("DISPLAY".to_owned(), ":1".to_owned());
     harness
         .services()
-        .fetch_workspace(request(environment.clone()))
+        .fetch_workspace(request(with_prompt))
         .await
         .unwrap();
+    // Read back without the passphrase prompt variables.
     assert_eq!(harness.daemon().vfs.environment(), environment);
 }
 

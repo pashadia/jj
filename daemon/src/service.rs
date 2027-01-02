@@ -288,6 +288,7 @@ const DAEMON_CAPABILITIES: &[&str] = &[
     capability::DESCRIPTION_TRAILERS,
     capability::FILE_UNTRACK,
     capability::ENVIRONMENT_PROGRAMS,
+    capability::ENVIRONMENT_PROMPT,
 ];
 
 #[tonic::async_trait]
