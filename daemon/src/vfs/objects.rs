@@ -340,6 +340,10 @@ pub(super) fn git_object_size(
 /// that can be looked up while `in_budget` says there is time left. After
 /// that, entries carry only sizes jj-daemon has cached, and jjfsd asks for
 /// the rest with `StatFile` and `ReadSymlink`, as the proto allows.
+///
+/// A Git submodule is listed as a directory with the store's empty tree, as
+/// stock jj checks one out: an empty directory. A snapshot never records
+/// anything at or below it (see [`super::working_copy::apply_changes`]).
 pub(super) fn tree_entries(
     daemon: &Daemon,
     store: &Store,
@@ -381,8 +385,9 @@ pub(super) fn tree_entries(
             TreeValue::Tree(id) => v1alpha::tree_entry::Kind::Tree(v1alpha::TreeRef {
                 tree_id: id.to_bytes(),
             }),
-            // Omitted in v1alpha.
-            TreeValue::GitSubmodule(_) => continue,
+            TreeValue::GitSubmodule(_) => v1alpha::tree_entry::Kind::Tree(v1alpha::TreeRef {
+                tree_id: store.empty_tree_id().to_bytes(),
+            }),
         };
         entries.push(v1alpha::TreeEntry {
             name: entry.name().as_internal_str().to_owned(),

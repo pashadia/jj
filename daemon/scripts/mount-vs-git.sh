@@ -19,7 +19,8 @@
 #   and the commit's executable bit;
 # - every symlink has the commit's target;
 # - the mount has no other files or symlinks, and none is missing;
-# - submodules are absent (jj-daemon doesn't serve them).
+# - a submodule may show as a directory (jj-daemon shows an empty one), never
+#   as a file.
 # - a file the mount can't read is reported, and the comparison goes on.
 #
 # With --time-read FILE and --time-list DIR (paths relative to the mount),

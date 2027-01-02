@@ -672,6 +672,34 @@ async fn test_read_tree() {
     assert_eq!(content.concat(), b"nested\n");
 }
 
+/// A Git submodule is listed in name order as a directory with the store's
+/// empty tree, which reads as no entries: the mount shows an empty
+/// directory, as stock jj checks one out.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_tree_shows_a_submodule_as_an_empty_directory() {
+    let harness = Harness::new_git().await;
+    harness.set_wc_files(&[
+        ("a", Content::File(b"a\n")),
+        ("module", Content::Submodule),
+        ("z", Content::File(b"z\n")),
+    ]);
+    let mut client = harness.objects().await;
+    let root = root_tree(&mut client).await;
+    let entries = read_tree(&harness, &mut client, "", &root).await;
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["a", "module", "z"]);
+    let Some(Kind::Tree(module)) = &entries[1].kind else {
+        panic!("{:?}", entries[1]);
+    };
+    let empty = harness.repo().store().empty_tree_id().to_bytes();
+    assert_eq!(module.tree_id, empty);
+    assert!(
+        read_tree(&harness, &mut client, "module", &module.tree_id)
+            .await
+            .is_empty()
+    );
+}
+
 /// jj-daemon returns every tree in one page, so it never hands out a page
 /// token: a non-empty one is not one of its tokens, and is refused as the
 /// proto says, instead of silently restarting from the first entry.
