@@ -253,6 +253,50 @@ fn causes<'a>(
     })
 }
 
+/// Whether the first cause of `err` (itself included) that says anything
+/// says that jj-server couldn't be reached, the connection broke, or a
+/// deadline passed. `None` if no cause says: plain text, such as the
+/// client library's own deadline.
+///
+/// * A status `UNAVAILABLE` or `DEADLINE_EXCEEDED` says yes. So does
+///   `UNKNOWN` with a cause: the client's own report of a connection that
+///   broke mid-call, as the CLI reads it too; its causes may still say no,
+///   as below. Any other status is jj-server's definite answer, and says
+///   no.
+/// * An I/O error (refused or reset connection, connect timeout, failed
+///   name lookup) says yes, except `InvalidData` and `InvalidInput`: a TLS
+///   handshake that failed on the certificate, or a bad address, which no
+///   retry fixes.
+/// * A deadline (`Elapsed`) says yes.
+/// * A transport error by itself says nothing: an invalid `server_url` is
+///   one too. Its I/O cause, if any, decides.
+///
+/// jj-lib's transparent wrappers (such as `OpStoreError::Other`) are looked
+/// through. jj-server's client library uses its own tonic, whose types these
+/// are.
+pub(crate) fn unreachable(err: &(dyn std::error::Error + 'static)) -> Option<bool> {
+    causes(err).find_map(|err| {
+        if let Some(status) = err.downcast_ref::<tonic_jj_server::Status>() {
+            return Some(match status.code() {
+                tonic_jj_server::Code::Unavailable | tonic_jj_server::Code::DeadlineExceeded => {
+                    true
+                }
+                tonic_jj_server::Code::Unknown => status
+                    .source()
+                    .is_some_and(|cause| unreachable(cause) != Some(false)),
+                _ => false,
+            });
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return Some(!matches!(
+                io.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+            ));
+        }
+        err.is::<tokio::time::error::Elapsed>().then_some(true)
+    })
+}
+
 /// The error inside jj-lib's transparent wrappers around `err`, which may be
 /// nested (a `RepoLoaderError` of an `OpStoreError::Other`), or `err`.
 fn unwrap_transparent<'a>(

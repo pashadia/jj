@@ -78,6 +78,7 @@ use jj_server_lib::workspace_publish::WorkspacePublish;
 use pollster::FutureExt as _;
 
 use crate::error::DaemonError;
+use crate::error::unreachable;
 use crate::stats::ClaimEnd;
 use crate::stats::PROCESS;
 
@@ -117,40 +118,6 @@ pub(crate) fn server_error(
             .to_owned(),
     );
     daemon_err
-}
-
-/// Whether the first cause of `err` (itself included) that says anything
-/// says that jj-server couldn't be reached, the connection broke, or a
-/// deadline passed. `None` if no cause says: plain text, such as the
-/// client library's own deadline.
-///
-/// * A status `UNAVAILABLE` or `DEADLINE_EXCEEDED` says yes; any other
-///   status is jj-server's definite answer, and says no.
-/// * An I/O error (refused or reset connection, connect timeout, failed
-///   name lookup) says yes, except `InvalidData` and `InvalidInput`: a TLS
-///   handshake that failed on the certificate, or a bad address, which no
-///   retry fixes.
-/// * A deadline (`Elapsed`) says yes.
-/// * A transport error by itself says nothing: an invalid `server_url` is
-///   one too. Its I/O cause, if any, decides.
-///
-/// jj-server's client library uses its own tonic, whose types these are.
-fn unreachable(err: &(dyn std::error::Error + 'static)) -> Option<bool> {
-    std::iter::successors(Some(err), |&err| err.source()).find_map(|err| {
-        if let Some(status) = err.downcast_ref::<tonic_jj_server::Status>() {
-            return Some(matches!(
-                status.code(),
-                tonic_jj_server::Code::Unavailable | tonic_jj_server::Code::DeadlineExceeded
-            ));
-        }
-        if let Some(io) = err.downcast_ref::<std::io::Error>() {
-            return Some(!matches!(
-                io.kind(),
-                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
-            ));
-        }
-        err.is::<tokio::time::error::Elapsed>().then_some(true)
-    })
 }
 
 /// The name of jj-server's stores (backend, operation store, operation heads
@@ -501,9 +468,25 @@ impl Claim {
             return Ok(true);
         }
         let mut read = 0;
+        // The deadline is on each operation read, not on the walk or its
+        // steps: one step reads every operation back to a merge's fork point.
+        // A read that runs out is dropped, but jj-server's client library may
+        // leave its RPC task pending until the call ends, or until keep-alive
+        // closes the connection if jj-server stops answering.
+        let timeout = self.timeout;
+        let operation = reading_through(
+            operation,
+            Arc::new(move |read| {
+                futures::FutureExt::boxed(async move {
+                    within(true, timeout, async { Ok(read.await) })
+                        .await
+                        .map_err(jj_lib::op_store::OpStoreError::Other)?
+                })
+            }),
+        );
         let found = async {
             let mut ancestors = std::pin::pin!(
-                jj_lib::op_walk::walk_ancestors(std::slice::from_ref(operation))
+                jj_lib::op_walk::walk_ancestors(std::slice::from_ref(&operation))
                     .take(ANCESTRY_LIMIT)
             );
             while let Some(found) = ancestors.next().await {
@@ -516,7 +499,7 @@ impl Claim {
         }
         .block_on();
         PROCESS.ancestry_check(read);
-        found.map_err(|err: jj_lib::op_store::OpStoreError| DaemonError::internal(err))
+        found.map_err(|err: jj_lib::op_store::OpStoreError| server_error(&err, false))
     }
 
     /// The record's state at `operation`: `@` and its tree there. None if
@@ -870,6 +853,101 @@ fn is_published_within(repo_loader: &RepoLoader, id: &OperationId, timeout: Dura
         .unwrap_or(false)
 }
 
+/// An operation read of an operation store.
+type OperationRead = futures::future::BoxFuture<
+    'static,
+    jj_lib::op_store::OpStoreResult<jj_lib::op_store::Operation>,
+>;
+
+/// What a [`ReadOperationStore`] runs each operation read through.
+type ReadHook = Arc<dyn Fn(OperationRead) -> OperationRead + Send + Sync>;
+
+/// An operation store whose operation reads run through `hook`, and whose
+/// other calls go to `inner`.
+struct ReadOperationStore {
+    inner: Arc<dyn jj_lib::op_store::OpStore>,
+    hook: ReadHook,
+}
+
+impl std::fmt::Debug for ReadOperationStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadOperationStore")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl jj_lib::op_store::OpStore for ReadOperationStore {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn root_operation_id(&self) -> &OperationId {
+        self.inner.root_operation_id()
+    }
+
+    async fn read_view(
+        &self,
+        id: &jj_lib::op_store::ViewId,
+    ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::View> {
+        self.inner.read_view(id).await
+    }
+
+    async fn write_view(
+        &self,
+        contents: &jj_lib::op_store::View,
+    ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::ViewId> {
+        self.inner.write_view(contents).await
+    }
+
+    async fn read_operation(
+        &self,
+        id: &OperationId,
+    ) -> jj_lib::op_store::OpStoreResult<jj_lib::op_store::Operation> {
+        let (inner, id) = (self.inner.clone(), id.clone());
+        (self.hook)(futures::FutureExt::boxed(async move {
+            inner.read_operation(&id).await
+        }))
+        .await
+    }
+
+    async fn write_operation(
+        &self,
+        contents: &jj_lib::op_store::Operation,
+    ) -> jj_lib::op_store::OpStoreResult<OperationId> {
+        self.inner.write_operation(contents).await
+    }
+
+    async fn resolve_operation_id_prefix(
+        &self,
+        prefix: &jj_lib::object_id::HexPrefix,
+    ) -> jj_lib::op_store::OpStoreResult<jj_lib::object_id::PrefixResolution<OperationId>> {
+        self.inner.resolve_operation_id_prefix(prefix).await
+    }
+
+    async fn gc(
+        &self,
+        head_ids: &[OperationId],
+        keep_newer: std::time::SystemTime,
+    ) -> jj_lib::op_store::OpStoreResult<()> {
+        self.inner.gc(head_ids, keep_newer).await
+    }
+}
+
+/// `operation`, reading its ancestors through `hook`.
+fn reading_through(operation: &Operation, hook: ReadHook) -> Operation {
+    let store = ReadOperationStore {
+        inner: operation.op_store(),
+        hook,
+    };
+    Operation::new(
+        Arc::new(store),
+        operation.id().clone(),
+        operation.store_operation().clone(),
+    )
+}
+
 /// Runs `read`, a read of jj-server, within `timeout` if `on_server`; a
 /// read of a local store runs as it is. A read that runs out of `timeout`
 /// fails with an I/O error of kind `TimedOut`, which [`server_error`] takes
@@ -879,7 +957,8 @@ fn is_published_within(repo_loader: &RepoLoader, id: &OperationId, timeout: Dura
 ///
 /// `read` runs on the caller's thread; the timer runs on jj-server's client
 /// runtime, as the caller may have no Tokio runtime, and ends at `timeout`
-/// whatever `read` does.
+/// or when this returns or is dropped, whichever comes first. Only the timer
+/// ends then: an RPC that `read` started is not cancelled by it.
 async fn within<T>(
     on_server: bool,
     timeout: Duration,
@@ -888,8 +967,11 @@ async fn within<T>(
     if !on_server {
         return read.await;
     }
+    // Dropped when this returns, which ends the timer.
+    let (_stop_timer, timer_stopped) = futures::channel::oneshot::channel::<()>();
     let deadline = jj_server_lib::util::run_on_tokio(async move {
-        tokio::time::sleep(timeout).await;
+        let sleep = std::pin::pin!(tokio::time::sleep(timeout));
+        futures::future::select(sleep, timer_stopped).await;
         Ok(())
     });
     match futures::future::select(std::pin::pin!(read), std::pin::pin!(deadline)).await {
@@ -937,6 +1019,45 @@ mod tests {
             }
         });
         address
+    }
+
+    /// A jj-server address that accepts one connection, reads until the
+    /// client waits, and closes the connection without answering, as a
+    /// jj-server killed mid-call; and the thread, which returns what it read.
+    fn dropping_server() -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut read = vec![];
+            let mut buffer = [0; 4096];
+            while let Ok(n @ 1..) = stream.read(&mut buffer) {
+                read.extend_from_slice(&buffer[..n]);
+            }
+            read
+        });
+        (address, thread)
+    }
+
+    /// Whether `bytes`, what an HTTP/2 client sent, hold a request: a
+    /// HEADERS frame after the connection preface.
+    fn has_request(bytes: &[u8]) -> bool {
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        let Some(mut frames) = bytes.strip_prefix(PREFACE) else {
+            return false;
+        };
+        while let [l0, l1, l2, kind, _, _, _, _, _, rest @ ..] = frames {
+            if *kind == 0x1 {
+                return true;
+            }
+            let length = usize::from(*l0) << 16 | usize::from(*l1) << 8 | usize::from(*l2);
+            frames = rest.get(length..).unwrap_or_default();
+        }
+        false
     }
 
     /// A jj-server address where nothing listens.
@@ -1018,6 +1139,20 @@ mod tests {
         assert_server_unavailable(&err);
     }
 
+    /// A jj-server that closes the connection mid-call, as one killed then:
+    /// the client reports `UNKNOWN` with the transport's error as its cause,
+    /// which is `SERVER_UNAVAILABLE`, not jj-server's definite answer.
+    #[test]
+    fn test_claim_with_a_dropped_connection_is_unavailable() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (address, server) = dropping_server();
+        let (claim, operation) = claim_at(address, temp_dir.path());
+        let err = within_10s(move || claim.check(&operation)).unwrap_err();
+        assert!(has_request(&within_10s(move || server.join().unwrap())));
+        assert!(!err.message.contains("didn't answer within"), "{err:?}");
+        assert_server_unavailable(&err);
+    }
+
     /// An invalid `server_url` is a setting to fix, not an outage: an
     /// internal error, never retried. A name that doesn't resolve is
     /// reported as unreachable, as a lookup can fail for a while.
@@ -1036,6 +1171,158 @@ mod tests {
         assert_server_unavailable(&err);
     }
 
+    /// A claim on a new local repository for the walk's tests, with a 500 ms
+    /// deadline for a read, and the repository's operation.
+    fn walk_claim(dir: &std::path::Path) -> (Claim, Operation) {
+        let (mut claim, operation) = claim_at(closed_port(), dir);
+        claim.timeout = Duration::from_millis(500);
+        (claim, operation)
+    }
+
+    /// The error of a claim's walk back from a new repository's operation to
+    /// an operation that is neither the root nor any of the repository's,
+    /// reading the operation's parents through `hook`.
+    fn walk_reading_with(hook: ReadHook) -> DaemonError {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (claim, operation) = walk_claim(temp_dir.path());
+        assert!(!operation.parent_ids().is_empty());
+        let operation = reading_through(&operation, hook);
+        let other = OperationId::new(vec![0x11; 64]);
+        within_10s(move || claim.is_ancestor(&other, &operation)).unwrap_err()
+    }
+
+    /// An operation read that never ends, in the claim's walk back to the
+    /// record's operation: the walk fails within the claim's deadline with
+    /// `SERVER_UNAVAILABLE`, instead of holding the workspace's lock for
+    /// good.
+    #[test]
+    fn test_claim_ancestry_walk_has_a_deadline() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hung = started.clone();
+        let err = walk_reading_with(Arc::new(move |_| {
+            hung.store(true, std::sync::atomic::Ordering::SeqCst);
+            futures::FutureExt::boxed(std::future::pending())
+        }));
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(err.message.contains("didn't answer within"), "{err:?}");
+        assert_server_unavailable(&err);
+    }
+
+    /// Operation reads that each take `delay` first.
+    fn slow_reads(delay: Duration) -> ReadHook {
+        Arc::new(move |read| {
+            futures::FutureExt::boxed(async move {
+                jj_server_lib::util::run_on_tokio(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                read.await
+            })
+        })
+    }
+
+    /// An operation written on `parents` with `operation`'s view, described
+    /// as `description`, to `operation`'s store.
+    fn operation_on(
+        operation: &Operation,
+        parents: Vec<OperationId>,
+        description: &str,
+    ) -> Operation {
+        let mut data = operation.store_operation().clone();
+        data.parents = parents;
+        data.metadata.description = description.to_owned();
+        let store = operation.op_store();
+        let id = store.write_operation(&data).block_on().unwrap();
+        Operation::new(store, id, data)
+    }
+
+    /// `n` operations written one on another from `operation`, named
+    /// `name`; the last.
+    fn extend(operation: &Operation, name: &str, n: usize) -> Operation {
+        (0..n).fold(operation.clone(), |operation, i| {
+            operation_on(
+                &operation,
+                vec![operation.id().clone()],
+                &format!("{name} {i}"),
+            )
+        })
+    }
+
+    /// Asserts that the claim's walk from `operation` finds `ancestor`, and
+    /// takes more than twice the claim's deadline for a read.
+    fn assert_slow_walk_finds(claim: Claim, ancestor: OperationId, operation: Operation) {
+        let per_read = claim.timeout;
+        let started = std::time::Instant::now();
+        let found = within_10s(move || claim.is_ancestor(&ancestor, &operation));
+        assert!(matches!(found, Ok(true)), "{found:?}");
+        assert!(started.elapsed() > 2 * per_read, "{:?}", started.elapsed());
+    }
+
+    /// A healthy jj-server that answers each operation read in 20 ms, and a
+    /// record 60 operations back: the walk takes about 1.2 s, more than twice the
+    /// claim's 500 ms deadline for a read, but no read takes that long, so
+    /// the walk finds the record on the first attempt. (A deadline on the
+    /// whole walk would fail it, and every retry the same way.)
+    #[test]
+    fn test_claim_slow_but_moving_ancestry_walk_succeeds() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (claim, first) = walk_claim(temp_dir.path());
+        let operation = reading_through(
+            &extend(&first, "op", 60),
+            slow_reads(Duration::from_millis(20)),
+        );
+        assert_slow_walk_finds(claim, first.id().clone(), operation);
+    }
+
+    /// The same slow walk to a record that another machine moved to an
+    /// operation outside this one's history: the walk reaches its end and
+    /// says moved (`WORKSPACE_MOVED_ON_SERVER`, final), not a retryable
+    /// `SERVER_UNAVAILABLE` that every retry would hit again.
+    #[test]
+    fn test_claim_slow_walk_to_a_moved_record_says_moved() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (claim, first) = walk_claim(temp_dir.path());
+        let operation = reading_through(
+            &extend(&first, "op", 60),
+            slow_reads(Duration::from_millis(20)),
+        );
+        let elsewhere = OperationId::new(vec![0x11; 64]);
+        let found = within_10s(move || claim.is_ancestor(&elsewhere, &operation));
+        assert!(matches!(found, Ok(false)), "{found:?}");
+    }
+
+    /// A merge operation of two branches of 30 operations each, back to a
+    /// fork point, with reads of 20 ms: jj-lib's walk reads both branches
+    /// back to the fork point in one step (1.2 s, more than twice the claim's
+    /// 500 ms deadline for a read), but no read takes that long, so the walk
+    /// finds the fork point. (A deadline on each step would fail it.)
+    #[test]
+    fn test_claim_slow_walk_through_a_merge_succeeds() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (claim, first) = walk_claim(temp_dir.path());
+        let (a, b) = (extend(&first, "a", 30), extend(&first, "b", 30));
+        let merge = operation_on(&a, vec![a.id().clone(), b.id().clone()], "merge");
+        let operation = reading_through(&merge, slow_reads(Duration::from_millis(20)));
+        assert_slow_walk_finds(claim, first.id().clone(), operation);
+    }
+
+    /// jj-server's `UNAVAILABLE` for an operation read in the claim's walk,
+    /// inside the operation store's transparent `Other`: `SERVER_UNAVAILABLE`,
+    /// not an internal error.
+    #[test]
+    fn test_claim_ancestry_walk_without_a_server_is_unavailable() {
+        let err = walk_reading_with(Arc::new(|_| {
+            futures::FutureExt::boxed(async {
+                Err(jj_lib::op_store::OpStoreError::Other(Box::new(
+                    tonic_jj_server::Status::unavailable("down"),
+                )))
+            })
+        }));
+        assert_server_unavailable(&err);
+    }
+
     /// Which errors mean that jj-server is unreachable: only those that say
     /// so, through their causes too.
     #[test]
@@ -1046,6 +1333,15 @@ mod tests {
         assert_eq!(unreachable(&Status::unavailable("down")), Some(true));
         assert_eq!(unreachable(&Status::deadline_exceeded("slow")), Some(true));
         assert_eq!(unreachable(&Status::internal("bug")), Some(false));
+        // The client's report of a connection that broke mid-call; a relayed
+        // `UNKNOWN` has no cause, and is jj-server's answer.
+        let broken = |cause| Status::from_error(boxed(cause));
+        assert_eq!(unreachable(&broken("transport error".into())), Some(true));
+        assert_eq!(
+            unreachable(&broken(Box::new(io(std::io::ErrorKind::InvalidData)))),
+            Some(false)
+        );
+        assert_eq!(unreachable(&Status::unknown("relayed")), Some(false));
         assert_eq!(
             unreachable(&Status::permission_denied("token")),
             Some(false)
