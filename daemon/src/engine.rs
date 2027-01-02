@@ -91,6 +91,19 @@ pub struct WorkspaceEntry {
     identity: Option<RepoIdentity>,
 }
 
+impl WorkspaceEntry {
+    /// What the entry was loaded from, to compare with another entry's.
+    pub(crate) fn repository(&self) -> Repository {
+        Repository(self.identity.clone())
+    }
+}
+
+/// What a [`WorkspaceEntry`] was loaded from: entries with equal values are
+/// of the same backing workspace and repository, as far as [`RepoIdentity`]
+/// tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Repository(Option<RepoIdentity>);
+
 /// Where a backing workspace's repository is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RepoIdentity {
@@ -129,27 +142,30 @@ fn load_fingerprint(invocation: &Invocation) -> String {
         })
 }
 
-fn repo_identity(root: &std::path::Path) -> Option<RepoIdentity> {
+/// The identity of the backing workspace at `root`, whose loader loads the
+/// repository at `repo_path` (in a secondary workspace, the one its
+/// `.jj/repo` file names).
+fn repo_identity(root: &std::path::Path, repo_path: &std::path::Path) -> Option<RepoIdentity> {
     use std::os::unix::fs::MetadataExt as _;
+    // Canonical, so that another spelling of the same path (through a
+    // symlink) is the same workspace.
+    let root = std::fs::canonicalize(root).ok()?;
     let jj = std::fs::metadata(root.join(".jj")).ok()?;
-    let repo = std::fs::metadata(root.join(".jj").join("repo")).ok()?;
+    let repo = std::fs::metadata(repo_path).ok()?;
     let inodes = [jj.dev(), jj.ino(), repo.dev(), repo.ino()];
-    let store = root.join(".jj").join("repo").join("store");
+    let store = repo_path.join("store");
     let is_server = std::fs::read_to_string(store.join("type")).is_ok_and(|store_type| {
         store_type.trim() == jj_server_lib::backend::JjServerBackend::name()
     });
     if is_server && let Ok(config) = jj_server_lib::util::JjServerConfig::load_from_store(&store) {
         return Some(RepoIdentity::Server {
-            root: root.to_owned(),
+            root: root.clone(),
             inodes,
             server_url: config.server_url,
             repo_id: config.repo_id,
         });
     }
-    Some(RepoIdentity::Local {
-        root: root.to_owned(),
-        inodes,
-    })
+    Some(RepoIdentity::Local { root, inodes })
 }
 
 /// The cache key of a workspace: its repository id and workspace name, as
@@ -181,16 +197,16 @@ impl WorkspaceCache {
             .get(&cache_key(invocation))
             .cloned();
         let fingerprint = load_fingerprint(invocation);
-        let identity = repo_identity(&invocation.workspace_root);
+        let loader = default_workspace_loader_factory()
+            .create(&invocation.workspace_root)
+            .map_err(DaemonError::internal)?;
+        let identity = repo_identity(&invocation.workspace_root, loader.repo_path());
         if let Some(entry) = existing
             && entry.fingerprint == fingerprint
             && entry.identity == identity
         {
             return Ok(entry);
         }
-        let loader = default_workspace_loader_factory()
-            .create(&invocation.workspace_root)
-            .map_err(DaemonError::internal)?;
         let workspace = loader
             .load(
                 &invocation.settings,
@@ -272,14 +288,21 @@ pub fn load_repo_reporting(
 
 /// A repo loader over the workspace's stores, bound to the request's settings.
 fn request_loader(workspace: &Workspace, invocation: &Invocation) -> RepoLoader {
+    rebound_loader(workspace.repo_loader(), &invocation.settings)
+}
+
+/// A repo loader over `loader`'s stores, bound to `settings`: a transaction
+/// on it signs by those (`signing.behavior`, `user.email`), with the signer
+/// of the `Store`.
+pub(crate) fn rebound_loader(loader: &RepoLoader, settings: &UserSettings) -> RepoLoader {
     RepoLoader::new(
-        invocation.settings.clone(),
-        workspace.repo_loader().store().clone(),
-        workspace.repo_loader().workspace_store().clone(),
-        workspace.repo_loader().op_store().clone(),
-        workspace.repo_loader().op_heads_store().clone(),
-        workspace.repo_loader().index_store().clone(),
-        workspace.repo_loader().submodule_store().clone(),
+        settings.clone(),
+        loader.store().clone(),
+        loader.workspace_store().clone(),
+        loader.op_store().clone(),
+        loader.op_heads_store().clone(),
+        loader.index_store().clone(),
+        loader.submodule_store().clone(),
     )
 }
 
@@ -1040,13 +1063,60 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path().join("backing");
         fake_server_backing(&root);
-        let first = repo_identity(&root).unwrap();
+        let first = identity_of(&root);
         assert!(matches!(first, RepoIdentity::Server { .. }), "{first:?}");
         // Moved away first, so that the new directories can't reuse its
         // inodes.
         std::fs::rename(&root, temp_dir.path().join("old")).unwrap();
         fake_server_backing(&root);
-        assert_ne!(repo_identity(&root).unwrap(), first);
+        assert_ne!(identity_of(&root), first);
+    }
+
+    /// The identity of the backing workspace at `root`, as the workspace
+    /// cache computes it.
+    fn identity_of(root: &std::path::Path) -> RepoIdentity {
+        let loader = default_workspace_loader_factory().create(root).unwrap();
+        repo_identity(root, loader.repo_path()).unwrap()
+    }
+
+    /// A secondary workspace whose `.jj/repo` names the repository of one
+    /// workspace. Returns its root and another workspace's repository.
+    fn secondary_backing(temp_dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let [first, other] = ["first", "other"].map(|name| {
+            let repo = temp_dir.join(name).join(".jj").join("repo");
+            std::fs::create_dir_all(repo.join("store")).unwrap();
+            repo
+        });
+        let root = temp_dir.join("secondary");
+        std::fs::create_dir_all(root.join(".jj")).unwrap();
+        std::fs::write(root.join(".jj").join("repo"), first.to_str().unwrap()).unwrap();
+        (root, other)
+    }
+
+    /// A secondary workspace's identity is its repository's: rewriting its
+    /// `.jj/repo` in place, keeping the inode, to name another repository
+    /// changes it.
+    #[test]
+    fn test_secondary_backing_rewritten_in_place_gets_another_identity() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (root, other_repo) = secondary_backing(temp_dir.path());
+        let first = identity_of(&root);
+        std::fs::write(root.join(".jj").join("repo"), other_repo.to_str().unwrap()).unwrap();
+        assert_ne!(identity_of(&root), first);
+    }
+
+    /// Replacing a secondary workspace's `.jj/repo` with an identical file
+    /// (another inode) keeps its identity.
+    #[test]
+    fn test_secondary_backing_with_an_identical_repo_file_keeps_its_identity() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (root, _) = secondary_backing(temp_dir.path());
+        let first = identity_of(&root);
+        let repo_file = root.join(".jj").join("repo");
+        let copy = temp_dir.path().join("repo-file");
+        std::fs::copy(&repo_file, &copy).unwrap();
+        std::fs::rename(&copy, &repo_file).unwrap();
+        assert_eq!(identity_of(&root), first);
     }
 
     #[test]

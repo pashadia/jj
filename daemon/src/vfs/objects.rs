@@ -125,15 +125,31 @@ fn workspace_info(
         workspace_name: entry.workspace_name.clone(),
     };
     let loaded = loaded(daemon, &workspace)?;
-    // Loading at head merges operation heads that diverged, and a commit that
-    // the merge rebases is signed: with the client's environment, as in a
-    // command.
-    let repo = daemon
-        .vfs
-        .with_environment(|| {
+    let repo = match &loaded.repository {
+        // Loading at head merges operation heads that diverged, and the
+        // commits the merge rebases are signed as in a command: by the current
+        // configuration (the `Store`'s signer, `signing.behavior`,
+        // `user.email`), with the environment it was resolved with. The VFS
+        // stores keep the configuration of their first load.
+        Some(repository) => {
+            let invocation = super::background_invocation(daemon, entry)?;
+            let current = daemon.workspaces.get(&invocation)?;
+            if current.repository() != *repository {
+                return Err(Status::failed_precondition(format!(
+                    "The backing repository of workspace {} of repository {} changed since \
+                     jj-daemon loaded it; restart jj-daemon",
+                    entry.workspace_name, entry.repository_id
+                )));
+            }
+            let loader = crate::engine::rebound_loader(&current.repo_loader, &invocation.settings);
+            invocation
+                .with_environment(|| crate::engine::load_at_head(&loader, &loaded.workspace_name))
+        }
+        None => daemon.vfs.with_environment(|| {
             crate::engine::load_at_head(&loaded.repo_loader, &loaded.workspace_name)
-        })
-        .map_err(|err| Status::internal(err.to_string()))?;
+        }),
+    }
+    .map_err(|err| Status::internal(err.to_string()))?;
     let wc_id = repo
         .view()
         .get_wc_commit_id(&loaded.workspace_name)
