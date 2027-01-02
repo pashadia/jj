@@ -270,6 +270,50 @@ impl WorkingCopyFactory for ServerWorkingCopyFactory {
     }
 }
 
+/// One read of the operation heads of `repo_id` in the jj-server at
+/// `server_url`, before a join writes anything (the join's own reads have
+/// no deadline): a jj-server that doesn't answer within `timeout` gives
+/// `SERVER_UNAVAILABLE`, an unknown repository jj-server's error.
+pub(crate) fn check_repo(
+    server_url: &str,
+    repo_id: &str,
+    timeout: Duration,
+) -> Result<(), DaemonError> {
+    let config = JjServerConfig {
+        server_url: server_url.to_owned(),
+        repo_id: repo_id.to_owned(),
+        project_id: None,
+    };
+    read_op_heads(&config, timeout)
+        .map(drop)
+        .map_err(|err| check_error(&*err, repo_id))
+}
+
+/// [`check_repo`]'s error for `err`: NOT_FOUND for a repository jj-server
+/// doesn't have, else [`load_error`]'s. jj-server's answer shows as its code
+/// and message only: tonic's `Display` adds the response's metadata and
+/// details.
+fn check_error(err: &(dyn std::error::Error + 'static), repo_id: &str) -> DaemonError {
+    let Some(status) =
+        crate::error::causes(err).find_map(|err| err.downcast_ref::<tonic_jj_server::Status>())
+    else {
+        return load_error(err, true);
+    };
+    let answer = format!("{:?}: {}", status.code(), status.message());
+    if status.code() == tonic_jj_server::Code::NotFound {
+        return DaemonError::not_found(
+            "NOT_FOUND",
+            format!("jj-server has no repository {repo_id}: {answer}"),
+        );
+    }
+    let full = status.to_string();
+    let mut daemon_err = load_error(err, true);
+    for text in std::iter::once(&mut daemon_err.message).chain(&mut daemon_err.sources) {
+        *text = text.replace(&full, &answer);
+    }
+    daemon_err
+}
+
 /// Makes `repo_dir` (an empty `.jj/repo`) the local half of the repository
 /// `repo_id` in the jj-server at `server_url`, as `jj server clone` does, and
 /// loads the repository at its head. Unlike the clone, it adds no workspace
@@ -422,7 +466,7 @@ pub fn read_op_heads(
     jj_server_lib::util::run_on_tokio(async move {
         tokio::time::timeout(timeout, read)
             .await
-            .map_err(|_| format!("jj-server didn't answer within {timeout:?}"))?
+            .map_err(|_| NoAnswer(timeout))?
     })
     .block_on()
 }
@@ -1137,6 +1181,121 @@ mod tests {
             jj_daemon_api::reason::SERVER_UNAVAILABLE,
             "{daemon_err:?}"
         );
+    }
+
+    /// Joining a repository in a jj-server where nothing listens fails with
+    /// `SERVER_UNAVAILABLE`, and leaves no `.jj` behind.
+    #[test]
+    fn test_join_of_an_unreachable_server_is_unavailable() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backing = temp_dir.path().to_owned();
+        let url = format!("http://{}", closed_port());
+        let err = within_10s(move || {
+            crate::vfs::join_backing(&backing, &url, "repo", "default", Duration::from_secs(1))
+                .map_err(|err| *err.downcast::<DaemonError>().unwrap())
+        })
+        .unwrap_err();
+        assert_server_unavailable(&err);
+        assert!(!temp_dir.path().join(".jj").exists());
+    }
+
+    /// Joining a repository in a jj-server that takes the heads read and
+    /// never answers (as during its restart) creates no `.jj` while it
+    /// waits, and fails within its deadline with `SERVER_UNAVAILABLE`.
+    #[test]
+    fn test_join_of_a_stalled_server_waits_before_it_writes() {
+        const REPO: &str = "stalled-repo";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Signals once the request's body, which holds the repository id,
+        // has arrived; never answers.
+        let (received, request) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = vec![];
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = stream.read(&mut buf) {
+                seen.extend_from_slice(&buf[..n]);
+                if seen.windows(REPO.len()).any(|w| w == REPO.as_bytes()) {
+                    received.send(()).ok();
+                    seen.clear();
+                }
+            }
+        });
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backing = temp_dir.path().to_owned();
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let joined =
+                crate::vfs::join_backing(&backing, &url, REPO, "default", Duration::from_secs(2));
+            done.send(joined.map_err(|err| *err.downcast::<DaemonError>().unwrap()))
+        });
+        request
+            .recv_timeout(Duration::from_secs(10))
+            .expect("jj-server gets the heads read");
+        assert!(!temp_dir.path().join(".jj").exists());
+        let err = outcome
+            .recv_timeout(Duration::from_secs(10))
+            .expect("still waiting for jj-server")
+            .unwrap_err();
+        assert_server_unavailable(&err);
+        assert!(!temp_dir.path().join(".jj").exists());
+    }
+
+    /// jj-server's answer to the check shows as its code and message, not
+    /// with the metadata and details of the response.
+    #[test]
+    fn test_check_error_leaves_out_metadata_and_details() {
+        for code in [
+            tonic_jj_server::Code::NotFound,
+            tonic_jj_server::Code::Unavailable,
+            tonic_jj_server::Code::FailedPrecondition,
+        ] {
+            let mut metadata = tonic_jj_server::metadata::MetadataMap::new();
+            metadata.insert("x-sentinel", "sentinel-metadata".parse().unwrap());
+            let status = tonic_jj_server::Status::with_details_and_metadata(
+                code,
+                "the answer",
+                b"sentinel-details".to_vec().into(),
+                metadata,
+            );
+            // Boxed, as read_op_heads returns it.
+            let err: Box<dyn std::error::Error + Send + Sync> = Box::new(status);
+            let err = check_error(&*err, "repo-1");
+            let printed = format!("{} {:?}", err.message, err.sources);
+            assert!(printed.contains("the answer"), "{printed}");
+            assert!(!printed.contains("sentinel"), "{printed}");
+        }
+    }
+
+    /// Joining a repository the jj-server doesn't have fails with NOT_FOUND
+    /// and jj-server's diagnostic, and leaves no `.jj` behind.
+    #[test]
+    #[ignore = "needs JJ_SERVER_BIN (see cli/tests/test_daemon_server.rs)"]
+    fn test_join_of_an_unknown_repository_is_refused() {
+        let server = TestServer::start();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let err = crate::vfs::join_backing(
+            temp_dir.path(),
+            &server.url,
+            "no-such-repo",
+            "default",
+            SERVER_CALL_TIMEOUT,
+        )
+        .unwrap_err();
+        let err = err.downcast::<DaemonError>().unwrap();
+        assert_eq!(err.code, tonic::Code::NotFound, "{err:?}");
+        assert!(
+            err.message.contains("has no repository no-such-repo")
+                && err.message.contains("should have been registered"),
+            "{err:?}"
+        );
+        assert!(
+            !err.message.contains("metadata") && !err.message.contains("details"),
+            "{err:?}"
+        );
+        assert!(!temp_dir.path().join(".jj").exists());
     }
 
     /// A read of jj-server whose deadline has passed isn't sent: it fails
