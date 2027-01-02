@@ -10157,3 +10157,326 @@ async fn test_given_up_older_attach_keeps_newer_one() {
     answer_snapshot(&mut fresh, 1, vec![]).await;
     snapshot.await.unwrap();
 }
+
+/// A sync under the backing workspace, in the order made, with whether the
+/// VFS state file held a pending checkout then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Synced {
+    /// A filesystem sync of the local stores.
+    Store { pending: bool },
+    /// The directory sync after a write of the VFS state file.
+    StateDir { pending: bool },
+}
+
+/// The syncs under the backing workspace (see [`Synced`]), recorded while
+/// the guard lives.
+type SyncLog = std::sync::Arc<std::sync::Mutex<Vec<Synced>>>;
+
+/// Records the syncs under the backing workspace, failing the first one of
+/// `fail`, if any, until the guard is dropped.
+fn record_syncs(
+    harness: &Harness,
+    fail: Option<crate::fs_util::SyncKind>,
+) -> (SyncLog, crate::fs_util::SyncHookGuard) {
+    use crate::fs_util::SyncKind;
+    let syncs = SyncLog::default();
+    let state_dir = harness.backing.join(".jj").join("working_copy");
+    let mut fail = fail;
+    let guard = crate::fs_util::on_sync(&harness.backing, {
+        let syncs = syncs.clone();
+        move |kind, path| {
+            if kind == SyncKind::Open {
+                return Ok(());
+            }
+            let pending = std::fs::read_to_string(state_dir.join("vfs_state.toml"))
+                .unwrap()
+                .contains("pending_");
+            let synced = match kind {
+                SyncKind::Filesystem => Synced::Store { pending },
+                SyncKind::Directory if path == state_dir => Synced::StateDir { pending },
+                SyncKind::Directory | SyncKind::Open => return Ok(()),
+            };
+            syncs.lock().unwrap().push(synced);
+            if fail == Some(kind) {
+                fail = None;
+                return Err(std::io::Error::other("injected sync failure"));
+            }
+            Ok(())
+        }
+    });
+    (syncs, guard)
+}
+
+/// The syncs recorded so far.
+fn syncs_of(syncs: &SyncLog) -> Vec<Synced> {
+    syncs.lock().unwrap().clone()
+}
+
+/// With the local stores, a snapshot with writes syncs the store (one
+/// filesystem here) before it records the pending checkout, and syncs that
+/// record's directory, before jjfsd is asked to retire the writes: a power
+/// loss can't keep the checkout, or the record, and lose the objects. On
+/// the Git backend, whose objects gix writes without syncing them (that
+/// they are among the stores: `test_local_stores_include_the_git_objects`).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_syncs_the_store_and_the_record_before_the_checkout() {
+    let harness = Harness::new_git().await;
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let (syncs, _hook) = record_syncs(&harness, None);
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
+        panic!("expected a checkout request");
+    };
+    let at_checkout = syncs_of(&syncs);
+    jjfsd
+        .send(FromJjfsd::CheckoutDone(v1alpha::CheckoutDone {
+            request_id: request.request_id,
+        }))
+        .await;
+    snapshot.await.unwrap();
+
+    assert_eq!(
+        at_checkout,
+        [
+            Synced::Store { pending: false },
+            Synced::StateDir { pending: true }
+        ]
+    );
+    assert!(wc_value(&harness, "a").is_some());
+}
+
+/// Each attempt of a snapshot whose local publish finds a new head syncs
+/// the store again, before it replaces the pending record and publishes:
+/// each attempt writes a new operation.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_syncs_the_store_in_every_attempt() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let attempts = move_at_in_attempts(&harness, Elsewhere::Local, &[1, 2]);
+    let (syncs, _hook) = record_syncs(&harness, None);
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    answer_retire_and_follow(&mut jjfsd, 1).await;
+    snapshot.await.unwrap();
+    harness.daemon().vfs.before_claim.lock().unwrap().take();
+
+    assert_eq!(*attempts.lock().unwrap(), [1, 2, 3]);
+    let syncs = syncs_of(&syncs);
+    let stores: Vec<_> = syncs
+        .iter()
+        .enumerate()
+        .filter(|(_, synced)| matches!(synced, Synced::Store { .. }))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(stores.len(), 3, "{syncs:?}");
+    for index in stores {
+        assert!(
+            matches!(syncs.get(index + 1), Some(Synced::StateDir { .. })),
+            "{syncs:?}"
+        );
+    }
+}
+
+/// A snapshot with one write whose first sync of `fail` fails: it must
+/// fail before the checkout, so jjfsd is asked for nothing and keeps the
+/// writes, and publish nothing. Returns the error and the syncs made.
+async fn snapshot_whose_sync_fails(
+    harness: &Harness,
+    fail: crate::fs_util::SyncKind,
+) -> (crate::error::DaemonError, Vec<Synced>) {
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let before = harness.repo().op_id().clone();
+    let mut jjfsd = ScriptedJjfsd::attach(harness).await;
+    let (syncs, _hook) = record_syncs(harness, Some(fail));
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    // A snapshot that goes on asks for a checkout and waits for the answer.
+    jjfsd.expect_no_request().await;
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), snapshot)
+        .await
+        .expect("the snapshot went on to the checkout")
+        .unwrap_err();
+    assert_eq!(harness.repo().op_id(), &before, "nothing was published");
+    (err, syncs_of(&syncs))
+}
+
+/// A failed sync of the store fails the snapshot before it records the
+/// pending checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_fails_when_the_store_sync_fails() {
+    let harness = Harness::new().await;
+    let (err, syncs) =
+        snapshot_whose_sync_fails(&harness, crate::fs_util::SyncKind::Filesystem).await;
+    assert_eq!(err.reason, "INTERNAL", "{err:?}");
+    assert!(err.message.contains("injected sync failure"), "{err:?}");
+    assert_eq!(syncs, [Synced::Store { pending: false }]);
+    assert_eq!(pending_root(&harness), None);
+}
+
+/// A failed sync of the pending record's directory fails the snapshot
+/// before the checkout. The rename came first, so the new record is in
+/// place, naming objects the store sync put on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_fails_when_the_record_sync_fails() {
+    let harness = Harness::new().await;
+    let before = harness.repo().op_id().clone();
+    let (err, syncs) =
+        snapshot_whose_sync_fails(&harness, crate::fs_util::SyncKind::Directory).await;
+    assert!(
+        err.sources
+            .iter()
+            .any(|source| source.contains("injected sync failure")),
+        "{err:?}"
+    );
+    assert_eq!(
+        syncs,
+        [
+            Synced::Store { pending: false },
+            Synced::StateDir { pending: true }
+        ]
+    );
+    let pending = pending_operation(&harness).expect("the new record is in place");
+    assert_ne!(pending, before);
+}
+
+/// The local stores include the operation store and heads, and on the Git
+/// backend gix's object directory and the Git repository: each may be on
+/// another filesystem than the repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_local_stores_include_the_git_objects() {
+    let harness = Harness::new_git().await;
+    let repo = harness.repo();
+    let repo_path = harness.backing.join(".jj").join("repo");
+    let paths = super::local_store_paths(repo.store(), &repo_path);
+    for dir in ["op_store", "op_heads"] {
+        assert!(paths.contains(&repo_path.join(dir)), "{paths:?}");
+    }
+    let backend = repo
+        .store()
+        .backend_impl::<jj_lib::git_backend::GitBackend>()
+        .unwrap();
+    let git_repo = backend.git_repo();
+    assert!(
+        paths.contains(&git_repo.objects.store_ref().path().to_owned()),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&git_repo.common_dir().to_owned()),
+        "{paths:?}"
+    );
+}
+
+/// The store's filesystems are opened when the workspace loads and kept,
+/// so that a sync reports every write-back error since (uploads included):
+/// snapshots don't open them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshots_keep_the_stores_opened_at_load() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _hook = crate::fs_util::on_sync(&harness.backing, {
+        let opens = opens.clone();
+        move |kind, _| {
+            if kind == crate::fs_util::SyncKind::Open {
+                opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    });
+    for (generation, name) in [(1, "a"), (2, "b")] {
+        let entry = written(&mut jjfsd, name, b"x\n").await;
+        let snapshot = harness.snapshot();
+        answer_snapshot(&mut jjfsd, generation, vec![entry]).await;
+        answer_checkout(&mut jjfsd).await;
+        snapshot.await.unwrap();
+    }
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Stores that can't be opened at load fail only a sync: a snapshot
+/// without writes goes on, and one with writes fails before the checkout,
+/// with the open's error, and jjfsd keeps the writes. Once they can be
+/// opened, the next sync opens them, and the writes are recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stores_that_cannot_be_opened_fail_only_a_sync() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let hook = crate::fs_util::on_sync(&harness.backing, |kind, _| match kind {
+        crate::fs_util::SyncKind::Open => Err(std::io::Error::from_raw_os_error(
+            rustix::io::Errno::ACCESS.raw_os_error(),
+        )),
+        _ => Ok(()),
+    });
+    harness
+        .daemon()
+        .workspaces
+        .evict_entry(&harness.cache_entry());
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    snapshot.await.unwrap();
+    let before = harness.repo().op_id().clone();
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![entry.clone()]).await;
+    jjfsd.expect_no_request().await;
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), snapshot)
+        .await
+        .expect("the snapshot went on to the checkout")
+        .unwrap_err();
+    assert!(
+        err.message.contains("Cannot sync the repository"),
+        "{err:?}"
+    );
+    assert_eq!(harness.repo().op_id(), &before, "nothing was published");
+    assert_eq!(pending_root(&harness), None);
+    drop(hook);
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 3, vec![entry]).await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    assert!(wc_value(&harness, "a").is_some());
+}
+
+/// A snapshot without writes syncs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_without_changes_syncs_nothing() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let (syncs, _hook) = record_syncs(&harness, None);
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![]).await;
+    snapshot.await.unwrap();
+    assert_eq!(syncs_of(&syncs), []);
+}
+
+/// In jj-server the objects are on the server (the flush before the
+/// checkout): the local store is not synced.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs JJ_SERVER_BIN and JJ_SERVER_CLI_BIN (see cli/tests/test_daemon_server.rs)"]
+async fn test_server_snapshot_syncs_no_local_store() {
+    let harness = Harness::new_server().await;
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let (syncs, _hook) = record_syncs(&harness, None);
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    let syncs = syncs_of(&syncs);
+    assert!(
+        !syncs
+            .iter()
+            .any(|synced| matches!(synced, Synced::Store { .. })),
+        "{syncs:?}"
+    );
+}
