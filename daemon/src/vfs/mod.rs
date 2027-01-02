@@ -214,9 +214,13 @@ impl VfsState {
 
     /// The environment of jj-daemon's own work in VFS workspaces: the
     /// latest client's, or else jj-daemon's own (the keys a client may
-    /// forward).
+    /// forward), without the variables of a passphrase prompt
+    /// ([`jj_daemon_api::PROMPT_ENVIRONMENT`]). Any session's command may
+    /// have set it, so that work gets no session's display or terminal
+    /// type.
     fn environment(&self) -> HashMap<String, String> {
-        self.environment
+        let mut environment = self
+            .environment
             .lock()
             .expect("environment lock")
             .clone()
@@ -224,7 +228,9 @@ impl VfsState {
                 std::env::vars()
                     .filter(|(key, _)| jj_daemon_api::environment_key_allowed(key))
                     .collect()
-            })
+            });
+        environment.retain(|key, _| !jj_daemon_api::PROMPT_ENVIRONMENT.contains(&key.as_str()));
+        environment
     }
 
     /// Runs `f` with the programs it starts on this thread given
@@ -437,6 +443,16 @@ pub(crate) fn background_invocation(
     daemon: &Daemon,
     entry: &registry::Entry,
 ) -> Result<Invocation, DaemonError> {
+    invocation_with_environment(daemon, entry, daemon.vfs.environment())
+}
+
+/// [`background_invocation`] with a client's `environment` instead of the
+/// shared one.
+pub(crate) fn invocation_with_environment(
+    daemon: &Daemon,
+    entry: &registry::Entry,
+    environment: HashMap<String, String>,
+) -> Result<Invocation, DaemonError> {
     let request = jj_daemon_api::v1alpha::ResolveInvocationRequest {
         workspace: Some(jj_daemon_api::v1alpha::WorkspaceRef {
             repository_id: entry.repository_id.clone(),
@@ -447,7 +463,7 @@ pub(crate) fn background_invocation(
                 entry.client_root.as_os_str().as_bytes().to_vec(),
             )),
         }),
-        environment: daemon.vfs.environment(),
+        environment,
         ..Default::default()
     };
     crate::invocation::resolve(&request, "vfs".to_owned(), &daemon.registry_path)

@@ -22,6 +22,7 @@
 //! operation ids. jj-daemon runs in this process, so a test can stop and
 //! restart it.
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1669,6 +1670,11 @@ fn test_signing_program_gets_the_clients_environment() {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         env.add_env_var("GNUPGHOME", gnupghome.to_str().unwrap());
         env.add_env_var("SSH_AUTH_SOCK", "/run/user/agent.sock");
+        // What a passphrase prompt needs to reach the user.
+        env.add_env_var("TERM", "xterm-256color");
+        env.add_env_var("DISPLAY", ":7");
+        env.add_env_var("XAUTHORITY", "/home/u/.Xauthority");
+        env.add_env_var("WAYLAND_DISPLAY", "wayland-7");
         env.add_config(format!(
             "signing.behavior = 'own'\nsigning.backend = 'gpg'\nsigning.backends.gpg.program = {}",
             toml_edit::Value::from(program.to_str().unwrap())
@@ -1693,6 +1699,14 @@ fn test_signing_program_gets_the_clients_environment() {
         "{seen}"
     );
     assert!(keys.contains(&"GNUPGHOME"), "{seen}");
+    for variable in [
+        "TERM=xterm-256color",
+        "DISPLAY=:7",
+        "XAUTHORITY=/home/u/.Xauthority",
+        "WAYLAND_DISPLAY=wayland-7",
+    ] {
+        assert!(seen.contains(&format!("{variable}\n")), "{seen}");
+    }
     for key in &keys {
         // `sh` sets PWD, SHLVL and `_` itself.
         assert!(
@@ -2816,6 +2830,69 @@ fn test_older_jj_daemon() {
     [EOF]
     [exit status: 1]
     ");
+}
+
+/// A jj-daemon's `WorkspaceService` that records the environment of each
+/// `FetchWorkspace` request, then fails it.
+#[derive(Clone, Default)]
+struct FetchRecorder(std::sync::Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>);
+
+#[tonic::async_trait]
+impl jj_daemon_api::v1alpha::workspace_service_server::WorkspaceService for FetchRecorder {
+    async fn fetch_workspace(
+        &self,
+        request: tonic::Request<jj_daemon_api::v1alpha::FetchWorkspaceRequest>,
+    ) -> Result<tonic::Response<jj_daemon_api::v1alpha::FetchWorkspaceResponse>, tonic::Status>
+    {
+        self.0
+            .lock()
+            .unwrap()
+            .push(request.into_inner().environment);
+        Err(tonic::Status::unimplemented("stub"))
+    }
+}
+
+/// `jj workspace fetch` sends a passphrase prompt's variables (here
+/// `DISPLAY`) only to a jj-daemon that advertises `environment.prompt`.
+#[test]
+fn test_workspace_fetch_sends_prompt_variables_only_with_the_capability() {
+    use jj_daemon_api::capability;
+    use jj_daemon_api::v1alpha::invocation_service_server::InvocationServiceServer;
+    use jj_daemon_api::v1alpha::lifecycle_service_server::LifecycleServiceServer;
+    use jj_daemon_api::v1alpha::workspace_service_server::WorkspaceServiceServer;
+    let mut contract = Contract::new();
+    contract.daemon.stop();
+    contract.daemon_env.add_env_var("DISPLAY", ":7");
+    let socket = contract.daemon.socket.clone();
+    let client = contract.daemon_env.work_dir("client");
+    let cases: [(&'static [&'static str], Option<&str>); 2] = [
+        (
+            &[capability::WORKSPACE_FETCH, capability::ENVIRONMENT_PROMPT],
+            Some(":7"),
+        ),
+        (&[capability::WORKSPACE_FETCH], None),
+    ];
+    for (capabilities, display) in cases {
+        let stub = OtherVersion {
+            protocol_version: jj_daemon_api::PROTOCOL_VERSION,
+            capabilities,
+            transactions: Default::default(),
+        };
+        let fetches = FetchRecorder::default();
+        let routes = tonic::service::Routes::new(LifecycleServiceServer::new(stub.clone()))
+            .add_service(InvocationServiceServer::new(stub))
+            .add_service(WorkspaceServiceServer::new(fetches.clone()));
+        with_stub_routes(&socket, routes, || client.run_jj(["workspace", "fetch"]));
+        let fetches = fetches.0.lock().unwrap();
+        assert!(!fetches.is_empty(), "{capabilities:?}: no fetch");
+        for environment in fetches.iter() {
+            assert_eq!(
+                environment.get("DISPLAY").map(String::as_str),
+                display,
+                "{capabilities:?}"
+            );
+        }
+    }
 }
 
 /// Stock `jj new` without `-m` fills the description from

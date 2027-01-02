@@ -2031,33 +2031,57 @@ mod tests {
         assert_eq!(*script.edited.borrow(), ["first\n", "first\n"]);
     }
 
-    #[test]
-    fn test_forwarded_environment_needs_the_capability_of_gnupghome() {
-        let vars = || {
-            [
-                ("GNUPGHOME", "/g"),
-                ("SSH_AUTH_SOCK", "/s"),
-                ("CARGO_HOME", "/c"),
-            ]
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        };
-        let keys = |compatibility| {
-            let mut keys: Vec<_> = forwarded_environment(vars(), &compatibility)
-                .into_keys()
-                .collect();
-            keys.sort();
-            keys
-        };
-        // An older jj-daemon would reject GNUPGHOME: it is left out.
-        assert_eq!(
-            keys(v1alpha::CheckCompatibilityResponse::default()),
-            ["SSH_AUTH_SOCK"]
-        );
-        let newer = v1alpha::CheckCompatibilityResponse {
-            daemon_capabilities: vec![capability::ENVIRONMENT_PROGRAMS.to_owned()],
+    /// The keys of `vars` that the client forwards to a jj-daemon that
+    /// advertises `capabilities`, sorted.
+    fn forwarded_keys(vars: &[&str], capabilities: &[&str]) -> Vec<String> {
+        let compatibility = v1alpha::CheckCompatibilityResponse {
+            daemon_capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
             ..Default::default()
         };
-        assert_eq!(keys(newer), ["GNUPGHOME", "SSH_AUTH_SOCK"]);
+        let vars = vars.iter().map(|key| ((*key).to_owned(), "v".to_owned()));
+        let mut keys: Vec<_> = forwarded_environment(vars, &compatibility)
+            .into_keys()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn test_forwarded_environment_needs_the_capability_of_each_key() {
+        use capability::ENVIRONMENT_PROGRAMS;
+        use capability::ENVIRONMENT_PROMPT;
+        // Every key an older jj-daemon rejects, and the capability that
+        // says a jj-daemon takes it.
+        let gated = [
+            ("GNUPGHOME", ENVIRONMENT_PROGRAMS),
+            ("TERM", ENVIRONMENT_PROMPT),
+            ("DISPLAY", ENVIRONMENT_PROMPT),
+            ("XAUTHORITY", ENVIRONMENT_PROMPT),
+            ("WAYLAND_DISPLAY", ENVIRONMENT_PROMPT),
+            ("XDG_SESSION_TYPE", ENVIRONMENT_PROMPT),
+            ("XDG_RUNTIME_DIR", ENVIRONMENT_PROMPT),
+            ("DBUS_SESSION_BUS_ADDRESS", ENVIRONMENT_PROMPT),
+            ("QT_QPA_PLATFORM", ENVIRONMENT_PROMPT),
+        ];
+        for (key, needed) in gated {
+            // GPG_TTY and SSH_AUTH_SOCK need no capability; jj-daemon never
+            // takes CARGO_HOME.
+            let vars = [key, "GPG_TTY", "SSH_AUTH_SOCK", "CARGO_HOME"];
+            let ungated = ["GPG_TTY", "SSH_AUTH_SOCK"];
+            assert_eq!(forwarded_keys(&vars, &[]), ungated, "{key}");
+            // Deliberately a jj-daemon with only the other capability (for
+            // the prompt keys, one that advertises only
+            // `environment.programs`): it is older than `needed`.
+            let other = if needed == ENVIRONMENT_PROGRAMS {
+                ENVIRONMENT_PROMPT
+            } else {
+                ENVIRONMENT_PROGRAMS
+            };
+            assert_eq!(forwarded_keys(&vars, &[other]), ungated, "{key}");
+            let mut forwarded = vec![key, "GPG_TTY", "SSH_AUTH_SOCK"];
+            forwarded.sort_unstable();
+            assert_eq!(forwarded_keys(&vars, &[needed]), forwarded, "{key}");
+        }
     }
 
     #[test]

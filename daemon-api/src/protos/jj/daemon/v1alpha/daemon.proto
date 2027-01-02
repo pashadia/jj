@@ -379,7 +379,11 @@ message ResolveInvocationRequest {
   // (JJ_USER, JJ_EMAIL, JJ_TIMESTAMP, JJ_OP_TIMESTAMP, JJ_OP_HOSTNAME,
   // JJ_OP_USERNAME, JJ_RANDOMNESS_SEED, JJ_CONFIG, JJ_EDITOR, EDITOR, VISUAL,
   // HOME, XDG_CONFIG_HOME, PATH, SSH_AUTH_SOCK, GPG_TTY, GNUPGHOME, NO_COLOR,
-  // GIT_*); others are rejected with INVALID_ARGUMENT. Never persisted.
+  // GIT_*, and the variables of a passphrase prompt: TERM, DISPLAY, XAUTHORITY,
+  // WAYLAND_DISPLAY, XDG_SESSION_TYPE, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS,
+  // QT_QPA_PLATFORM); others are rejected with INVALID_ARGUMENT. Never persisted.
+  // Clients send GNUPGHOME only with capability "environment.programs" and the
+  // prompt variables only with "environment.prompt"; GPG_TTY needs neither.
   // It is also the whole environment of the programs the command starts
   // (e.g. gpg or ssh-keygen to sign): jj-daemon never gives them its own
   // environment, nor one command's environment to another command.
@@ -2272,7 +2276,9 @@ message FetchWorkspaceRequest {
   // The workspace to fetch.
   WorkspaceRef workspace = 1 [(google.api.field_behavior) = REQUIRED];
   // The client's environment (allowlisted names only), as in
-  // ResolveInvocationRequest: it selects the user's configuration.
+  // ResolveInvocationRequest: it selects the user's configuration and is the
+  // whole environment of the fetch's signing program. When it is empty (an
+  // older client), the fetch uses the environment of the latest command.
   map<string, string> environment = 2;
 }
 

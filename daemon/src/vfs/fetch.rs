@@ -42,6 +42,7 @@
 //! records; anything else waits for jjfsd's attach, which brings the mount
 //! to `@` by itself.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -195,13 +196,15 @@ pub(crate) struct FetchReport {
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// Fetches the VFS workspace `key`: brings its working copy to the latest
-/// head that `heads` gives. Call from a blocking thread.
+/// head that `heads` gives. Its configuration and the programs it starts
+/// use `environment`. Call from a blocking thread.
 pub(crate) fn fetch(
     daemon: &Arc<Daemon>,
     key: &WorkspaceKey,
     heads: &dyn HeadSource,
+    environment: HashMap<String, String>,
 ) -> Result<FetchReport, DaemonError> {
-    fetch_within(daemon, key, heads, LOCK_WAIT)
+    fetch_within(daemon, key, heads, LOCK_WAIT, environment)
 }
 
 /// [`fetch`], waiting at most `lock_wait` for the workspace's command lock.
@@ -210,6 +213,7 @@ pub(crate) fn fetch_within(
     key: &WorkspaceKey,
     heads: &dyn HeadSource,
     lock_wait: Duration,
+    environment: HashMap<String, String>,
 ) -> Result<FetchReport, DaemonError> {
     let mut notices = vec![];
     let mut warnings = vec![];
@@ -222,6 +226,7 @@ pub(crate) fn fetch_within(
         key,
         heads,
         lock_wait,
+        environment,
         &mut notices,
         &mut warnings,
         &mut report,
@@ -252,6 +257,7 @@ fn fetch_inner(
     key: &WorkspaceKey,
     heads: &dyn HeadSource,
     lock_wait: Duration,
+    environment: HashMap<String, String>,
     notices: &mut Vec<String>,
     warnings: &mut Vec<String>,
     report: &mut String,
@@ -265,10 +271,9 @@ fn fetch_inner(
         hints: vec!["`jj workspace fetch` works in VFS workspaces, which jjfsd mounts".to_owned()],
         ..DaemonError::precondition("VFS_NOT_SERVED", status.message())
     })?;
-    let invocation = super::background_invocation(daemon, &entry)?;
+    let invocation = super::invocation_with_environment(daemon, &entry, environment)?;
     // The programs the fetch starts (gpg or ssh-keygen to sign the commits
-    // it writes) get the latest client's environment, as its configuration
-    // does.
+    // it writes) get the same environment as its configuration.
     invocation.with_environment(|| {
         fetch_as(
             daemon,
@@ -840,7 +845,11 @@ impl api::workspace_service_server::WorkspaceService for Services {
             return Err(DaemonError::invalid("ENVIRONMENT_KEY_NOT_ALLOWED", name).into());
         }
         // As a command in a VFS workspace: jj-daemon's own work there uses
-        // the latest client's environment.
+        // the latest client's environment. The fetch's configuration and
+        // signer use the request's own as a whole (never its terminal type
+        // with another client's GPG_TTY or GNUPGHOME, which that client may
+        // store meanwhile), or the shared one for a request without one
+        // (from an older client).
         let environment = request.environment;
         let fetched = super::blocking(move || {
             // Only for a workspace this jj-daemon serves, as ResolveInvocation.
@@ -848,10 +857,15 @@ impl api::workspace_service_server::WorkspaceService for Services {
                 repository_id: key.0.clone(),
                 workspace_name: key.1.clone(),
             };
-            if super::registry_entry(&daemon, &workspace_ref).is_ok() && !environment.is_empty() {
-                daemon.vfs.set_environment(environment);
-            }
-            fetch(&daemon, &key, default_head_source()).map_err(Status::from)
+            let environment = if environment.is_empty() {
+                daemon.vfs.environment()
+            } else {
+                if super::registry_entry(&daemon, &workspace_ref).is_ok() {
+                    daemon.vfs.set_environment(environment.clone());
+                }
+                environment
+            };
+            fetch(&daemon, &key, default_head_source(), environment).map_err(Status::from)
         })
         .await?;
         Ok(Response::new(fetched.into()))

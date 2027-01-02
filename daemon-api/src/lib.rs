@@ -80,6 +80,11 @@ pub mod capability {
     /// command starts (e.g. gpg or ssh-keygen to sign), and it may hold
     /// `GNUPGHOME`, which an older jj-daemon rejects.
     pub const ENVIRONMENT_PROGRAMS: &str = "environment.programs";
+    /// The forwarded environment may hold the variables a passphrase prompt
+    /// (gpg's pinentry) needs to reach the user's terminal or display
+    /// ([`PROMPT_ENVIRONMENT`](crate::PROMPT_ENVIRONMENT)), which an older
+    /// jj-daemon rejects.
+    pub const ENVIRONMENT_PROMPT: &str = "environment.prompt";
 }
 
 /// The largest gRPC message jj and jj-daemon decode from each other: no
@@ -162,8 +167,8 @@ pub mod error_kind {
 }
 
 /// Environment variables a client may forward in `ResolveInvocation`, plus
-/// any `GIT_*`. jj-daemon rejects every other key, so a client must filter
-/// its environment to this list.
+/// [`PROMPT_ENVIRONMENT`] and any `GIT_*`. jj-daemon rejects every other key,
+/// so a client must filter its environment to these.
 pub const ALLOWED_ENVIRONMENT: &[&str] = &[
     "JJ_USER",
     "JJ_EMAIL",
@@ -185,13 +190,39 @@ pub const ALLOWED_ENVIRONMENT: &[&str] = &[
     "NO_COLOR",
 ];
 
+/// More environment variables a client may forward: those a passphrase
+/// prompt (gpg's pinentry, started by a gpg-agent that gpg starts) needs to
+/// reach the user's terminal (`TERM`), X11 or Wayland display, D-Bus session
+/// and Qt platform. That is GnuPG's own list of session variables, plus
+/// `XDG_RUNTIME_DIR`, where a Wayland display named without a path is found.
+/// A client forwards them only to a jj-daemon that advertises
+/// [`capability::ENVIRONMENT_PROMPT`]; `GPG_TTY` is not one of them and is
+/// forwarded to every jj-daemon. jj-daemon's own work in VFS workspaces
+/// never gets them.
+pub const PROMPT_ENVIRONMENT: &[&str] = &[
+    "TERM",
+    "DISPLAY",
+    "XAUTHORITY",
+    "WAYLAND_DISPLAY",
+    "XDG_SESSION_TYPE",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "QT_QPA_PLATFORM",
+];
+
 /// Whether a client may forward the environment variable `key`.
 pub fn environment_key_allowed(key: &str) -> bool {
-    ALLOWED_ENVIRONMENT.contains(&key) || key.starts_with("GIT_")
+    ALLOWED_ENVIRONMENT.contains(&key)
+        || PROMPT_ENVIRONMENT.contains(&key)
+        || key.starts_with("GIT_")
 }
 
 /// The capability jj-daemon must advertise before a client forwards the
 /// environment variable `key`, if any: an older jj-daemon rejects the key.
 pub fn environment_key_capability(key: &str) -> Option<&'static str> {
-    (key == "GNUPGHOME").then_some(capability::ENVIRONMENT_PROGRAMS)
+    match key {
+        "GNUPGHOME" => Some(capability::ENVIRONMENT_PROGRAMS),
+        _ if PROMPT_ENVIRONMENT.contains(&key) => Some(capability::ENVIRONMENT_PROMPT),
+        _ => None,
+    }
 }
