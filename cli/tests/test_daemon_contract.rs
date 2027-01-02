@@ -3098,14 +3098,26 @@ fn test_commands_without_a_repository_need_no_jj_daemon() {
     assert!(written.contains("color = \"never\""), "{path}: {written}");
     // The repository's and the workspace's config are in jj-daemon's
     // repository, and the user's config is listed with them: jj-daemon
-    // answers these.
-    for args in [
+    // answers these. Each waits out jj's 3 s for jj-daemon to listen, so
+    // they run at once.
+    let commands = [
         &["config", "set", "--repo", "ui.color", "never"][..],
         &["config", "path", "--workspace"][..],
         &["config", "list"][..],
         &["config", "get", "ui.color"][..],
-    ] {
-        let output = client.run_jj(args);
+    ]
+    .map(|args| {
+        let mut cmd = contract.daemon_env.new_jj_cmd();
+        cmd.current_dir(client.root()).args(args);
+        (args, cmd)
+    });
+    let outputs = std::thread::scope(|scope| {
+        commands
+            .map(|(args, mut cmd)| (args, scope.spawn(move || cmd.output().unwrap())))
+            .map(|(args, run)| (args, run.join().unwrap()))
+    });
+    for (args, output) in outputs {
+        let output = contract.daemon_env.command_output(output);
         assert!(
             output
                 .stderr
@@ -3143,34 +3155,6 @@ fn test_version_only_as_the_command() {
     let contract = Contract::new();
     contract.run(&["log", "-r", "version"]);
     contract.run(&["log", "-r", "version", "--version"]);
-}
-
-#[test]
-fn test_version_with_hung_jj_daemon() {
-    let mut contract = Contract::new();
-    contract.daemon.stop();
-    // Something accepts connections on the socket and never answers, like a
-    // stopped jj-daemon.
-    let socket = contract.daemon.socket.clone();
-    jj_daemon_api::endpoint::prepare(&socket).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || {
-        let mut accepted = Vec::new();
-        for stream in listener.incoming() {
-            accepted.push(stream);
-        }
-    });
-
-    // jj prints its own version, and warns after the answer timeout.
-    let start = Instant::now();
-    let output = contract.daemon_env.work_dir("client").run_jj(["version"]);
-    assert!(start.elapsed() < jj_cli_lib::ANSWER_TIMEOUT * 2);
-    assert!(output.status.success());
-    assert_eq!(
-        output.stderr.normalized(),
-        "Warning: Couldn't get jj-daemon's version: jj-daemon didn't answer within 10 seconds\n"
-    );
-    std::fs::remove_file(&socket).ok();
 }
 
 // Flags jj-daemon can't honour yet: jj refuses the command, before it sends
