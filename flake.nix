@@ -137,10 +137,19 @@
           pkgs.lib.concatStringsSep " "
           (pkgs.lib.concatMap (x: ["-C" "link-arg=${x}"]) rustLinkerFlags);
 
-        # The `RUSTFLAGS` environment variable is set in `shellHook` instead of `env`
-        # to allow the `xcrun` command above to be interpreted by the shell.
+        # The Rust flags are exported in `shellHook` instead of `env` to allow the
+        # `xcrun` command above to be interpreted by the shell. On Linux they go in
+        # `RUSTFLAGS`. On macOS they go in the host target's
+        # `CARGO_TARGET_<triple>_RUSTFLAGS` instead, so they apply only to builds
+        # for this Mac: a tool that runs the build on a Linux machine (such as
+        # cargo-offload, which forwards `RUSTFLAGS`) doesn't pass it the Mac
+        # linker's flags.
+        rustFlagsVar =
+          if pkgs.stdenv.hostPlatform.isDarwin
+          then "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS"
+          else "RUSTFLAGS";
         shellHook = ''
-          export RUSTFLAGS="-Zthreads=0 ${rustLinkFlagsString}"
+          export ${rustFlagsVar}="-Zthreads=0 ${rustLinkFlagsString}"
         '';
 
         jujutsu = self.packages.${system}.jujutsu;
