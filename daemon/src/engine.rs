@@ -84,6 +84,10 @@ pub struct WorkspaceEntry {
     pub repo_loader: RepoLoader,
     /// The workspace's name, readable without the workspace lock.
     pub workspace_name: WorkspaceNameBuf,
+    /// The filesystems of the repository's local stores, opened at load and
+    /// kept, so that a sync reports every write-back error since (see
+    /// [`crate::fs_util::Filesystems`]).
+    pub(crate) local_stores: crate::fs_util::Filesystems,
     /// Settings the `Store` and working copy froze at load time.
     fingerprint: String,
     /// What the entry was loaded from: a backing workspace re-created at the
@@ -201,6 +205,10 @@ impl WorkspaceCache {
         let entry = Arc::new(WorkspaceEntry {
             repo_loader: workspace.repo_loader().clone(),
             workspace_name: workspace.workspace_name().to_owned(),
+            local_stores: crate::fs_util::Filesystems::open(&crate::vfs::flow::local_store_paths(
+                workspace.repo_loader().store(),
+                workspace.repo_path(),
+            )),
             workspace: Mutex::new(workspace),
             fingerprint,
             identity,

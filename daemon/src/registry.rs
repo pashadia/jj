@@ -596,7 +596,12 @@ pub fn add(path: &Path, entry: &Entry) -> Result<(), RegistryError> {
         fs::create_dir_all(dir).map_err(io_error)?;
     }
     // A concurrent reader never sees a partial file.
-    crate::fs_util::write_durably(path, doc.to_string().as_bytes()).map_err(io_error)
+    crate::fs_util::write_durably(
+        path,
+        doc.to_string().as_bytes(),
+        crate::fs_util::DirSync::Warn,
+    )
+    .map_err(|err| io_error(err.into()))
 }
 
 fn path_str(path: &Path) -> Result<&str, RegistryError> {

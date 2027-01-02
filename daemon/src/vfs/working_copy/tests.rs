@@ -928,7 +928,7 @@ fn state_with_pending(store: &Arc<Store>, base: MergedTree) -> tempfile::TempDir
             writes_elsewhere: false,
         }),
     }
-    .write(dir.path())
+    .write(dir.path(), crate::fs_util::DirSync::Warn)
     .unwrap();
     dir
 }

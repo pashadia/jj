@@ -17,6 +17,8 @@
 //! the trees and the "snapshot working copy" commit and operation, check out
 //! the new tree on jjfsd (which retires what the snapshot saw), then publish.
 
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use jj_lib::backend::BackendError;
@@ -56,6 +58,7 @@ use super::working_copy::VfsWorkingCopy;
 use super::working_copy::apply_changes;
 use crate::engine;
 use crate::error::DaemonError;
+use crate::fs_util::DirSync;
 use crate::invocation::Invocation;
 use crate::publish::BeforePublishError;
 use crate::service::Daemon;
@@ -171,7 +174,7 @@ trait PendingRecord {
 
 impl PendingRecord for LockedVfsWorkingCopy {
     fn record(&mut self, pending: Pending) -> Result<(), DaemonError> {
-        self.record_pending(pending).map_err(backend)
+        self.record_pending(pending, DirSync::Warn).map_err(backend)
     }
 
     fn clear(&mut self) -> Result<(), DaemonError> {
@@ -2155,6 +2158,12 @@ fn snapshot_once(
             "The workspace has no @",
         ));
     }
+    // Opened when the workspace was loaded (see `Filesystems`).
+    let cached = match claim {
+        Some(_) => None,
+        None => Some(daemon.workspaces.get(invocation)?),
+    };
+    let local_stores = cached.as_ref().map(|cached| &cached.local_stores);
     let immutability = Immutability {
         revsets,
         key: &key,
@@ -2168,6 +2177,7 @@ fn snapshot_once(
         repo,
         &immutability,
         claim.as_ref(),
+        local_stores,
         &result,
         instance_id.as_deref(),
         dropped,
@@ -2356,6 +2366,7 @@ fn record_writes(
     head: Arc<ReadonlyRepo>,
     immutability: &Immutability<'_>,
     claim: Option<&crate::server::Claim>,
+    local_stores: Option<&crate::fs_util::Filesystems>,
     result: &jjfsd_proto::v1alpha::SnapshotResult,
     instance_id: Option<&str>,
     dropped: Option<(Operation, Commit)>,
@@ -2871,9 +2882,10 @@ fn record_writes(
             writes_elsewhere: operation_id.is_some() && !into_at,
             operation_id,
         };
-        vfs_locked(&mut locked)
-            .record_pending(pending.clone())
-            .map_err(backend)?;
+        if let Err(err) = record_pending_durably(&mut locked, pending.clone(), local_stores) {
+            recorded.leave_unpublished();
+            return Err(err);
+        }
         // Retire the entries the snapshot saw, keeping later ones on top of W
         // (see above). Once: after a refused publish, jjfsd serves W already.
         if !retired {
@@ -2993,6 +3005,59 @@ fn record_writes(
             follow: (root.to_bytes() != with_writes_root).then_some((wc_commit, with_writes_root)),
         });
     }
+}
+
+/// The paths of the local stores of the repository at `repo_path`: the
+/// repository (with the index), the operation store and operation heads
+/// (each may be another filesystem), and on the Git backend the Git objects
+/// and refs, which may be in another Git repository.
+pub(crate) fn local_store_paths(store: &Store, repo_path: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![
+        repo_path.to_owned(),
+        repo_path.join("op_store"),
+        repo_path.join("op_heads"),
+    ];
+    if let Some(backend) = store.backend_impl::<jj_lib::git_backend::GitBackend>() {
+        let git_repo = backend.git_repo();
+        paths.push(git_repo.objects.store_ref().path().to_owned());
+        paths.push(git_repo.common_dir().to_owned());
+    }
+    paths
+}
+
+fn store_sync_error(err: std::io::Error) -> DaemonError {
+    DaemonError::internal(format!("Cannot sync the repository to disk: {err}"))
+}
+
+/// Records a snapshot's pending checkout, before jjfsd retires its writes
+/// (the first attempt) or the publish (a retry). With the local stores
+/// (`local_stores`, see [`local_store_paths`]), on every attempt, first
+/// syncs their filesystems, as jj-lib and gix don't sync the files they
+/// write, and fails if the record's directory can't be synced: a power
+/// loss must not keep the record, or the checkout, and lose the objects it
+/// names. After either error the new record may be in place all the same,
+/// as the rename comes before the directory sync; it names objects on disk
+/// then. In jj-server (`None`), the flush put the objects on the server.
+///
+/// The syncs are blocking work on the snapshot's blocking thread, with no
+/// deadline: `syncfs` can't be interrupted, and a snapshot that went on
+/// without it would let jjfsd delete its copies of writes that aren't on
+/// disk yet.
+fn record_pending_durably(
+    locked: &mut LockedWorkspace<'_>,
+    pending: Pending,
+    local_stores: Option<&crate::fs_util::Filesystems>,
+) -> Result<(), DaemonError> {
+    let dir_sync = match local_stores {
+        Some(filesystems) => {
+            filesystems.sync().map_err(store_sync_error)?;
+            DirSync::Required
+        }
+        None => DirSync::Warn,
+    };
+    vfs_locked(locked)
+        .record_pending(pending, dir_sync)
+        .map_err(backend)
 }
 
 /// The commit a snapshot's writes are merged into, at head.

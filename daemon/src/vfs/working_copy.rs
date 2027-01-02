@@ -75,6 +75,7 @@ use jj_lib::working_copy::WorkingCopyStateError;
 use jjfsd_proto::v1alpha;
 use jjfsd_proto::v1alpha::changed_entry::Kind;
 
+use crate::fs_util::DirSync;
 use crate::stats::Stats;
 
 /// The working-copy type of VFS workspaces, in `.jj/working_copy/type`.
@@ -352,7 +353,7 @@ impl State {
         })
     }
 
-    fn write(&self, state_path: &Path) -> Result<(), WorkingCopyStateError> {
+    fn write(&self, state_path: &Path, dir_sync: DirSync) -> Result<(), WorkingCopyStateError> {
         let mut doc = toml_edit::DocumentMut::new();
         doc["workspace_name"] = toml_edit::value(self.workspace_name.as_str());
         doc["operation_id"] = toml_edit::value(self.operation_id.hex());
@@ -364,8 +365,16 @@ impl State {
             write_pending(&mut doc, "pending_", pending);
         }
         let path = state_path.join(STATE_FILE);
-        crate::fs_util::write_durably(&path, doc.to_string().as_bytes())
-            .map_err(|err| state_error(format!("Cannot write {}", path.display()), err))
+        crate::fs_util::write_durably(&path, doc.to_string().as_bytes(), dir_sync).map_err(|err| {
+            match err {
+                crate::fs_util::WriteError::Write(err) => {
+                    state_error(format!("Cannot write {}", path.display()), err)
+                }
+                crate::fs_util::WriteError::DirNotSynced(err) => {
+                    state_error(err.to_string(), err.source)
+                }
+            }
+        })
     }
 }
 
@@ -405,7 +414,7 @@ impl VfsWorkingCopy {
     pub(crate) fn record_pending(&self, pending: Pending) -> Result<(), WorkingCopyStateError> {
         let mut state = State::read(&self.store, &self.state_path)?;
         state.pending = Some(pending);
-        state.write(&self.state_path)
+        state.write(&self.state_path, DirSync::Warn)
     }
 
     /// Forgets a checkout that jjfsd certainly didn't apply.
@@ -414,7 +423,7 @@ impl VfsWorkingCopy {
         injected_clear_failure(&self.state_path)?;
         let mut state = State::read(&self.store, &self.state_path)?;
         state.pending = None;
-        state.write(&self.state_path)
+        state.write(&self.state_path, DirSync::Warn)
     }
 
     /// Records that jjfsd serves `tree` at `operation_id`, and makes the
@@ -433,9 +442,13 @@ impl VfsWorkingCopy {
             commit_id: None,
             pending: None,
         };
-        state.write(&state_path)?;
-        crate::fs_util::write_durably(&state_path.join("type"), VFS_WORKING_COPY_TYPE.as_bytes())
-            .map_err(|err| state_error("Cannot write the working-copy type", err))?;
+        state.write(&state_path, DirSync::Warn)?;
+        crate::fs_util::write_durably(
+            &state_path.join("type"),
+            VFS_WORKING_COPY_TYPE.as_bytes(),
+            DirSync::Warn,
+        )
+        .map_err(|err| state_error("Cannot write the working-copy type", err))?;
         Ok(Self {
             store,
             state_path,
@@ -514,9 +527,14 @@ impl LockedVfsWorkingCopy {
 
     /// Records a checkout about to be sent to jjfsd, in the state on disk;
     /// the recorded tree and operation stay the old ones until `finish`.
-    pub(crate) fn record_pending(&mut self, pending: Pending) -> Result<(), WorkingCopyStateError> {
+    /// `dir_sync` says what a failure to sync the state directory means.
+    pub(crate) fn record_pending(
+        &mut self,
+        pending: Pending,
+        dir_sync: DirSync,
+    ) -> Result<(), WorkingCopyStateError> {
         self.old_state.pending = Some(pending);
-        self.old_state.write(&self.state_path)
+        self.old_state.write(&self.state_path, dir_sync)
     }
 
     /// Forgets a checkout that jjfsd certainly didn't apply.
@@ -524,7 +542,7 @@ impl LockedVfsWorkingCopy {
         #[cfg(test)]
         injected_clear_failure(&self.state_path)?;
         self.old_state.pending = None;
-        self.old_state.write(&self.state_path)
+        self.old_state.write(&self.state_path, DirSync::Warn)
     }
 }
 
@@ -595,7 +613,7 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
             commit_id: self.commit_id,
             pending: None,
         };
-        state.write(&self.state_path)?;
+        state.write(&self.state_path, DirSync::Warn)?;
         Ok(Box::new(VfsWorkingCopy {
             store: self.store,
             state_path: self.state_path,
