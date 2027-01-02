@@ -999,8 +999,8 @@ async fn flattened_dirs(
 /// Checks that `result`, which is `base` with entries at `entry_paths`
 /// applied, lacks no path of `base` for another reason than an entry: one at
 /// or above the path, or one below it if the mount showed a file or symlink
-/// there, which a directory then replaced. A submodule isn't shown, so
-/// nobody replaced it.
+/// there, which a directory then replaced. A submodule is shown as an empty
+/// directory, not as a file or symlink, so nobody replaced it.
 ///
 /// This is a safety net: a mistake in [`apply_changes`] then refuses the
 /// snapshot, and jjfsd keeps the writes, instead of losing files without a
@@ -1017,11 +1017,11 @@ async fn check_removals(
         if values.after.is_present() {
             continue;
         }
-        let shown = !is_submodule(&values.before);
+        let not_submodule = !is_submodule(&values.before);
         let replaced = entry_paths
             .iter()
             .any(|path| path.starts_with(&change.path));
-        if !(shown && replaced) {
+        if !(not_submodule && replaced) {
             return Err(ApplyError::UnexplainedRemoval {
                 path: change.path.as_internal_file_string().to_owned(),
             });

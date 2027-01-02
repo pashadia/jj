@@ -636,7 +636,8 @@ fn test_write_below_a_directory_with_a_canceled_file_keeps_it() {
     }
 }
 
-/// A submodule isn't shown, but a conflict with one is, like the others.
+/// A conflict with a submodule is shown as a file that describes it, like
+/// the others.
 #[test]
 fn test_conflict_with_a_submodule_is_shown() {
     let (_dir, store) = stores().remove(0);
