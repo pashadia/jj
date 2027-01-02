@@ -182,9 +182,47 @@ const LOST_REASON: &str = "jjfsd has no write-ahead log: a write replied to befo
 /// For jjfsd to exit after SIGTERM: its `--shutdown-wait` (5 s at the pin),
 /// extended up to three times while a snapshot or checkout runs, and margin.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
-/// jjfsd's line on stderr when a signal finds writes no snapshot has seen
-/// (`settle_before_unmount` in `crates/jjfsd/src/main.rs` at the pin).
+/// jjfsd's line on stderr when a signal finds writes no snapshot has seen, as
+/// `settle_before_unmount` in `crates/jjfsd/src/main.rs` prints it at the pin.
 const UNSETTLED_AT_SIGNAL: &str = "that no snapshot has seen; signal again to unmount at once";
+/// The same line from `crates/jjfsd/src/settling.rs` on jj-vfs `main`, where a
+/// count follows (`… check out 3 changes; …`). Without a count it only means
+/// the count failed, and jjfsd's other waiting lines mean every write is in a
+/// snapshot.
+const UNSETTLED_AT_SIGNAL_COUNTED: &str = "for jj-daemon to snapshot and check out ";
+
+/// Whether jjfsd's `log` says a signal found writes that no snapshot has seen.
+fn unsettled_at_signal(log: &str) -> bool {
+    log.contains(UNSETTLED_AT_SIGNAL)
+        || log
+            .match_indices(UNSETTLED_AT_SIGNAL_COUNTED)
+            .any(|(at, line)| log[at + line.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Needs no stack: it checks [`unsettled_at_signal`] against the lines both
+/// jjfsd versions print.
+#[test]
+fn unsettled_at_signal_needs_unsnapshotted_writes() {
+    let wait = "jjfsd: waiting up to 5s for jj-daemon to";
+    assert!(unsettled_at_signal(&format!(
+        "jjfsd: 1 write {UNSETTLED_AT_SIGNAL}\n"
+    )));
+    assert!(unsettled_at_signal(&format!(
+        "{wait} snapshot and check out 1 change; signal again to unmount without waiting\n"
+    )));
+    assert!(unsettled_at_signal(&format!(
+        "{wait} snapshot and check out 12 changes; signal again to unmount without waiting\n"
+    )));
+    // The count failed: no proof of an unsnapshotted write.
+    assert!(!unsettled_at_signal(&format!(
+        "{wait} snapshot and check out changes; signal again to unmount without waiting\n"
+    )));
+    // Every write is in a snapshot already.
+    assert!(!unsettled_at_signal(&format!(
+        "{wait} finish recording the last snapshot; signal again to unmount without waiting\n"
+    )));
+    assert!(!unsettled_at_signal(""));
+}
 
 /// `promoted`: the ignore rule, the ignored file, and the tracked path it
 /// moves to.
@@ -774,9 +812,10 @@ fn jjfsd_sigterm_case(backend: Backend) {
         let status = stack.stop(Process::Jjfsd, SHUTDOWN_GRACE);
         let log = std::fs::read_to_string(stack.jjfsd_log()).unwrap_or_default();
         assert!(
-            log.contains(UNSETTLED_AT_SIGNAL),
-            "jjfsd's log has no line with {UNSETTLED_AT_SIGNAL:?}: it had no unsnapshotted write \
-             at the SIGTERM, so the case tests nothing"
+            unsettled_at_signal(&log),
+            "jjfsd's log has no line with {UNSETTLED_AT_SIGNAL:?} or \
+             {UNSETTLED_AT_SIGNAL_COUNTED:?} and a count: it had no unsnapshotted write at the \
+             SIGTERM, so the case tests nothing"
         );
         check!(
             status.success(),
