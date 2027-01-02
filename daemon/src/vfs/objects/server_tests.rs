@@ -126,6 +126,8 @@ struct FakeServer {
     trees: HashMap<Vec<u8>, Vec<TreeEntry>>,
     files: HashMap<Vec<u8>, Vec<u8>>,
     read_tree_calls: AtomicUsize,
+    /// Entries per `ReadTree` page; all in one page if 0.
+    page_entries: usize,
     /// (offset, max_bytes) of each `ReadFile`.
     read_file_calls: Mutex<Vec<(u64, u64)>>,
     bytes_sent: AtomicUsize,
@@ -226,10 +228,19 @@ impl BackendService for FakeServer {
             .trees
             .get(&req.tree_id)
             .ok_or_else(|| ServerStatus::not_found("no such tree"))?;
+        let start: usize = req.page_token.parse().unwrap_or(0);
+        let end = match self.page_entries {
+            0 => entries.len(),
+            n => entries.len().min(start + n),
+        };
         Ok(Response::new(ReadTreeResponse {
             tree_id: req.tree_id,
-            entries: entries.clone(),
-            next_page_token: String::new(),
+            entries: entries[start..end].to_vec(),
+            next_page_token: if end < entries.len() {
+                format!("{end:09}")
+            } else {
+                String::new()
+            },
         }))
     }
     async fn write_tree(
@@ -475,6 +486,45 @@ async fn test_stat_file_after_read_tree_reads_no_file() {
     assert_eq!(size, 10 << 20);
     assert_eq!(calls_after_second_listing, calls_after_first_listing);
     assert!(fake.read_file_calls.lock().unwrap().is_empty());
+}
+
+/// Asks `store`'s jj-server backend for the sizes of the empty tree, which
+/// needs no call, as jj-daemon's first cold `ReadTree` does for a real tree:
+/// from then on, jj-server-lib keeps the sizes of each tree it reads.
+async fn ask_for_sizes(store: &Arc<Store>) {
+    let backend = store.backend_impl::<JjServerBackend>().unwrap();
+    backend
+        .read_tree_file_sizes(jj_lib::repo_path::RepoPath::root(), store.empty_tree_id())
+        .await
+        .unwrap();
+}
+
+/// A cold `ReadTree` from jjfsd reads the tree from jj-server once, one call
+/// per page: the sizes come from the same answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_cold_read_tree_reads_each_page_once() {
+    let harness = Harness::new().await;
+    let files = wide_tree(1000);
+    let (entries, tree_id) = tree_of(&files);
+    let (store, fake) = store_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), entries)]),
+        page_entries: 400,
+        ..FakeServer::default()
+    })
+    .await;
+    ask_for_sizes(&store).await;
+
+    let entries = read_tree_uncached(harness.daemon(), &store, &tree_id).await;
+
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 3);
+    assert!(entries.iter().all(|entry| matches!(
+        &entry.kind,
+        Some(v1alpha::tree_entry::Kind::File(file)) if file.size.is_some()
+    )));
+    assert_eq!(
+        harness.daemon().stats.snapshot().backend_ops["tree_sizes"],
+        1
+    );
 }
 
 /// A content cache in `dir`, which `harness`'s jj-daemon uses from now on,
@@ -1594,7 +1644,7 @@ async fn test_asking_for_sizes_stays_within_the_lookup_budget() {
     let harness = Harness::new().await;
     let files = wide_tree(3);
     let (entries, tree_id) = tree_of(&files);
-    let (store, _fake) = store_on(FakeServer {
+    let (store, fake) = store_on(FakeServer {
         trees: HashMap::from([(tree_id.clone(), entries)]),
         read_tree_delay: std::time::Duration::from_secs(4),
         ..FakeServer::default()
@@ -1607,6 +1657,8 @@ async fn test_asking_for_sizes_stays_within_the_lookup_budget() {
             .get_tree(RepoPathBuf::root(), &TreeId::new(tree_id))
             .block_on()
             .unwrap();
+        // Nothing asked this store for sizes before, so jj-server-lib kept
+        // none from that read, and the lookup below asks jj-server.
         let start = std::time::Instant::now();
         let deadline = start + super::READ_TREE_LOOKUP_BUDGET;
         let entries = tree_entries(&daemon, &store, &tree, || {
@@ -1622,6 +1674,15 @@ async fn test_asking_for_sizes_stays_within_the_lookup_budget() {
         super::READ_TREE_LOOKUP_BUDGET
     );
     assert_eq!(entries.len(), 3);
+    assert!(
+        entries.iter().all(|entry| matches!(
+            &entry.kind,
+            Some(v1alpha::tree_entry::Kind::File(file)) if file.size.is_none()
+        )),
+        "the lookup did not run out of budget"
+    );
+    // The tree read, then the lookup that ran out of budget.
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 2);
 }
 
 /// The entries of new files with `contents`, named `f0`, `f1` and so on.
