@@ -279,6 +279,7 @@ pub(crate) fn settle_pending(
     key: &WorkspaceKey,
     served: &[u8],
     invocation: &Invocation,
+    local: Local<'_>,
     notices: &mut Vec<String>,
 ) -> Result<bool, DaemonError> {
     let repo_loader = workspace.repo_loader().clone();
@@ -286,6 +287,7 @@ pub(crate) fn settle_pending(
     // In jj-server, publishing the operation moves the workspace's record.
     let claim = crate::server::Claim::of(workspace, &invocation.settings)?;
     let immutability = settle_immutability(workspace, invocation, key)?;
+    let stores = LocalStores::of(local, workspace);
     let mut locked = workspace
         .start_working_copy_mutation()
         .block_on()
@@ -307,6 +309,7 @@ pub(crate) fn settle_pending(
                 operation_id: wc.old_operation_id(),
                 tree: wc.old_tree(),
                 commit_id: wc.old_commit_id(),
+                stores: stores.as_ref(),
             },
             notices,
         )?;
@@ -318,6 +321,7 @@ pub(crate) fn settle_pending(
             &settled,
             Some((operation_id, _)) if Some(operation_id) == applied.operation_id.as_ref()
         );
+        sync_before_forget(wc, stores.as_ref())?;
         match settled {
             Some((operation_id, commit_id)) => {
                 wc.set_tree(applied.tree.clone());
@@ -345,6 +349,7 @@ pub(crate) fn settle_pending(
         }
         // Read before the record goes: if that fails, the record stays.
         let outcome = dropped_outcome(&repo_loader, claim.is_none(), &pending)?;
+        sync_before_forget(wc, stores.as_ref())?;
         log_dropped(key, &pending);
         wc.clear_pending().map_err(backend)?;
         settle_transaction(daemon, key, &pending, outcome);
@@ -551,6 +556,7 @@ fn settle_applied_with(
                 recorded.tree,
                 recorded.commit_id,
                 applied,
+                recorded.stores,
             )?
         {
             let notice = format!(
@@ -644,11 +650,14 @@ fn settle_applied(
     )
 }
 
-/// What the working copy records: the operation, the tree, the commit.
+/// What the working copy records: the operation, the tree, the commit;
+/// and the local stores, synced before a recovery publish (None in
+/// jj-server).
 struct WcRecord<'a> {
     operation_id: &'a OperationId,
     tree: &'a MergedTree,
     commit_id: Option<&'a CommitId>,
+    stores: Option<&'a LocalStores>,
 }
 
 /// Records again, on the head, the writes of the snapshot `applied`
@@ -716,6 +725,11 @@ fn merge_after_move(
     // the snapshot's operation instead, as writing it again would fail.
     let mut last_rewrite: Option<Commit> = None;
     for _ in 0..CLAIM_ATTEMPTS {
+        // Loading the head may write a merge of divergent heads, which the
+        // early returns below hand back unsynced: sync again.
+        if let Some(stores) = recorded.stores {
+            stores.synced.set(false);
+        }
         let head = reload_head(repo_loader, name)?;
         let head_wc = store
             .get_commit(&wc_commit_of(head.view(), name)?)
@@ -879,6 +893,11 @@ fn merge_after_move(
                 merged
             }
         };
+        // With the local stores, a head never names objects that aren't on
+        // disk.
+        if let Some(stores) = recorded.stores {
+            stores.sync()?;
+        }
         let published = match claim {
             Some(claim) => claim
                 .check(written.operation())
@@ -1226,6 +1245,7 @@ fn record_lost_writes(
     wc_tree: &MergedTree,
     wc_commit_id: Option<&CommitId>,
     pending: &Pending,
+    stores: Option<&LocalStores>,
 ) -> Result<Option<(OperationId, CommitId)>, DaemonError> {
     let store = repo_loader.store();
     let (Some(pending_id), Some(wc_id)) = (&pending.commit_id, wc_commit_id) else {
@@ -1285,6 +1305,10 @@ fn record_lost_writes(
         .write("snapshot working copy")
         .block_on()
         .map_err(backend)?;
+    // A head never names objects that aren't on disk.
+    if let Some(stores) = stores {
+        stores.sync()?;
+    }
     let repo = crate::publish::publish_operation(unpublished)?;
     Ok(Some((repo.op_id().clone(), recorded(new_at.id()))))
 }
@@ -1376,6 +1400,7 @@ fn is_unpublished_snapshot(
 fn settle_on_snapshot_base(
     workspace: &mut Workspace,
     key: &WorkspaceKey,
+    stores: Option<&LocalStores>,
     served: &[u8],
     entries: Option<&[jjfsd_proto::v1alpha::ChangedEntry]>,
     instance_id: Option<&str>,
@@ -1445,6 +1470,7 @@ fn settle_on_snapshot_base(
     // still names the writes. Without entries nothing replaces it, and
     // jjfsd holds nothing of the operation: it goes now.
     if entries.is_empty() {
+        sync_before_forget(wc, stores)?;
         wc.clear_pending().map_err(backend)?;
     }
     let store = repo_loader.store();
@@ -1491,6 +1517,7 @@ fn drop_unsettled(
     workspace: &mut Workspace,
     key: &WorkspaceKey,
     invocation: &Invocation,
+    local: Local<'_>,
     served: &[u8],
     notices: &mut Vec<String>,
 ) -> Result<(), DaemonError> {
@@ -1505,14 +1532,20 @@ fn drop_unsettled(
     // A command's transaction, which the ledger may have as unresolved. Its
     // outcome is read before the record goes: if that fails, the record
     // stays.
+    let claim = crate::server::Claim::of(workspace, &invocation.settings)?;
     let outcome = match &pending {
-        Some(pending) => {
-            let local_stores = crate::server::Claim::of(workspace, &invocation.settings)?.is_none();
-            dropped_outcome(&repo_loader, local_stores, pending)?
-        }
+        Some(pending) => dropped_outcome(&repo_loader, claim.is_none(), pending)?,
         None => None,
     };
-    drop_unsettled_record(workspace, key, invocation, served, notices)?;
+    drop_unsettled_record(
+        workspace,
+        key,
+        invocation,
+        local,
+        claim.as_ref(),
+        served,
+        notices,
+    )?;
     if let Some(pending) = &pending {
         settle_transaction(daemon, key, pending, outcome);
     }
@@ -1524,17 +1557,19 @@ fn drop_unsettled_record(
     workspace: &mut Workspace,
     key: &WorkspaceKey,
     invocation: &Invocation,
+    local: Local<'_>,
+    claim: Option<&crate::server::Claim>,
     served: &[u8],
     notices: &mut Vec<String>,
 ) -> Result<(), DaemonError> {
     let repo_loader = workspace.repo_loader().clone();
     let name = workspace.workspace_name().to_owned();
-    let claim = crate::server::Claim::of(workspace, &invocation.settings)?;
     let immutability = Immutability {
         revsets: engine::Revsets::new(workspace, invocation),
         key,
         logged: std::cell::Cell::new(false),
     };
+    let stores = LocalStores::of(local, workspace);
     let mut locked = workspace
         .start_working_copy_mutation()
         .block_on()
@@ -1576,10 +1611,11 @@ fn drop_unsettled_record(
                 operation_id: wc.old_operation_id(),
                 tree: wc.old_tree(),
                 commit_id: wc.old_commit_id(),
+                stores: stores.as_ref(),
             };
             let (merged, _) = merge_after_move(
                 &repo_loader,
-                claim.as_ref(),
+                claim,
                 &name,
                 key,
                 &immutability,
@@ -1588,6 +1624,7 @@ fn drop_unsettled_record(
                 &recorded,
                 notices,
             )?;
+            sync_before_forget(wc, stores.as_ref())?;
             if let Some(served_tree) = served_tree {
                 let operation = repo_loader
                     .load_operation(&merged)
@@ -1609,10 +1646,14 @@ fn drop_unsettled_record(
             // jjfsd serves neither tree: if the store has the one it
             // serves, the working copy records it with `@` at head, as for
             // a dropped command (see [`at_head`]), so that writes made on it
-            // are merged into `@`.
-            if let Some(served_tree) = stored_tree(repo_loader.store(), served)
-                && let Some((operation_id, commit_id)) = at_head(&repo_loader, &name)?
-            {
+            // are merged into `@`. Loading the head may write and publish a
+            // merge of divergent heads: the sync comes after it.
+            let served_at_head = match stored_tree(repo_loader.store(), served) {
+                Some(served_tree) => at_head(&repo_loader, &name)?.map(|head| (served_tree, head)),
+                None => None,
+            };
+            sync_before_forget(wc, stores.as_ref())?;
+            if let Some((served_tree, (operation_id, commit_id))) = served_at_head {
                 wc.clear_pending().map_err(backend)?;
                 wc.set_tree(served_tree);
                 wc.set_commit_id(commit_id);
@@ -1720,6 +1761,7 @@ fn reconcile_attach_as(
     }
     let cached = daemon.workspaces.get(invocation)?;
     let mut workspace = daemon.workspaces.lock(&cached)?;
+    let local = local_entry(&cached, &workspace);
     // No command to tell: the next one gets the notices.
     let mut notices = vec![];
     let mut settled = settle_pending(
@@ -1728,15 +1770,18 @@ fn reconcile_attach_as(
         &workspace_key,
         root,
         invocation,
+        local,
         &mut notices,
     );
     // A pending snapshot whose base jjfsd serves stays for the snapshot
     // that follows the attach (see [`settle_on_snapshot_base`]).
     let mut left = false;
     if matches!(settled, Ok(false)) {
+        let stores = LocalStores::of(local, &workspace);
         settled = match settle_on_snapshot_base(
             &mut workspace,
             &workspace_key,
+            stores.as_ref(),
             root,
             None,
             Some(instance_id),
@@ -1750,6 +1795,7 @@ fn reconcile_attach_as(
                 &mut workspace,
                 &workspace_key,
                 invocation,
+                local,
                 root,
                 &mut notices,
             )
@@ -2085,6 +2131,11 @@ fn snapshot_once(
     daemon.vfs.snapshot_started(&key);
     // With the instance id of the jjfsd that answered.
     let (result, instance_id) = control::snapshot(daemon, &key).map_err(control_error)?;
+    // In jj-server, publishing the writes moves the workspace's record.
+    let claim = crate::server::Claim::of(workspace, &invocation.settings)?;
+    // Once for the whole snapshot (see `Local`).
+    let cached = daemon.workspaces.get(invocation)?;
+    let local = local_entry(&cached, workspace);
     // A checkout whose answer was lost, or whose record a failure left:
     // the base tells whether jjfsd applied it; on the tree a pending
     // snapshot's writes were made on, the entries do.
@@ -2095,11 +2146,14 @@ fn snapshot_once(
         &key,
         &result.base_root_tree_id,
         invocation,
+        local,
         notices,
     )? {
+        let stores = LocalStores::of(local, workspace);
         match settle_on_snapshot_base(
             workspace,
             &key,
+            stores.as_ref(),
             &result.base_root_tree_id,
             Some(&result.entries),
             instance_id.as_deref(),
@@ -2110,6 +2164,7 @@ fn snapshot_once(
                 workspace,
                 &key,
                 invocation,
+                local,
                 &result.base_root_tree_id,
                 notices,
             )?,
@@ -2127,8 +2182,7 @@ fn snapshot_once(
     } else {
         Some(engine::Revsets::new(workspace, invocation))
     };
-    // In jj-server, publishing the writes moves the workspace's record.
-    let claim = crate::server::Claim::of(workspace, &invocation.settings)?;
+    let local_stores = LocalStores::of(local, workspace);
     let locked = workspace
         .start_working_copy_mutation()
         .block_on()
@@ -2158,12 +2212,6 @@ fn snapshot_once(
             "The workspace has no @",
         ));
     }
-    // Opened when the workspace was loaded (see `Filesystems`).
-    let cached = match claim {
-        Some(_) => None,
-        None => Some(daemon.workspaces.get(invocation)?),
-    };
-    let local_stores = cached.as_ref().map(|cached| &cached.local_stores);
     let immutability = Immutability {
         revsets,
         key: &key,
@@ -2177,7 +2225,7 @@ fn snapshot_once(
         repo,
         &immutability,
         claim.as_ref(),
-        local_stores,
+        local_stores.as_ref(),
         &result,
         instance_id.as_deref(),
         dropped,
@@ -2366,7 +2414,7 @@ fn record_writes(
     head: Arc<ReadonlyRepo>,
     immutability: &Immutability<'_>,
     claim: Option<&crate::server::Claim>,
-    local_stores: Option<&crate::fs_util::Filesystems>,
+    local_stores: Option<&LocalStores>,
     result: &jjfsd_proto::v1alpha::SnapshotResult,
     instance_id: Option<&str>,
     dropped: Option<(Operation, Commit)>,
@@ -2987,6 +3035,7 @@ fn record_writes(
             Err(err) => return Err(err),
         };
         let wc = vfs_locked(&mut locked);
+        sync_before_forget(wc, local_stores)?;
         wc.set_tree(with_writes);
         wc.set_commit_id(Some(wc_id.clone()));
         locked
@@ -3004,6 +3053,59 @@ fn record_writes(
             notice,
             follow: (root.to_bytes() != with_writes_root).then_some((wc_commit, with_writes_root)),
         });
+    }
+}
+
+/// The local stores of a repository, which jj-lib and gix write without
+/// syncing them.
+/// The workspace's cached entry when its stores are local, None in
+/// jj-server. Taken once per snapshot or attach and passed down, so that
+/// every sync in it goes through the same handles, even if a settings
+/// change reloads the entry meanwhile.
+type Local<'a> = Option<&'a Arc<crate::engine::WorkspaceEntry>>;
+
+/// `cached`, if `workspace`'s stores are local: the same check as the
+/// working copy's gate ([`crate::vfs::working_copy::syncs_locally`]).
+fn local_entry<'a>(
+    cached: &'a Arc<crate::engine::WorkspaceEntry>,
+    workspace: &Workspace,
+) -> Local<'a> {
+    crate::vfs::working_copy::syncs_locally(workspace.repo_loader().store()).then_some(cached)
+}
+
+struct LocalStores {
+    /// The workspace's cached entry, whose store filesystems were opened
+    /// when it loaded (see [`crate::engine::WorkspaceEntry::local_stores`]).
+    cached: Arc<crate::engine::WorkspaceEntry>,
+    /// The operation heads directory, whose entries a publish adds and
+    /// removes.
+    heads: PathBuf,
+    /// Whether [`Self::sync`] ran. The holder writes nothing to the stores
+    /// after its last sync but a publish, which [`sync_before_forget`]
+    /// then makes durable with the heads directory alone; a holder that
+    /// writes again after a sync (see [`merge_after_move`]) resets it.
+    synced: std::cell::Cell<bool>,
+}
+
+impl LocalStores {
+    /// The local stores of `workspace`'s repository, with a fresh
+    /// [`Self::synced`]; None in jj-server (`local`).
+    fn of(local: Local<'_>, workspace: &Workspace) -> Option<Self> {
+        local.map(|cached| Self {
+            cached: cached.clone(),
+            heads: workspace.repo_path().join("op_heads").join("heads"),
+            synced: std::cell::Cell::new(false),
+        })
+    }
+
+    /// Syncs the stores' filesystems. Blocking work on the caller's
+    /// blocking thread, with no deadline: `syncfs` can't be interrupted,
+    /// and going on without it would let a record of the mount's writes go,
+    /// or jjfsd delete its copies of them, while they aren't on disk yet.
+    fn sync(&self) -> Result<(), DaemonError> {
+        self.cached.local_stores.sync().map_err(store_sync_error)?;
+        self.synced.set(true);
+        Ok(())
     }
 }
 
@@ -3031,33 +3133,63 @@ fn store_sync_error(err: std::io::Error) -> DaemonError {
 
 /// Records a snapshot's pending checkout, before jjfsd retires its writes
 /// (the first attempt) or the publish (a retry). With the local stores
-/// (`local_stores`, see [`local_store_paths`]), on every attempt, first
-/// syncs their filesystems, as jj-lib and gix don't sync the files they
-/// write, and fails if the record's directory can't be synced: a power
-/// loss must not keep the record, or the checkout, and lose the objects it
-/// names. After either error the new record may be in place all the same,
-/// as the rename comes before the directory sync; it names objects on disk
-/// then. In jj-server (`None`), the flush put the objects on the server.
-///
-/// The syncs are blocking work on the snapshot's blocking thread, with no
-/// deadline: `syncfs` can't be interrupted, and a snapshot that went on
-/// without it would let jjfsd delete its copies of writes that aren't on
-/// disk yet.
+/// (`local_stores`), on every attempt, first syncs them, and fails if the
+/// record's directory can't be synced: a power loss must not keep the
+/// record, or the checkout, and lose the objects it names. After either
+/// error the new record may be in place all the same, as the rename comes
+/// before the directory sync; it names objects on disk then. In jj-server
+/// (`None`), the flush put the objects on the server. The record replaces
+/// the last attempt's, or a superseded snapshot's (see
+/// [`settle_on_snapshot_base`]), whose writes this one holds, on disk now.
 fn record_pending_durably(
     locked: &mut LockedWorkspace<'_>,
     pending: Pending,
-    local_stores: Option<&crate::fs_util::Filesystems>,
+    local_stores: Option<&LocalStores>,
 ) -> Result<(), DaemonError> {
+    let wc = vfs_locked(locked);
     let dir_sync = match local_stores {
-        Some(filesystems) => {
-            filesystems.sync().map_err(store_sync_error)?;
+        Some(stores) => {
+            stores.sync()?;
+            // It replaces only a record of an unpublished operation (the
+            // last attempt's, or a superseded snapshot's): there is no head
+            // to sync.
+            wc.mark_pending_synced();
             DirSync::Required
         }
         None => DirSync::Warn,
     };
-    vfs_locked(locked)
-        .record_pending(pending, dir_sync)
-        .map_err(backend)
+    wc.record_pending(pending, dir_sync).map_err(backend)
+}
+
+/// Makes the working copy's pending record safe to forget, and tells its
+/// gate so (see [`LockedVfsWorkingCopy::mark_pending_synced`]). For a record
+/// of the mount's writes ([`Pending::needs_sync`]) with the local stores:
+/// syncs them, unless the caller synced them since its last write but a
+/// publish ([`LocalStores::synced`]), then the operation heads directory,
+/// so that the publish survives a power loss once the record is gone.
+/// Nothing to sync for another record, nor in jj-server (`stores` None),
+/// where the server holds the operation and the gate is off. On an error
+/// the record stays, and the next snapshot or attach settles it again.
+fn sync_before_forget(
+    wc: &mut LockedVfsWorkingCopy,
+    stores: Option<&LocalStores>,
+) -> Result<(), DaemonError> {
+    if let Some(stores) = stores
+        && wc.pending().is_some_and(Pending::needs_sync)
+    {
+        if !stores.synced.get() {
+            stores.sync()?;
+        }
+        crate::fs_util::sync_dir(&stores.heads).map_err(|err| {
+            DaemonError::internal(format!(
+                "Cannot sync the operation heads to disk: {err}. The record of the mount's writes \
+                 stays, and the next snapshot or attach settles it"
+            ))
+        })?;
+    }
+    // A no-op for the gate in jj-server (`stores` None).
+    wc.mark_pending_synced();
+    Ok(())
 }
 
 /// The commit a snapshot's writes are merged into, at head.

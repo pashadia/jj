@@ -1012,3 +1012,118 @@ fn test_malformed_pending_base_tree_is_an_error() {
         );
     }
 }
+
+/// The locked working copy of the state in `dir`, with its pending record
+/// changed by `edit`.
+fn locked_with_pending(
+    store: &Arc<Store>,
+    dir: &tempfile::TempDir,
+    edit: impl FnOnce(&mut super::Pending),
+) -> super::LockedVfsWorkingCopy {
+    let mut state = super::State::read(store, dir.path()).unwrap();
+    edit(state.pending.as_mut().unwrap());
+    state
+        .write(dir.path(), crate::fs_util::DirSync::Warn)
+        .unwrap();
+    super::LockedVfsWorkingCopy {
+        store: store.clone(),
+        state_path: dir.path().to_owned(),
+        workspace_name: state.workspace_name.clone(),
+        tree: state.tree.clone(),
+        commit_id: state.commit_id.clone(),
+        old_state: state,
+        pending_synced: false,
+        syncs_locally: true,
+    }
+}
+
+/// Whether the state file in `dir` holds a pending record.
+fn has_pending(store: &Arc<Store>, dir: &tempfile::TempDir) -> bool {
+    super::State::read(store, dir.path())
+        .unwrap()
+        .pending
+        .is_some()
+}
+
+/// A record of the mount's writes (a snapshot's, or one without a kind) is
+/// neither forgotten nor replaced, locked or not, until
+/// `mark_pending_synced`; then it is.
+#[test]
+fn test_unsynced_record_of_the_writes_stays() {
+    use jj_lib::working_copy::LockedWorkingCopy as _;
+    let (_store_dir, store) = stores().pop().unwrap();
+    for kind in [super::PendingKind::Snapshot, super::PendingKind::Unrecorded] {
+        let dir = state_with_pending(&store, write_tree(&store, &[]));
+        let mut locked = locked_with_pending(&store, &dir, |pending| pending.kind = kind);
+        let other = locked.pending().unwrap().clone();
+        locked.clear_pending().unwrap_err();
+        locked
+            .record_pending(other.clone(), crate::fs_util::DirSync::Warn)
+            .unwrap_err();
+        let unlocked = super::VfsWorkingCopy {
+            store: store.clone(),
+            state_path: dir.path().to_owned(),
+            state: super::State::read(&store, dir.path()).unwrap(),
+        };
+        unlocked.clear_pending().unwrap_err();
+        unlocked.record_pending(other).unwrap_err();
+        let op = locked.old_state.operation_id.clone();
+        assert!(Box::new(locked).finish(op.clone()).block_on().is_err());
+        assert!(has_pending(&store, &dir), "{kind:?}");
+
+        let mut locked = locked_with_pending(&store, &dir, |_| {});
+        locked.mark_pending_synced();
+        Box::new(locked).finish(op).block_on().unwrap();
+        assert!(!has_pending(&store, &dir), "{kind:?}");
+    }
+}
+
+/// A command's record, and one without an operation, hold none of the
+/// mount's writes: they go without a sync.
+#[test]
+fn test_records_without_the_writes_go_without_a_sync() {
+    let (_store_dir, store) = stores().pop().unwrap();
+    let edits: [fn(&mut super::Pending); 2] = [
+        |pending| pending.kind = super::PendingKind::Command,
+        |pending| pending.operation_id = None,
+    ];
+    for edit in edits {
+        let dir = state_with_pending(&store, write_tree(&store, &[]));
+        let mut locked = locked_with_pending(&store, &dir, edit);
+        locked.clear_pending().unwrap();
+        assert!(!has_pending(&store, &dir));
+    }
+}
+
+/// A new record needs its own sync: the mark for the record it replaced
+/// doesn't let it go.
+#[test]
+fn test_a_new_record_needs_its_own_sync() {
+    let (_store_dir, store) = stores().pop().unwrap();
+    let dir = state_with_pending(&store, write_tree(&store, &[]));
+    let mut locked = locked_with_pending(&store, &dir, |_| {});
+    let mut next = locked.pending().unwrap().clone();
+    next.operation_id = Some(jj_lib::op_store::OperationId::new(vec![2; 64]));
+    locked.mark_pending_synced();
+    locked
+        .record_pending(next, crate::fs_util::DirSync::Warn)
+        .unwrap();
+    locked.clear_pending().unwrap_err();
+    assert!(has_pending(&store, &dir));
+}
+
+/// In jj-server the gate doesn't apply: the flush before the checkout put
+/// the operation on the server, and nothing is synced locally.
+#[test]
+fn test_records_in_jj_server_go_without_a_sync() {
+    let (_store_dir, store) = stores().pop().unwrap();
+    let dir = state_with_pending(&store, write_tree(&store, &[]));
+    let mut locked = locked_with_pending(&store, &dir, |_| {});
+    locked.syncs_locally = false;
+    let next = locked.pending().unwrap().clone();
+    locked
+        .record_pending(next, crate::fs_util::DirSync::Warn)
+        .unwrap();
+    locked.clear_pending().unwrap();
+    assert!(!has_pending(&store, &dir));
+}

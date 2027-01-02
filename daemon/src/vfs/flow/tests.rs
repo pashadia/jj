@@ -2121,7 +2121,7 @@ async fn test_applied_checkout_whose_publish_fails_is_never_superseded() {
     let ToJjfsd::CheckoutRequest(request) = jjfsd.next_request().await else {
         panic!("expected a checkout request");
     };
-    let heads = harness.backing.join(".jj/repo/op_heads/heads");
+    let heads = heads_dir(&harness);
     // Writable again however the test ends, a failed assertion included.
     struct Writable<'a>(&'a std::path::Path);
     impl Drop for Writable<'_> {
@@ -5391,7 +5391,7 @@ async fn test_unpublished_snapshot_is_kept_until_it_can_be_published() {
     let head = harness.repo().op_id().clone();
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let (snapshot, request) = snapshot_until_checkout(&harness, &mut jjfsd).await;
-    let heads = harness.backing.join(".jj/repo/op_heads/heads");
+    let heads = heads_dir(&harness);
     assert!(heads.is_dir(), "{}", heads.display());
     std::fs::set_permissions(&heads, std::fs::Permissions::from_mode(0o555)).unwrap();
     if std::fs::write(heads.join("probe"), "").is_ok() {
@@ -5480,9 +5480,11 @@ async fn test_settle_of_a_lost_snapshot_records_its_writes_again() {
     );
     // jjfsd applied that checkout.
     jjfsd.root = root_of(&with_writes);
+    let (syncs, _hook) = record_syncs(&harness, None);
     let snapshot = harness.snapshot_reporting();
     answer_snapshot(&mut jjfsd, 2, vec![]).await;
     let (_, notices) = snapshot.await.unwrap();
+    assert_synced_before_the_publish(&harness, &syncs);
     assert_eq!(harness.wc_files(), ["a", "x"], "the writes are in @");
     assert_eq!(
         harness.repo().operation().metadata().description,
@@ -7176,6 +7178,7 @@ async fn settle_published_snapshot_with_faulty_op_heads(
                 operation_id: &before,
                 tree: &base_tree,
                 commit_id: Some(base.id()),
+                stores: None,
             },
             &mut vec![],
         )
@@ -9994,7 +9997,7 @@ async fn test_second_edit_after_two_publish_failures_keeps_the_first() {
     harness.unique_head();
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let head = harness.repo().op_id().clone();
-    let heads = harness.backing.join(".jj/repo/op_heads/heads");
+    let heads = heads_dir(&harness);
     // Writable again however the test ends, a failed assertion included.
     struct Writable<'a>(&'a std::path::Path);
     impl Drop for Writable<'_> {
@@ -10101,7 +10104,8 @@ async fn test_head_reloads_count_their_load_and_merge() {
     };
     let other = jj_lib::ref_name::WorkspaceNameBuf::from("other");
     let (recorded, counted) = thread_heads_of(|| {
-        super::record_lost_writes(&loader, &other, &wc.tree(), Some(wc.id()), &pending).unwrap()
+        super::record_lost_writes(&loader, &other, &wc.tree(), Some(wc.id()), &pending, None)
+            .unwrap()
     });
     assert_eq!(recorded, None);
     assert_eq!(counted, (1, 1));
@@ -10166,24 +10170,48 @@ enum Synced {
     Store { pending: bool },
     /// The directory sync after a write of the VFS state file.
     StateDir { pending: bool },
+    /// The directory sync of the operation heads.
+    Heads { pending: bool },
 }
 
-/// The syncs under the backing workspace (see [`Synced`]), recorded while
-/// the guard lives.
-type SyncLog = std::sync::Arc<std::sync::Mutex<Vec<Synced>>>;
+/// Which sync [`record_syncs`] fails, once.
+type FailSync = fn(&Synced) -> bool;
 
-/// Records the syncs under the backing workspace, failing the first one of
-/// `fail`, if any, until the guard is dropped.
+fn is_store(synced: &Synced) -> bool {
+    matches!(synced, Synced::Store { .. })
+}
+
+fn is_state_dir(synced: &Synced) -> bool {
+    matches!(synced, Synced::StateDir { .. })
+}
+
+fn is_heads(synced: &Synced) -> bool {
+    matches!(synced, Synced::Heads { .. })
+}
+
+/// What [`record_syncs`] records while its guard lives: the syncs under the
+/// backing workspace (see [`Synced`]), and the operation heads (their ids,
+/// in hex) at each store sync and at each heads sync.
+#[derive(Default)]
+struct SyncLog {
+    syncs: std::sync::Mutex<Vec<Synced>>,
+    heads_at_store: std::sync::Mutex<Vec<Vec<String>>>,
+    heads_at_heads: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+/// Records the syncs under the backing workspace, failing the first one
+/// `fail` matches, if any, until the guard is dropped.
 fn record_syncs(
     harness: &Harness,
-    fail: Option<crate::fs_util::SyncKind>,
-) -> (SyncLog, crate::fs_util::SyncHookGuard) {
+    fail: Option<FailSync>,
+) -> (std::sync::Arc<SyncLog>, crate::fs_util::SyncHookGuard) {
     use crate::fs_util::SyncKind;
-    let syncs = SyncLog::default();
+    let log = std::sync::Arc::new(SyncLog::default());
     let state_dir = harness.backing.join(".jj").join("working_copy");
+    let heads_dir = heads_dir(harness);
     let mut fail = fail;
     let guard = crate::fs_util::on_sync(&harness.backing, {
-        let syncs = syncs.clone();
+        let log = log.clone();
         move |kind, path| {
             if kind == SyncKind::Open {
                 return Ok(());
@@ -10191,25 +10219,92 @@ fn record_syncs(
             let pending = std::fs::read_to_string(state_dir.join("vfs_state.toml"))
                 .unwrap()
                 .contains("pending_");
+            let heads = || {
+                std::fs::read_dir(&heads_dir)
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            };
             let synced = match kind {
-                SyncKind::Filesystem => Synced::Store { pending },
+                SyncKind::Filesystem => {
+                    log.heads_at_store.lock().unwrap().push(heads());
+                    Synced::Store { pending }
+                }
                 SyncKind::Directory if path == state_dir => Synced::StateDir { pending },
+                SyncKind::Directory if path == heads_dir => {
+                    log.heads_at_heads.lock().unwrap().push(heads());
+                    Synced::Heads { pending }
+                }
                 SyncKind::Directory | SyncKind::Open => return Ok(()),
             };
-            syncs.lock().unwrap().push(synced);
-            if fail == Some(kind) {
+            log.syncs.lock().unwrap().push(synced);
+            if fail.is_some_and(|fail| fail(&synced)) {
                 fail = None;
                 return Err(std::io::Error::other("injected sync failure"));
             }
             Ok(())
         }
     });
-    (syncs, guard)
+    (log, guard)
 }
 
 /// The syncs recorded so far.
-fn syncs_of(syncs: &SyncLog) -> Vec<Synced> {
-    syncs.lock().unwrap().clone()
+fn syncs_of(log: &SyncLog) -> Vec<Synced> {
+    log.syncs.lock().unwrap().clone()
+}
+
+/// The backing repository's operation heads directory.
+fn heads_dir(harness: &Harness) -> std::path::PathBuf {
+    harness
+        .backing
+        .join(".jj")
+        .join("repo")
+        .join("op_heads")
+        .join("heads")
+}
+
+/// Asserts that the store, then the heads, were synced while the record
+/// was there, that the record is gone, and that the head is `operation`.
+fn assert_synced_then_forgot(
+    harness: &Harness,
+    log: &SyncLog,
+    operation: &jj_lib::op_store::OperationId,
+) {
+    assert_eq!(
+        syncs_of(log)[..2],
+        [
+            Synced::Store { pending: true },
+            Synced::Heads { pending: true }
+        ]
+    );
+    assert_eq!(pending_root(harness), None);
+    assert_eq!(harness.repo().op_id(), operation);
+    assert_head_was_synced(harness, log);
+}
+
+/// Asserts that the head now was a head at the last heads sync.
+fn assert_head_was_synced(harness: &Harness, log: &SyncLog) {
+    let head = harness.repo().op_id().hex();
+    let heads = log.heads_at_heads.lock().unwrap().clone();
+    assert!(
+        heads.last().is_some_and(|last| last.contains(&head)),
+        "{head} {heads:?}"
+    );
+}
+
+/// Asserts that a recovery publish synced the store before its operation
+/// (the head now) was a head, and the heads while the record was there.
+fn assert_synced_before_the_publish(harness: &Harness, log: &SyncLog) {
+    let head = harness.repo().op_id().hex();
+    let heads = log.heads_at_store.lock().unwrap().clone();
+    assert!(!heads.is_empty() && !heads[0].contains(&head), "{heads:?}");
+    assert!(
+        syncs_of(log).contains(&Synced::Heads { pending: true }),
+        "{:?}",
+        syncs_of(log)
+    );
+    assert_head_was_synced(harness, log);
 }
 
 /// With the local stores, a snapshot with writes syncs the store (one
@@ -10287,7 +10382,7 @@ async fn test_snapshot_syncs_the_store_in_every_attempt() {
 /// writes, and publish nothing. Returns the error and the syncs made.
 async fn snapshot_whose_sync_fails(
     harness: &Harness,
-    fail: crate::fs_util::SyncKind,
+    fail: FailSync,
 ) -> (crate::error::DaemonError, Vec<Synced>) {
     harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
     let before = harness.repo().op_id().clone();
@@ -10311,8 +10406,7 @@ async fn snapshot_whose_sync_fails(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_snapshot_fails_when_the_store_sync_fails() {
     let harness = Harness::new().await;
-    let (err, syncs) =
-        snapshot_whose_sync_fails(&harness, crate::fs_util::SyncKind::Filesystem).await;
+    let (err, syncs) = snapshot_whose_sync_fails(&harness, is_store).await;
     assert_eq!(err.reason, "INTERNAL", "{err:?}");
     assert!(err.message.contains("injected sync failure"), "{err:?}");
     assert_eq!(syncs, [Synced::Store { pending: false }]);
@@ -10326,8 +10420,7 @@ async fn test_snapshot_fails_when_the_store_sync_fails() {
 async fn test_snapshot_fails_when_the_record_sync_fails() {
     let harness = Harness::new().await;
     let before = harness.repo().op_id().clone();
-    let (err, syncs) =
-        snapshot_whose_sync_fails(&harness, crate::fs_util::SyncKind::Directory).await;
+    let (err, syncs) = snapshot_whose_sync_fails(&harness, is_state_dir).await;
     assert!(
         err.sources
             .iter()
@@ -10479,4 +10572,281 @@ async fn test_server_snapshot_syncs_no_local_store() {
             .any(|synced| matches!(synced, Synced::Store { .. })),
         "{syncs:?}"
     );
+}
+
+/// After the publish and before the record goes, a snapshot with a write
+/// syncs the operation heads directory (the store's filesystems were synced
+/// before the record was written): a power loss then keeps the operation as
+/// a head.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_syncs_the_heads_before_the_record_goes() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let (syncs, _hook) = record_syncs(&harness, None);
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+
+    assert_eq!(
+        syncs_of(&syncs)[..3],
+        [
+            Synced::Store { pending: false },
+            Synced::StateDir { pending: true },
+            Synced::Heads { pending: true }
+        ]
+    );
+    assert_eq!(pending_root(&harness), None);
+}
+
+/// A snapshot with one write whose heads sync fails: it errs after its
+/// publish, saying its record stays, and it does, naming
+/// its operation, which is the head. Returns jjfsd, the root it served
+/// before, and the operation.
+async fn snapshot_whose_heads_sync_fails(
+    harness: &Harness,
+) -> (ScriptedJjfsd, Vec<u8>, jj_lib::op_store::OperationId) {
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(harness).await;
+    let old_root = jjfsd.root.clone();
+    let (_syncs, _hook) = record_syncs(harness, Some(is_heads));
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    answer_checkout(&mut jjfsd).await;
+    let err = snapshot.await.unwrap_err();
+    assert!(err.message.contains("writes stays"), "{err:?}");
+    let pending = pending_operation(harness).expect("the record stays");
+    assert_eq!(
+        harness.repo().op_id(),
+        &pending,
+        "the operation is the head"
+    );
+    (jjfsd, old_root, pending)
+}
+
+/// After a failed heads sync, the next snapshot syncs the store and the
+/// heads before it forgets the record, and publishes nothing again.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_snapshot_after_a_failed_heads_sync_syncs_before_the_record_goes() {
+    let harness = Harness::new().await;
+    let (mut jjfsd, _, operation) = snapshot_whose_heads_sync_fails(&harness).await;
+    let (syncs, _hook) = record_syncs(&harness, None);
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![]).await;
+    snapshot.await.unwrap();
+    assert_synced_then_forgot(&harness, &syncs, &operation);
+}
+
+/// After a failed heads sync, jjfsd attaches on the working copy's old tree
+/// (as after a restart that lost the checkout), or on a third tree: the
+/// attach drops the published record, after the store and heads syncs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_attach_elsewhere_syncs_before_a_published_record_goes() {
+    for third in [false, true] {
+        let harness = Harness::new().await;
+        let (jjfsd, old_root, operation) = snapshot_whose_heads_sync_fails(&harness).await;
+        drop(jjfsd);
+        let root = if third {
+            let store = harness.repo().store().clone();
+            root_of(&crate::vfs::testutil::write_tree(
+                &store,
+                &[("z", Content::File(b"z\n"))],
+            ))
+        } else {
+            old_root
+        };
+        let (syncs, _hook) = record_syncs(&harness, None);
+        let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, root).await.unwrap();
+        assert_synced_then_forgot(&harness, &syncs, &operation);
+    }
+}
+
+/// When jjfsd serves a third tree and the heads have diverged, loading the
+/// head writes and publishes their merge: the store sync before the record
+/// goes comes after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_attach_elsewhere_syncs_after_a_merge_of_divergent_heads() {
+    let harness = Harness::new().await;
+    let (jjfsd, _, operation) = snapshot_whose_heads_sync_fails(&harness).await;
+    drop(jjfsd);
+    let repo = harness.repo();
+    let loader = repo.loader().clone();
+    let parent = loader
+        .load_operation(&repo.operation().parent_ids()[0])
+        .block_on()
+        .unwrap();
+    let other = loader
+        .load_at(&parent)
+        .block_on()
+        .unwrap()
+        .start_transaction()
+        .write("another head")
+        .block_on()
+        .unwrap()
+        .leave_unpublished();
+    std::fs::write(heads_dir(&harness).join(other.op_id().hex()), b"").unwrap();
+    let root = root_of(&crate::vfs::testutil::write_tree(
+        repo.store(),
+        &[("z", Content::File(b"z\n"))],
+    ));
+    let (syncs, _hook) = record_syncs(&harness, None);
+    let _jjfsd = ScriptedJjfsd::try_attach_at(&harness, root).await.unwrap();
+    let head = harness.repo();
+    assert!(
+        head.operation().parent_ids().contains(&operation),
+        "the head merges the divergent heads"
+    );
+    assert_eq!(pending_root(&harness), None);
+    let heads = syncs.heads_at_store.lock().unwrap().clone();
+    assert!(
+        heads
+            .last()
+            .is_some_and(|last| last.contains(&head.op_id().hex())),
+        "{heads:?}"
+    );
+}
+
+/// A settle that merges an unpublished snapshot with a moved head syncs the
+/// store before the merged operation becomes a head, then the heads
+/// directory before the record goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_settle_by_a_merge_syncs_before_the_publish() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    pending_snapshot(
+        &harness,
+        &mut jjfsd,
+        &[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))],
+        false,
+    );
+    move_at_in(&harness.backing, Elsewhere::Local, MoveAt::New);
+    let (syncs, _hook) = record_syncs(&harness, None);
+    snapshot_with_later_writes(&harness, &mut jjfsd, 1, vec![], false, None).await;
+    assert_synced_before_the_publish(&harness, &syncs);
+    assert_eq!(pending_root(&harness), None);
+}
+
+/// A failed store sync before a recovery publish publishes nothing and
+/// keeps the record; the next snapshot merges the writes once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failed_store_sync_before_a_recovery_publish_keeps_the_record() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("a", Content::File(b"a\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let written = pending_snapshot(
+        &harness,
+        &mut jjfsd,
+        &[("a", Content::File(b"a\n")), ("b", Content::File(b"b\n"))],
+        false,
+    );
+    move_at_in(&harness.backing, Elsewhere::Local, MoveAt::New);
+    let moved = harness.repo().op_id().clone();
+    {
+        let (_syncs, _hook) = record_syncs(&harness, Some(is_store));
+        let snapshot = harness.snapshot();
+        answer_snapshot(&mut jjfsd, 1, vec![]).await;
+        let err = snapshot.await.unwrap_err();
+        assert!(err.message.contains("injected sync failure"), "{err:?}");
+    }
+    assert_eq!(harness.repo().op_id(), &moved, "nothing was published");
+    assert!(pending_root(&harness).is_some(), "the record stays");
+
+    snapshot_with_later_writes(&harness, &mut jjfsd, 2, vec![], false, None).await;
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(
+        files_of(&only_visible_of_change(&harness, &written)),
+        ["a", "b"]
+    );
+}
+
+/// After a failed sync of the record's directory (no checkout sent, jjfsd
+/// still holds the write), the next snapshot records the write and the
+/// record goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_next_snapshot_after_a_failed_record_sync_records_the_writes() {
+    let harness = Harness::new().await;
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    {
+        let (_syncs, _hook) = record_syncs(&harness, Some(is_state_dir));
+        let snapshot = harness.snapshot();
+        answer_snapshot(&mut jjfsd, 1, vec![entry.clone()]).await;
+        jjfsd.expect_no_request().await;
+        snapshot.await.unwrap_err();
+    }
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![entry]).await;
+    answer_checkout(&mut jjfsd).await;
+    snapshot.await.unwrap();
+    assert!(wc_value(&harness, "a").is_some());
+    assert_eq!(pending_root(&harness), None);
+}
+
+/// A pending snapshot record whose checkout was never sent (its record's
+/// directory sync failed), with jjfsd still attached, and the head before
+/// it: nothing published.
+async fn superseded_snapshot_record(
+    harness: &Harness,
+) -> (ScriptedJjfsd, jj_lib::op_store::OperationId) {
+    harness.set_wc_files(&[("o", Content::File(b"o\n"))]);
+    let root = ScriptedJjfsd::listed_root(harness).await;
+    let mut jjfsd = ScriptedJjfsd::try_attach_as(harness, root, ONE)
+        .await
+        .unwrap();
+    let before = harness.repo().op_id().clone();
+    let entry = written(&mut jjfsd, "a", b"a\n").await;
+    let (_syncs, _hook) = record_syncs(harness, Some(is_state_dir));
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 1, vec![entry]).await;
+    jjfsd.expect_no_request().await;
+    snapshot.await.unwrap_err();
+    assert!(pending_operation(harness).is_some());
+    (jjfsd, before)
+}
+
+/// A superseded record whose writes jjfsd no longer holds (undone in the
+/// mount) goes on a snapshot without entries, after the store and heads
+/// syncs the gate asks for.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_superseded_record_without_entries_goes_after_the_syncs() {
+    let harness = Harness::new().await;
+    let (mut jjfsd, before) = superseded_snapshot_record(&harness).await;
+    let (syncs, _hook) = record_syncs(&harness, None);
+    let snapshot = harness.snapshot();
+    answer_snapshot(&mut jjfsd, 2, vec![]).await;
+    snapshot.await.unwrap();
+    assert_eq!(
+        syncs_of(&syncs)[..2],
+        [
+            Synced::Store { pending: true },
+            Synced::Heads { pending: true }
+        ]
+    );
+    assert_eq!(pending_root(&harness), None);
+    assert_eq!(harness.repo().op_id(), &before, "nothing was published");
+}
+
+/// When the heads sync before such a record goes fails, the error doesn't
+/// say the writes are published.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failed_heads_sync_on_an_unpublished_record_claims_no_publish() {
+    let harness = Harness::new().await;
+    let (mut jjfsd, before) = superseded_snapshot_record(&harness).await;
+    let (syncs, _hook) = record_syncs(&harness, Some(is_heads));
+    let snapshot = harness.snapshot();
+    // The write was undone in the mount: jjfsd reports nothing.
+    answer_snapshot(&mut jjfsd, 2, vec![]).await;
+    let err = snapshot.await.unwrap_err();
+    assert_eq!(harness.repo().op_id(), &before, "nothing was published");
+    assert!(
+        !err.message.contains("writes are published"),
+        "{err:?} {:?}",
+        syncs_of(&syncs)
+    );
+    assert!(pending_operation(&harness).is_some(), "the record stays");
 }

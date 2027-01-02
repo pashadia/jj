@@ -164,6 +164,35 @@ pub(crate) struct Pending {
     pub writes_elsewhere: bool,
 }
 
+impl Pending {
+    /// Whether the record names an operation with the mount's writes: a
+    /// snapshot's, or one an older jj-daemon wrote without a kind. It is
+    /// forgotten or replaced only once the operation is durable (see
+    /// [`LockedVfsWorkingCopy::mark_pending_synced`]). A command's operation
+    /// holds none of the mount's writes.
+    pub(crate) fn needs_sync(&self) -> bool {
+        self.operation_id.is_some() && self.kind != PendingKind::Command
+    }
+}
+
+/// Whether records of the mount's writes in a working copy on `store` wait
+/// for a local sync: not in jj-server, where the flush before the checkout
+/// put the operation on the server.
+pub(crate) fn syncs_locally(store: &Store) -> bool {
+    store
+        .backend_impl::<jj_server_lib::backend::JjServerBackend>()
+        .is_none()
+}
+
+/// The error for forgetting or replacing a record that
+/// [`Pending::needs_sync`] before its operation is synced.
+fn unsynced_error() -> WorkingCopyStateError {
+    state_error(
+        "Cannot forget the pending record of the mount's writes",
+        "its operation is not synced to disk yet",
+    )
+}
+
 /// What wrote a pending checkout's operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingKind {
@@ -411,17 +440,26 @@ impl VfsWorkingCopy {
     }
 
     /// Records a checkout about to be sent to jjfsd, in the state on disk.
+    /// Refuses to replace a record that [`Pending::needs_sync`]: only the
+    /// locked working copy can tell that its operation is durable.
     pub(crate) fn record_pending(&self, pending: Pending) -> Result<(), WorkingCopyStateError> {
         let mut state = State::read(&self.store, &self.state_path)?;
+        if syncs_locally(&self.store) && state.pending.as_ref().is_some_and(Pending::needs_sync) {
+            return Err(unsynced_error());
+        }
         state.pending = Some(pending);
         state.write(&self.state_path, DirSync::Warn)
     }
 
-    /// Forgets a checkout that jjfsd certainly didn't apply.
+    /// Forgets a checkout that jjfsd certainly didn't apply. Refuses a
+    /// record that [`Pending::needs_sync`], as [`Self::record_pending`] does.
     pub(crate) fn clear_pending(&self) -> Result<(), WorkingCopyStateError> {
         #[cfg(test)]
         injected_clear_failure(&self.state_path)?;
         let mut state = State::read(&self.store, &self.state_path)?;
+        if syncs_locally(&self.store) && state.pending.as_ref().is_some_and(Pending::needs_sync) {
+            return Err(unsynced_error());
+        }
         state.pending = None;
         state.write(&self.state_path, DirSync::Warn)
     }
@@ -490,6 +528,8 @@ impl WorkingCopy for VfsWorkingCopy {
             tree: state.tree.clone(),
             commit_id: state.commit_id.clone(),
             old_state: state,
+            pending_synced: false,
+            syncs_locally: syncs_locally(&self.store),
         }))
     }
 }
@@ -502,6 +542,10 @@ pub(crate) struct LockedVfsWorkingCopy {
     old_state: State,
     tree: MergedTree,
     commit_id: Option<CommitId>,
+    /// Set by [`Self::mark_pending_synced`] for the record in `old_state`.
+    pending_synced: bool,
+    /// Whether the gate applies (see [`syncs_locally`]).
+    syncs_locally: bool,
 }
 
 impl LockedVfsWorkingCopy {
@@ -533,7 +577,9 @@ impl LockedVfsWorkingCopy {
         pending: Pending,
         dir_sync: DirSync,
     ) -> Result<(), WorkingCopyStateError> {
+        self.check_pending_synced()?;
         self.old_state.pending = Some(pending);
+        self.pending_synced = false;
         self.old_state.write(&self.state_path, dir_sync)
     }
 
@@ -541,8 +587,28 @@ impl LockedVfsWorkingCopy {
     pub(crate) fn clear_pending(&mut self) -> Result<(), WorkingCopyStateError> {
         #[cfg(test)]
         injected_clear_failure(&self.state_path)?;
+        self.check_pending_synced()?;
         self.old_state.pending = None;
         self.old_state.write(&self.state_path, DirSync::Warn)
+    }
+
+    /// Records that the current record's operation is durable, or needs no
+    /// sync here (jj-server): [`Self::record_pending`], [`Self::clear_pending`]
+    /// and `finish` may replace or forget it. A new record needs it again.
+    pub(crate) fn mark_pending_synced(&mut self) {
+        self.pending_synced = true;
+    }
+
+    /// The gate of every replace or forget of a record that
+    /// [`Pending::needs_sync`]: an error, and the record stays, unless
+    /// [`Self::mark_pending_synced`] ran for it.
+    fn check_pending_synced(&self) -> Result<(), WorkingCopyStateError> {
+        match &self.old_state.pending {
+            Some(pending) if self.syncs_locally && pending.needs_sync() && !self.pending_synced => {
+                Err(unsynced_error())
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -606,6 +672,7 @@ impl LockedWorkingCopy for LockedVfsWorkingCopy {
         operation_id: OperationId,
     ) -> Result<Box<dyn WorkingCopy>, WorkingCopyStateError> {
         // A finished working copy has no pending checkout.
+        self.check_pending_synced()?;
         let state = State {
             workspace_name: self.workspace_name,
             operation_id,
