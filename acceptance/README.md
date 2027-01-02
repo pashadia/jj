@@ -89,9 +89,9 @@ When jjfsd's or jj-daemon's flags change, only that file changes.
 ## Skip, fail, red, green
 
 * **Skip.** A missing prerequisite (an unset variable, no `/dev/fuse`, no
-  `fusermount3`, not Linux) skips the test: it passes, prints
-  `SKIPPED <test>: <what is missing>` on stderr, and is reported as
-  `skipped`. With `JJ_VFS_REQUIRE_E2E=1` (as in CI) it fails instead. A
+  `fusermount3`, not Linux, or no `git` for a test that needs it) skips the
+  test: it passes, prints `SKIPPED <test>: <what is missing>` on stderr, and
+  is reported as `skipped`. With `JJ_VFS_REQUIRE_E2E=1` (as in CI) it fails instead. A
   variable that names no executable file always fails.
 * **Fail.** Assertions about the system under test fail with a message that
   starts with `RED:` (`check!`, `check_eq!`, `red()`). Anything else that
@@ -212,11 +212,15 @@ store in the temporary root (`jj-server-state/`).
 | `daemon_unavailable::not_running` | with jj-daemon stopped, `jj status` in a jj-daemon workspace prints the "jj-daemon is not running" error, creates nothing, and does not fall back to stock jj |
 | `unsupported_commands_in_mount` | `jj diff`, `show`, `squash`, `split`, `undo`, `abandon`, `restore`, `rebase -d @-`, `bookmark list`, `git fetch` and `git push` in the mount (jj-daemon does not run them at the pin; the test prints the commands it runs) each exit non-zero within 20 s, print nothing on stdout and at most three lines on stderr saying the command is not supported in jj-daemon workspaces yet, with no panic and no gRPC or internal error text; they write no operation and keep the working-copy commit; the mount still serves the fixture and `jj status` still works |
 | `file_identity_in_mount` | the inode number (by `lstat` and by the parent's listing), mtime, size and mode of files of each kind, directories and the mount's root, recorded before a save of `src/lib.rs`, its background snapshot, `jj new` and `jj describe -m`, and again after them: inode numbers and modes unchanged everywhere, mtime and size unchanged but for the saved file (new mtime, the saved size); a handle on `docs/guide.md` opened for appending before the save then appends, and the next snapshot, in `jj new`'s change, holds the appended bytes; no system call fails or hangs |
+| `submodule_in_mount::local` | local backend only; needs `git` (the fixture from `Stack::start_with_submodules`). A file written at the submodule `module` makes `jj status` in the mount fail, naming it, and stays readable; once it is removed `jj status` works and `@` still has both submodules; `rm -r docs` records only the deletion of `docs/guide.md` and keeps `docs/sub`. Known red until `FORK_DAEMON_REV` moves past the change that adds it: the pinned jj-daemon records the file in place of the submodule |
 
 The fixture (`src/fixture.rs`) has regular files, an executable, symlinks, an
 empty file, nested directories, a 10 MiB file of seeded pseudo-random bytes,
 and a directory of 1,000 entries; its manifest (path, kind, mode, size,
 SHA-256) is computed in code, and the 10 MiB file's SHA-256 is pinned.
+`Stack::start_with_submodules` (local backend) adds the Git submodules
+`docs/sub` and `module` in a child commit, written with git's plumbing in the
+test's temporary root, as jj can't make one.
 
 Teardown runs on drop, also after a panic: stop jjfsd, `fusermount3 -u`, then
 `-uz`, stop jj-daemon and jj-server, kill whatever of the test is left, and

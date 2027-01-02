@@ -24,7 +24,7 @@ use crate::process::QuickError;
 use crate::process::quick_command;
 
 /// How long `fusermount3` may take, for a probe or an unmount.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether this machine can run mount tests: Linux, `/dev/fuse` opens for
 /// reading and writing, and `fusermount3` runs. The error says what is

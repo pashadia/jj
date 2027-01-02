@@ -661,6 +661,18 @@ pub(crate) enum ApplyError {
          nothing was recorded"
     )]
     UnexplainedRemoval { path: String },
+    /// Entries would record something at or below a Git submodule of the
+    /// base tree, which a snapshot never changes. `paths` holds every such
+    /// path, in path order; the message names the first.
+    #[error(
+        "{first:?} is at or below the Git submodule {submodule:?}, which a jj-daemon workspace \
+         can't change; nothing was recorded",
+        first = .paths.first().map_or("", String::as_str)
+    )]
+    Submodule {
+        paths: Vec<String>,
+        submodule: String,
+    },
     #[error(transparent)]
     Backend(#[from] BackendError),
 }
@@ -1005,10 +1017,7 @@ async fn check_removals(
         if values.after.is_present() {
             continue;
         }
-        let shown = !matches!(
-            values.before.as_resolved(),
-            Some(Some(TreeValue::GitSubmodule(_)))
-        );
+        let shown = !is_submodule(&values.before);
         let replaced = entry_paths
             .iter()
             .any(|path| path.starts_with(&change.path));
@@ -1019,6 +1028,11 @@ async fn check_removals(
         }
     }
     Ok(())
+}
+
+/// Whether `value` is a Git submodule, not a conflict with one.
+fn is_submodule(value: &MergedTreeValue) -> bool {
+    matches!(value.as_resolved(), Some(Some(TreeValue::GitSubmodule(_))))
 }
 
 /// Applies jjfsd's changed entries, in order, to `base`: the tree the
@@ -1032,6 +1046,14 @@ async fn check_removals(
 /// one (its source stays) gets the flattened files, as stock jj gives a
 /// copied conflicted file. `flat_tree` is the id of the flattened `base`.
 /// Reads of the uploaded files go to `stats` as fetches.
+///
+/// A submodule of `base` stays as it is, as in stock jj, which never looks at
+/// its path: removing it or a directory above it keeps it, and it doesn't move
+/// with its directory. An entry that records something at or below it is
+/// refused. Stock jj ignores such a write, but jjfsd retires every entry a
+/// snapshot saw, so an ignored write would be lost; refused, it stays in the
+/// mount. As in stock jj, a file or symlink written at a directory above a
+/// submodule replaces the directory, and the submodule with it.
 pub(crate) async fn apply_changes(
     stats: &Stats,
     base: &MergedTree,
@@ -1047,6 +1069,9 @@ pub(crate) async fn apply_changes(
     let mut flat_dirs: Option<HashMap<TreeId, Vec<RepoPathBuf>>> = None;
     // The paths the entries replace or delete, with everything below them.
     let replaced: Vec<RepoPathBuf> = entries.iter().map(|(path, _)| path.clone()).collect();
+    // The submodules of `base` at, above or below an entry's path, with their
+    // values: every one that a changed path can reach.
+    let mut submodules: BTreeMap<RepoPathBuf, MergedTreeValue> = BTreeMap::new();
 
     // The value of `path` after the entries so far.
     async fn current_value(
@@ -1060,17 +1085,23 @@ pub(crate) async fn apply_changes(
         })
     }
 
-    // Removes `path` and everything below it.
+    // Removes `path` and everything below it, except the submodules of
+    // `base`, which go to `submodules`.
     async fn remove_subtree(
         base: &MergedTree,
         changed: &mut BTreeMap<RepoPathBuf, MergedTreeValue>,
+        submodules: &mut BTreeMap<RepoPathBuf, MergedTreeValue>,
         path: &RepoPathBuf,
     ) -> Result<(), ApplyError> {
         let matcher = PrefixMatcher::new([path]);
         let mut entries = base.entries_matching(&matcher);
         while let Some((below, value)) = entries.next().await {
-            value?;
-            changed.insert(below, Merge::absent());
+            let value = value?;
+            if is_submodule(&value) {
+                submodules.insert(below, value);
+            } else {
+                changed.insert(below, Merge::absent());
+            }
         }
         for (below, value) in changed.range_mut(path.clone()..) {
             if !below.starts_with(path) {
@@ -1084,10 +1115,12 @@ pub(crate) async fn apply_changes(
     // Removes the files and symlinks at the ancestors of `path`, the files
     // shown for conflicts included: `path` becomes a path below directories.
     // A directory with a conflict in it is an unresolved merge, too, but
-    // still a directory, and stays.
+    // still a directory, and stays. So does a submodule, which goes to
+    // `submodules`.
     async fn remove_file_ancestors(
         base: &MergedTree,
         changed: &mut BTreeMap<RepoPathBuf, MergedTreeValue>,
+        submodules: &mut BTreeMap<RepoPathBuf, MergedTreeValue>,
         path: &RepoPathBuf,
     ) -> Result<(), ApplyError> {
         for ancestor in path.ancestors().skip(1) {
@@ -1095,7 +1128,9 @@ pub(crate) async fn apply_changes(
                 break;
             }
             let value = current_value(base, changed, ancestor).await?;
-            if value.is_file_like() {
+            if is_submodule(&value) {
+                submodules.insert(ancestor.to_owned(), value);
+            } else if value.is_file_like() {
                 changed.insert(ancestor.to_owned(), Merge::absent());
             }
         }
@@ -1113,23 +1148,23 @@ pub(crate) async fn apply_changes(
             },
             _ => Merge::absent(),
         };
-        remove_subtree(base, &mut changed, &path).await?;
+        remove_subtree(base, &mut changed, &mut submodules, &path).await?;
         match kind {
             Kind::Deleted(_) => {}
             Kind::File(file) => {
-                remove_file_ancestors(base, &mut changed, &path).await?;
+                remove_file_ancestors(base, &mut changed, &mut submodules, &path).await?;
                 let id = FileId::new(file.file_id.clone());
                 let value =
                     saved_file_value(stats, base, &path, &prior, id, file.executable).await?;
                 changed.insert(path, value);
             }
             Kind::Symlink(symlink) => {
-                remove_file_ancestors(base, &mut changed, &path).await?;
+                remove_file_ancestors(base, &mut changed, &mut submodules, &path).await?;
                 let id = store.write_symlink(&path, &symlink.target).await?;
                 changed.insert(path, Merge::normal(TreeValue::Symlink(id)));
             }
             Kind::Tree(tree) => {
-                remove_file_ancestors(base, &mut changed, &path).await?;
+                remove_file_ancestors(base, &mut changed, &mut submodules, &path).await?;
                 let tree_id = TreeId::new(tree.tree_id.clone());
                 if flat_dirs.is_none() {
                     flat_dirs = Some(flattened_dirs(base, flat_tree).await?);
@@ -1144,17 +1179,22 @@ pub(crate) async fn apply_changes(
                             .find(|dir| replaced.iter().any(|gone| dir.starts_with(gone)))
                     });
                 if let Some(old) = moved_from {
-                    // Move that directory, conflicts included.
+                    // Move that directory, conflicts included, but not its
+                    // submodules (see above).
                     let matcher = PrefixMatcher::new([old]);
                     let mut below = base.entries_matching(&matcher);
                     while let Some((old_path, value)) = below.next().await {
+                        let value = value?;
+                        if is_submodule(&value) {
+                            continue;
+                        }
                         let new_path = old_path
                             .strip_prefix(old)
                             .expect("a matched path is below the prefix")
                             .components()
                             .fold(path.clone(), |dir, name| dir.join(name));
                         check_not_reserved(&new_path)?;
-                        changed.insert(new_path, value?);
+                        changed.insert(new_path, value);
                     }
                 } else {
                     let tree = store.get_tree(path.clone(), &tree_id).await?;
@@ -1164,14 +1204,21 @@ pub(crate) async fn apply_changes(
                     // are refused whenever they are recorded again, by a
                     // rename or an edit below them, until the user deletes
                     // them.
+                    // A submodule in the tree is the one of a directory of
+                    // `base` that moved or stayed: it stays where it was.
                     while let Some((below_path, value)) = below.next().await {
+                        let value = value?;
+                        if matches!(value, TreeValue::GitSubmodule(_)) {
+                            continue;
+                        }
                         check_not_reserved(&below_path)?;
-                        changed.insert(below_path, Merge::normal(value?));
+                        changed.insert(below_path, Merge::normal(value));
                     }
                 }
             }
         }
     }
+    keep_submodules(&mut changed, submodules)?;
     let mut builder = MergedTreeBuilder::new(base.clone());
     for (path, value) in changed {
         builder
@@ -1181,6 +1228,48 @@ pub(crate) async fn apply_changes(
     let result = builder.write_tree().await?;
     check_removals(base, &result, &replaced).await?;
     Ok(result)
+}
+
+/// Refuses `changed` if it records something at or below one of
+/// `submodules`, the submodules of the base tree that the entries reached,
+/// and then puts back each one that no file or symlink at a directory above
+/// it replaces.
+///
+/// After the check, nothing at or below a submodule is present in `changed`,
+/// and a directory above it is absent or untouched there, unless it holds the
+/// file or symlink that replaces the submodule. An absent one is what an entry
+/// at or above it removed, with everything of the base tree below it. For a
+/// removed path with overrides below it, `MergedTreeBuilder` starts from an
+/// empty directory: the submodule put back below it survives, and nothing else
+/// of the base tree comes back with it.
+fn keep_submodules(
+    changed: &mut BTreeMap<RepoPathBuf, MergedTreeValue>,
+    submodules: BTreeMap<RepoPathBuf, MergedTreeValue>,
+) -> Result<(), ApplyError> {
+    // A submodule has nothing below it, so putting one back can't change the
+    // check of another.
+    for (submodule, value) in submodules {
+        let paths: Vec<String> = changed
+            .range(submodule.clone()..)
+            .take_while(|(path, _)| path.starts_with(&submodule))
+            .filter(|(_, value)| value.is_present())
+            .map(|(path, _)| path.as_internal_file_string().to_owned())
+            .collect();
+        if !paths.is_empty() {
+            return Err(ApplyError::Submodule {
+                paths,
+                submodule: submodule.as_internal_file_string().to_owned(),
+            });
+        }
+        let replaced = submodule
+            .ancestors()
+            .skip(1)
+            .any(|dir| changed.get(dir).is_some_and(|value| value.is_present()));
+        if !replaced {
+            changed.insert(submodule, value);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

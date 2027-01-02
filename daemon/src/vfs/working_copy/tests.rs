@@ -640,11 +640,7 @@ fn test_write_below_a_directory_with_a_canceled_file_keeps_it() {
 #[test]
 fn test_conflict_with_a_submodule_is_shown() {
     let (_dir, store) = stores().remove(0);
-    let path = RepoPath::from_internal_string("d").unwrap();
-    let mut builder = MergedTreeBuilder::new(store.empty_merged_tree());
-    let id = jj_lib::backend::CommitId::new(vec![1; 20]);
-    builder.set_or_remove(path.to_owned(), Some(TreeValue::GitSubmodule(id)));
-    let submodule = builder.write_tree().block_on().unwrap();
+    let submodule = write_tree(&store, &[("d", Content::Submodule)]);
     let side = |content| write_tree(&store, &[("d/keep", Content::File(content))]);
     let base = merged(&submodule, &side(b"1\n"), &side(b"2\n"));
     assert!(matches!(
@@ -693,22 +689,250 @@ fn test_unexplained_removals_are_refused() {
     }
 }
 
-/// The mount doesn't show a submodule, so a directory made in its place
-/// hasn't replaced it: the snapshot is refused. Removing the path is fine.
-#[test]
-fn test_write_below_a_submodule_is_refused() {
-    let (_dir, store) = stores().remove(0);
-    let path = RepoPath::from_internal_string("d").unwrap();
-    let mut builder = MergedTreeBuilder::new(store.empty_merged_tree());
-    let id = jj_lib::backend::CommitId::new(vec![1; 20]);
-    builder.set_or_remove(path.to_owned(), Some(TreeValue::GitSubmodule(id)));
-    let base = builder.write_tree().block_on().unwrap();
-    let new = file(file_id(&store, b"new\n"));
-    match apply(&base, &[changed("d/n", new)]) {
-        Err(ApplyError::UnexplainedRemoval { path }) => assert_eq!(path, "d"),
-        other => panic!("{other:?}"),
+/// The id of the root tree of `tree`, for a `Tree` entry.
+fn tree_of(root: &MergedTree) -> Kind {
+    tree(root.tree_ids().as_resolved().unwrap().to_bytes())
+}
+
+/// Asserts that `result` refuses the entry at `path`, at or below
+/// `submodule`.
+#[track_caller]
+fn assert_submodule_refused(result: Result<MergedTree, ApplyError>, path: &str, submodule: &str) {
+    match result {
+        Err(ApplyError::Submodule {
+            paths,
+            submodule: reached,
+        }) => assert_eq!((paths[0].as_str(), reached.as_str()), (path, submodule)),
+        other => panic!("expected {path:?} to be refused below {submodule:?}, got {other:?}"),
     }
-    assert!(apply(&base, &[changed("d", deleted())]).is_ok());
+}
+
+/// A snapshot never changes a submodule: removing it or a directory above it
+/// keeps it, whatever the directory held in between, and it doesn't move with
+/// its directory.
+#[test]
+fn test_submodule_is_kept() {
+    // The Git store: the simple backend can't store a submodule.
+    let (_dir, store) = stores().remove(0);
+    let content = Content::File(b"x\n");
+    let base = write_tree(
+        &store,
+        &[
+            ("d/a", content),
+            ("d/sub", Content::Submodule),
+            ("module", Content::Submodule),
+            ("top", content),
+        ],
+    );
+    let new = || file(file_id(&store, b"new\n"));
+    let with_a = write_tree(&store, &[("a", content)]);
+    let with_sub = write_tree(&store, &[("sub", content)]);
+    let d = tree_of(&write_tree(
+        &store,
+        &[("a", content), ("sub", Content::Submodule)],
+    ));
+    // The entries and the files after them, submodules included.
+    type Case<'a> = (&'a str, Vec<v1alpha::ChangedEntry>, &'a [&'a str]);
+    let cases: Vec<Case> = vec![
+        (
+            "remove the directory",
+            vec![changed("d", deleted())],
+            &["d/sub", "module", "top"],
+        ),
+        (
+            "remove the submodule",
+            vec![changed("module", deleted())],
+            &["d/a", "d/sub", "module", "top"],
+        ),
+        (
+            "remove a path below it",
+            vec![changed("module/n", deleted())],
+            &["d/a", "d/sub", "module", "top"],
+        ),
+        (
+            "copy the directory back",
+            vec![
+                changed("d", deleted()),
+                changed("d/a", new()),
+                changed("d/b", new()),
+            ],
+            &["d/a", "d/b", "d/sub", "module", "top"],
+        ),
+        (
+            "write below it, then remove that",
+            vec![changed("module/n", new()), changed("module/n", deleted())],
+            &["d/a", "d/sub", "module", "top"],
+        ),
+        (
+            "rename a directory onto it, then empty it",
+            vec![
+                changed("module", tree_of(&with_a)),
+                changed("module/a", deleted()),
+            ],
+            &["d/a", "d/sub", "module", "top"],
+        ),
+        (
+            "rename an empty directory onto it",
+            vec![changed("module", tree_of(&store.empty_merged_tree()))],
+            &["d/a", "d/sub", "module", "top"],
+        ),
+        (
+            "move the directory",
+            vec![changed("d", deleted()), changed("e", d.clone())],
+            &["d/sub", "e/a", "module", "top"],
+        ),
+        (
+            "the directory holds the directory again",
+            vec![changed("d", d)],
+            &["d/a", "d/sub", "module", "top"],
+        ),
+        // Absent values at and above the submodule, left by a later entry.
+        (
+            "write a file at the submodule in a directory, then remove it",
+            vec![
+                changed("d", tree_of(&with_sub)),
+                changed("d/sub", deleted()),
+            ],
+            &["d/sub", "module", "top"],
+        ),
+        (
+            "write a file at the directory, then remove it",
+            vec![
+                changed("d", deleted()),
+                changed("d", new()),
+                changed("d", deleted()),
+            ],
+            &["d/sub", "module", "top"],
+        ),
+    ];
+    for (what, entries, after) in cases {
+        let result = apply(&base, &entries).unwrap_or_else(|err| panic!("{what}: {err}"));
+        assert_eq!(files(&result), after, "{what}");
+        for submodule in ["d/sub", "module"] {
+            assert_eq!(value(&result, submodule), value(&base, submodule), "{what}");
+        }
+    }
+}
+
+/// A submodule below a directory that an entry makes a file, and a later
+/// entry removes, is kept: the removal leaves an absent value above it.
+#[test]
+fn test_submodule_below_a_removed_file_is_kept() {
+    // The Git store: the simple backend can't store a submodule.
+    let (_dir, store) = stores().remove(0);
+    let content = Content::File(b"x\n");
+    let with_sub = write_tree(&store, &[("sub", content)]);
+    let base = write_tree(
+        &store,
+        &[("d/a", content), ("d/sub/module", Content::Submodule)],
+    );
+    let entries = [
+        changed("d", tree_of(&with_sub)),
+        changed("d/sub", deleted()),
+    ];
+    let result = apply(&base, &entries).unwrap();
+    assert_eq!(files(&result), ["d/sub/module"]);
+    assert_eq!(value(&result, "d/sub/module"), value(&base, "d/sub/module"));
+}
+
+/// Recording anything at or below a submodule is refused, naming the path
+/// and the submodule: jjfsd keeps the writes.
+#[test]
+fn test_write_at_or_below_a_submodule_is_refused() {
+    // The Git store: the simple backend can't store a submodule.
+    let (_dir, store) = stores().remove(0);
+    let content = Content::File(b"x\n");
+    let base = write_tree(
+        &store,
+        &[
+            ("d/a", content),
+            ("d/sub", Content::Submodule),
+            ("module", Content::Submodule),
+        ],
+    );
+    let new = || file(file_id(&store, b"new\n"));
+    let link = Kind::Symlink(v1alpha::changed_entry::Symlink {
+        target: "a".to_owned(),
+    });
+    let with_a = write_tree(&store, &[("a", content)]);
+    let with_sub = write_tree(&store, &[("sub", content)]);
+    let with_sub_x = write_tree(&store, &[("sub/x", content)]);
+    let cases = [
+        (vec![changed("module", new())], "module", "module"),
+        (vec![changed("module", link)], "module", "module"),
+        (
+            vec![changed("module", tree_of(&with_a))],
+            "module/a",
+            "module",
+        ),
+        (vec![changed("module/n", new())], "module/n", "module"),
+        (
+            vec![changed("module", deleted()), changed("module/n", new())],
+            "module/n",
+            "module",
+        ),
+        (
+            vec![changed("d", deleted()), changed("d", tree_of(&with_sub_x))],
+            "d/sub/x",
+            "d/sub",
+        ),
+        (vec![changed("d", tree_of(&with_sub))], "d/sub", "d/sub"),
+    ];
+    for (entries, path, submodule) in cases {
+        assert_submodule_refused(apply(&base, &entries), path, submodule);
+    }
+}
+
+/// As in stock jj, a file or symlink written at a directory above a
+/// submodule replaces the directory, and the submodule with it.
+#[test]
+fn test_file_above_a_submodule_replaces_it() {
+    // The Git store: the simple backend can't store a submodule.
+    let (_dir, store) = stores().remove(0);
+    let content = Content::File(b"x\n");
+    let base = write_tree(&store, &[("d/a", content), ("d/sub", Content::Submodule)]);
+    let new = file(file_id(&store, b"new\n"));
+    let result = apply(&base, &[changed("d", deleted()), changed("d", new)]).unwrap();
+    assert_eq!(files(&result), ["d"]);
+
+    let base = write_tree(&store, &[("d/a/sub", Content::Submodule)]);
+    let with_a = write_tree(&store, &[("a", content)]);
+    let result = apply(&base, &[changed("d", tree_of(&with_a))]).unwrap();
+    assert_eq!(files(&result), ["d/a"]);
+    assert!(matches!(
+        value(&result, "d/a").into_resolved(),
+        Ok(Some(TreeValue::File { .. }))
+    ));
+}
+
+/// Moving a directory with a conflict in it moves the conflict, but its
+/// submodule stays where it is, as when the directory has no conflict.
+#[test]
+fn test_submodule_stays_when_a_directory_with_a_conflict_moves() {
+    let (_dir, store) = stores().remove(0);
+    let side = |content| {
+        write_tree(
+            &store,
+            &[
+                ("d/c", Content::File(content)),
+                ("d/sub", Content::Submodule),
+            ],
+        )
+    };
+    let base = merged(&side(b"1\n"), &side(b"0\n"), &side(b"2\n"));
+    assert!(base.has_conflict());
+    let entries = [
+        changed("d", deleted()),
+        changed("e", shown_kind(&base, "d")),
+    ];
+    let result = apply_flattened(&base, &entries);
+    assert_eq!(value(&result, "d/sub"), value(&base, "d/sub"));
+    assert!(value(&result, "e/c").is_present(), "the conflict moved");
+    assert!(
+        value(&result, "e/sub").is_absent(),
+        "{:?}",
+        value(&result, "e/sub")
+    );
 }
 
 /// A file id of the wrong length is refused; on the Git backend it reached

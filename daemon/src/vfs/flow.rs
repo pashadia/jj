@@ -2446,6 +2446,19 @@ fn record_writes(
                 ));
                 error
             }
+            ApplyError::Submodule {
+                ref paths,
+                ref submodule,
+            } => {
+                let mut error = DaemonError::invalid("VFS_INVALID_SNAPSHOT", &err);
+                error.hints.push(format!(
+                    "The writes are safe in the mount, but every command in this workspace fails \
+                     the same way until `{submodule}` there is empty: move these out of the \
+                     mount, or the directory itself if it was moved there: {}",
+                    written_paths(&as_strs(paths))
+                ));
+                error
+            }
             // The store failed, not jjfsd's entries.
             ApplyError::Backend(err) => backend(err),
         })?;

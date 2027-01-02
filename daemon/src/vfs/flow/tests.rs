@@ -748,27 +748,22 @@ async fn test_snapshot_refuses_a_git_directory() {
     }
 }
 
-/// A snapshot that would remove a path which nothing in the mount removed
-/// is refused, names the path and records nothing. The mount keeps the
-/// writes, and once the one in question is gone, the others are recorded.
+/// A snapshot with writes below a submodule is refused, names the first path
+/// and the submodule, lists every path in the hint and records nothing. The
+/// mount keeps the writes, and once they are gone, the others are recorded
+/// and the submodule stays.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_snapshot_refuses_to_remove_what_the_mount_did_not() {
+async fn test_snapshot_refuses_a_write_below_a_submodule() {
     let harness = Harness::new_git().await;
-    let store = harness.repo().store().clone();
-    let mut builder = jj_lib::merged_tree_builder::MergedTreeBuilder::new(
-        crate::vfs::testutil::write_tree(&store, &[("a", Content::File(b"a\n"))]),
-    );
-    let submodule = RepoPath::from_internal_string("module").unwrap();
-    let id = jj_lib::backend::CommitId::new(vec![1; 20]);
-    builder.set_or_remove(submodule.to_owned(), Some(TreeValue::GitSubmodule(id)));
-    harness.set_wc_tree(builder.write_tree().block_on().unwrap());
+    harness.set_wc_files(&[("a", Content::File(b"a\n")), ("module", Content::Submodule)]);
     let before = harness.repo().op_id().clone();
     let mut jjfsd = ScriptedJjfsd::attach(&harness).await;
     let b = written(&mut jjfsd, "b", b"b\n").await;
     let below = written(&mut jjfsd, "module/n", b"n\n").await;
+    let deeper = written(&mut jjfsd, "module/x/m", b"m\n").await;
 
     let snapshot = harness.snapshot();
-    answer_snapshot(&mut jjfsd, 1, vec![b.clone(), below]).await;
+    answer_snapshot(&mut jjfsd, 1, vec![b.clone(), below, deeper]).await;
     // A snapshot that is not refused asks for a checkout and waits for the
     // answer: fail on the request instead of waiting too.
     jjfsd.expect_no_request().await;
@@ -777,14 +772,17 @@ async fn test_snapshot_refuses_to_remove_what_the_mount_did_not() {
         .expect("the snapshot was neither refused nor finished")
         .unwrap_err();
     assert_eq!(err.reason, "VFS_INVALID_SNAPSHOT", "{err:?}");
+    assert!(err.message.contains("\"module/n\""), "{err:?}");
     assert!(err.message.contains("\"module\""), "{err:?}");
     assert!(err.hints[0].contains("safe in the mount"), "{err:?}");
-    assert!(err.hints[0].contains("module/n"), "{err:?}");
+    // Every path to move out is listed, not only the first.
+    assert!(err.hints[0].contains("`module` there is empty"), "{err:?}");
+    assert!(err.hints[0].contains("module/n, module/x/m"), "{err:?}");
     assert_eq!(harness.repo().op_id(), &before);
 
-    let gone = changed("module/n", Kind::Deleted(Default::default()));
+    let gone = |path| changed(path, Kind::Deleted(Default::default()));
     let snapshot = harness.snapshot();
-    answer_snapshot(&mut jjfsd, 2, vec![b, gone]).await;
+    answer_snapshot(&mut jjfsd, 2, vec![b, gone("module/n"), gone("module/x")]).await;
     answer_checkout(&mut jjfsd).await;
     snapshot.await.unwrap();
     assert!(wc_value(&harness, "b").is_some());

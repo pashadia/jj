@@ -39,6 +39,13 @@ pub const BOOKMARK: &str = "main";
 /// The fixture commit's description.
 pub const DESCRIPTION: &str = "fixture";
 
+/// The Git submodules of [`crate::Stack::start_with_submodules`]'s fixture:
+/// one below `docs/`, next to [`paths::GUIDE`], and one at the root.
+pub const SUBMODULES: [&str; 2] = ["docs/sub", "module"];
+/// The commit every submodule of [`SUBMODULES`] names. No repository has
+/// it: a submodule's commit is never read.
+pub const SUBMODULE_COMMIT: &str = "1111111111111111111111111111111111111111";
+
 /// What a manifest entry is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
