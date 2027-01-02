@@ -3160,20 +3160,7 @@ mod tests {
         }
     }
 
-    /// The reason in the `ErrorInfo` of `status`.
-    fn reason_of(status: &Status) -> String {
-        use jj_daemon_api::protos::google::rpc;
-        use prost::Message as _;
-        let details = rpc::Status::decode(status.details()).unwrap();
-        let info = details
-            .details
-            .iter()
-            .find(|any| any.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
-            .unwrap();
-        rpc::ErrorInfo::decode(info.value.as_slice())
-            .unwrap()
-            .reason
-    }
+    use crate::vfs::testutil::reason_of;
 
     /// An ExecuteTransaction request stream that sends `begin` and ends.
     fn begin_request(
