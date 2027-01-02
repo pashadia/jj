@@ -768,7 +768,11 @@ fn merge_after_move(
                 {
                     break 'rewrite None;
                 }
-                let new_tree_conflicts = new_tree.has_conflict() && !target.tree().has_conflict();
+                if at && new_tree.has_conflict() && !target.tree().has_conflict() {
+                    notice = Some(conflict_warning(&new_tree, || {
+                        written_paths(&as_strs(&changed()))
+                    }));
+                }
                 let mut tx = head.start_transaction();
                 tx.set_is_snapshot(true);
                 tx.set_attribute(MERGED_WRITES_OF.to_owned(), id.hex());
@@ -795,14 +799,6 @@ fn merge_after_move(
                 };
                 if !on_top {
                     last_rewrite = Some(written_to.clone());
-                }
-                if at && new_tree_conflicts {
-                    notice = Some(format!(
-                        "{WARNING}The mount's writes ({}) conflict with changes made to @ in \
-                         another mount or workspace: {CONFLICTS}, which the mount shows with \
-                         markers",
-                        written_paths(&as_strs(&changed())),
-                    ));
                 }
                 if !at {
                     let place = if on_top {
@@ -1830,22 +1826,54 @@ fn dropped_message(pending: &Pending) -> Option<String> {
     })
 }
 
-/// The most paths an error lists.
+/// The most paths a message lists.
 const MAX_LISTED_PATHS: usize = 20;
 
 /// `paths`, for a message: at most [`MAX_LISTED_PATHS`], then how many
 /// more.
 fn written_paths(paths: &[&str]) -> String {
-    let mut listed = paths
-        .iter()
-        .take(MAX_LISTED_PATHS)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if paths.len() > MAX_LISTED_PATHS {
-        listed = format!("{listed} and {} more", paths.len() - MAX_LISTED_PATHS);
+    listed_paths(&paths[..paths.len().min(MAX_LISTED_PATHS)], paths.len())
+}
+
+/// `listed`, the first of `total` paths, for a message, then how many more.
+fn listed_paths(listed: &[&str], total: usize) -> String {
+    let mut text = listed.join(", ");
+    if total > listed.len() {
+        text = format!("{text} and {} more", total - listed.len());
     }
-    listed
+    text
+}
+
+/// The warning that merging the mount's writes into a target whose tree
+/// has no conflicts left conflicts in `new_tree`. It names the conflicted
+/// paths, which are all new, not every path the writes change: those can
+/// include a file made and removed between two snapshots, such as
+/// `sed -i`'s temporary file. If there are none, or they can't be read, it
+/// names `written()`'s paths instead, so that the warning can't fail a
+/// snapshot.
+fn conflict_warning(new_tree: &MergedTree, written: impl FnOnce() -> String) -> String {
+    use futures::StreamExt as _;
+    use futures::TryStreamExt as _;
+    // The first [`MAX_LISTED_PATHS`] conflicted paths and how many there
+    // are; one that can't be read drops them all for `written()`.
+    let conflicted = new_tree
+        .conflicts()
+        .map(|(path, value)| value.map(|_| path))
+        .try_fold((vec![], 0), |(mut listed, total), path| async move {
+            if total < MAX_LISTED_PATHS {
+                listed.push(path.as_internal_file_string().to_owned());
+            }
+            Ok((listed, total + 1))
+        })
+        .block_on();
+    let paths = match conflicted {
+        Ok((listed, total)) if total > 0 => listed_paths(&as_strs(&listed), total),
+        _ => written(),
+    };
+    format!(
+        "{WARNING}The mount's writes ({paths}) conflict with changes made to @ in another mount \
+         or workspace: {CONFLICTS}, which the mount shows with markers"
+    )
 }
 
 /// The paths of a snapshot's changed entries.
@@ -2539,6 +2567,17 @@ fn record_writes(
             // New conflicts in `@` from merging the writes deserve a word.
             let new_tree_conflicts = new_tree.has_conflict() && !target.tree().has_conflict();
             new_conflicts = new_tree_conflicts;
+            // Built here, as `new_tree` moves into the commit written below.
+            // Something is then recorded: `new_tree` differs from the
+            // target's tree, which has no conflicts.
+            let warning = if at && new_tree_conflicts && !unknown_base {
+                Some(conflict_warning(&new_tree, || {
+                    let paths = changed().unwrap_or_else(|_| entry_paths(&result.entries));
+                    written_paths(&paths)
+                }))
+            } else {
+                None
+            };
             let writes_in = if at {
                 WritesIn::At
             } else if on_top {
@@ -2622,12 +2661,8 @@ fn record_writes(
             if at && !on_top && !matches!(recorded, Recorded::Nothing) {
                 into_at = true;
             }
-            if at && new_tree_conflicts && !unknown_base && !matches!(recorded, Recorded::Nothing) {
-                notice = Some(format!(
-                    "{WARNING}The mount's writes ({}) conflict with changes made to @ in another \
-                     mount or workspace: {CONFLICTS}, which the mount shows with markers",
-                    written_paths(&changed()?),
-                ));
+            if warning.is_some() {
+                notice = warning;
             }
             if !at && !matches!(recorded, Recorded::Nothing) {
                 let place = if on_top {
